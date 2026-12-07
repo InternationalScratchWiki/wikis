@@ -12,8 +12,11 @@ use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\DOM\Text;
 use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
+use Wikimedia\Parsoid\NodeData\DataMw;
+use Wikimedia\Parsoid\NodeData\DataMwI18n;
+use Wikimedia\Parsoid\NodeData\DataMwVariant;
+use Wikimedia\Parsoid\NodeData\DataParsoid;
 use Wikimedia\Parsoid\Utils\DiffDOMUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
@@ -50,7 +53,7 @@ class DOMDiff {
 	public $extApi;
 
 	/**
-	 * @var array
+	 * @var array<string,callable(Element,mixed,Element,mixed):bool>
 	 */
 	public $specializedAttribHandlers;
 
@@ -63,37 +66,42 @@ class DOMDiff {
 		return $node->nextSibling;
 	}
 
-	/**
-	 * @param mixed ...$args
-	 */
-	private function debug( ...$args ): void {
-		$this->env->log( 'trace/domdiff', ...$args );
-	}
-
 	public function __construct( Env $env ) {
 		$this->env = $env;
 		$this->extApi = new ParsoidExtensionAPI( $env );
 		$this->specializedAttribHandlers = [
-			'data-mw' => static function ( $nodeA, $dmwA, $nodeB, $dmwB ) {
-				return $dmwA == $dmwB;
+			'data-mw' => function (
+				Element $nodeA, DataMw $dmwA, Element $nodeB, DataMw $dmwB
+			): bool {
+				return $dmwA->equalsWithComparator(
+					$dmwB, fn ( $a, $b ) => $this->treeEquals( $a, $b, true )
+				);
 			},
-			'data-parsoid' => static function ( $nodeA, $dpA, $nodeB, $dpB ) {
+			'data-parsoid' => static function (
+				Element $nodeA, DataParsoid $dpA, Element $nodeB, DataParsoid $dpB
+			): bool {
+				// Force TempData initialization so that we don't get spurious diffs
+				// based on code paths that might initialize an empty TempData on one
+				// but not both nodes.
+				$dpA->getTemp();
+				$dpB->getTemp();
+				// @phan-suppress-next-line PhanPluginComparisonObjectEqualityNotStrict
 				return $dpA == $dpB;
 			},
-			// TODO(T254502): This is added temporarily for backwards
-			// compatibility and can be removed when versions up to 2.1.0
-			// are no longer stored
-			'typeof' => static function ( $nodeA, $valA, $nodeB, $valB ) {
-				if ( $valA === $valB ) {
-					return true;
-				} elseif ( $valA === 'mw:DisplaySpace' ) {
-					return $valB === 'mw:DisplaySpace mw:Placeholder';
-				} elseif ( $valB === 'mw:DisplaySpace' ) {
-					return $valA === 'mw:DisplaySpace mw:Placeholder';
-				} else {
-					return false;
-				}
-			}
+			'data-mw-i18n' => static function (
+				Element $nodeA, DataMwI18n $dmwi18nA, Element $nodeB, DataMwI18n $dmwi18nB
+			): bool {
+				// @phan-suppress-next-line PhanPluginComparisonObjectEqualityNotStrict
+				return $dmwi18nA == $dmwi18nB;
+			},
+			'data-mw-variant' => function (
+				Element $nodeA, DataMwVariant $dmwvA, Element $nodeB, DataMwVariant $dmwvB
+			): bool {
+				return $dmwvA->equalsWithComparator(
+					$dmwvB,
+					fn ( $dfA, $dfB ) => $this->treeEquals( $dfA, $dfB, true )
+				);
+			},
 		];
 	}
 
@@ -103,7 +111,8 @@ class DOMDiff {
 	 *
 	 * @param Element $nodeA
 	 * @param Element $nodeB
-	 * @return array
+	 *
+	 * @return array{isEmpty: bool}
 	 */
 	public function diff( Element $nodeA, Element $nodeB ): array {
 		Assert::invariant(
@@ -111,12 +120,8 @@ class DOMDiff {
 			'Expected to be diff\'ing different documents.'
 		);
 
-		$this->debug( static function () use( $nodeA, $nodeB ) {
-			return "ORIG:\n" .
-				DOMCompat::getOuterHTML( $nodeA ) .
-				"\nNEW :\n" .
-				DOMCompat::getOuterHTML( $nodeB );
-		} );
+		$this->env->trace( 'domdiff', "ORIG:\n", $nodeA );
+		$this->env->trace( 'domdiff', "NEW :\n", $nodeB );
 
 		// The root nodes are equal, call recursive differ
 		$foundChange = $this->doDOMDiff( $nodeA, $nodeB );
@@ -153,7 +158,7 @@ class DOMDiff {
 				// Compare node name and attribute length
 				if (
 					!( $nodeB instanceof Element ) ||
-					DOMCompat::nodeName( $nodeA ) !== DOMCompat::nodeName( $nodeB ) ||
+					DOMUtils::nodeName( $nodeA ) !== DOMUtils::nodeName( $nodeB ) ||
 					!DiffUtils::attribsEquals(
 						$nodeA,
 						$nodeB,
@@ -167,8 +172,6 @@ class DOMDiff {
 
 			// Passed all tests, node itself is equal.
 			if ( $deep ) {
-				$childA = null;
-				$childB = null;
 				// Compare # of children, since that's fast.
 				// (Avoid de-optimizing DOM by using node#childNodes)
 				for ( $childA = $nodeA->firstChild, $childB = $nodeB->firstChild;
@@ -223,7 +226,6 @@ class DOMDiff {
 		// marking using heuristics like look-ahead on siblings.
 		$baseNode = $baseParentNode->firstChild;
 		$newNode = $newParentNode->firstChild;
-		$lookaheadNode = null;
 		$foundDiffOverall = false;
 
 		while ( $baseNode && $newNode ) {
@@ -231,7 +233,7 @@ class DOMDiff {
 			$this->debugOut( $baseNode, $newNode );
 			// shallow check first
 			if ( !$this->treeEquals( $baseNode, $newNode, false ) ) {
-				$this->debug( '-- not equal --' );
+				$this->env->trace( 'domdiff', '-- not equal --' );
 				$savedNewNode = $newNode;
 				$foundDiff = false;
 
@@ -240,7 +242,7 @@ class DOMDiff {
 
 				// look-ahead in *new* DOM to detect insertions
 				if ( DiffDOMUtils::isContentNode( $baseNode ) ) {
-					$this->debug( '--lookahead in new dom--' );
+					$this->env->trace( 'domdiff', '--lookahead in new dom--' );
 					$lookaheadNode = $newNode->nextSibling;
 					while ( $lookaheadNode ) {
 						$this->debugOut( $baseNode, $lookaheadNode, 'new' );
@@ -250,7 +252,7 @@ class DOMDiff {
 							// mark skipped-over nodes as inserted
 							$markNode = $newNode;
 							while ( $markNode !== $lookaheadNode ) {
-								$this->debug( '--found diff: inserted--' );
+								$this->env->trace( 'domdiff', '--found diff: inserted--' );
 								$this->markNode( $markNode, DiffMarkers::INSERTED );
 								$markNode = $markNode->nextSibling;
 							}
@@ -265,14 +267,14 @@ class DOMDiff {
 				// look-ahead in *base* DOM to detect deletions
 				if ( !$foundDiff && DiffDOMUtils::isContentNode( $newNode ) ) {
 					$isBlockNode = WTUtils::isBlockNodeWithVisibleWT( $baseNode );
-					$this->debug( '--lookahead in old dom--' );
+					$this->env->trace( 'domdiff', '--lookahead in old dom--' );
 					$lookaheadNode = $baseNode->nextSibling;
 					while ( $lookaheadNode ) {
 						$this->debugOut( $lookaheadNode, $newNode, 'old' );
 						if ( DiffDOMUtils::isContentNode( $lookaheadNode ) &&
 							$this->treeEquals( $lookaheadNode, $newNode, true )
 						) {
-							$this->debug( '--found diff: deleted--' );
+							$this->env->trace( 'domdiff', '--found diff: deleted--' );
 							// mark skipped-over nodes as deleted
 							$this->markNode( $newNode, DiffMarkers::DELETED, $isBlockNode );
 							$baseNode = $lookaheadNode;
@@ -292,19 +294,19 @@ class DOMDiff {
 
 				if ( !$foundDiff ) {
 					if ( !( $savedNewNode instanceof Element ) ) {
-						$this->debug( '--found diff: modified text/comment--' );
+						$this->env->trace( 'domdiff', '--found diff: modified text/comment--' );
 						$this->markNode(
 							$savedNewNode, DiffMarkers::DELETED,
 							WTUtils::isBlockNodeWithVisibleWT( $baseNode )
 						);
 					} elseif ( $baseNode instanceof Element &&
-						DOMCompat::nodeName( $savedNewNode ) === DOMCompat::nodeName( $baseNode ) &&
+						DOMUtils::nodeName( $savedNewNode ) === DOMUtils::nodeName( $baseNode ) &&
 						( DOMDataUtils::getDataParsoid( $savedNewNode )->stx ?? null ) ===
 						( DOMDataUtils::getDataParsoid( $baseNode )->stx ?? null )
 					) {
 						// Identical wrapper-type, but modified.
 						// Mark modified-wrapper, and recurse.
-						$this->debug( '--found diff: modified-wrapper--' );
+						$this->env->trace( 'domdiff', '--found diff: modified-wrapper--' );
 						$this->markNode( $savedNewNode, DiffMarkers::MODIFIED_WRAPPER );
 						$this->subtreeDiffers( $baseNode, $savedNewNode );
 					} else {
@@ -322,7 +324,7 @@ class DOMDiff {
 				}
 
 				// Record the fact that direct children changed in the parent node
-				$this->debug( '--found diff: children-changed--' );
+				$this->env->trace( 'domdiff', '--found diff: children-changed--' );
 				$this->markNode( $newParentNode, DiffMarkers::CHILDREN_CHANGED );
 
 				$foundDiffOverall = true;
@@ -341,7 +343,7 @@ class DOMDiff {
 
 		// mark extra new nodes as inserted
 		while ( $newNode ) {
-			$this->debug( '--found trailing new node: inserted--' );
+			$this->env->trace( 'domdiff', '--found trailing new node: inserted--' );
 			$this->markNode( $newNode, DiffMarkers::INSERTED );
 			$foundDiffOverall = true;
 			$newNode = self::nextAnalyzableSibling( $newNode );
@@ -350,7 +352,7 @@ class DOMDiff {
 		// If there are extra base nodes, something was deleted. Mark the parent as
 		// having lost children for now.
 		if ( $baseNode ) {
-			$this->debug( '--found trailing base nodes: deleted--' );
+			$this->env->trace( 'domdiff', '--found trailing base nodes: deleted--' );
 			$this->markNode( $newParentNode, DiffMarkers::CHILDREN_CHANGED );
 			// SSS FIXME: WTS checks for zero children in a few places
 			// That code would have to be upgraded if we emit mw:DiffMarker
@@ -383,7 +385,7 @@ class DOMDiff {
 		$newEncapsulated = WTUtils::isEncapsulationWrapper( $newNode );
 
 		if ( !$baseEncapsulated && !$newEncapsulated ) {
-			$this->debug( '--shallow equal: recursing--' );
+			$this->env->trace( 'domdiff', '--shallow equal: recursing--' );
 			// Recursively diff subtrees if not template-like content
 			$subtreeDiffers = $this->doDOMDiff( $baseNode, $newNode );
 		} elseif ( $baseEncapsulated && $newEncapsulated ) {
@@ -398,7 +400,7 @@ class DOMDiff {
 			}
 
 			if ( $ext && ( $baseExtTagName === WTUtils::getExtTagName( $newNode ) ) ) {
-				$this->debug( '--diffing extension content--' );
+				$this->env->trace( 'domdiff', '--diffing extension content--' );
 				$subtreeDiffers = $ext->diffHandler(
 					$this->extApi, [ $this, 'doDOMDiff' ], $baseNode, $newNode
 				);
@@ -406,7 +408,7 @@ class DOMDiff {
 				// Otherwise, for encapsulated content, we don't know about the subtree.
 				$subtreeDiffers = false;
 			} else {
-				$this->debug( '--shallow equal (encapsulated): recursing--' );
+				$this->env->trace( 'domdiff', '--shallow equal (encapsulated): recursing--' );
 				// Recursively diff subtrees if not template-like content
 				$subtreeDiffers = $this->doDOMDiff( $baseNode, $newNode );
 			}
@@ -419,13 +421,13 @@ class DOMDiff {
 		}
 
 		if ( $subtreeDiffers ) {
-			$this->debug( '--found diff: subtree-changed--' );
+			$this->env->trace( 'domdiff', '--found diff: subtree-changed--' );
 			$this->markNode( $newNode, DiffMarkers::SUBTREE_CHANGED );
 		}
 		return $subtreeDiffers;
 	}
 
-	private function markNode( Node $node, string $mark, bool $blockNodeDeleted = false ): void {
+	private function markNode( Node $node, DiffMarkers $mark, bool $blockNodeDeleted = false ): void {
 		$meta = DiffUtils::addDiffMark( $node, $this->env, $mark );
 
 		if ( $meta && $blockNodeDeleted ) {
@@ -445,18 +447,15 @@ class DOMDiff {
 	}
 
 	private function debugOut( Node $nodeA, Node $nodeB, string $laPrefix = '' ): void {
-		$prefix = 'trace/domdiff';
-		$this->env->log( $prefix,
-			static fn () => '--> A' . $laPrefix . ':' .
-				( $nodeA instanceof Element
-					? DOMCompat::getOuterHTML( $nodeA )
-					: PHPUtils::jsonEncode( $nodeA->nodeValue ) )
+		$this->env->trace(
+			'domdiff',
+			'--> A', $laPrefix, ':',
+			static fn () => ( $nodeA instanceof Element ? $nodeA : PHPUtils::jsonEncode( $nodeA->nodeValue ) )
 		);
-		$this->env->log( $prefix,
-			static fn () => '--> B' . $laPrefix . ':' .
-				( $nodeB instanceof Element
-					? DOMCompat::getOuterHTML( $nodeB )
-					: PHPUtils::jsonEncode( $nodeB->nodeValue ) )
+		$this->env->trace(
+			'domdiff',
+			'--> B', $laPrefix, ':',
+			static fn () => ( $nodeB instanceof Element ? $nodeB : PHPUtils::jsonEncode( $nodeB->nodeValue ) )
 		);
 	}
 }

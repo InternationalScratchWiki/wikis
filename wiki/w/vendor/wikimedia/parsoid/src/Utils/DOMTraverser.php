@@ -3,10 +3,11 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Utils;
 
+use Wikimedia\Parsoid\Config\SiteConfig;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
-use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
 
 /**
  * Class for helping us traverse the DOM.
@@ -19,10 +20,20 @@ class DOMTraverser {
 	 * List of handlers to call on each node. Each handler is an array with the following fields:
 	 * - action: a callable to call
 	 * - nodeName: if set, only call it on nodes with this name
+	 * These handlers are called before attribute-embedded HTML.
 	 * @var array<array{action:callable,nodeName:string}>
 	 * @see addHandler()
 	 */
-	private $handlers = [];
+	private $beforeAttributeHandlers = [];
+	/**
+	 * List of handlers to call on each node. Each handler is an array with the following fields:
+	 * - action: a callable to call
+	 * - nodeName: if set, only call it on nodes with this name
+	 * These handlers are called after attribute-embedded HTML.
+	 * @var array<array{action:callable,nodeName:string}>
+	 * @see addHandler()
+	 */
+	private $afterAttributeHandlers = [];
 
 	/**
 	 * Should the handlers be called on attribute-embedded-HTML strings?
@@ -46,45 +57,66 @@ class DOMTraverser {
 	/**
 	 * Add a handler to the DOM traverser.
 	 *
+	 * If you want traversal to continue into the children of this node,
+	 * typically you will return true.  If you want traversal to skip the
+	 * children of this node, typically you will return $node->nextSibling
+	 * (which may be null).
+	 *
 	 * @param ?string $nodeName An optional node name filter
-	 * @param callable $action A callback, called on each node we traverse that matches nodeName.
-	 *   Will be called with the following parameters:
+	 * @param callable $action A callback, called on each node we traverse
+	 *   that matches nodeName, with the following parameters:
 	 *   - Node $node: the node being processed
-	 *   - Env $env: the parser environment
 	 *   - DTState $state: State.
 	 *   Return value: Node|null|true.
-	 *   - true: proceed normally
+	 *   - true: proceed normally (aka recurse into children and attributes)
 	 *   - Node: traversal will continue on the new node (further handlers will not be called
 	 *     on the current node); after processing it and its siblings, it will continue with the
 	 *     next sibling of the closest ancestor which has one.
 	 *   - null: like the Node case, except there is no new node to process before continuing.
+	 * @param bool $beforeAttributes If true, this node is visited
+	 *   *before* the contents of any attribute-embedded HTML. If false
+	 *   (the default), this node is visited *after* the contents of
+	 *   attribute-embedded HTML.
 	 */
-	public function addHandler( ?string $nodeName, callable $action ): void {
-		$this->handlers[] = [
+	public function addHandler( ?string $nodeName, callable $action, bool $beforeAttributes = false ): void {
+		$handler = [
 			'action' => $action,
 			'nodeName' => $nodeName,
 		];
+		if ( $beforeAttributes ) {
+			$this->beforeAttributeHandlers[] = $handler;
+		} else {
+			$this->afterAttributeHandlers[] = $handler;
+		}
 	}
 
 	/**
 	 * @param Node $node
-	 * @param ?ParsoidExtensionAPI $extAPI
+	 * @param ?SiteConfig $siteConfig
 	 * @param DTState|null $state
 	 * @return bool|mixed
 	 */
-	private function callHandlers( Node $node, ?ParsoidExtensionAPI $extAPI, ?DTState $state ) {
-		$name = DOMCompat::nodeName( $node );
+	private function callHandlers( Node $node, ?SiteConfig $siteConfig, ?DTState $state ) {
+		$name = DOMUtils::nodeName( $node );
+
+		foreach ( $this->beforeAttributeHandlers as $handler ) {
+			if ( $handler['nodeName'] === null || $handler['nodeName'] === $name ) {
+				$result = $handler['action']( $node, $state );
+				if ( $result !== true ) {
+					// Abort processing for this node
+					return $result;
+				}
+			}
+		}
 
 		// Process embedded HTML first since the handlers below might
 		// return a different node which aborts processing. By processing
 		// attributes first, we ensure attribute are always processed.
 		if ( $node instanceof Element && $this->applyToAttributeEmbeddedHTML ) {
-			$self = $this;
-			ContentUtils::processAttributeEmbeddedHTML(
-				$extAPI,
+			ContentUtils::processAttributeEmbeddedDom(
+				$siteConfig,
 				$node,
-				static function ( string $html ) use ( $self, $extAPI, $state ) {
-					$dom = $extAPI->htmlToDom( $html );
+				function ( DocumentFragment $dom ) use ( $siteConfig, $state ) {
 					// We are processing a nested document (which by definition
 					// is not a top-level document).
 					// FIXME:
@@ -100,15 +132,15 @@ class DOMTraverser {
 					//    traversal object here and that feels a little bit "more correct"
 					//    than reusing partial state.
 					$newState = $state ? new DTState( $state->env, $state->options, false ) : null;
-					$self->traverse( $extAPI, $dom, $newState );
-					return $extAPI->domToHtml( $dom, true, true );
+					$this->traverse( $siteConfig, $dom, $newState );
+					return true; // $dom might have been changed
 				}
 			);
 		}
 
-		foreach ( $this->handlers as $handler ) {
+		foreach ( $this->afterAttributeHandlers as $handler ) {
 			if ( $handler['nodeName'] === null || $handler['nodeName'] === $name ) {
-				$result = call_user_func( $handler['action'], $node, $state );
+				$result = $handler['action']( $node, $state );
 				if ( $result !== true ) {
 					// Abort processing for this node
 					return $result;
@@ -132,7 +164,7 @@ class DOMTraverser {
 	 *   `$workNode->nextSibling` works even when workNode is a last child of its parent.
 	 * - `true`: continues regular processing on current node.
 	 *
-	 * @param ?ParsoidExtensionAPI $extAPI
+	 * @param ?SiteConfig $siteConfig
 	 * @param Node $workNode The starting node for the traversal.
 	 *   The traversal could go beyond the subtree rooted at $workNode if
 	 *   the handlers called during traversal return an arbitrary node elsewhere
@@ -141,18 +173,18 @@ class DOMTraverser {
 	 *   there is nothing in the traversal code to prevent that.
 	 * @param DTState|null $state
 	 */
-	public function traverse( ?ParsoidExtensionAPI $extAPI, Node $workNode, ?DTState $state = null ): void {
-		$this->traverseInternal( true, $extAPI, $workNode, $state );
+	public function traverse( ?SiteConfig $siteConfig, Node $workNode, ?DTState $state = null ): void {
+		$this->traverseInternal( true, $siteConfig, $workNode, $state );
 	}
 
 	/**
 	 * @param bool $isRootNode
-	 * @param ?ParsoidExtensionAPI $extAPI
+	 * @param ?SiteConfig $siteConfig
 	 * @param Node $workNode
 	 * @param DTState|null $state
 	 */
 	private function traverseInternal(
-		bool $isRootNode, ?ParsoidExtensionAPI $extAPI, Node $workNode, ?DTState $state
+		bool $isRootNode, ?SiteConfig $siteConfig, Node $workNode, ?DTState $state
 	): void {
 		while ( $workNode !== null ) {
 			if ( $this->traverseWithTplInfo && $workNode instanceof Element ) {
@@ -164,9 +196,9 @@ class DOMTraverser {
 					!( $state->tplInfo ?? null ) && WTUtils::isFirstEncapsulationWrapperNode( $workNode )
 					// Ensure this isn't just a meta marker, since we might
 					// not be traversing after encapsulation.  Note that the
-					// valid data-mw assertion is the same test as used in
+					// nonempty data-mw assertion is the same test as used in
 					// cleanup.
-					&& ( !WTUtils::isTplMarkerMeta( $workNode ) || DOMDataUtils::validDataMw( $workNode ) )
+					&& ( !WTUtils::isTplMarkerMeta( $workNode ) || !DOMDataUtils::getDataMw( $workNode )->isEmpty() )
 					// Encapsulation info on sections should not be used to
 					// traverse with since it's designed to be dropped and
 					// may have expanded ranges.
@@ -186,7 +218,7 @@ class DOMTraverser {
 			if ( $workNode instanceof DocumentFragment ) {
 				$possibleNext = true;
 			} else {
-				$possibleNext = $this->callHandlers( $workNode, $extAPI, $state );
+				$possibleNext = $this->callHandlers( $workNode, $siteConfig, $state );
 			}
 
 			// We may have walked passed the last about sibling or want to
@@ -201,7 +233,7 @@ class DOMTraverser {
 				// The 'continue processing' case
 				if ( $workNode->hasChildNodes() ) {
 					$this->traverseInternal(
-						false, $extAPI, $workNode->firstChild, $state
+						false, $siteConfig, $workNode->firstChild, $state
 					);
 				}
 				if ( $isRootNode ) {

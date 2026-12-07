@@ -1,14 +1,15 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Html2Wt;
 
 use PHPUnit\Framework\TestCase;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Html2Wt\DiffMarkers;
 use Wikimedia\Parsoid\Html2Wt\DiffUtils;
 use Wikimedia\Parsoid\Html2Wt\DOMDiff;
 use Wikimedia\Parsoid\Mocks\MockEnv;
 use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 
 /**
  * Test DOM Diff, the tests used for validating DOMNDiff class port from JS
@@ -26,10 +27,10 @@ class DOMDiffTest extends TestCase {
 		$mockEnv = new MockEnv( [] );
 
 		$oldDOM = ContentUtils::createAndLoadDocument(
-			$test['orig'], [ 'markNew' => true ]
+			$test['orig'], siteConfig: $mockEnv->getSiteConfig()
 		);
 		$newDOM = ContentUtils::createAndLoadDocument(
-			$test['edit'], [ 'markNew' => true ]
+			$test['edit'], siteConfig: $mockEnv->getSiteConfig()
 		);
 
 		$oldBody = DOMCompat::getBody( $oldDOM );
@@ -49,15 +50,10 @@ class DOMDiffTest extends TestCase {
 			if ( isset( $spec['diff'] ) ) {
 				$this->assertTrue( DiffUtils::isDiffMarker( $node, $spec['diff'] ) );
 			} elseif ( isset( $spec['markers'] ) ) {
-				$markers = DiffUtils::getDiffMark( $node )->diff ?? [];
+				$dpd = DiffUtils::getDiffMark( $node );
+				$markers = $dpd ? $dpd->toJsonArray()['diff'] : [];
 
-				$this->assertSameSize( $spec['markers'], $markers,
-					'number of markers does not match' );
-
-				foreach ( $markers as $k => $m ) {
-					$this->assertEquals( $spec['markers'][$k], $m,
-						'markers do not match' );
-				}
+				$this->assertEqualsCanonicalizing( array_column( $spec['markers'], 'value' ), $markers );
 			}
 		}
 	}
@@ -68,7 +64,7 @@ class DOMDiffTest extends TestCase {
 	 * update code accordingly. If possible, simplify / reduce the different
 	 * markers being used.
 	 */
-	public function provideDiff(): array {
+	public static function provideDiff(): array {
 		return [
 			[
 				[

@@ -5,13 +5,14 @@ namespace Wikimedia\Parsoid\Html2Wt;
 
 use Wikimedia\Assert\Assert;
 use Wikimedia\Assert\UnreachableException;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\DOM\Text;
+use Wikimedia\Parsoid\NodeData\DataMw;
 use Wikimedia\Parsoid\Utils\ContentUtils;
 use Wikimedia\Parsoid\Utils\DiffDOMUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
@@ -51,7 +52,10 @@ class DOMNormalizer {
 	];
 	private const HTML_IGNORABLE_ATTRS = [ 'data-parsoid', DOMDataUtils::DATA_OBJECT_ATTR_NAME ];
 
-	private static $specializedAttribHandlers;
+	/**
+	 * @var array<string,callable(Element,mixed,Element,mixed):bool>
+	 */
+	private static array $specializedAttribHandlers = [];
 
 	/** @var bool */
 	private $inInsertedContent;
@@ -62,7 +66,8 @@ class DOMNormalizer {
 	public function __construct( SerializerState $state ) {
 		if ( !self::$specializedAttribHandlers ) {
 			self::$specializedAttribHandlers = [
-				'data-mw' => static function ( $nodeA, $dmwA, $nodeB, $dmwB ) {
+				'data-mw' => static function ( Element $nodeA, DataMw $dmwA, Element $nodeB, DataMw $dmwB ): bool {
+					// @phan-suppress-next-line PhanPluginComparisonObjectEqualityNotStrict
 					return $dmwA == $dmwB;
 				}
 			];
@@ -74,7 +79,7 @@ class DOMNormalizer {
 	}
 
 	private static function similar( Node $a, Node $b ): bool {
-		if ( DOMCompat::nodeName( $a ) === 'a' ) {
+		if ( DOMUtils::nodeName( $a ) === 'a' ) {
 			// FIXME: Similar to 1ce6a98, DiffDOMUtils::nextNonDeletedSibling is being
 			// used in this file where maybe DiffDOMUtils::nextNonSepSibling belongs.
 			return $a instanceof Element && $b instanceof Element &&
@@ -104,7 +109,7 @@ class DOMNormalizer {
 	 * @return bool
 	 */
 	private static function mergable( Node $a, Node $b ): bool {
-		return DOMCompat::nodeName( $a ) === DOMCompat::nodeName( $b ) && self::similar( $a, $b );
+		return DOMUtils::nodeName( $a ) === DOMUtils::nodeName( $b ) && self::similar( $a, $b );
 	}
 
 	/**
@@ -139,7 +144,7 @@ class DOMNormalizer {
 	}
 
 	private function rewriteablePair( Node $a, Node $b ): bool {
-		if ( isset( Consts::$WTQuoteTags[DOMCompat::nodeName( $a )] ) ) {
+		if ( isset( Consts::$WTQuoteTags[DOMUtils::nodeName( $a )] ) ) {
 			// For <i>/<b> pair, we need not check whether the node being transformed
 			// are new / edited, etc. since these minimization scenarios can
 			// never show up in HTML that came from parsed wikitext.
@@ -154,16 +159,16 @@ class DOMNormalizer {
 			// didn't originate from wikitext OR the HTML has been subsequently edited.
 			// In both cases, we want to transform the DOM.
 
-			return isset( Consts::$WTQuoteTags[DOMCompat::nodeName( $b )] );
-		} elseif ( DOMCompat::nodeName( $a ) === 'a' ) {
+			return isset( Consts::$WTQuoteTags[DOMUtils::nodeName( $b )] );
+		} elseif ( DOMUtils::nodeName( $a ) === 'a' ) {
 			// For <a> tags, we require at least one of the two tags
 			// to be a newly created element.
-			return DOMCompat::nodeName( $b ) === 'a' && ( WTUtils::isNewElt( $a ) || WTUtils::isNewElt( $b ) );
+			return DOMUtils::nodeName( $b ) === 'a' && ( WTUtils::isNewElt( $a ) || WTUtils::isNewElt( $b ) );
 		}
 		return false;
 	}
 
-	public function addDiffMarks( Node $node, string $mark, bool $dontRecurse = false ): void {
+	public function addDiffMarks( Node $node, DiffMarkers $mark, bool $dontRecurse = false ): void {
 		if ( !$this->state->selserMode || DiffUtils::hasDiffMark( $node, $mark ) ) {
 			return;
 		}
@@ -316,8 +321,6 @@ class DOMNormalizer {
 
 	public function stripIfEmpty( Element $node ): ?Node {
 		$next = DiffDOMUtils::nextNonDeletedSibling( $node );
-		$dp = DOMDataUtils::getDataParsoid( $node );
-		$autoInserted = isset( $dp->autoInsertedStart ) || isset( $dp->autoInsertedEnd );
 
 		$strippable =
 			DiffDOMUtils::nodeEssentiallyEmpty( $node, false );
@@ -365,7 +368,7 @@ class DOMNormalizer {
 		$child = $node->firstChild;
 		while ( $child ) {
 			$next = $child->nextSibling;
-			if ( DOMCompat::nodeName( $child ) === 'br' ) {
+			if ( DOMUtils::nodeName( $child ) === 'br' ) {
 				// replace <br/> with a single space
 				$node->removeChild( $child );
 				$node->insertBefore( $node->ownerDocument->createTextNode( ' ' ), $next );
@@ -424,15 +427,35 @@ class DOMNormalizer {
 	}
 
 	/**
+	 * Compare textContent to the href, noting that this matching doesn't handle all
+	 * possible simple-wiki-link scenarios that isSimpleWikiLink in link handler tackles
+	 */
+	private function hasMatchingContentAndTarget( Element $node ): bool {
+		// If it started out piped, don't bother, unless we're in edited content
+		// Normalization is skipped on unedited nodes in selser, so it's a good proxy
+		$dp = DOMDataUtils::getDataParsoid( $node );
+		if ( !$this->state->selserMode && ( $dp->stx ?? null ) === 'piped' ) {
+			return false;
+		}
+
+		if ( !$node->hasAttribute( 'href' ) ) {
+			return false;
+		}
+		$nodeHref = DOMCompat::getAttribute( $node, 'href' ) ?? '';
+
+		$targetString = str_replace( '_', ' ', PHPUtils::stripPrefix( $nodeHref, './' ) );
+		$contentString = str_replace( '_', ' ', $node->textContent );
+
+		return ( $contentString === $targetString );
+	}
+
+	/**
 	 * When an A tag is encountered, if there are format tags inside, move them outside
 	 * Also merge a single sibling A tag that is mergable
 	 * The link href and text must match for this normalization to take effect
-	 *
-	 * @param Element $node
-	 * @return Node|null
 	 */
-	public function moveFormatTagOutsideATag( Element $node ): ?Node {
-		if ( DOMCompat::nodeName( $node ) !== 'a' ) {
+	public function moveFormatTagOutsideATag( Element $node ): Element {
+		if ( DOMUtils::nodeName( $node ) !== 'a' ) {
 			return $node;
 		}
 		$sibling = DiffDOMUtils::nextNonDeletedSibling( $node );
@@ -446,11 +469,6 @@ class DOMNormalizer {
 			$fcNextSibling = DiffDOMUtils::nextNonDeletedSibling( $firstChild );
 		}
 
-		if ( !$node->hasAttribute( 'href' ) ) {
-			return $node;
-		}
-		$nodeHref = DOMCompat::getAttribute( $node, 'href' ) ?? '';
-
 		// If there are no tags to swap, we are done
 		if ( $firstChild instanceof Element &&
 			// No reordering possible with multiple children
@@ -459,9 +477,7 @@ class DOMNormalizer {
 			!$firstChild->hasAttribute( 'color' ) &&
 			!$firstChild->hasAttribute( 'style' ) &&
 			!$firstChild->hasAttribute( 'class' ) &&
-			// Compare textContent to the href, noting that this matching doesn't handle all
-			// possible simple-wiki-link scenarios that isSimpleWikiLink in link handler tackles
-			$node->textContent === PHPUtils::stripPrefix( $nodeHref, './' )
+			$this->hasMatchingContentAndTarget( $node )
 		) {
 			for (
 				$child = DiffDOMUtils::firstNonDeletedChild( $node );
@@ -501,27 +517,7 @@ class DOMNormalizer {
 	 * @return Node|null the normalized node
 	 */
 	public function normalizeNode( Node $node ): ?Node {
-		$dp = null;
-		$nodeName = DOMCompat::nodeName( $node );
-		if ( $nodeName === 'th' || $nodeName === 'td' ) {
-			'@phan-var Element $node'; // @var Element $node
-			$dp = DOMDataUtils::getDataParsoid( $node );
-			// Table cells (td/th) previously used the stx_v flag for single-row syntax.
-			// Newer code uses stx flag since that is used everywhere else.
-			// While we still have old HTML in cache / storage, accept
-			// the stx_v flag as well.
-			// TODO: We are at html version 1.5.0 now. Once storage
-			// no longer has version 1.5.0 content, we can get rid of
-			// this b/c code.
-			if ( isset( $dp->stx_v ) ) {
-				// HTML (stx='html') elements will not have the stx_v flag set
-				// since the single-row syntax only applies to native-wikitext.
-				// So, we can safely override it here.
-				$dp->stx = $dp->stx_v;
-			}
-		}
-
-		$next = null;
+		$nodeName = DOMUtils::nodeName( $node );
 
 		if ( $this->state->getEnv()->getSiteConfig()->scrubBidiChars() ) {
 			// Strip bidirectional chars around categories
@@ -555,6 +551,7 @@ class DOMNormalizer {
 
 			// Quote tags
 		} elseif ( isset( Consts::$WTQuoteTags[$nodeName] ) ) {
+			'@phan-var Element $node'; // @var Element $node
 			return $this->stripIfEmpty( $node );
 
 			// Anchors
@@ -599,7 +596,10 @@ class DOMNormalizer {
 			return $node;
 
 			// Font tags without any attributes
-		} elseif ( $nodeName === 'font' && DOMDataUtils::noAttrs( $node ) ) {
+		} elseif (
+			$node instanceof Element && $nodeName === 'font' &&
+			DOMDataUtils::noAttrs( $node )
+		) {
 			$next = DiffDOMUtils::nextNonDeletedSibling( $node );
 			DOMUtils::migrateChildren( $node, $node->parentNode, $node );
 			$node->parentNode->removeChild( $node );
@@ -634,7 +634,7 @@ class DOMNormalizer {
 				// <br/>, <p><br/>..other content..</p>, <p><br/><p/> to ensure
 				// they serialize to as many newlines as the count of <p></p> nodes.
 				// Also handles <p><meta/></p> case for annotations.
-				if ( $next && DOMCompat::nodeName( $next ) === 'p' &&
+				if ( $next && DOMUtils::nodeName( $next ) === 'p' &&
 					!WTUtils::isLiteralHTMLNode( $next ) ) {
 					// Replace 'node' (<p></p>) with a <br/> and make it the
 					// first child of 'next' (<p>..</p>). If 'next' was actually
@@ -741,7 +741,6 @@ class DOMNormalizer {
 		// recurse = false => assume the subtree is already normalized
 
 		// Normalize node till it stabilizes
-		$next = null;
 		while ( true ) {
 			// Skip templated content
 			while ( $node && WTUtils::isFirstEncapsulationWrapperNode( $node ) ) {
@@ -757,7 +756,7 @@ class DOMNormalizer {
 			if ( $insertedSubtree ) {
 				if ( $this->inInsertedContent ) {
 					// Dump debugging info
-					$options = [ 'storeDiffMark' => true ];
+					$options = [ 'storeDiffMark' => true, 'noSideEffects' => true ];
 					$dump = ContentUtils::dumpDOM(
 						DOMCompat::getBody( $node->ownerDocument ),
 						'-- DOM triggering nested inserted dom-diff flags --',
@@ -766,9 +765,9 @@ class DOMNormalizer {
 					$this->state->getEnv()->log( 'error/html2wt/dom',
 						"--- Nested inserted dom-diff flags ---\n",
 						'Node:',
-						$node instanceof Element ? ContentUtils::ppToXML( $node ) : $node->textContent,
+						$node instanceof Element ? ContentUtils::toXML( $node, $options ) : $node->textContent,
 						"\nNode's parent:",
-						ContentUtils::ppToXML( $node->parentNode ),
+						ContentUtils::toXML( $node->parentNode, $options ),
 						$dump
 					);
 				}
@@ -805,7 +804,7 @@ class DOMNormalizer {
 	/**
 	 * @param Element|DocumentFragment $node
 	 */
-	public function normalize( Node $node ) {
+	public function normalize( Node $node ): void {
 		$this->processNode( $node, true );
 	}
 }

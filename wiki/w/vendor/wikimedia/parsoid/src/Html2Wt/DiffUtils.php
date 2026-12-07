@@ -3,13 +3,14 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Html2Wt;
 
-use stdClass;
 use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Comment;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\DOM\Text;
-use Wikimedia\Parsoid\Utils\DOMCompat;
+use Wikimedia\Parsoid\NodeData\DataMwI18n;
+use Wikimedia\Parsoid\NodeData\DataParsoidDiff;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 
@@ -18,14 +19,13 @@ class DiffUtils {
 	 * Get a node's diff marker.
 	 *
 	 * @param Node $node
-	 * @return stdClass|null
+	 * @return ?DataParsoidDiff
 	 */
-	public static function getDiffMark( Node $node ): ?stdClass {
+	public static function getDiffMark( Node $node ): ?DataParsoidDiff {
 		if ( !( $node instanceof Element ) ) {
 			return null;
 		}
-		$data = DOMDataUtils::getNodeData( $node );
-		return $data->parsoid_diff ?? null;
+		return DOMDataUtils::getDataParsoidDiff( $node );
 	}
 
 	/**
@@ -38,14 +38,14 @@ class DiffUtils {
 		return self::getDiffMark( $node ) !== null || self::isDiffMarker( $node );
 	}
 
-	public static function hasDiffMark( Node $node, string $mark ): bool {
+	public static function hasDiffMark( Node $node, DiffMarkers $mark ): bool {
 		// For 'deletion' and 'insertion' markers on non-element nodes,
 		// a mw:DiffMarker meta is added
 		if ( $mark === DiffMarkers::DELETED || ( $mark === DiffMarkers::INSERTED && !( $node instanceof Element ) ) ) {
 			return self::isDiffMarker( $node->previousSibling, $mark );
 		} else {
-			$diffMark = self::getDiffMark( $node );
-			return $diffMark && in_array( $mark, $diffMark->diff, true );
+			$diffMarks = self::getDiffMark( $node );
+			return $diffMarks && $diffMarks->hasDiffMarker( $mark );
 		}
 	}
 
@@ -78,14 +78,9 @@ class DiffUtils {
 		if ( !$dmark ) {
 			return false;
 		}
-
-		foreach ( $dmark->diff as $mark ) {
-			if ( $mark !== DiffMarkers::SUBTREE_CHANGED && $mark !== DiffMarkers::CHILDREN_CHANGED ) {
-				return false;
-			}
-		}
-
-		return true;
+		return $dmark->hasOnlyDiffMarkers(
+			DiffMarkers::SUBTREE_CHANGED, DiffMarkers::CHILDREN_CHANGED
+		);
 	}
 
 	public static function subtreeUnchanged( Element $node ): bool {
@@ -93,26 +88,19 @@ class DiffUtils {
 		if ( !$dmark ) {
 			return true;
 		}
-
-		foreach ( $dmark->diff as $mark ) {
-			if ( $mark !== DiffMarkers::MODIFIED_WRAPPER ) {
-				return false;
-			}
-		}
-
-		return true;
+		return $dmark->hasOnlyDiffMarkers( DiffMarkers::MODIFIED_WRAPPER );
 	}
 
-	public static function addDiffMark( Node $node, Env $env, string $mark ): ?Element {
+	public static function addDiffMark( Node $node, Env $env, DiffMarkers $mark ): ?Element {
 		static $ignoreableNodeTypes = [ XML_DOCUMENT_NODE, XML_DOCUMENT_TYPE_NODE, XML_DOCUMENT_FRAG_NODE ];
 
 		if ( $mark === DiffMarkers::DELETED || $mark === DiffMarkers::MOVED ) {
-			return self::prependTypedMeta( $node, 'mw:DiffMarker/' . $mark );
+			return self::prependTypedMeta( $node, "mw:DiffMarker/{$mark->value}" );
 		} elseif ( $node instanceof Text || $node instanceof Comment ) {
 			if ( $mark !== DiffMarkers::INSERTED ) {
-				$env->log( 'error', 'BUG! CHANGE-marker for ', $node->nodeType, ' node is: ', $mark );
+				$env->log( 'error', 'BUG! CHANGE-marker for ', $node->nodeType, ' node is: ', $mark->value );
 			}
-			return self::prependTypedMeta( $node, 'mw:DiffMarker/' . $mark );
+			return self::prependTypedMeta( $node, "mw:DiffMarker/{$mark->value}" );
 		} elseif ( $node instanceof Element ) {
 			self::setDiffMark( $node, $mark );
 		} elseif ( !in_array( $node->nodeType, $ignoreableNodeTypes, true ) ) {
@@ -124,23 +112,13 @@ class DiffUtils {
 
 	/**
 	 * Set a diff marker on a node.
-	 *
-	 * @param Node $node
-	 * @param string $change
 	 */
-	private static function setDiffMark( Node $node, string $change ): void {
+	private static function setDiffMark( Node $node, DiffMarkers $change ): void {
 		if ( !( $node instanceof Element ) ) {
 			return;
 		}
-		$dpd = self::getDiffMark( $node );
-		if ( !$dpd ) {
-			$dpd = (object)[ // FIXME object or array?
-				'diff' => [ $change ]
-			];
-		} elseif ( !in_array( $change, $dpd->diff, true ) ) {
-			$dpd->diff[] = $change;
-		}
-		DOMDataUtils::getNodeData( $node )->parsoid_diff = $dpd;
+		$dpd = DOMDataUtils::getDataParsoidDiffDefault( $node );
+		$dpd->addDiffMarker( $change );
 	}
 
 	/**
@@ -157,21 +135,37 @@ class DiffUtils {
 		return $meta;
 	}
 
+	/**
+	 * @param Element $node
+	 * @param string[] $ignoreableAttribs
+	 * @return array<string,mixed>
+	 */
 	private static function getAttributes( Element $node, array $ignoreableAttribs ): array {
-		$h = DOMUtils::attributes( $node );
-		foreach ( $h as $name => $value ) {
+		$h = DOMCompat::attributes( $node );
+		foreach ( $h as $name => $_value ) {
 			if ( in_array( $name, $ignoreableAttribs, true ) ) {
 				unset( $h[$name] );
 			}
 		}
 		// If there's no special attribute handler, we want a straight
 		// comparison of these.
+		// XXX This has the side-effect of allocating empty DataParsoid/DataMw
+		// on each node; also we should ideally treat all rich attributes
+		// consistently.
 		if ( !in_array( 'data-parsoid', $ignoreableAttribs, true ) ) {
 			$h['data-parsoid'] = DOMDataUtils::getDataParsoid( $node );
 		}
-		if ( !in_array( 'data-mw', $ignoreableAttribs, true ) && DOMDataUtils::validDataMw( $node ) ) {
+		if ( !in_array( 'data-mw', $ignoreableAttribs, true ) ) {
 			$h['data-mw'] = DOMDataUtils::getDataMw( $node );
 		}
+		if ( !in_array( 'data-mw-variant', $ignoreableAttribs, true ) ) {
+			$h['data-mw-variant'] = DOMDataUtils::getDataMwVariant( $node );
+		}
+		if ( !in_array( 'data-mw-i18n', $ignoreableAttribs, true ) ) {
+			$h['data-mw-i18n'] = DOMDataUtils::getAttributeObject( $node, 'data-mw-i18n', DataMwI18n::hint() );
+		}
+		// data-parsoid-diff is also a rich attribute, but should
+		// always be ignored.
 		return $h;
 	}
 
@@ -180,8 +174,8 @@ class DiffUtils {
 	 *
 	 * @param Element $nodeA
 	 * @param Element $nodeB
-	 * @param array $ignoreableAttribs
-	 * @param array $specializedAttribHandlers
+	 * @param string[] $ignoreableAttribs
+	 * @param array<string,callable(Element,mixed,Element,mixed):bool> $specializedAttribHandlers
 	 * @return bool
 	 */
 	public static function attribsEquals(
@@ -204,10 +198,16 @@ class DiffUtils {
 				return false;
 			}
 
+			// Use a specialized compare function, if provided
 			$attribEquals = $specializedAttribHandlers[$k] ?? null;
 			if ( $attribEquals ) {
-				// Use a specialized compare function, if provided
-				if ( !$hA[$k] || !$hB[$k] || !$attribEquals( $nodeA, $hA[$k], $nodeB, $hB[$k] ) ) {
+				if ( $hA[$k] === null && $hB[$k] === null ) {
+					/* two nulls count as equal */
+				} elseif ( $hA[$k] === null || $hB[$k] === null ) {
+					/* only one null => not equal */
+					return false;
+				// only invoke attribute comparator when both are non-null
+				} elseif ( !$attribEquals( $nodeA, $hA[$k], $nodeB, $hB[$k] ) ) {
 					return false;
 				}
 			} elseif ( $hA[$k] !== $hB[$k] ) {
@@ -220,22 +220,18 @@ class DiffUtils {
 
 	/**
 	 * Check a node to see whether it's a diff marker.
-	 *
-	 * @param ?Node $node
-	 * @param ?string $mark
-	 * @return bool
 	 */
 	public static function isDiffMarker(
-		?Node $node, ?string $mark = null
+		?Node $node, ?DiffMarkers $mark = null
 	): bool {
 		if ( !$node ) {
 			return false;
 		}
 
-		if ( $mark ) {
-			return DOMUtils::isMarkerMeta( $node, 'mw:DiffMarker/' . $mark );
+		if ( $mark !== null ) {
+			return DOMUtils::isMarkerMeta( $node, "mw:DiffMarker/{$mark->value}" );
 		} else {
-			return DOMCompat::nodeName( $node ) === 'meta' &&
+			return DOMUtils::nodeName( $node ) === 'meta' &&
 				DOMUtils::matchTypeOf( $node, '#^mw:DiffMarker/#' );
 		}
 	}

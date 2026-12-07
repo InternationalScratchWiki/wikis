@@ -44,6 +44,13 @@ class MockApiHelper extends ApiHelper {
 			'bits' => 8,
 			'mime' => 'image/jpeg'
 		],
+		'File_%26_file.jpg' => [
+			'size' => 7881,
+			'width' => 1941,
+			'height' => 220,
+			'bits' => 8,
+			'mime' => 'image/jpeg'
+		],
 		'Thumb.png' => [
 			'size' => 22589,
 			'width' => 135,
@@ -125,12 +132,19 @@ class MockApiHelper extends ApiHelper {
 			'bits' => 8,
 			'mime' => 'image/jpeg'
 		],
+		'Tall.jpg' => [
+			'size' => 8888,
+			'width' => 400,
+			'height' => 600,
+			'bits' => 8,
+			'mime' => 'image/jpeg'
+		],
 	];
 
-	private $articleCache = [];
-	private $cachedConfigs = [];
+	private array $articleCache = [];
+	private array $cachedConfigs = [];
 
-	private static $MAIN_PAGE = [
+	private const MAIN_PAGE = [
 		'query' => [
 			'pages' => [
 				[
@@ -156,7 +170,7 @@ class MockApiHelper extends ApiHelper {
 	];
 
 	// Old response structure, pre-mcr
-	private static $OLD_RESPONSE = [
+	private const OLD_RESPONSE = [
 		'query' => [
 			'pages' => [
 				[
@@ -177,7 +191,7 @@ class MockApiHelper extends ApiHelper {
 		]
 	];
 
-	private static $JUNK_PAGE = [
+	private const JUNK_PAGE = [
 		'query' => [
 			'pages' => [
 				[
@@ -202,7 +216,7 @@ class MockApiHelper extends ApiHelper {
 		]
 	];
 
-	private static $LARGE_PAGE = [
+	private const LARGE_PAGE = [
 		'query' => [
 			'pages' => [
 				[
@@ -227,7 +241,7 @@ class MockApiHelper extends ApiHelper {
 		]
 	];
 
-	private static $REUSE_PAGE = [
+	private const REUSE_PAGE = [
 		'query' => [
 			'pages' => [
 				[
@@ -252,7 +266,7 @@ class MockApiHelper extends ApiHelper {
 		]
 	];
 
-	private static $JSON_PAGE = [
+	private const JSON_PAGE = [
 		'query' => [
 			'pages' => [
 				[
@@ -277,7 +291,7 @@ class MockApiHelper extends ApiHelper {
 		]
 	];
 
-	private static $LINT_PAGE = [
+	private const LINT_PAGE = [
 		'query' => [
 			'pages' => [
 				[
@@ -302,7 +316,7 @@ class MockApiHelper extends ApiHelper {
 		]
 	];
 
-	private static $REDLINKS_PAGE = [
+	private const REDLINKS_PAGE = [
 		'query' => [
 			'pages' => [
 				[
@@ -327,7 +341,7 @@ class MockApiHelper extends ApiHelper {
 		]
 	];
 
-	private static $VARIANT_PAGE = [
+	private const VARIANT_PAGE = [
 		'query' => [
 			'pages' => [
 				[
@@ -354,7 +368,7 @@ class MockApiHelper extends ApiHelper {
 		]
 	];
 
-	private static $NOVARIANT_PAGE = [
+	private const NOVARIANT_PAGE = [
 		'query' => [
 			'pages' => [
 				[
@@ -381,7 +395,7 @@ class MockApiHelper extends ApiHelper {
 		]
 	];
 
-	private static $REVISION_PAGE = [
+	private const REVISION_PAGE = [
 		'query' => [
 			'pages' => [
 				[
@@ -406,20 +420,21 @@ class MockApiHelper extends ApiHelper {
 		]
 	];
 
-	private static $missingTitles = [ 'Doesnotexist' ];
-	private static $specialTitles = [
+	private const MISSING_TITLES = [ 'Doesnotexist' ];
+	private const SPECIAL_TITLES = [
 		'Special:Version',
 		'Special:BookSources',
 		'Special:BookSources/isbn=4-00-026157-6',
 		'Special:BookSources/0978739256',
 	];
-	private static $redirectTitles = [ 'Redirected' ];
-	private static $disambigTitles = [ 'Disambiguation' ];
+	private const REDIRECT_TITLES = [ 'Redirected' ];
+	private const DISAMBIG_TITLES = [ 'Disambiguation' ];
 
 	private const FNAMES = [
 		'Image:Foobar.jpg' => 'Foobar.jpg',
 		'Datei:Foobar.jpg' => 'Foobar.jpg',
 		'File:Foobar.jpg' => 'Foobar.jpg',
+		'File:File_&_file.jpg' => 'File_%26_file.jpg',
 		'Archivo:Foobar.jpg' => 'Foobar.jpg',
 		'Mynd:Foobar.jpg' => 'Foobar.jpg',
 		"Датотека:Foobar.jpg" => 'Foobar.jpg',
@@ -436,12 +451,17 @@ class MockApiHelper extends ApiHelper {
 		'File:Audio.oga' => 'Audio.oga',
 		'File:Bad.jpg' => 'Bad.jpg',
 		'File:Hi-ho.jpg' => 'Hi-ho.jpg',
+		'File:Tall.jpg' => 'Tall.jpg',
 	];
 
 	private const PNAMES = [
 		'Image:Foobar.jpg' => 'File:Foobar.jpg',
 		'Image:Foobar.svg' => 'File:Foobar.svg',
 		'Image:Thumb.png' => 'File:Thumb.png'
+	];
+
+	private const ENAMES = [
+		'File:File_&_file.jpg' => 'File_&_file.jpg',
 	];
 
 	// FIXME: Get this info from pagelanguage of a revision for these pages
@@ -458,7 +478,7 @@ class MockApiHelper extends ApiHelper {
 	// This templatedata description only provides a subset of fields
 	// that mediawiki API returns. Parsoid only uses the format and
 	// paramOrder fields at this point, so keeping these lean.
-	private static $templateData = [
+	private const TEMPLATE_DATA = [
 		'Template:NoFormatWithParamOrder' => [
 			'paramOrder' => [ 'f0', 'f1', 'unused2', 'f2', 'unused3' ]
 		],
@@ -508,17 +528,15 @@ class MockApiHelper extends ApiHelper {
 	/** @var callable(string):string A helper to normalize titles. */
 	private $normalizeTitle = null;
 
+	/**
+	 * @param ?string $prefix
+	 * @param ?callable(string):string $normalizeTitleFunc
+	 */
 	public function __construct( ?string $prefix = null, ?callable $normalizeTitleFunc = null ) {
 		$this->prefix = $prefix ?? $this->prefix;
 		$this->normalizeTitle = $normalizeTitleFunc ??
 			// poor man's normalization
-			( static fn ( $t ) => str_replace( ' ', '_', $t ) );
-
-		// PORT-FIXME: Need to get this value
-		// $wtSizeLimit = $parsoidOptions->limits->wt2html->maxWikitextSize;
-		$wtSizeLimit = 1000000;
-		$mainSlot = &self::$LARGE_PAGE['query']['pages'][0]['revisions'][0]['slots']['main'];
-		$mainSlot['content'] = str_repeat( 'a', $wtSizeLimit + 1 );
+			( static fn ( string $t ): string => str_replace( ' ', '_', $t ) );
 	}
 
 	/**
@@ -532,14 +550,15 @@ class MockApiHelper extends ApiHelper {
 	/**
 	 * Register an article defined in parsertests so that we can return
 	 * the proper known/missing information about that title.
+	 *
 	 * @param string $key The normalized title of the article
 	 * @param Article $article The contents of the article
-	 * @return callable
+	 * @return callable():void
 	 */
 	public function addArticle( string $key, Article $article ): callable {
 		$oldVal = $this->articleCache[$key] ?? null;
 		$this->articleCache[$key] = $article;
-		return function () use ( $key, $oldVal ) {
+		return function () use ( $key, $oldVal ): void {
 			$this->articleCache[$key] = $oldVal;
 		};
 	}
@@ -556,7 +575,7 @@ class MockApiHelper extends ApiHelper {
 				return $this->fetchTemplateData( $params );
 
 			case 'expandtemplates':
-				$ret = $this->preProcess( $params['titles'] ?? $params['title'], $params['text'], $params['revid'] ?? null );
+				$ret = $this->preProcess( $params['titles'] ?? $params['title'], $params['text'], $params['revid'] ?? null ) ?? [ 'wikitext' => '' ];
 				if ( $ret ) {
 					$ret += [
 						'categories' => [],
@@ -564,7 +583,7 @@ class MockApiHelper extends ApiHelper {
 						'modulestyles' => []
 					];
 				}
-				return $ret;
+				return [ 'expandtemplates' => $ret ];
 
 			default:
 				return []; // FIXME: Maybe some error
@@ -575,12 +594,13 @@ class MockApiHelper extends ApiHelper {
 	 * Image scaling computation helper.
 	 *
 	 * Linker.php in core calls File::transform(...) for each dimension (1x,
-	 * 1.5x, 2x) which then scales the image dimensions, using round/ceil/floor
+	 * 2x) which then scales the image dimensions, using round/ceil/floor
 	 * as appropriate to yield integer dimensions.  Note that the results
 	 * may be unintuitive due to the conversion to integer: eg, a 442px width
 	 * image may become 883px in 2x mode.  Resist the temptation to "optimize"
 	 * this by computing the transformed size once and then scaling that;
 	 * always scale the input dimensions instead.
+	 *
 	 * @see ImageHandler::normaliseParams, MediaHandler::fitBoxWidth,
 	 * File::scaleHeight, etc, in core.
 	 *
@@ -592,7 +612,11 @@ class MockApiHelper extends ApiHelper {
 	 * @param int|float|null &$twidth Thumbnail width (inout parameter)
 	 * @param int|float|null &$theight Thumbnail height (inout parameter)
 	 */
-	public static function transformHelper( $width, $height, &$twidth, &$theight ) {
+	public static function transformHelper( $width, $height, &$twidth, &$theight ): void {
+		if ( $width === 0 || $height === 0 ) {
+			$width = $twidth;
+			$height = $theight;
+		}
 		if ( $theight === null ) {
 			// File::scaleHeight in PHP
 			$theight = round( $height * $twidth / $width );
@@ -633,13 +657,14 @@ class MockApiHelper extends ApiHelper {
 	): ?array {
 		$normPageName = self::PNAMES[$filename] ?? $filename;
 		$normFileName = self::FNAMES[$filename] ?? $filename;
+		$encodedFileName = self::ENAMES[$filename] ?? $normFileName;
 		$props = self::FILE_PROPS[$normFileName] ?? null;
 		if ( $props === null ) {
 			// We don't have info for this file
 			return null;
 		}
 
-		$md5 = md5( $normFileName );
+		$md5 = md5( $encodedFileName );
 		$md5prefix = $md5[0] . '/' . $md5[0] . $md5[1] . '/';
 		$baseurl = self::IMAGE_BASE_URL . '/' . $md5prefix . $normFileName;
 		$height = $props['height'];
@@ -755,7 +780,7 @@ class MockApiHelper extends ApiHelper {
 			$info['thumburl'] = $turl;
 			// src set info; added to core API result as part of T226683
 			// See Linker.php::processResponsiveImages() in core
-			foreach ( [ 1.5, 2 ] as $scale ) {
+			foreach ( [ 2 ] as $scale ) {
 				$stwidth = $stheight = null;
 				if ( $origThumbWidth !== null ) {
 					$stwidth = round( $origThumbWidth * $scale );
@@ -790,6 +815,16 @@ class MockApiHelper extends ApiHelper {
 			}
 		}
 
+		if ( !( $mediatype === 'AUDIO' || $mediatype === 'VIDEO' ) ) {
+			$info['thumbattribs'] = [
+				// Just to preserve the order these are set in the core array
+				'src' => '',
+				'decoding' => 'async',
+				// Configured with $wgNativeImageLazyLoading but the default is true
+				'loading' => 'lazy',
+			];
+		}
+
 		if ( isset( $props['derivatives'] ) ) {
 			$info['derivatives'] = [
 				[
@@ -806,6 +841,7 @@ class MockApiHelper extends ApiHelper {
 						$normFileName . '.' . $derivative['transcodekey'],
 					'type' => $derivative['type'],
 					'transcodekey' => $derivative['transcodekey'],
+					// @phan-suppress-next-line PhanTypeInvalidDimOffset
 					'width' => strval( $derivative['width'] ),
 					'height' => strval( $derivative['height'] ),
 				];
@@ -823,6 +859,8 @@ class MockApiHelper extends ApiHelper {
 		'magiclink-tracking-rfc' => 'Pages using RFC magic links',
 		'magiclink-tracking-isbn' => 'Pages using ISBN magic links',
 		'magiclink-tracking-pmid' => 'Pages using PMID magic links',
+		'hidden-category-category' => 'Hidden categories',
+		'media-limit-reached' => 'Pages where media limit was reached',
 	];
 
 	private function processQuery( array $params ): array {
@@ -850,27 +888,33 @@ class MockApiHelper extends ApiHelper {
 
 		if ( ( $params['prop'] ?? null ) === 'revisions' ) {
 			if ( $revid === '1' || $params['titles'] === 'Main_Page' ) {
-				return self::$MAIN_PAGE;
+				return self::MAIN_PAGE;
 			} elseif ( $revid === '2' || $params['titles'] === 'Junk_Page' ) {
-				return self::$JUNK_PAGE;
+				return self::JUNK_PAGE;
 			} elseif ( $revid === '3' || $params['titles'] === 'Large_Page' ) {
-				return self::$LARGE_PAGE;
+				$largePage = self::LARGE_PAGE;
+				// PORT-FIXME: Need to get this value
+				// $wtSizeLimit = $parsoidOptions->limits->wt2html->maxWikitextSize;
+				$wtSizeLimit = 1000000;
+				$largePage['query']['pages'][0]['revisions'][0]['slots']['main']['content']
+					= str_repeat( 'a', $wtSizeLimit + 1 );
+				return $largePage;
 			} elseif ( $revid === '63' || $params['titles'] === 'Revision_ID' ) {
-				return self::$REVISION_PAGE;
+				return self::REVISION_PAGE;
 			} elseif ( $revid === '100' || $params['titles'] === 'Reuse_Page' ) {
-				return self::$REUSE_PAGE;
+				return self::REUSE_PAGE;
 			} elseif ( $revid === '101' || $params['titles'] === 'JSON_Page' ) {
-				return self::$JSON_PAGE;
+				return self::JSON_PAGE;
 			} elseif ( $revid === '102' || $params['titles'] === 'Lint_Page' ) {
-				return self::$LINT_PAGE;
+				return self::LINT_PAGE;
 			} elseif ( $revid === '103' || $params['titles'] === 'Redlinks_Page' ) {
-				return self::$REDLINKS_PAGE;
+				return self::REDLINKS_PAGE;
 			} elseif ( $revid === '104' || $params['titles'] === 'Variant_Page' ) {
-				return self::$VARIANT_PAGE;
+				return self::VARIANT_PAGE;
 			} elseif ( $revid === '105' || $params['titles'] === 'No_Variant_Page' ) {
-				return self::$NOVARIANT_PAGE;
+				return self::NOVARIANT_PAGE;
 			} elseif ( $revid === '999' || $params['titles'] === 'Old_Response' ) {
-				return self::$OLD_RESPONSE;
+				return self::OLD_RESPONSE;
 			} else {
 				return [ 'query' => [ 'pages' => [
 							[
@@ -893,19 +937,32 @@ class MockApiHelper extends ApiHelper {
 				$normalizeTitle = $this->normalizeTitle;
 				$key = $normalizeTitle( $t );
 				$definedInPt = isset( $this->articleCache[$key] );
-				if ( in_array( $t, self::$missingTitles, true ) ||
-					 !$definedInPt ) {
+				$explicitlyMissing = in_array(
+					$t,
+					self::MISSING_TITLES,
+					true
+				);
+
+				// A file can be known through the file repository even when
+				// there is no local file-description page.
+				$fileName = self::FNAMES[$key] ?? null;
+				$knownFile = $fileName !== null &&
+					isset( self::FILE_PROPS[$fileName] );
+				if ( $explicitlyMissing || !$definedInPt ) {
 					$props['missing'] = true;
 				}
-				if ( in_array( $t, self::$specialTitles, true ) ) {
+				if ( !$explicitlyMissing && !$definedInPt && $knownFile ) {
+					$props['known'] = true;
+				}
+				if ( in_array( $t, self::SPECIAL_TITLES, true ) ) {
 					$props['special'] = true;
 					$props['missing'] = false;
 				}
-				if ( in_array( $t, self::$redirectTitles, true ) ) {
+				if ( in_array( $t, self::REDIRECT_TITLES, true ) ) {
 					$props['redirect'] = true;
 					$props['missing'] = false;
 				}
-				if ( in_array( $t, self::$disambigTitles, true ) ) {
+				if ( in_array( $t, self::DISAMBIG_TITLES, true ) ) {
 					$props['linkclasses'] = [ 'mw-disambig' ];
 					$props['missing'] = false;
 				}
@@ -917,7 +974,7 @@ class MockApiHelper extends ApiHelper {
 		if ( ( $params['prop'] ?? null ) === 'imageinfo' ) {
 			$response = [ 'query' => [] ];
 			$filename = $params['titles']; // assumes this is a single file
-			$tonum = static function ( $x ) {
+			$tonum = static function ( $x ): ?int {
 				return $x ? (int)$x : null;
 			};
 			$ii = self::imageInfo(
@@ -971,42 +1028,33 @@ class MockApiHelper extends ApiHelper {
 			return [ 'text' => preg_replace( '/\{\{subst:1x\|([^}]+)\}\}/', '$1', $text, 1 ) ];
 		}
 
-		$res = null;
 		// Render to html the contents of known extension tags
 		// These are the only known extensions (besides native extensions)
 		// used in parser tests currently. This would need to be updated
 		// as more templates are added OR we need to rely on true parsing.
 		preg_match( '#<([A-Za-z][^\t\n\v />\0]*)#', $text, $match );
-		switch ( $match[1] ?? '' ) {
+		$res = match ( $match[1] ?? '' ) {
 			// FIXME: this isn't really used by the mocha tests
 			// since some mocha tests hit the production db, but
 			// when we fix that, they should go through this.
-			case 'templatestyles':
-				$res = "<style data-mw-deduplicate='TemplateStyles:r123456'>small { font-size: 120% } big { font-size: 80% }</style>"; // Silliness
-				break;
+			'templatestyles' => "<style data-mw-deduplicate='TemplateStyles:r123456'>small { font-size: 120% } big { font-size: 80% }</style>",
+			'translate' => $text,
+			'indicator',
+			'section' => '',
+			default => throw new Error( 'Unhandled extension type encountered in: ' . $text )
+		};
 
-			case 'translate':
-				$res = $text;
-				break;
-
-			case 'indicator':
-			case 'section':
-				$res = "";
-				break;
-
-			default:
-				throw new Error( 'Unhandled extension type encountered in: ' . $text );
-		}
-
-		$parse = [
+		return [ 'parse' => [
 			'text' => $res,
 			'categories' => [],
 			'modules' => [],
 			'modulestyles' => []
-		];
-		return [ 'parse' => $parse ];
+		] ];
 	}
 
+	/**
+	 * @return ?array{wikitext: string}
+	 */
 	private function preProcess(
 		string $title, string $text, ?int $revid
 	): ?array {
@@ -1020,6 +1068,8 @@ class MockApiHelper extends ApiHelper {
 			return [ 'wikitext' => 'purple' ];
 		} elseif ( $text === '{{REVISIONID}}' ) {
 			return [ 'wikitext' => (string)$revid ];
+		} elseif ( !str_contains( $text, '{' ) ) {
+			return [ 'wikitext' => $text ];
 		} else {
 			error_log( "UNKNOWN TEMPLATE: $text for $title\n" );
 			return null;
@@ -1031,7 +1081,7 @@ class MockApiHelper extends ApiHelper {
 			// Assumes that titles is a single title
 			// (which is how Parsoid uses this)
 			'pages' => [
-				'1' => self::$templateData[$params['titles'] ?? ''] ?? []
+				'1' => self::TEMPLATE_DATA[$params['titles'] ?? ''] ?? []
 			]
 		];
 	}

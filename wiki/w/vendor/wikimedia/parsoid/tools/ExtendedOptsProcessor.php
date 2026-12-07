@@ -1,9 +1,10 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Tools;
 
 trait ExtendedOptsProcessor {
-	private $optionDefaults = [];
+	private array $optionDefaults = [];
 
 	/**
 	 * @param string $name

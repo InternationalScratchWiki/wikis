@@ -3,9 +3,9 @@
 namespace MediaWiki\Rest\Handler\Helper;
 
 use MediaWiki\Logger\LoggerFactory;
-use MediaWiki\Message\Converter;
 use MediaWiki\Rest\LocalizedHttpException;
 use StatusValue;
+use Wikimedia\Message\MessageSpecifier;
 use Wikimedia\Message\MessageValue;
 
 /**
@@ -13,32 +13,9 @@ use Wikimedia\Message\MessageValue;
  */
 trait RestStatusTrait {
 
-	private ?Converter $messageValueConverter = null;
-
-	private function getMessageValueConverter(): Converter {
-		if ( !$this->messageValueConverter ) {
-			$this->messageValueConverter = new Converter();
-		}
-		return $this->messageValueConverter;
-	}
-
-	/**
-	 * Extract the error messages from a Status, as MessageValue objects.
-	 * @param StatusValue $status
-	 * @return MessageValue[]
-	 */
-	private function convertStatusToMessageValues( StatusValue $status ): array {
-		$conv = $this->getMessageValueConverter();
-		return array_map( static function ( $msg ) use ( $conv ) {
-			// TODO: It should be possible to do this without going through a Message object,
-			// but the internal format of parameters is different in MessageValue (T358779)
-			return $conv->convertMessage( $msg );
-		}, $status->getMessages() );
-	}
-
 	/**
 	 * @param StatusValue $status
-	 * @param string|MessageValue $msg
+	 * @param string|MessageSpecifier $msg Prior to MediaWiki 1.47 the type was string|MessageValue
 	 * @param int $code
 	 * @param array $data
 	 *
@@ -55,15 +32,13 @@ trait RestStatusTrait {
 
 		if ( is_string( $msg ) ) {
 			$msg = MessageValue::new( $msg )
-				->semicolonListParams(
-					$this->convertStatusToMessageValues( $status )
-				);
+				->semicolonListParams( $status->getMessages() );
 		}
 
 		throw new LocalizedHttpException( $msg, $code, $data );
 	}
 
-	private function getStatusErrorKeys( StatusValue $status ) {
+	private function getStatusErrorKeys( StatusValue $status ): array {
 		$keys = [];
 
 		foreach ( $status->getMessages() as $msg ) {

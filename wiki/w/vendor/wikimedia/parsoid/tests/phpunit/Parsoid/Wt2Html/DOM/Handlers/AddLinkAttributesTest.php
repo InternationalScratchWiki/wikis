@@ -1,16 +1,17 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Wt2Html\DOM\Handlers;
 
 use PHPUnit\Framework\TestCase;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Mocks\MockEnv;
 use Wikimedia\Parsoid\Mocks\MockPageConfig;
 use Wikimedia\Parsoid\Mocks\MockSiteConfig;
 use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Wt2Html\DOM\Handlers\AddLinkAttributes;
-use Wikimedia\Parsoid\Wt2Html\DOMPPTraverser;
+use Wikimedia\Parsoid\Wt2Html\DOM\Processors\DOMPPTraverser;
 
 class AddLinkAttributesTest extends TestCase {
 
@@ -18,10 +19,10 @@ class AddLinkAttributesTest extends TestCase {
 		$siteConfig = new MockSiteConfig( [] );
 		$pageConfig = new MockPageConfig( $siteConfig, [ 'pagens' => $pageNs ], null );
 		$mockEnv = new MockEnv( [ 'pageConfig' => $pageConfig, "siteConfig" => $siteConfig ] );
-		$doc = ContentUtils::createAndLoadDocument( $html );
+		$doc = ContentUtils::createAndLoadDocument( $html, siteConfig: $siteConfig );
 		$body = DOMCompat::getBody( $doc );
 		$traverser = new DOMPPTraverser( null, false, true );
-		$traverser->addHandler( 'a', static fn ( $node, $state ) => AddLinkAttributes::handler( $node, $state ) );
+		$traverser->addHandler( 'a', AddLinkAttributes::handler( ... ) );
 		$traverser->run( $mockEnv, $body, [ 'env' => $mockEnv ] );
 
 		$innerHtml = DOMCompat::getInnerHTML( $body );
@@ -30,14 +31,14 @@ class AddLinkAttributesTest extends TestCase {
 		$this->assertEquals( $expected, $actual );
 	}
 
-	private function verifyTarget( string $html, string $target, string $expected ) {
+	private function verifyTarget( string $html, string|false $target, string $expected ) {
 		$siteConfig = new MockSiteConfig( [ 'externallinktarget' => $target ] );
 		$pageConfig = new MockPageConfig( $siteConfig, [], null );
 		$mockEnv = new MockEnv( [ 'pageConfig' => $pageConfig, "siteConfig" => $siteConfig ] );
-		$doc = ContentUtils::createAndLoadDocument( $html );
+		$doc = ContentUtils::createAndLoadDocument( $html, siteConfig: $siteConfig );
 		$body = DOMCompat::getBody( $doc );
 		$traverser = new DOMPPTraverser( null, false, true );
-		$traverser->addHandler( 'a', static fn ( $node, $state ) => AddLinkAttributes::handler( $node, $state ) );
+		$traverser->addHandler( 'a', AddLinkAttributes::handler( ... ) );
 		$traverser->run( $mockEnv, $body, [ 'env' => $mockEnv ] );
 
 		$innerHtml = DOMCompat::getInnerHTML( $body );
@@ -68,14 +69,14 @@ class AddLinkAttributesTest extends TestCase {
 		$this->verifyTarget( $html, $target, $expected );
 	}
 
-	public function provideTarget() {
+	public static function provideTarget() {
 		return [
 			[
 				'<a href="http://www.example.com/plop" rel="mw:ExtLink">example.com</a>',
 				"_blank",
 				// The mocked SiteConfig excludes example.com from the "nofollow" rule, hence why
 				// it's not added here
-				'<a href="http://www.example.com/plop" rel="mw:ExtLink noreferrer noopener"' .
+				'<a href="http://www.example.com/plop" rel="mw:ExtLink"' .
 				' class="external text" target="_blank">example.com</a>'
 			],
 			[
@@ -93,7 +94,7 @@ class AddLinkAttributesTest extends TestCase {
 		];
 	}
 
-	public function provideNoFollow() {
+	public static function provideNoFollow() {
 		// The mocked SiteConfig sets nofollow exceptions for the domain example.com and for the
 		// namespace 1
 		return [

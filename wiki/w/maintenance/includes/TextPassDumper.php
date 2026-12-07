@@ -5,21 +5,7 @@
  * Copyright (C) 2005 Brooke Vibber <bvibber@wikimedia.org>
  * https://www.mediawiki.org/
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Dump
  * @ingroup Maintenance
@@ -29,12 +15,17 @@ namespace MediaWiki\Maintenance;
 
 // @codeCoverageIgnoreStart
 require_once __DIR__ . '/BackupDumper.php';
-require_once __DIR__ . '/../../includes/export/WikiExporter.php';
+require_once __DIR__ . '/../../includes/Export/WikiExporter.php';
 // @codeCoverageIgnoreEnd
 
-use BaseDump;
 use Exception;
-use ExportProgressFilter;
+use MediaWiki\Content\UnknownContentModelException;
+use MediaWiki\Exception\MWException;
+use MediaWiki\Export\BaseDump;
+use MediaWiki\Export\ExportProgressFilter;
+use MediaWiki\Export\WikiExporter;
+use MediaWiki\Export\XmlDumpWriter;
+use MediaWiki\Revision\RevisionStore;
 use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Settings\SettingsBuilder;
 use MediaWiki\Shell\Shell;
@@ -43,13 +34,10 @@ use MediaWiki\Storage\BlobStore;
 use MediaWiki\Storage\SqlBlobStore;
 use MediaWiki\WikiMap\WikiMap;
 use MediaWiki\Xml\Xml;
-use MWException;
-use MWUnknownContentModelException;
 use RuntimeException;
-use WikiExporter;
-use Wikimedia\AtEase\AtEase;
-use Wikimedia\Rdbms\IMaintainableDatabase;
-use XmlDumpWriter;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
+use XMLParser;
 
 /**
  * @ingroup Maintenance
@@ -136,11 +124,6 @@ class TextPassDumper extends BackupDumper {
 	protected $checkpointFiles = [];
 
 	/**
-	 * @var IMaintainableDatabase
-	 */
-	protected $db;
-
-	/**
 	 * @param array|null $args For backward compatibility
 	 */
 	public function __construct( $args = null ) {
@@ -194,9 +177,16 @@ TEXT
 		return $this->getServiceContainer()->getBlobStore();
 	}
 
+	/**
+	 * @return RevisionStore
+	 */
+	private function getRevisionStore() {
+		return $this->getServiceContainer()->getRevisionStore();
+	}
+
 	public function execute() {
 		$this->processOptions();
-		$this->dump( true );
+		$this->dump( $this->history );
 	}
 
 	protected function processOptions() {
@@ -240,61 +230,13 @@ TEXT
 		}
 	}
 
-	/**
-	 * Drop the database connection $this->db and try to get a new one.
-	 *
-	 * This function tries to get a /different/ connection if this is
-	 * possible. Hence, (if this is possible) it switches to a different
-	 * failover upon each call.
-	 *
-	 * This function resets $this->lb and closes all connections on it.
-	 *
-	 * @suppress PhanTypeObjectUnsetDeclaredProperty
-	 */
-	protected function rotateDb() {
-		// Cleaning up old connections
-		if ( isset( $this->lb ) ) {
-			$this->lb->closeAll( __METHOD__ );
-			unset( $this->lb );
-		}
-
-		if ( $this->forcedDb !== null ) {
-			$this->db = $this->forcedDb;
-
-			return;
-		}
-
-		if ( isset( $this->db ) && $this->db->isOpen() ) {
-			throw new RuntimeException( 'DB is set and has not been closed by the Load Balancer' );
-		}
-
-		unset( $this->db );
-
-		// Trying to set up new connection.
-		// We do /not/ retry upon failure, but delegate to encapsulating logic, to avoid
-		// individually retrying at different layers of code.
-
-		try {
-			$lbFactory = $this->getServiceContainer()->getDBLoadBalancerFactory();
-			$this->lb = $lbFactory->newMainLB();
-		} catch ( Exception $e ) {
-			throw new RuntimeException( __METHOD__
-				. " rotating DB failed to obtain new load balancer (" . $e->getMessage() . ")" );
-		}
-
-		try {
-			$this->db = $this->lb->getMaintenanceConnectionRef( DB_REPLICA, 'dump' );
-		} catch ( Exception $e ) {
-			throw new RuntimeException( __METHOD__
-				. " rotating DB failed to obtain new database (" . $e->getMessage() . ")" );
-		}
-	}
-
+	/** @inheritDoc */
 	public function initProgress( $history = WikiExporter::FULL ) {
-		parent::initProgress();
-		$this->timeOfCheckpoint = $this->startTime;
+		parent::initProgress( $history );
+		$this->checkpointTimer = $this->startTimer;
 	}
 
+	/** @inheritDoc */
 	public function dump( $history, $text = WikiExporter::TEXT ) {
 		// Notice messages will foul up your XML output even if they're
 		// relatively harmless.
@@ -302,21 +244,7 @@ TEXT
 			ini_set( 'display_errors', 'stderr' );
 		}
 
-		$this->initProgress( $this->history );
-
-		// We are trying to get an initial database connection to avoid that the
-		// first try of this request's first call to getText fails. However, if
-		// obtaining a good DB connection fails it's not a serious issue, as
-		// getText does retry upon failure and can start without having a working
-		// DB connection.
-		try {
-			$this->rotateDb();
-		} catch ( Exception $e ) {
-			// We do not even count this as failure. Just let eventual
-			// watchdogs know.
-			$this->progress( "Getting initial DB connection failed (" .
-				$e->getMessage() . ")" );
-		}
+		$this->initProgress( $history );
 
 		$this->egress = new ExportProgressFilter( $this->sink, $this );
 
@@ -336,37 +264,20 @@ TEXT
 		$this->report( true );
 	}
 
-	protected function processFileOpt( $opt ) {
+	protected function processFileOpt( string $opt ): string {
 		$split = explode( ':', $opt, 2 );
 		$val = $split[0];
-		$param = '';
-		if ( count( $split ) === 2 ) {
-			$param = $split[1];
-		}
-		$fileURIs = explode( ';', $param );
+		$param = $split[1] ?? '';
 		$newFileURIs = [];
-		foreach ( $fileURIs as $URI ) {
-			switch ( $val ) {
-				case "file":
-					$newURI = $URI;
-					break;
-				case "gzip":
-					$newURI = "compress.zlib://$URI";
-					break;
-				case "bzip2":
-					$newURI = "compress.bzip2://$URI";
-					break;
-				case "7zip":
-					$newURI = "mediawiki.compress.7z://$URI";
-					break;
-				default:
-					$newURI = $URI;
-			}
-			$newFileURIs[] = $newURI;
+		foreach ( explode( ';', $param ) as $uri ) {
+			$newFileURIs[] = match ( $val ) {
+				'gzip' => "compress.zlib://$uri",
+				'bzip2' => "compress.bzip2://$uri",
+				'7zip' => "mediawiki.compress.7z://$uri",
+				default => $uri,
+			};
 		}
-		$val = implode( ';', $newFileURIs );
-
-		return $val;
+		return implode( ';', $newFileURIs );
 	}
 
 	/**
@@ -380,17 +291,21 @@ TEXT
 		}
 
 		if ( $this->reporting ) {
-			$now = wfTimestamp( TS_DB );
-			$nowts = microtime( true );
-			$deltaAll = $nowts - $this->startTime;
-			$deltaPart = $nowts - $this->lastTime;
+			$now = ConvertibleTimestamp::now( TS::DB );
+			$nowTimer = ConvertibleTimestamp::hrtime();
+			$deltaAll = ( $nowTimer - $this->startTimer ) / 1e9;
+			$deltaPart = ( $nowTimer - $this->lastTimer ) / 1e9;
 			$this->pageCountPart = $this->pageCount - $this->pageCountLast;
 			$this->revCountPart = $this->revCount - $this->revCountLast;
 
 			if ( $deltaAll ) {
 				$portion = $this->revCount / $this->maxCount;
+				// The ETA is rendered as a date, so it has to be built from the
+				// wall clock rather than the timer. If the system clock is
+				// adjusted while this runs, the ETA shifts with it; the deltas
+				// and rates are measured with the timer and are unaffected.
 				$eta = $this->startTime + $deltaAll / $portion;
-				$etats = wfTimestamp( TS_DB, intval( $eta ) );
+				$etats = wfTimestamp( TS::DB, intval( $eta ) );
 				if ( $this->fetchCount ) {
 					$fetchRate = 100.0 * $this->prefetchCount / $this->fetchCount;
 				} else {
@@ -427,7 +342,7 @@ TEXT
 				$pageRatePart, $this->revCount, $revRate, $revRatePart,
 				$fetchRate, $fetchRatePart, $etats, $this->maxCount
 			) );
-			$this->lastTime = $nowts;
+			$this->lastTimer = $nowTimer;
 			$this->revCountLast = $this->revCount;
 			$this->prefetchCountLast = $this->prefetchCount;
 			$this->fetchCountLast = $this->fetchCount;
@@ -438,9 +353,9 @@ TEXT
 		$this->timeExceeded = true;
 	}
 
-	private function checkIfTimeExceeded() {
+	private function checkIfTimeExceeded(): bool {
 		if ( $this->maxTimeAllowed
-			&& ( $this->lastTime - $this->timeOfCheckpoint > $this->maxTimeAllowed )
+			&& ( ( $this->lastTimer - $this->checkpointTimer ) / 1e9 > $this->maxTimeAllowed )
 		) {
 			return true;
 		}
@@ -494,10 +409,10 @@ TEXT
 
 		xml_set_element_handler(
 			$parser,
-			[ $this, 'startElement' ],
-			[ $this, 'endElement' ]
+			$this->startElement( ... ),
+			$this->endElement( ... )
 		);
-		xml_set_character_data_handler( $parser, [ $this, 'characterData' ] );
+		xml_set_character_data_handler( $parser, $this->characterData( ... ) );
 
 		$offset = 0; // for context extraction on error reporting
 		do {
@@ -565,7 +480,7 @@ TEXT
 			$contentHandler = $this->getServiceContainer()
 				->getContentHandlerFactory()
 				->getContentHandler( $model );
-		} catch ( MWUnknownContentModelException $ex ) {
+		} catch ( UnknownContentModelException $ex ) {
 			wfWarn( "Unable to apply export transformation for content model '$model': " .
 				$ex->getMessage() );
 
@@ -610,6 +525,7 @@ TEXT
 		$prefetchNotTried = true; // Whether or not we already tried to get the text via prefetch.
 		$text = false; // The candidate for a good text. false if no proper value.
 		$failures = 0; // The number of times, this invocation of getText already failed.
+		$contentAddress = $id; // Where the content should be found
 
 		// The number of times getText failed without yielding a good text in between.
 		static $consecutiveFailedTextRetrievals = 0;
@@ -617,7 +533,7 @@ TEXT
 		$this->fetchCount++;
 
 		// To allow to simply return on success and do not have to worry about book keeping,
-		// we assume, this fetch works (possible after some retries). Nevertheless, we koop
+		// we assume, this fetch works (possible after some retries). Nevertheless, we keep
 		// the old value, so we can restore it, if problems occur (See after the while loop).
 		$oldConsecutiveFailedTextRetrievals = $consecutiveFailedTextRetrievals;
 		$consecutiveFailedTextRetrievals = 0;
@@ -632,8 +548,8 @@ TEXT
 				//         for plausibility failed)
 
 				// Trying to get prefetch, if it has not been tried before
-				// @phan-suppress-next-line PhanSuspiciousValueComparisonInLoop
-				if ( $text === false && isset( $this->prefetch ) && $prefetchNotTried ) {
+				// @phan-suppress-next-line PhanRedundantValueComparisonInLoop
+				if ( $text === false && $this->prefetch && $prefetchNotTried ) {
 					$prefetchNotTried = false;
 					$tryIsPrefetch = true;
 					$text = $this->prefetch->prefetch(
@@ -656,9 +572,9 @@ TEXT
 					// Fallback to asking the database
 					$tryIsPrefetch = false;
 					if ( $this->spawn ) {
-						$text = $this->getTextSpawned( $id );
+						$text = $this->getTextSpawned( $contentAddress );
 					} else {
-						$text = $this->getTextDb( $id );
+						$text = $this->getTextDb( $contentAddress );
 					}
 
 					if ( $text !== false && $model !== null ) {
@@ -676,7 +592,7 @@ TEXT
 				}
 
 				if ( $text === false ) {
-					throw new RuntimeException( "Generic error while obtaining text for id " . $id );
+					throw new RuntimeException( "Generic error while obtaining text for id " . $contentAddress );
 				}
 
 				// We received a good candidate for the text of $id via some method
@@ -694,9 +610,9 @@ TEXT
 				}
 
 				$text = false;
-				throw new RuntimeException( "Received text is unplausible for id " . $id );
+				throw new RuntimeException( "Received text is unplausible for id " . $contentAddress );
 			} catch ( Exception $e ) {
-				$msg = "getting/checking text " . $id . " failed (" . $e->getMessage()
+				$msg = "getting/checking text " . $contentAddress . " failed (" . $e->getMessage()
 					. ") for revision " . $this->thisRev;
 				if ( $failures + 1 < $this->maxFailures ) {
 					$msg .= " (Will retry " . ( $this->maxFailures - $failures - 1 ) . " more times)";
@@ -704,18 +620,42 @@ TEXT
 				$this->progress( $msg );
 			}
 
-			// Something went wrong; we did not a text that was plausible :(
+			// Something went wrong; we did not get a text that was plausible :(
 			$failures++;
 
+			if ( $contentAddress === $id && $this->thisRev && trim( $this->thisRole ) ) {
+				try {
+					// MediaWiki doesn't guarantee that content addresses are valid
+					// for any significant length of time. Try refreshing as the
+					// previously retrieved address may no longer be valid.
+					$revRecord = $this->getRevisionStore()->getRevisionById( (int)$this->thisRev );
+					if ( $revRecord !== null ) {
+						$refreshed = $revRecord->getSlot( trim( $this->thisRole ) )->getAddress();
+						if ( $contentAddress !== $refreshed ) {
+							$this->progress(
+								"Updated content address for rev {$this->thisRev} from "
+								. "{$contentAddress} to {$refreshed}"
+							);
+							$contentAddress = $refreshed;
+							// Skip sleeping if we updated the address
+							continue;
+						}
+					}
+				} catch ( Exception $e ) {
+					$this->progress(
+						"refreshing content address for revision {$this->thisRev} failed ({$e->getMessage()})"
+					);
+				}
+			}
+
 			// A failure in a prefetch hit does not warrant resetting db connection etc.
-			// @phan-suppress-next-line PhanPossiblyUndeclaredVariable Control flow is hard to understand here.
+			// @phan-suppress-next-line PhanPossiblyUndeclaredVariable Set in the prefetch block above
 			if ( !$tryIsPrefetch ) {
 				// After backing off for some time, we try to reboot the whole process as
 				// much as possible to not carry over failures from one part to the other
 				// parts
 				sleep( $this->failureTimeout );
 				try {
-					$this->rotateDb();
 					if ( $this->spawn ) {
 						$this->closeSpawn();
 						$this->openSpawn();
@@ -748,7 +688,7 @@ TEXT
 	 */
 	private function getTextDb( $id ) {
 		$store = $this->getBlobStore();
-		$address = ( is_int( $id ) || strpos( $id, ':' ) === false )
+		$address = ( is_int( $id ) || !str_contains( $id, ':' ) )
 			? SqlBlobStore::makeAddressFromTextId( (int)$id )
 			: $id;
 
@@ -760,7 +700,7 @@ TEXT
 				->normalize( $stripped );
 
 			return $normalized;
-		} catch ( BlobAccessException $ex ) {
+		} catch ( BlobAccessException ) {
 			// XXX: log a warning?
 			return false;
 		}
@@ -771,29 +711,28 @@ TEXT
 	 * @return string|false
 	 */
 	private function getTextSpawned( $address ) {
-		AtEase::suppressWarnings();
 		if ( !$this->spawnProc ) {
 			// First time?
-			$this->openSpawn();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			@$this->openSpawn();
 		}
-		$text = $this->getTextSpawnedOnce( $address );
-		AtEase::restoreWarnings();
-
-		return $text;
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		return @$this->getTextSpawnedOnce( $address );
 	}
 
-	protected function openSpawn() {
-		global $IP;
-
+	protected function openSpawn(): bool {
 		$wiki = WikiMap::getCurrentWikiId();
 		if ( count( $this->php ) == 2 ) {
 			$mwscriptpath = $this->php[1];
 		} else {
-			$mwscriptpath = "$IP/../multiversion/MWScript.php";
+			// FIXME: Avoid this hardcoded wmf-config reference.
+			// Perhaps refactor the below by using wfShellWikiCmd or use the
+			// 'wrapper' option which is already injected for this purpose.
+			$mwscriptpath = MW_INSTALL_PATH . '/../multiversion/MWScript.php';
 		}
 		if ( file_exists( $mwscriptpath ) ) {
 			$cmd = implode( " ",
-				array_map( [ Shell::class, 'escape' ],
+				array_map( Shell::escape( ... ),
 					[
 						$this->php[0],
 						$mwscriptpath,
@@ -801,10 +740,10 @@ TEXT
 						'--wiki', $wiki ] ) );
 		} else {
 			$cmd = implode( " ",
-				array_map( [ Shell::class, 'escape' ],
+				array_map( Shell::escape( ... ),
 					[
 						$this->php[0],
-						"$IP/maintenance/fetchText.php",
+						MW_INSTALL_PATH . '/maintenance/fetchText.php',
 						'--wiki', $wiki ] ) );
 		}
 		$spec = [
@@ -829,24 +768,26 @@ TEXT
 	}
 
 	private function closeSpawn() {
-		AtEase::suppressWarnings();
 		if ( $this->spawnRead ) {
-			fclose( $this->spawnRead );
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			@fclose( $this->spawnRead );
 		}
 		$this->spawnRead = null;
 		if ( $this->spawnWrite ) {
-			fclose( $this->spawnWrite );
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			@fclose( $this->spawnWrite );
 		}
 		$this->spawnWrite = null;
 		if ( $this->spawnErr ) {
-			fclose( $this->spawnErr );
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			@fclose( $this->spawnErr );
 		}
 		$this->spawnErr = false;
 		if ( $this->spawnProc ) {
-			proc_close( $this->spawnProc );
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			@proc_close( $this->spawnProc );
 		}
 		$this->spawnProc = false;
-		AtEase::restoreWarnings();
 	}
 
 	/**
@@ -877,7 +818,7 @@ TEXT
 			return false;
 		}
 		$newAddress = trim( $newAddress );
-		if ( strpos( $newAddress, ':' ) === false ) {
+		if ( !str_contains( $newAddress, ':' ) ) {
 			$newAddress = SqlBlobStore::makeAddressFromTextId( intval( $newAddress ) );
 		}
 
@@ -923,7 +864,12 @@ TEXT
 		return $normalized;
 	}
 
-	protected function startElement( $parser, $name, $attribs ) {
+	/**
+	 * @param XMLParser $parser
+	 * @param string $name
+	 * @param array $attribs
+	 */
+	protected function startElement( $parser, string $name, array $attribs ) {
 		$this->checkpointJustWritten = false;
 
 		$this->clearOpenElement( null );
@@ -964,12 +910,12 @@ TEXT
 
 			unset( $attribs['id'] );
 			unset( $attribs['location'] );
-			if ( strlen( $text ) > 0 ) {
+			if ( $text !== '' ) {
 				$attribs['xml:space'] = 'preserve';
 			}
 
 			$this->openElement = [ $name, $attribs ];
-			if ( strlen( $text ) > 0 ) {
+			if ( $text !== '' ) {
 				$this->characterData( $parser, $text );
 			}
 		} else {
@@ -977,7 +923,11 @@ TEXT
 		}
 	}
 
-	protected function endElement( $parser, $name ) {
+	/**
+	 * @param XMLParser $parser
+	 * @param string $name
+	 */
+	protected function endElement( $parser, string $name ) {
 		$this->checkpointJustWritten = false;
 
 		if ( $this->openElement ) {
@@ -1024,7 +974,7 @@ TEXT
 				$this->egress->closeRenameAndReopen( $newFilenames );
 				$this->buffer = $this->xmlwriterobj->openStream();
 				$this->timeExceeded = false;
-				$this->timeOfCheckpoint = $this->lastTime;
+				$this->checkpointTimer = $this->lastTimer;
 				$this->firstPageWritten = false;
 				$this->checkpointJustWritten = true;
 			} else {
@@ -1038,7 +988,11 @@ TEXT
 		}
 	}
 
-	protected function characterData( $parser, $data ) {
+	/**
+	 * @param XMLParser $parser
+	 * @param string $data
+	 */
+	protected function characterData( $parser, string $data ) {
 		$this->clearOpenElement( null );
 		if ( $this->lastName == "id" ) {
 			if ( $this->state == "revision" ) {
@@ -1070,14 +1024,14 @@ TEXT
 		$this->buffer .= htmlspecialchars( $data, ENT_COMPAT );
 	}
 
-	protected function clearOpenElement( $style ) {
+	protected function clearOpenElement( ?string $style ) {
 		if ( $this->openElement ) {
 			$this->buffer .= Xml::element( $this->openElement[0], $this->openElement[1], $style );
 			$this->openElement = false;
 		}
 	}
 
-	private function isValidTextId( $id ) {
+	private function isValidTextId( string $id ): bool {
 		if ( preg_match( '/:/', $id ) ) {
 			return $id !== 'tt:0';
 		} elseif ( preg_match( '/^\d+$/', $id ) ) {

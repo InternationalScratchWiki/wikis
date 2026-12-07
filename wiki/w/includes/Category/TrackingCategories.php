@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Categories
  */
@@ -49,21 +35,6 @@ class TrackingCategories {
 		MainConfigNames::EnableMagicLinks,
 	];
 
-	/** @var ServiceOptions */
-	private $options;
-
-	/** @var NamespaceInfo */
-	private $namespaceInfo;
-
-	/** @var TitleParser */
-	private $titleParser;
-
-	/** @var ExtensionRegistry */
-	private $extensionRegistry;
-
-	/** @var LoggerInterface */
-	private $logger;
-
 	/**
 	 * Tracking categories that exist in core
 	 */
@@ -90,28 +61,18 @@ class TrackingCategories {
 		'bad-language-code-category',
 		'bad-double-underscore-category',
 		'double-px-category',
+		# Emitted in Parsoid
+		'media-limit-reached',
 	];
 
-	/**
-	 * @param ServiceOptions $options
-	 * @param NamespaceInfo $namespaceInfo
-	 * @param TitleParser $titleParser
-	 * @param LoggerInterface $logger
-	 */
 	public function __construct(
-		ServiceOptions $options,
-		NamespaceInfo $namespaceInfo,
-		TitleParser $titleParser,
-		LoggerInterface $logger
+		private readonly ServiceOptions $options,
+		private readonly ExtensionRegistry $extensionRegistry,
+		private readonly NamespaceInfo $namespaceInfo,
+		private readonly TitleParser $titleParser,
+		private readonly LoggerInterface $logger,
 	) {
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
-		$this->options = $options;
-		$this->namespaceInfo = $namespaceInfo;
-		$this->titleParser = $titleParser;
-		$this->logger = $logger;
-
-		// TODO convert ExtensionRegistry to a service and inject it
-		$this->extensionRegistry = ExtensionRegistry::getInstance();
 	}
 
 	/**
@@ -121,8 +82,7 @@ class TrackingCategories {
 	 * MediaWikiServices, resulting in calls like:
 	 * MediaWikiServices::getInstance()->getTrackingCategories()->getTrackingCategories()
 	 *
-	 * @return array[] [ 'msg' => LinkTarget, 'cats' => LinkTarget[] ]
-	 * @phan-return array<string,array{msg:LinkTarget,cats:LinkTarget[]}>
+	 * @return array<string,array{cats: LinkTarget[], msg: LinkTarget}>
 	 */
 	public function getTrackingCategories() {
 		$categories = array_merge(
@@ -161,7 +121,7 @@ class TrackingCategories {
 
 			// Match things like {{NAMESPACE}} and {{NAMESPACENUMBER}}.
 			// False positives are ok, this is just an efficiency shortcut
-			if ( strpos( $msgObj->plain(), '{{' ) !== false ) {
+			if ( str_contains( $msgObj->plain(), '{{' ) ) {
 				$ns = $this->namespaceInfo->getValidNamespaces();
 				foreach ( $ns as $namesp ) {
 					$tempTitle = $this->titleParser->makeTitleValueSafe( $namesp, $catMsg );
@@ -171,27 +131,23 @@ class TrackingCategories {
 					// XXX: should be a better way to convert a TitleValue
 					// to a PageReference!
 					$tempTitle = Title::newFromLinkTarget( $tempTitle );
-					$catName = $msgObj->page( $tempTitle )->text();
-					# Allow tracking categories to be disabled by setting them to "-"
-					if ( $catName !== '-' ) {
-						$catTitle = $this->titleParser->makeTitleValueSafe( NS_CATEGORY, $catName );
-						if ( $catTitle ) {
-							$allCats[] = $catTitle;
-						}
-					}
+					$allCats[] = $msgObj->page( $tempTitle )->text();
 				}
 			} else {
-				$catName = $msgObj->text();
-				# Allow tracking categories to be disabled by setting them to "-"
+				$allCats[] = $msgObj->text();
+			}
+			$titles = [];
+			foreach ( $allCats as $catName ) {
+				// Extra check in case a message does fancy stuff with {{#if:… and such
 				if ( $catName !== '-' ) {
 					$catTitle = $this->titleParser->makeTitleValueSafe( NS_CATEGORY, $catName );
 					if ( $catTitle ) {
-						$allCats[] = $catTitle;
+						$titles[] = $catTitle;
 					}
 				}
 			}
 			$trackingCategories[$catMsg] = [
-				'cats' => $allCats,
+				'cats' => $titles,
 				'msg' => $catMsgTitle,
 			];
 		}
@@ -268,6 +224,3 @@ class TrackingCategories {
 		return true;
 	}
 }
-
-/** @deprecated class alias since 1.40 */
-class_alias( TrackingCategories::class, 'TrackingCategories' );

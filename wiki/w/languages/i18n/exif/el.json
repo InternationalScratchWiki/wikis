@@ -10,12 +10,12 @@
 			"Geraki",
 			"Giorgos456",
 			"Glavkos",
+			"Jimkats",
 			"Lou",
 			"Omnipaedista",
 			"Protnet",
 			"SucreRouge",
-			"ZaDiak",
-			"Jimkats"
+			"ZaDiak"
 		]
 	},
 	"exif-imagewidth": "Πλάτος",
@@ -377,5 +377,26 @@
 	"exif-exposurelockused": "Χρησιμοποιήθηκε κλείδωμα έκθεσης",
 	"exif-exposurelockused-true": "Ναι",
 	"exif-exposurelockused-false": "Όχι",
-	"exif-sourcephotoscount": "Αριθμός φωτογραφιών πηγής"
+	"exif-sourcephotoscount": "Αριθμός φωτογραφιών πηγής",
+	"exif-digitalsourcetype": "Πηγή ψηφιακών μέσων",
+	"exif-digitalsourcetype-digitalcapture": "Ψηφιακή φωτογραφική μηχανή ή συσκευή εγγραφής",
+	"exif-digitalsourcetype-computationalcapture": "Ψηφιακή φωτογραφική μηχανή ή συσκευή εγγραφής (συνδυασμός πολλαπλών καρέ)",
+	"exif-digitalsourcetype-negativefilm": "Ψηφιοποιημένο από ένα διαφανές αρνητικό",
+	"exif-digitalsourcetype-positivefilm": "Ψηφιοποιημένο από διαφανές θετικό",
+	"exif-digitalsourcetype-print": "Ψηφιοποιημένο από αδιαφανές μέσο",
+	"exif-digitalsourcetype-minorhumanedits": "Πρωτότυπο μέσο με μικρές ανθρώπινες επεξεργασίες",
+	"exif-digitalsourcetype-humanedits": "Μέσο επεξεργασμένο από άνθρωπο",
+	"exif-digitalsourcetype-compositewithtrainedalgorithmicmedia": "Επεξεργασμένο με χρήση δημιουργικής τεχνητής νοημοσύνης",
+	"exif-digitalsourcetype-algorithmicallyenhanced": "Αλγοριθμικά τροποποιημένο μέσο",
+	"exif-digitalsourcetype-softwareimage": "Δημιουργήθηκε από λογισμικό",
+	"exif-digitalsourcetype-digitalart": "Δημιουργήθηκε από άνθρωπο χρησιμοποιώντας ψηφιακά εργαλεία",
+	"exif-digitalsourcetype-digitalcreation": "Πολυμέσο που δημιουργήθηκε από άνθρωπο χρησιμοποιώντας εργαλεία που δεν βασίζονται στην Τεχνητή Νοημοσύνη",
+	"exif-digitalsourcetype-datadrivenmedia": "Αναπαράσταση δεδομένων σε ψηφιακά μέσα μέσω ανθρώπινου προγραμματισμού ή δημιουργικότητας",
+	"exif-digitalsourcetype-trainedalgorithmicmedia": "Δημιουργήθηκε με χρήση Generative AI",
+	"exif-digitalsourcetype-algorithmicmedia": "Πολυμέσο που δημιουργήθηκε αποκλειστικά από αλγόριθμο που δεν βασίζεται στην τεχνητή νοημοσύνη",
+	"exif-digitalsourcetype-screencapture": "Αποτύπωση οθόνης",
+	"exif-digitalsourcetype-virtualrecording": "Ζωντανή καταγραφή εικονικού συμβάντος με βάση την Generative AI ή/και καταγεγραμμένα στοιχεία",
+	"exif-digitalsourcetype-composite": "Μείγμα ή σύνθεση πολλών στοιχείων, οποιοδήποτε από τα οποία μπορεί να είναι ή να μην είναι γενετική Τεχνητή Νοημοσύνη",
+	"exif-digitalsourcetype-compositecapture": "Μείγμα ή σύνθεση διαφόρων στοιχείων που είναι όλα αποτυπώσεις της πραγματικής ζωής",
+	"exif-digitalsourcetype-compositesynthetic": "Μείγμα ή σύνθεση πολλών στοιχείων, τουλάχιστον ένα εκ των οποίων είναι Γενετική Τεχνητή Νοημοσύνη"
 }

@@ -1,5 +1,285 @@
 # OOUI Release History
 
+## v0.54.2 / 2026-09-14
+### Features
+* ListToolGroup: emit an `expand` event when the more/less toggle is used (David Lynch)
+
+### Icons
+* icons: A few more micro-optimizations to various SVG icons (Thiemo Kreuz)
+* icons: add `lightbulbDashed` icon (Caro Medelius)
+* icons: Add `suggestedInvestigations` icon (Marcin Szwarc)
+* icons: Update `ellipsis` and `verticalEllipsis` (Derek Torsani)
+* icons: Update Arabic-language 'info' icon to new lightbulbOutline.svg (Bartosz Dziewoński)
+* Micro-optimize some more selected SVG icons (part 2) (Thiemo Kreuz)
+
+### Code
+* build: Updating dependencies ([BOT] libraryupgrader)
+* build: Updating eslint-config-wikimedia to 0.32.6 ([BOT] libraryupgrader)
+* build: Updating npm dependencies ([BOT] libraryupgrader)
+* build: Updating npm dependencies ([BOT] libraryupgrader)
+* build: Updating npm dependencies ([BOT] libraryupgrader)
+* build: Updating npm dependencies ([BOT] libraryupgrader)
+* build: Updating npm dependencies ([BOT] libraryupgrader)
+
+## v0.54.1 / 2026-07-21
+### Icons
+* icon: Add `helpNoticeFilled` (Derek Torsani)
+* icons: Amend various icons round 2 (Derek Torsani)
+* icons: Fix helpNoticeFilled icon for RTL semantic structure (Volker E.)
+* icons: Manually optimize draggable icons (Thiemo Kreuz)
+* icons: Micro-optimizations to various high-traffic icons (Thiemo Kreuz)
+* icons: Micro-optimize some more selected SVG icons (Thiemo Kreuz)
+* icons: Rename 'draggable' to 'draggableVertical' (Ed Sanders)
+* Minor code optimizations to the new SVG icon set (Thiemo Kreuz)
+
+### Code
+* OOUI: exclude teleport target from WindowManager isolation (Neriah)
+* Optimize logo-MetaWiki.svg icon file (Thiemo Kreuz)
+* WindowManager: Always return `this` from #updateWindowSize (Ed Sanders)
+* WindowManager: Return promise from #destroy (Ed Sanders)
+* build: More robust regex replacement in colorize-svg.js (Thiemo Kreuz)
+* build: Updating npm dependencies ([BOT] libraryupgrader)
+* build: Updating stylelint-config-wikimedia to 0.19.3 ([BOT] libraryupgrader)
+* code: Use built-in PHP str_starts_with / JS String#startsWith (Bartosz Dziewoński)
+* demo: Improve styling of deprecated icons (Ed Sanders)
+
+## v0.54.0 / 2026-06-11
+
+### Icons
+* Icons: refine icon library (Derek Torsani)
+* icons: Amend various icons (Derek Torsani)
+* icons: Simplify paths for a few non-relative entries (Ed Sanders)
+
+### Code
+* build: Updating dependencies ([BOT] libraryupgrader)
+* build: Updating fast-uri to 3.1.2 ([BOT] libraryupgrader)
+* build: Updating jsdoc-wmf-theme to 1.3.0 ([BOT] libraryupgrader)
+* build: Updating npm dependencies ([BOT] libraryupgrader)
+* build: Updating npm dependencies ([BOT] libraryupgrader)
+* build: Updating postcss to 8.5.12 ([BOT] libraryupgrader)
+* build: Updating tmp to 0.2.7 ([BOT] libraryupgrader)
+* composer: Indicate that we now require PHP 8.3+ (James D. Forrester)
+* Fix typos in documentation (Ed Sanders)
+* tests: Use ::class for class name resolution (Umherirrender)
+* Update name and address for bvibber (Brooke Vibber)
+
+
+## v0.53.2 / 2026-04-20
+
+### Features
+* ButtonElement: Add support for small/large buttons (Ed Sanders)
+* Change "Dismiss" to "Back" when showing ProcessDialog errors. (Ed Sanders)
+* FloatableElement: Account for viewport spacing when positioning (Sarthak Singh)
+* Make menuToolGroup handle fixed width (Ed Sanders)
+* OO.ui.TagMultiselectWidget: Skip parts of onChange handler when disabled (Umherirrender)
+* SelectWidget: Use native event binding for focusin/out (Ed Sanders)
+
+### Styles
+* Add missing userContributions to Apex theme (Ed Sanders)
+* MessageWidget: Add border radius (Ed Sanders)
+* Update background colors of flagged normal buttons (Ed Sanders)
+
+### Icons
+* Add destructive variant for stop icon (Sebastian Berlin)
+* icons: Add 'userBlocked' icon (Kosta Harlan)
+
+### Code
+* Add script to check files/icons exist in wikimediaui and apex (Ed Sanders)
+* AUTHORS.txt: Update for the past three years (James D. Forrester)
+* build: Drop grunt-contrib-watch, old, unmaintained, and unused (James D. Forrester)
+* build: Updating dependencies ([BOT] libraryupgrader)
+* build: Updating follow-redirects to 1.16.0 ([BOT] libraryupgrader)
+* build: Updating mediawiki/mediawiki-phan-config to 0.20.0 (Umherirrender)
+* build: Updating npm dependencies ([BOT] libraryupgrader)
+* build: Upgrade eslint-config-wikimedia from 0.31.0 to 0.32.3 and make pass (James D. Forrester)
+* build: Upgrade jsdoc-wmf-theme from 1.1.0 to 1.2.0 (James D. Forrester)
+* build: Upgrade mediawiki/mediawiki-phan-config from 0.17.0 to 0.18.0 (James D. Forrester)
+* build: Upgrade mediawiki-phan-config to 0.19.0 for PHP 8.5 support (James D. Forrester)
+* build: Upgrade PHPUnit from 10.5.58 to 10.5.63 to unblock CI (James D. Forrester)
+* build: Upgrade qunit from 2.24.1 to 2.25.0 (James D. Forrester)
+* build: Upgrade stylelint-config-wikimedia from 0.18.0 to 0.19.1 and grunt-stylelint from 0.20.1 to 0.21.0 (James D. Forrester)
+* docs: Fix release date for v0.53.1 (Bartosz Dziewoński)
+* Documentation: Add warning to getViewportSpacing about diaglos (Ed Sanders)
+* Raise jsdoc version from 4.0.4 to 4.0.5 (James D. Forrester)
+* Remove Rake (Ed Sanders)
+* testsuitegenerator: Port from Ruby to JS (Ed Sanders)
+* testsuitegenerator: Use tabs for indentation (Ed Sanders)
+
+## v0.53.1 / 2025-12-17
+
+### Styles
+* Fix text ellipsis in DropdownWidget (Ed Sanders)
+
+### Icons
+* icons: Add 'merge' and 'update' icons to 'content' pack (Volker E.)
+
+### Code
+* Add missing preventDefault to SearchWidget.onQueryKeydown (Thiemo Kreuz)
+* CheckboxMultiselectInputWidget: Save disabled state of options for infusion (Bartosz Dziewoński)
+* Don't assume ESCAPE will de-focus a SelectWidget (Ed Sanders)
+* Element#scrollIntoView: Support alignment to other edges (Ed Sanders)
+* Follow-up I6f17842c: Dialog: Abort executeAction with a resolved promise (Ed Sanders)
+* PopupToolGroup: Fix popup filling available space with align: 'after' (Bartosz Dziewoński)
+* SelectFileInputWidget: fix compareFile (Derk-Jan Hartman)
+* SelectWidget: Fix removeItems() interaction with 'multiselect' (Bartosz Dziewoński)
+* SelectWidget: Use focusin/out instead of focus/blur (Ed Sanders)
+* TabIndexedElement: Provide a default setLabelledBy() method (Bartosz Dziewoński)
+* demos: Fix demo source code not working if default config is empty (Bartosz Dziewoński)
+* docs: Add missing task number in a comment (Bartosz Dziewoński)
+* Fix incomplete documentation for "enter" event (Thiemo Kreuz)
+* build: Add ockcyp/covers-validator to validate @covers annotations (Umherirrender)
+* build: Update phpunit/phpunit to 10.5.58 (Umherirrender)
+* build: Updating mediawiki/mediawiki-codesniffer to 48.0.0 ([BOT] libraryupgrader)
+* tests: Don't use ReflectionProperty::setAccessible(), it's a no-op now (Sam Reed)
+
+## v0.53.0 / 2025-09-03
+
+### Features
+* Create a LabelToolGroup (Ed Sanders)
+
+### Styles
+* MessageWidget: Improve disabled appearance (Ed Sanders)
+* icons: Update warning color in WikimediaUI theme (Ed Sanders)
+
+### Icons
+* icons: Add 'bookmarkList' icon (aude)
+* icons: Update warning color in WikimediaUI theme (Ed Sanders)
+
+### Code
+* Use php8 functions str_starts_with (Umherirrender)
+* demo: Add a demo that shows overriding ProcessDialog actions (David Lynch)
+* build: Updating brace-expansion to 1.1.12, 2.0.2 ([BOT] libraryupgrader)
+* build: Updating eslint-config-wikimedia to 0.31.0 ([BOT] libraryupgrader)
+* build: Updating mediawiki/mediawiki-phan-config to 0.16.0 ([BOT] libraryupgrader)
+* build: Updating mediawiki/mediawiki-phan-config to 0.17.0 ([BOT] libraryupgrader)
+* build: Updating tmp to 0.2.4 ([BOT] libraryupgrader)
+
+### Documentation
+* README: Update to reflect replacement by Codex (pcoombe)
+
+## v0.52.0 / 2025-06-11
+
+### Breaking changes
+* [BREAKING CHANGE] Drop support for PHP < 8.1 (James D. Forrester)
+* [BREAKING CHANGE] Remove custom OOUI\Exception class entirely (Volker E.)
+* [BREAKING CHANGE] Remove Dialog.static.escapable (Ed Sanders)
+* [BREAKING CHANGE] SelectFileInputWidget: remove alias for SelectFileWidget (Volker E.)
+
+### Styles
+* DropdownInputWidget: Fix native `<select>` colors in dark mode (Bartosz Dziewoński)
+* Apex theme: Workaround for ButtonWidget inside DecoratedOptionWidget (Bartosz Dziewoński)
+* Use codex token for TabSelectWidget overflow gradient color (SomeRandomDeveloper)
+* WikimediaUI theme: Fix dark mode background for dialog errors (Bartosz Dziewoński)
+
+### Icons
+* icons: Add 'logo-Codex' icon (Volker E.)
+* icons: Add UserTemporaryLocation icon (Thalia Chan)
+* icons: Fix typo "anonynmous" → "anonymous" in "userAnonymous.svg" (Bartosz Dziewoński)
+* icons: remove unnecessary `fill-rule` and `clip-rule` in 'userTemporaryLocation' (lwatson)
+
+### Code
+* DropdownInputWidget: Fix missing accessibility labels on mobile (Bartosz Dziewoński)
+* DropdownInputWidget: Redo dropdown arrow for compat with MediaWiki dark mode (Bartosz Dziewoński)
+* Don't close a PopupToolGroup if the scrollbar is used (David Lynch)
+* Ignore clicks on the scrollbar in all document mouseup/down handlers (David Lynch)
+* phpunit.xml.dist: Let's make this slightly readable (James D. Forrester)
+* Replace $.extend with Object.assign in examples (Bartosz Dziewoński)
+* SelectFileInputWidget: Check droppable item is a file (Ed Sanders)
+* SelectFileWidget: Use shorter transition for hover backgrounds (Ed Sanders)
+* TabSelectWidget: Remove workaround for a gradient color blending bug in Safari<15 (Bartosz Dziewoński)
+* build: Updating @babel/helpers to 7.26.10 ([BOT] libraryupgrader)
+* build: Updating eslint-config-wikimedia to 0.30.0 ([BOT] libraryupgrader)
+* build: Updating mediawiki/mediawiki-codesniffer to 47.0.0 ([BOT] libraryupgrader)
+* build: Updating prismjs to 1.30.0 ([BOT] libraryupgrader)
+* build: Upgrade phpunit from 9.6.21 to 10.5.46 (James D. Forrester)
+* build: Use stylelint-disable-next-line instead of stylelint-disable-line (Bartosz Dziewoński)
+* demo: Restore button's width-setting ellipsis (Ed Sanders)
+* tests: Make PHPUnit data provider static (Umherirrender)
+* Update PHPUnit config for version 10 (Daimona Eaytoy)
+* Use MessageWidget 'warning' for ProcessDialog warnings (Sam Wilson)
+
+## v0.51.7 / 2025-03-10
+
+### Styles
+* styles, FieldsetLayout: fix regression in legend layout (Volker E.)
+
+### Code
+* Tool: Use getTitle (Ed Sanders)
+* build: Upgrade eslint-config-wikimedia from 0.28.2 to 0.29.1 (James D. Forrester)
+* build: Upgrade qunit from 2.20.0 to 2.24.1 (James D. Forrester)
+
+## v0.51.6 / 2025-02-20
+
+### Styles
+* TabSelectWidget: Fix position of overflow fade in the mobile version (Bartosz Dziewoński)
+* styles, FieldsetLayout: Remove IE `<legend>` workaround CSS code (Volker E.)
+* styles: Remove obsolete var (Volker E.)
+* styles: remove horizontal gradient mixin (Volker E.)
+* styles: remove vertical gradient mixin (Volker E.)
+
+### Icons
+* icons: Add more language-specific text icons for Norwegian and Swedish (Volker E.)
+
+### Code
+* Change how we place PopupToolGroups on narrow displays (Zoë)
+* Fix error when calling IndexLayout::addTabPanels with no items (Thiemo Kreuz)
+* build: Fix exclude pattern for PrefixedGlobalFunctions (Umherirrender)
+* build: Updating mediawiki/mediawiki-codesniffer to 46.0.0 ([BOT] libraryupgrader)
+
+## v0.51.5 / 2025-01-24
+
+### Styles
+* Update checkbox and radio hover states to match Codex (Ed Sanders)
+* WikimediaUI theme: Fix tool group borders on dark mode (Taavi Väänänen)
+* styles: Remove obsolete IE & Edge 12-18 proprietary CSS (Volker E.)
+
+### Icons
+* icons: Add localised 'bold' and 'italic' for Azerbaijani (James D. Forrester)
+* icons: Minor SVG optimization in the Wikiquote logo (Thiemo Kreuz)
+* icons: add 'arrowDown' and 'arrowUp' icons (lwatson)
+* icons: update SVG image of 'linkExternal' icon (lwatson)
+
+### Code
+* PopupWidget: When autoflipped and there's no space, open in original direction (Bartosz Dziewoński)
+* SelectFileInputWidget: Simplify filterFiles logic (Ed Sanders)
+* TagMultiselectWidget: Improve `allowReordering: false` (Bartosz Dziewoński)
+* TextInputWidget.validationPatterns: Use cheaper regex pattern for non-empty check (Thiemo Kreuz)
+* Toggle off the menu when the tag limit is reached (Func)
+* Toggle the modal-active-fullscreen class when changing the size (Func)
+* php: Replace isset() with null check in InputWidget::setDisabled (Umherirrender)
+* .nvmrc: Update now that CI is using Node 20 (James D. Forrester)
+* build, .nvmrc: Bump Node version to 20.18.1 (Jon Robson)
+* build: Updating mediawiki/mediawiki-phan-config to 0.15.0 ([BOT] libraryupgrader)
+* build: Updating mediawiki/mediawiki-phan-config to 0.15.1 ([BOT] libraryupgrader)
+* build: Upgrade stylelint-config-wikimedia from 0.17.2 to 0.18.0 (James D. Forrester)
+* demos: Remove the extra frame from the CopyTextLayout demo (Func)
+* license: Bump year to 2025 (Volker E.)
+
+## v0.51.4 / 2024-12-05
+
+### Code
+* build: Partly revert SVGO config changes by not enabling pretty output (Volker E.)
+
+## v0.51.3 / 2024-12-04
+
+### Deprecating changes
+* [DEPRECATING CHANGE] Mark Exception class as deprecated (Daimona Eaytoy)
+
+### Styles
+* WikimediaUI theme: fix TextInput invalid focus style (Volker E.)
+
+### Icons
+* icons: Add 'power' to 'interactions' pack (Volker E.)
+
+### Code
+* build: Replace grunt-jsdoc with direct call to jsdoc (James D. Forrester)
+* build: Update SVGO config to follow Codex's (James D. Forrester)
+* build: Update qunit from 2.20.0 to 2.22.0 (James D. Forrester)
+* build: Updating cross-spawn to 7.0.6 ([BOT] libraryupgrader)
+* build: Updating jsdoc to 4.0.4 ([BOT] libraryupgrader)
+* build: Upgrade PHPUnit from 9.6.16 to 9.6.21 (James D. Forrester)
+* build: Upgrade svgo from 3.2.0 to 3.3.2 (James D. Forrester)
+
 ## v0.51.2 / 2024-11-13
 
 ### Deprecating changes
@@ -2811,7 +3091,7 @@ built in the previous release.
 * WindowManager: Add `WindowInstance` - a Promise-based lifecycle object (Timo Tijhof)
 * WindowManager: Handle errors better in `#closeWindow` (Bartosz Dziewoński)
 
-* Allow *even more* widgets to be focussed programatically (Bartosz Dziewoński)
+* Allow *even more* widgets to be focussed programmatically (Bartosz Dziewoński)
 * Only cancel mouse down event if tool in toolgroup clicked on (Ed Sanders)
 * Re-introduce `.simulateLabelClick()` as a separate method from .focus() (Bartosz Dziewoński)
 
@@ -2848,7 +3128,7 @@ built in the previous release.
 
 ## v0.21.4 / 2017-05-16
 ### Features
-* Allow more widgets to be focussed programatically (Bartosz Dziewoński)
+* Allow more widgets to be focussed programmatically (Bartosz Dziewoński)
 * Generalize `.getInputId()` for all widgets (Bartosz Dziewoński)
 * Use `.focus()` method when possible instead of looking inside widgets (Bartosz Dziewoński)
 * TagMultiselectWidget: Fix Control+Backspace keys to delete last item (Bartosz Dziewoński)

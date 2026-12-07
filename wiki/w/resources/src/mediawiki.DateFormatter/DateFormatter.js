@@ -10,9 +10,6 @@ const instanceCache = {
 
 let supportsOffsetCache = null;
 
-// Rough polyfill for Array.prototype.includes, used in MW 1.43 backport
-const includes = ( arr, x, from ) => arr.indexOf( x, from ) !== -1;
-
 // Private function collection.
 // JSDOC doesn't like top-level function declarations.
 // These can probably be private static methods when we have ES2022.
@@ -68,7 +65,7 @@ const priv = {
 	isKnownZoneName( zoneName ) {
 		// Feature test for Safari 11.1
 		// eslint-disable-next-line compat/compat
-		return Intl.supportedValuesOf && includes( Intl.supportedValuesOf( 'timeZone' ), zoneName );
+		return Intl.supportedValuesOf && Intl.supportedValuesOf( 'timeZone' ).includes( zoneName );
 	},
 
 	/**
@@ -139,9 +136,32 @@ const priv = {
 	 */
 	partsToInfo( parts ) {
 		const info = {};
+
 		for ( const part of parts ) {
-			info[ part.type ] = part.value;
+			const suffix = part.source === 'startRange' ?
+				'1' :
+				part.source === 'endRange' ?
+					'2' :
+					'';
+
+			if ( !( part.type in info ) ) {
+				info[ part.type ] = part.value;
+			}
+
+			if ( suffix ) {
+				info[ `${ part.type }${ suffix }` ] = part.value;
+			}
+
+			if ( part.source === 'shared' ) {
+				if ( info[ `${ part.type }1` ] === undefined ) {
+					info[ `${ part.type }1` ] = part.value;
+				}
+				if ( info[ `${ part.type }2` ] === undefined ) {
+					info[ `${ part.type }2` ] = part.value;
+				}
+			}
 		}
+
 		return info;
 	},
 
@@ -172,9 +192,7 @@ const priv = {
 };
 
 /**
- * @module mediawiki.DateFormatter
- */
-/**
+ * @description
  * Time and date formatter class.
  *
  * The main aim of this class is to make it easy to produce a date which is
@@ -200,13 +218,14 @@ const priv = {
  * const mwTimestamp = DateFormatter.forUtc().formatMw( new Date() );
  *
  * @since 1.44
+ * @exports mediawiki.DateFormatter
  */
 class DateFormatter {
 
 	/**
 	 * Get a DateFormatter instance configured for the current user
 	 *
-	 * @return {DateFormatter}
+	 * @return {module:mediawiki.DateFormatter}
 	 */
 	static forUser() {
 		if ( !instanceCache.user ) {
@@ -224,7 +243,7 @@ class DateFormatter {
 	 * Get a DateFormatter instance, configured for the current user except with
 	 * the time zone set to UTC.
 	 *
-	 * @return {DateFormatter}
+	 * @return {module:mediawiki.DateFormatter}
 	 */
 	static forUtc() {
 		if ( !instanceCache.utc ) {
@@ -242,7 +261,7 @@ class DateFormatter {
 	 * Get a DateFormatter instance, configured for the current user except with
 	 * the site default time zone.
 	 *
-	 * @return {DateFormatter}
+	 * @return {module:mediawiki.DateFormatter}
 	 */
 	static forSiteZone() {
 		if ( !instanceCache.site ) {
@@ -398,8 +417,36 @@ class DateFormatter {
 	}
 
 	/**
+	 * Format a Date as relative time such as "40 seconds ago", "3 months ago", or "in 40 seconds". (static variant)
+	 *
+	 * If the browser does not support Intl.RelativeTimeFormat (Safari 11.1, iOS Safari 11.3-11.4),
+	 * it uses `DateFormatter.formatTimeAndDate()` as fallback.
+	 *
+	 * @param {Date} date
+	 * @param {Date} [now]
+	 * @return {string}
+	 */
+	static formatRelativeTimeOrDate( date, now = new Date() ) {
+		if ( typeof Intl === 'undefined' || typeof Intl.RelativeTimeFormat !== 'function' ) {
+			// Intl.RelativeTimeFormat() is not supported in Safari 11.1, iOS Safari 11.3-11.4
+			return DateFormatter.formatTimeAndDate( date );
+		}
+		// from mediawiki/extensions/MobileFrontend/src/mobile.startup/time.js
+		const seconds = ( date.getTime() - now.getTime() ) / 1000;
+		const units = [ 'seconds', 'minutes', 'hours', 'days', 'months', 'years' ];
+		const limits = [ 1, 60, 3600, 86400, 2592000, 31536000 ];
+		let i = 0;
+		while ( i < limits.length && Math.abs( seconds ) > limits[ i + 1 ] ) {
+			++i;
+		}
+		const value = Math.round( seconds / limits[ i ] );
+		// eslint-disable-next-line compat/compat
+		return new Intl.RelativeTimeFormat( config.locales ).format( value, units[ i ] );
+	}
+
+	/**
 	 * @internal
-	 * @ignore
+	 * @hideconstructor
 	 *
 	 * @param {string[]} locales The locale fallback chain
 	 * @param {Object} formats The available date formats, indexed by combined
@@ -599,22 +646,49 @@ class DateFormatter {
 	 * @return {string}
 	 */
 	formatInternal( style, type, date ) {
-		const formatName = style ? `${ style } ${ type }` : type;
+		const formatName = this.makeValidFormatName( style, type );
 		const formatter = this.getIntlFormatInternal( formatName );
 		const pattern = this.formats[ formatName ].pattern;
 		if ( pattern ) {
 			const info = priv.partsToInfo( formatter.formatToParts( date ) );
-			if ( includes( pattern, '{mwMonth' ) ) {
+			if ( pattern.includes( '{mwMonth' ) ) {
 				const i = +this.getIntlFormatInternal( 'monthNumber' ).format( date );
 				[ info.mwMonth, info.mwMonthGen, info.mwMonthAbbrev ] = config.months[ i ] || [];
 			}
-			if ( includes( pattern, '{mwZoneOffset}' ) ) {
+			if ( pattern.includes( '{mwZoneOffset}' ) ) {
 				info.mwZoneOffset = priv.longOffsetToIsoOffset( info.timeZoneName );
 			}
 			return priv.formatPattern( info, pattern );
 		} else {
 			return formatter.format( date );
 		}
+	}
+
+	/**
+	 * Validate a style/type and combine them into a single string, falling
+	 * back to the default style if the user style is not available with the
+	 * specified type.
+	 *
+	 * @internal
+	 * @ignore
+	 *
+	 * @param {string|null} style
+	 * @param {string} type
+	 * @return {string}
+	 */
+	makeValidFormatName( style, type ) {
+		if ( !style ) {
+			return type;
+		}
+		// Try the specified style, then the localisation's default style
+		for ( const tryStyle of [ style, config.defaultStyle ] ) {
+			const name = `${ tryStyle } ${ type }`;
+			if ( name in this.formats ) {
+				return name;
+			}
+		}
+		// Perhaps an invalid type, or bad config?
+		throw new Error( `Unable to find a valid date format for "${ style } ${ type }"` );
 	}
 
 	/**
@@ -630,16 +704,76 @@ class DateFormatter {
 	 * @return {string}
 	 */
 	formatRangeInternal( style, type, date1, date2 ) {
-		const formatName = style ? `${ style } ${ type }` : type;
+		const formatName = this.makeValidFormatName( style, type );
 		const formatter = this.getIntlFormatInternal( formatName );
 		const pattern = this.formats[ formatName ].rangePattern;
 		if ( pattern ) {
-			return priv.formatPattern(
-				priv.partsToInfo( formatter.formatRangeToParts( date1, date2 ) ),
-				pattern
-			);
+			const parts = formatter.formatRangeToParts( date1, date2 );
+			if ( parts.length === 0 ) {
+				return formatter.formatRange( date1, date2 );
+			}
+
+			const info = priv.partsToInfo( parts );
+			this.fillRangeMonthInfo( info, date1, date2, pattern );
+			this.fillRangeZoneOffsetInfo( info, pattern );
+			return priv.formatPattern( info, pattern );
 		} else {
 			return formatter.formatRange( date1, date2 );
+		}
+	}
+
+	fillRangeMonthInfo( info, date1, date2, pattern ) {
+		if ( !pattern.includes( '{mwMonth' ) &&
+			!pattern.includes( '{mwMonthGen' ) &&
+			!pattern.includes( '{mwMonthAbbrev' ) ) {
+			return;
+		}
+
+		const monthFormatter = this.getIntlFormatInternal( 'monthNumber' );
+		const month1 = Number( monthFormatter.format( date1 ) );
+		const month2 = Number( monthFormatter.format( date2 ) );
+
+		const applyMonthData = ( suffix, index ) => {
+			const monthData = config.months[ index ] || [];
+			if ( monthData[ 0 ] ) {
+				info[ `mwMonth${ suffix }` ] = monthData[ 0 ];
+			}
+			if ( monthData[ 1 ] ) {
+				info[ `mwMonthGen${ suffix }` ] = monthData[ 1 ];
+			}
+			if ( monthData[ 2 ] ) {
+				info[ `mwMonthAbbrev${ suffix }` ] = monthData[ 2 ];
+			}
+		};
+
+		applyMonthData( '1', month1 );
+		applyMonthData( '2', month2 );
+		if ( info.mwMonth1 && !info.mwMonth ) {
+			info.mwMonth = info.mwMonth1;
+		}
+		if ( info.mwMonthGen1 && !info.mwMonthGen ) {
+			info.mwMonthGen = info.mwMonthGen1;
+		}
+		if ( info.mwMonthAbbrev1 && !info.mwMonthAbbrev ) {
+			info.mwMonthAbbrev = info.mwMonthAbbrev1;
+		}
+	}
+
+	fillRangeZoneOffsetInfo( info, pattern ) {
+		if ( !pattern.includes( '{mwZoneOffset' ) ) {
+			return;
+		}
+		const applyOffset = ( suffix, zoneName ) => {
+			if ( zoneName ) {
+				info[ `mwZoneOffset${ suffix }` ] = priv.longOffsetToIsoOffset( zoneName );
+			}
+		};
+		applyOffset( '1', info.timeZoneName1 );
+		applyOffset( '2', info.timeZoneName2 );
+		if ( info.timeZoneName ) {
+			info.mwZoneOffset = priv.longOffsetToIsoOffset( info.timeZoneName );
+		} else if ( info.mwZoneOffset1 ) {
+			info.mwZoneOffset = info.mwZoneOffset1;
 		}
 	}
 

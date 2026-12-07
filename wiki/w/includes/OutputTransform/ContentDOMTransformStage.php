@@ -1,21 +1,18 @@
 <?php
+declare( strict_types = 1 );
 
 namespace MediaWiki\OutputTransform;
 
+use MediaWiki\Config\ServiceOptions;
+use MediaWiki\Parser\ContentHolder;
 use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Parser\ParserOutput;
-use MediaWiki\Parser\Parsoid\PageBundleParserOutputConverter;
-use stdClass;
-use Wikimedia\Parsoid\Core\PageBundle;
+use Psr\Log\LoggerInterface;
 use Wikimedia\Parsoid\DOM\Document;
+use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\DOM\Element;
-use Wikimedia\Parsoid\Mocks\MockEnv;
-use Wikimedia\Parsoid\Utils\ContentUtils;
+use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\Utils\DOMCompat;
-use Wikimedia\Parsoid\Utils\DOMDataUtils;
-use Wikimedia\Parsoid\Utils\DOMUtils;
-use Wikimedia\Parsoid\Utils\PHPUtils;
-use Wikimedia\Parsoid\Utils\Utils;
 
 /**
  * OutputTransformStages that modify the content as a HTML DOM tree.
@@ -25,113 +22,70 @@ use Wikimedia\Parsoid\Utils\Utils;
  *
  * @internal
  */
-abstract class ContentDOMTransformStage extends OutputTransformStage {
+abstract class ContentDOMTransformStage extends OutputTransformStage
+	implements DOMTransformStage {
+
+	public function __construct(
+		ServiceOptions $options,
+		LoggerInterface $logger,
+		private readonly bool $transformBodyOnly,
+	) {
+		parent::__construct( $options, $logger );
+	}
+
+	/**
+	 * Override this method if you need more control over which fragments
+	 * should be transformed.
+	 */
+	protected function getFragmentsToTransform( ParserOutput $po, ParserOptions $popts ): array {
+		return $this->transformBodyOnly ?
+			[ ContentHolder::BODY_FRAGMENT ] :
+			$po->getContentHolder()->getFragmentNames();
+	}
 
 	/**
 	 * @inheritDoc
 	 */
 	public function transform(
-		ParserOutput $po, ?ParserOptions $popts, array &$options
+		ParserOutput $po, ParserOptions $popts, array &$options
 	): ParserOutput {
-		if ( $options['isParsoidContent'] ?? false ) {
-			return $this->parsoidTransform( $po, $popts, $options );
-		} else {
-			return $this->legacyTransform( $po, $popts, $options );
+		foreach ( $this->getFragmentsToTransform( $po, $popts ) as $key ) {
+			$dom = $po->getContentHolder()->getAsDom( $key );
+			if ( $dom ) {
+				$dom = $this->transformDOM( $dom, $po, $popts, $options );
+				$po->getContentHolder()->setAsDom( $key, $dom );
+			}
 		}
-	}
-
-	private function legacyTransform(
-		ParserOutput $po, ?ParserOptions $popts, array &$options
-	): ParserOutput {
-		$text = $po->getContentHolderText();
-		$doc = DOMUtils::parseHTML( $text );
-
-		$doc = $this->transformDOM( $doc, $po, $popts, $options );
-
-		$body = DOMCompat::getBody( $doc );
-		$text = ContentUtils::toXML( $body, [
-			'innerXML' => true,
-		] );
-		$po->setContentHolderText( $text );
 		return $po;
-	}
-
-	private function parsoidTransform(
-		ParserOutput $po, ?ParserOptions $popts, array &$options
-	): ParserOutput {
-		// TODO will use HTMLHolder in the future
-		$doc = null;
-		$hasPageBundle = PageBundleParserOutputConverter::hasPageBundle( $po );
-		$origPb = null;
-		if ( $hasPageBundle ) {
-			$origPb = PageBundleParserOutputConverter::pageBundleFromParserOutput( $po );
-			$doc = DOMUtils::parseHTML( $po->getContentHolderText() );
-			PageBundle::apply( $doc, $origPb );
-			DOMDataUtils::prepareDoc( $doc );
-			$body = DOMCompat::getBody( $doc );
-			'@phan-var Element $body'; // assert non-null
-			DOMDataUtils::visitAndLoadDataAttribs( $body );
-		} else {
-			$doc = ContentUtils::createAndLoadDocument(
-				$po->getContentHolderText(),
-			);
-		}
-
-		$doc = $this->transformDOM( $doc, $po, $popts, $options );
-
-		// TODO will use HTMLHolder in the future
-		$body = DOMCompat::getBody( $doc );
-		'@phan-var Element $body'; // assert non-null
-		if ( $hasPageBundle ) {
-			DOMDataUtils::visitAndStoreDataAttribs(
-				$body,
-				[
-					'storeInPageBundle' => true,
-					'env' => new MockEnv( [] ),
-				]
-			);
-			$pb = DOMDataUtils::getPageBundle( $doc );
-			$pb = self::workaroundT365036( $pb );
-			$pb = self::combinePageBundles( $pb, $origPb );
-
-			PageBundleParserOutputConverter::applyPageBundleDataToParserOutput( $pb, $po );
-			$text = ContentUtils::toXML( $body, [
-				'innerXML' => true,
-			] );
-		} else {
-			$text = ContentUtils::ppToXML( $body, [
-				'innerXML' => true,
-			] );
-		}
-		$po->setContentHolderText( $text );
-		return $po;
-	}
-
-	private function combinePageBundles( stdClass $pb, ?PageBundle $origPb ): stdClass {
-		if ( $origPb === null ) {
-			return $pb;
-		}
-		$headers = $origPb->headers;
-		$pb->headers = $headers ? Utils::clone( $headers ) : null;
-		$pb->version = $origPb->version;
-		$pb->contentmodel = $origPb->contentmodel;
-		return $pb;
-	}
-
-	/**
-	 * This function is necessary (T365036) because PageBundle can have
-	 * non-serializable DataParsoid  inside which need
-	 * to be converted to stdClass and string, respectively. We should replace this
-	 * ugly workaround with something nicer.
-	 */
-	private function workaroundT365036( PageBundle $pb ): stdClass {
-		$arrayPageBundle = PHPUtils::jsonDecode( PHPUtils::jsonEncode( $pb ) );
-		return (object)$arrayPageBundle;
 	}
 
 	/** Applies the transformation to a DOM document */
 	abstract public function transformDOM(
-		Document $dom, ParserOutput $po, ?ParserOptions $popts, array &$options
-	): Document;
+		DocumentFragment $df, ParserOutput $po, ParserOptions $popts, array &$options
+	): DocumentFragment;
 
+	/**
+	 * Helper method for DOM transforms to easily create DOM Elements with
+	 * the given attributes and children.
+	 *
+	 * @param Document $doc Document holding the new element
+	 * @param string $name Lowercase tag name of the new element
+	 * @param array<string,string> $attribs Associative array between the
+	 *   name and (unescaped) value of the attributes of the new element
+	 * @param Node|string ...$children List of child nodes for the new element.
+	 *   Unescaped strings are converted to new Text Nodes before their
+	 *   insertion in the tree.
+	 * @return Element
+	 * @throws \DOMException
+	 */
+	public function createElement(
+		Document $doc, string $name, array $attribs = [], Node|string ...$children
+	): Element {
+		$el = $doc->createElement( $name );
+		foreach ( $attribs as $key => $value ) {
+			$el->setAttribute( $key, $value );
+		}
+		DOMCompat::append( $el, ...$children );
+		return $el;
+	}
 }

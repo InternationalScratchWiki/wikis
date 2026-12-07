@@ -5,8 +5,8 @@
 			"Ahmed-Najib-Biabani-Ibrahimkhel",
 			"Amjad Khan",
 			"Baloch Khan",
-			"شاه زمان پټان",
-			"باران"
+			"باران",
+			"شاه زمان پټان"
 		]
 	},
 	"exif-imagewidth": "پراخوالی",
@@ -282,5 +282,14 @@
 	"exif-usepanoramaviewer-false": "نه",
 	"exif-exposurelockused-true": "هو",
 	"exif-exposurelockused-false": "نه",
-	"exif-sourcephotoscount": "د سرچينې انځور شمېر"
+	"exif-sourcephotoscount": "د سرچينې انځور شمېر",
+	"exif-digitalsourcetype-humanedits": "انساني سمه شوې رسنۍ",
+	"exif-digitalsourcetype-compositewithtrainedalgorithmicmedia": "د پنځوونکې مصنوعي ځيرکتيا کارولو سره سم شوی",
+	"exif-digitalsourcetype-softwareimage": "پوستغالي له خوا جوړ شوی",
+	"exif-digitalsourcetype-digitalart": "د ديجيټل وسيلو کارولو سره انسانانو له خوا جوړ شوی",
+	"exif-digitalsourcetype-digitalcreation": "رسنۍ د انسانان له خوا د نامصنوعي ځيرکتيا توکو کارولو سره جوړه شوې",
+	"exif-digitalsourcetype-datadrivenmedia": "د اومتوکو د ډيجيټل رسنۍ استازيتوب د انساني خپرونو يا پنځونې له لارې",
+	"exif-digitalsourcetype-trainedalgorithmicmedia": "د پنځوونکې مصنوعي ځيرکتيا کارولو سره جوړ شوی",
+	"exif-digitalsourcetype-algorithmicmedia": "رسنۍ په بشپړ ډول د نامصنوعي ځيرکتيا الگوريتم له‌خوا رامنځته شوې",
+	"exif-digitalsourcetype-screencapture": "ښيښه نيونه"
 }

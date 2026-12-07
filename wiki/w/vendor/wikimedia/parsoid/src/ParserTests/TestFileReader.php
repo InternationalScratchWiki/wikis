@@ -99,7 +99,7 @@ class TestFileReader {
 		$this->fileOptions['version'] ??= '1';
 
 		$knownFailures = $this->knownFailuresPath !== null ?
-			json_decode( file_get_contents( $knownFailuresPath ), true ) :
+			json_decode( file_get_contents( $knownFailuresPath ), true, 512, JSON_THROW_ON_ERROR ) :
 			null;
 
 		$testNames = [];
@@ -148,7 +148,7 @@ class TestFileReader {
 				}
 				$lastComment = '';
 			} elseif ( $item['type'] === 'line' ) {
-				if ( !empty( trim( $item['text'] ) ) ) {
+				if ( trim( $item['text'] ) !== '' ) {
 					( new Item( $item ) )->error( 'Invalid line', $item['text'] );
 				}
 			} else {
@@ -172,5 +172,21 @@ class TestFileReader {
 			}
 			unset( $item );
 		}
+		// Convenience function to expand language converter tests
+		$expanded = [];
+		foreach ( $this->testCases as $t ) {
+			$langs = $t->options['htmlvariantlanguage'] ?? null;
+			if ( is_array( $langs ) ) {
+				foreach ( $langs as $l ) {
+					$tt = clone $t;
+					$tt->options['htmlvariantlanguage'] = $l;
+					$tt->testName .= " (variant=$l)";
+					$expanded[] = $tt;
+				}
+			} else {
+				$expanded[] = $t;
+			}
+		}
+		$this->testCases = $expanded;
 	}
 }

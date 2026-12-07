@@ -54,7 +54,7 @@ function status200( res ) {
 
 // Return a matcher function that checks whether a content type matches the given parameters.
 function contentTypeMatcher( expectedMime, expectedSpec, expectedVersion ) {
-	const pattern = /^([-\w]+\/[-\w]+);(?: charset=utf-8;)? profile="https:\/\/www.mediawiki.org\/wiki\/Specs\/([-\w]+)\/(\d+\.\d+\.\d+)"$/;
+	const pattern = /^([-\w]+\/[-\w]+);(?:\s*charset=utf-8;)?\s*profile="https:\/\/www.mediawiki.org\/wiki\/Specs\/([-\w]+)\/(\d+\.\d+\.\d+)"$/;
 
 	return ( actual ) => {
 		const parts = pattern.exec( actual );
@@ -81,7 +81,7 @@ describe('Parsoid API', function() {
 	const client = new REST();
 	const parsedUrl = new url.URL(client.req.app);
 	const hostname = parsedUrl.hostname;
-	const mockDomain = client.pathPrefix = `rest.php/${ hostname }`;
+	const mockDomain = client.pathPrefix = `/rest.php/${ hostname }`;
 	const page = utils.title( 'Lint Page ' );
 	const pageEncoded = encodeURIComponent( page );
 	let revid, oldrevid;
@@ -90,6 +90,7 @@ describe('Parsoid API', function() {
 		this.timeout(30000);
 
 		const alice = await action.alice();
+		const admin = await action.mindy();
 
 		// Create pages
 		const oldEdit = await alice.edit(page, { text: 'First Revision Content' });
@@ -100,7 +101,7 @@ describe('Parsoid API', function() {
 		edit.result.should.equal('Success');
 		revid = edit.newrevid;
 
-		edit = await alice.edit('JSON Page', {
+		edit = await admin.edit('JSON Page', {
 			text: '[1]', contentmodel: 'json'
 		});
 		edit.result.should.equal('Success');
@@ -151,7 +152,7 @@ describe('Parsoid API', function() {
 	describe('domain check', function() {
 		it('should apply to /v3/transform endpoint', function(done) {
 			client.req
-				.get('rest.php/the.wrong.domain/v3/page/wikitext/' + pageEncoded )
+				.get('/rest.php/the.wrong.domain/v3/page/wikitext/' + pageEncoded )
 				.expect(function(res) {
 					res.status.should.equal(400, res.text);
 					res.body.error.should.equal('parameter-validation-failed');
@@ -162,7 +163,7 @@ describe('Parsoid API', function() {
 
 		it('should apply to /v3/transform endpoint', function(done) {
 			client.req
-				.post('rest.php/the.wrong.domain/v3/transform/wikitext/to/html/')
+				.post('/rest.php/the.wrong.domain/v3/transform/wikitext/to/html/')
 				.send({ wikitext: '== h2 ==' })
 				.expect(function(res) {
 					res.status.should.equal(400, res.text);
@@ -199,6 +200,11 @@ describe('Parsoid API', function() {
 				.expect(status200)
 				.expect(function(res) {
 					validateDoc(domino.createDocument(res.text), 'H2', true);
+				})
+				.expect(function(res) {
+					// The default flavor is a full document carrying inline data-parsoid.
+					res.text.should.match(/<html[\s>]/);
+					res.text.should.match(/\bdata-parsoid\s*=/);
 				})
 				.end(done);
 		});
@@ -393,6 +399,10 @@ describe('Parsoid API', function() {
 			.expect(acceptablePageBundleResponse(contentVersion, function(html) {
 				// In < 999.x, data-mw is still inline.
 				html.should.match(/\s+data-mw\s*=\s*['"]/);
+				// The pagebundle html.body is a full document, and keeps data-parsoid in
+				// the separate map (it is NOT inlined into html.body).
+				html.should.match(/<html[\s>]/);
+				html.should.not.match(/data-parsoid=/);
 			}))
 			.end(done);
 		});
@@ -484,11 +494,13 @@ describe('Parsoid API', function() {
 		};
 	};
 
-	const validHtmlResponse = function(expectFunc) {
+	const validHtmlResponse = function(expectFunc, contentVersion) {
 		return function(res) {
 			res.statusCode.should.equal(200, res.text);
 			res.headers.should.have.property('content-type');
-			res.headers['content-type'].should.satisfy( contentTypeMatcher( 'text/html', 'HTML' ) );
+			res.headers['content-type'].should.satisfy(
+				contentTypeMatcher( 'text/html', 'HTML', contentVersion )
+			);
 			var doc = domino.createDocument(res.text);
 			if (expectFunc) {
 				return expectFunc(doc);
@@ -511,18 +523,22 @@ describe('Parsoid API', function() {
 		};
 	};
 
-	const validPageBundleResponse = function(expectFunc) {
+	const validPageBundleResponse = function(expectFunc, contentVersion) {
 		return function(res) {
 			res.statusCode.should.equal(200, res.text);
 			res.body.should.have.property('html');
 			res.body.html.should.have.property('headers');
 			res.body.html.headers.should.have.property('content-type');
-			res.body.html.headers['content-type'].should.satisfy( contentTypeMatcher( 'text/html', 'HTML' ) );
+			res.body.html.headers['content-type'].should.satisfy(
+				contentTypeMatcher( 'text/html', 'HTML', contentVersion )
+			);
 			res.body.html.should.have.property('body');
 			res.body.should.have.property('data-parsoid');
 			res.body['data-parsoid'].should.have.property('headers');
 			res.body['data-parsoid'].headers.should.have.property('content-type');
-			res.body['data-parsoid'].headers['content-type'].should.satisfy( contentTypeMatcher( 'application/json', 'data-parsoid' ) );
+			res.body['data-parsoid'].headers['content-type'].should.satisfy(
+				contentTypeMatcher( 'application/json', 'data-parsoid', contentVersion )
+			);
 			res.body['data-parsoid'].should.have.property('body');
 			// TODO: Check data-mw when 999.x is the default.
 			console.assert(!semver.gte(defaultContentVersion, '999.0.0'));
@@ -708,8 +724,8 @@ describe('Parsoid API', function() {
 				contentmodel: 'json',
 			})
 			.expect(validHtmlResponse(function(doc) {
-				doc.body.firstChild.nodeName.should.equal('TABLE');
-			}))
+				doc.body.firstChild.nodeName.should.equal('DIV');
+			}, '0.0.0')) // Dummy version set in PageBundleParserOutputConverter
 			.end(done);
 		});
 
@@ -733,9 +749,9 @@ describe('Parsoid API', function() {
 				contentmodel: 'json',
 			})
 			.expect(validPageBundleResponse(function(doc) {
-				doc.body.firstChild.nodeName.should.equal('TABLE');
+				doc.body.firstChild.nodeName.should.equal('DIV');
 				should.not.exist(doc.querySelector('*[typeof="mw:Error"]'));
-			}))
+			}, '0.0.0')) // Dummy version set in PageBundleParserOutputConverter
 			.end(done);
 		});
 
@@ -989,6 +1005,53 @@ describe('Parsoid API', function() {
 			.end(done);
 		});
 
+		describe('Variant conversion (shape invariance)', function() {
+			const AL = 'en-x-piglatin';
+
+			it('keeps wikitext->html a full document with inline data-parsoid under variant conversion', function(done) {
+				client.req
+				.post(mockDomain + '/v3/transform/wikitext/to/html/')
+				.set('Accept-Language', AL)
+				.send({ wikitext: 'Hello world' })
+				.expect(status200)
+				.expect(function(res) {
+					// shape + inline data-parsoid must survive conversion...
+					res.text.should.match(/<html[\s>]/);
+					res.text.should.match(/\bdata-parsoid\s*=/);
+					// ...and conversion actually happened.
+					res.text.should.match(/data-mw-variant|Ellohay/);
+				})
+				.end(done);
+			});
+
+			it('keeps body_only output body-only under variant conversion', function(done) {
+				client.req
+				.post(mockDomain + '/v3/transform/wikitext/to/html/')
+				.set('Accept-Language', AL)
+				.send({ wikitext: 'Hello world', body_only: 1 })
+				.expect(status200)
+				.expect(function(res) {
+					res.text.should.not.match(/<body/);
+					res.text.should.match(/<p/);
+					res.text.should.match(/Ellohay/); // conversion still ran
+				})
+				.end(done);
+			});
+
+			it('keeps pagebundle html.body a full document under variant conversion', function(done) {
+				client.req
+				.post(mockDomain + '/v3/transform/wikitext/to/pagebundle/')
+				.set('Accept-Language', AL)
+				.send({ wikitext: 'Hello world' })
+				.expect(validPageBundleResponse())
+				.expect(function(res) {
+					res.body.html.body.should.match(/<html[\s>]/);
+					res.body.html.body.should.not.match(/data-parsoid=/);
+				})
+				.end(done);
+			});
+		});
+
 		it('should not include captured offsets', function(done) {
 			client.req
 			.get(mockDomain + `/v3/page/pagebundle/${ page }/${ revid }`)
@@ -1107,7 +1170,7 @@ describe('Parsoid API', function() {
 			it('should not perform unnecessary variant conversion for get of en page (html)', function(done) {
 				client.req
 				.get(mockDomain + `/v3/page/html/${ page }/${ revid }`)
-				.set('Accept-Language', 'sr-el')
+				.set('Accept-Language', 'sr-Latn')
 				.expect(validHtmlResponse())
 				.expect('Content-Language', 'en')
 				.expect((res) => {
@@ -1120,7 +1183,7 @@ describe('Parsoid API', function() {
 			it('should not perform unnecessary variant conversion for get of en page (pagebundle)', function(done) {
 				client.req
 				.get(mockDomain + `/v3/page/pagebundle/${ page }/${ revid }`)
-				.set('Accept-Language', 'sr-el')
+				.set('Accept-Language', 'sr-Latn')
 				.expect(validPageBundleResponse())
 				.expect((res) => {
 					// HTTP headers should not be set.
@@ -1141,13 +1204,13 @@ describe('Parsoid API', function() {
 			it('should not perform unnecessary variant conversion for get on page w/ magic word (html)', function(done) {
 				client.req
 				.get(mockDomain + '/v3/page/html/No_Variant_Page/105')
-				.set('Accept-Language', 'sr-el')
+				.set('Accept-Language', 'sr-Latn')
 				.expect(validHtmlResponse((doc) => {
 					// No conversion done since __NOCONTENTCONVERT__ is set
 					doc.body.textContent.should.equal('абвг abcd\n');
 				}))
 				// But the vary/language headers are still set.
-				.expect('Content-Language', 'sr-el')
+				.expect('Content-Language', 'sr-Latn')
 				.expect('Vary', /\bAccept-Language\b/i)
 				.end(done);
 			});
@@ -1155,7 +1218,7 @@ describe('Parsoid API', function() {
 			it('should not perform unnecessary variant conversion for get on page w/ magic word (pagebundle)', function(done) {
 				client.req
 				.get(mockDomain + '/v3/page/pagebundle/No_Variant_Page/105')
-				.set('Accept-Language', 'sr-el')
+				.set('Accept-Language', 'sr-Latn')
 				.expect(validPageBundleResponse((doc) => {
 					// No conversion done since __NOCONTENTCONVERT__ is set
 					doc.body.textContent.should.equal('абвг abcd\n');
@@ -1171,7 +1234,7 @@ describe('Parsoid API', function() {
 					const vary2 = headers.vary || '';
 					vary2.should.match(/\bAccept-Language\b/i);
 					const lang2 = headers['content-language'];
-					lang2.should.equal('sr-el');
+					lang2.should.equal('sr-Latn');
 				})
 				.end(done);
 			});
@@ -1284,8 +1347,8 @@ describe('Parsoid API', function() {
 			it('should perform variant conversion for get (html)', function(done) {
 				client.req
 				.get(mockDomain + '/v3/page/html/Variant_Page/104')
-				.set('Accept-Language', 'sr-el')
-				.expect('Content-Language', 'sr-el')
+				.set('Accept-Language', 'sr-Latn')
+				.expect('Content-Language', 'sr-Latn')
 				.expect('Vary', /\bAccept-Language\b/i)
 				.expect(validHtmlResponse((doc) => {
 					doc.body.textContent.should.equal('abvg abcd');
@@ -1296,7 +1359,7 @@ describe('Parsoid API', function() {
 			it('should perform variant conversion for get (pagebundle)', function(done) {
 				client.req
 				.get(mockDomain + '/v3/page/pagebundle/Variant_Page/104')
-				.set('Accept-Language', 'sr-el')
+				.set('Accept-Language', 'sr-Latn')
 				.expect(validPageBundleResponse((doc) => {
 					doc.body.textContent.should.equal('abvg abcd');
 				}))
@@ -1304,7 +1367,7 @@ describe('Parsoid API', function() {
 					const headers = res.body.html.headers;
 					headers.should.have.property('content-language');
 					headers.should.have.property('vary');
-					headers['content-language'].should.equal('sr-el');
+					headers['content-language'].should.equal('sr-Latn');
 					headers.vary.should.match(/\bAccept-Language\b/i);
 				})
 				.end(done);
@@ -1313,12 +1376,12 @@ describe('Parsoid API', function() {
 			it('should perform variant conversion for transform given pagelanguage in HTTP header (html)', function(done) {
 				client.req
 				.post(mockDomain + '/v3/transform/wikitext/to/html/')
-				.set('Accept-Language', 'sr-el')
+				.set('Accept-Language', 'sr-Latn')
 				.set('Content-Language', 'sr')
 				.send({
 					wikitext: "абвг abcd x",
 				})
-				.expect('Content-Language', 'sr-el')
+				.expect('Content-Language', 'sr-Latn')
 				.expect('Vary', /\bAccept-Language\b/i)
 				.expect(validHtmlResponse((doc) => {
 					doc.body.textContent.should.equal('abvg abcd x');
@@ -1329,7 +1392,7 @@ describe('Parsoid API', function() {
 			it('should perform variant conversion for transform given pagelanguage in HTTP header (pagebundle)', function(done) {
 				client.req
 				.post(mockDomain + '/v3/transform/wikitext/to/pagebundle/')
-				.set('Accept-Language', 'sr-el')
+				.set('Accept-Language', 'sr-Latn')
 				.set('Content-Language', 'sr')
 				.send({
 					wikitext: "абвг abcd x",
@@ -1341,7 +1404,7 @@ describe('Parsoid API', function() {
 					const headers = res.body.html.headers;
 					headers.should.have.property('content-language');
 					headers.should.have.property('vary');
-					headers['content-language'].should.equal('sr-el');
+					headers['content-language'].should.equal('sr-Latn');
 					headers.vary.should.match(/\bAccept-Language\b/i);
 				})
 				.end(done);
@@ -1350,7 +1413,7 @@ describe('Parsoid API', function() {
 			it('should perform variant conversion for transform given pagelanguage in JSON header (html)', function(done) {
 				client.req
 				.post(mockDomain + '/v3/transform/wikitext/to/html/')
-				.set('Accept-Language', 'sr-el')
+				.set('Accept-Language', 'sr-Latn')
 				.send({
 					wikitext: {
 						headers: {
@@ -1359,7 +1422,7 @@ describe('Parsoid API', function() {
 						body: "абвг abcd x",
 					},
 				})
-				.expect('Content-Language', 'sr-el')
+				.expect('Content-Language', 'sr-Latn')
 				.expect('Vary', /\bAccept-Language\b/i)
 				.expect(validHtmlResponse((doc) => {
 					doc.body.textContent.should.equal('abvg abcd x');
@@ -1370,7 +1433,7 @@ describe('Parsoid API', function() {
 			it('should perform variant conversion for transform given pagelanguage in JSON header (pagebundle)', function(done) {
 				client.req
 				.post(mockDomain + '/v3/transform/wikitext/to/pagebundle/')
-				.set('Accept-Language', 'sr-el')
+				.set('Accept-Language', 'sr-Latn')
 				.send({
 					wikitext: {
 						headers: {
@@ -1386,7 +1449,7 @@ describe('Parsoid API', function() {
 					const headers = res.body.html.headers;
 					headers.should.have.property('content-language');
 					headers.should.have.property('vary');
-					headers['content-language'].should.equal('sr-el');
+					headers['content-language'].should.equal('sr-Latn');
 					headers.vary.should.match(/\bAccept-Language\b/i);
 				})
 				.end(done);
@@ -1395,14 +1458,14 @@ describe('Parsoid API', function() {
 			it('should perform variant conversion for transform given pagelanguage from oldid (html)', function(done) {
 				client.req
 				.post(mockDomain + '/v3/transform/wikitext/to/html/')
-				.set('Accept-Language', 'sr-el')
+				.set('Accept-Language', 'sr-Latn')
 				.send({
 					original: { revid: 104 },
 					wikitext: {
 						body: "абвг abcd x",
 					},
 				})
-				.expect('Content-Language', 'sr-el')
+				.expect('Content-Language', 'sr-Latn')
 				.expect('Vary', /\bAccept-Language\b/i)
 				.expect(validHtmlResponse((doc) => {
 					doc.body.textContent.should.equal('abvg abcd x');
@@ -1413,7 +1476,7 @@ describe('Parsoid API', function() {
 			it('should perform variant conversion for transform given pagelanguage from oldid (pagebundle)', function(done) {
 				client.req
 				.post(mockDomain + '/v3/transform/wikitext/to/pagebundle/')
-				.set('Accept-Language', 'sr-el')
+				.set('Accept-Language', 'sr-Latn')
 				.send({
 					original: { revid: 104 },
 					wikitext: "абвг abcd",
@@ -1425,7 +1488,7 @@ describe('Parsoid API', function() {
 					const headers = res.body.html.headers;
 					headers.should.have.property('content-language');
 					headers.should.have.property('vary');
-					headers['content-language'].should.equal('sr-el');
+					headers['content-language'].should.equal('sr-Latn');
 					headers.vary.should.match(/\bAccept-Language\b/i);
 				})
 				.end(done);
@@ -1486,6 +1549,8 @@ describe('Parsoid API', function() {
 			.end(done);
 		});
 
+		// FIXME: The REST API no longer returns Parsoid output for the JSON
+		// contentmodel and so Parsoid shouldn't be asked the serialize it
 		it('should accept html for json contentmodel as a string', function(done) {
 			client.req
 			.post(mockDomain + '/v3/transform/html/to/wikitext/')
@@ -2378,7 +2443,7 @@ describe('Parsoid API', function() {
 				.post(mockDomain + '/v3/transform/pagebundle/to/pagebundle/MediaWiki:ok%2Fnl')
 				.send({
 					updates: {
-						variant: { target: 'sr-el' },
+						variant: { target: 'sr-Latn' },
 					},
 					original: {
 						revid,
@@ -2405,7 +2470,7 @@ describe('Parsoid API', function() {
 				.post(mockDomain + '/v3/transform/pagebundle/to/pagebundle/')
 				.send({
 					updates: {
-						variant: { target: 'sr-el' },
+						variant: { target: 'sr-Latn' },
 					},
 					original: {
 						revid: 104, /* sets the pagelanguage */
@@ -2430,7 +2495,7 @@ describe('Parsoid API', function() {
 				.expect((res) => {
 					const headers = res.body.html.headers;
 					headers.should.have.property('content-language');
-					headers['content-language'].should.equal('sr-el');
+					headers['content-language'].should.equal('sr-Latn');
 					headers.should.have.property('vary');
 					headers.vary.should.match(/\bAccept-Language\b/i);
 				})
@@ -2444,7 +2509,7 @@ describe('Parsoid API', function() {
 				client.req
 				.post(mockDomain + '/v3/transform/pagebundle/to/pagebundle/')
 				.set('Content-Language', 'sr')
-				.set('Accept-Language', 'sr-el')
+				.set('Accept-Language', 'sr-Latn')
 				.send({
 					updates: {
 						variant: { /* target implicit from accept-language */ },
@@ -2471,7 +2536,7 @@ describe('Parsoid API', function() {
 				.expect((res) => {
 					const headers = res.body.html.headers;
 					headers.should.have.property('content-language');
-					headers['content-language'].should.equal('sr-el');
+					headers['content-language'].should.equal('sr-Latn');
 					headers.should.have.property('vary');
 					headers.vary.should.match(/\bAccept-Language\b/i);
 				})

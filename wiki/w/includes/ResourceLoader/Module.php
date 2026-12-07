@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author Trevor Parscal
  * @author Roan Kattouw
@@ -22,13 +8,13 @@
 
 namespace MediaWiki\ResourceLoader;
 
-use Exception;
-use FileContentsHasher;
+use InvalidArgumentException;
 use LogicException;
 use MediaWiki\Config\Config;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Utils\FileContentsHasher;
 use Peast\Peast;
 use Peast\Syntax\Exception as PeastSyntaxException;
 use Psr\Log\LoggerAwareInterface;
@@ -36,7 +22,6 @@ use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use RuntimeException;
 use Wikimedia\RelPath;
-use Wikimedia\RequestTimeout\TimeoutException;
 
 /**
  * Abstraction for ResourceLoader modules, with name registration and maxage functionality.
@@ -51,6 +36,8 @@ abstract class Module implements LoggerAwareInterface {
 	protected $config;
 	/** @var LoggerInterface */
 	protected $logger;
+
+	private ?VueComponentParser $vueComponentParser = null;
 
 	/**
 	 * Script and style modules form a hierarchy of trustworthiness, with core modules
@@ -77,11 +64,6 @@ abstract class Module implements LoggerAwareInterface {
 
 	/** @var HookRunner|null */
 	private $hookRunner;
-
-	/** @var callback Function of (module name, variant) to get indirect file dependencies */
-	private $depLoadCallback;
-	/** @var callback Function of (module name, variant) to get indirect file dependencies */
-	private $depSaveCallback;
 
 	/** @var string|bool Deprecation string or true if deprecated; false otherwise */
 	protected $deprecated = false;
@@ -126,7 +108,7 @@ abstract class Module implements LoggerAwareInterface {
 	public const ORIGIN_ALL = 10;
 
 	/** @var int Cache version for user-script JS validation errors from validateScriptFile(). */
-	private const USERJSPARSE_CACHE_VERSION = 3;
+	private const USERJSPARSE_CACHE_VERSION = 5;
 
 	/**
 	 * Get this module's name. This is set when the module is registered
@@ -162,18 +144,6 @@ abstract class Module implements LoggerAwareInterface {
 	}
 
 	/**
-	 * Inject the functions that load/save the indirect file path dependency list from storage
-	 *
-	 * @param callable $loadCallback Function of (module name, variant)
-	 * @param callable $saveCallback Function of (module name, variant, current paths, stored paths)
-	 * @since 1.35
-	 */
-	public function setDependencyAccessCallbacks( callable $loadCallback, callable $saveCallback ) {
-		$this->depLoadCallback = $loadCallback;
-		$this->depSaveCallback = $saveCallback;
-	}
-
-	/**
 	 * Get this module's origin. This is set when the module is registered
 	 * with ResourceLoader::register()
 	 *
@@ -190,23 +160,6 @@ abstract class Module implements LoggerAwareInterface {
 	public function getFlip( Context $context ) {
 		return MediaWikiServices::getInstance()->getContentLanguage()->getDir() !==
 			$context->getDirection();
-	}
-
-	/**
-	 * Get JS representing deprecation information for the current module if available
-	 *
-	 * @deprecated since 1.41 use getDeprecationWarning()
-	 *
-	 * @param Context $context
-	 * @return string JavaScript code
-	 */
-	public function getDeprecationInformation( Context $context ) {
-		wfDeprecated( __METHOD__, '1.41' );
-		$warning = $this->getDeprecationWarning();
-		if ( $warning === null ) {
-			return '';
-		}
-		return 'mw.log.warn(' . $context->encodeJson( $warning ) . ');';
 	}
 
 	/**
@@ -233,6 +186,7 @@ abstract class Module implements LoggerAwareInterface {
 	 *
 	 * For multi-file modules where require() is used to load one file from
 	 * another file, this should return an array structured as follows:
+	 * ```
 	 * [
 	 *     'files' => [
 	 *         'file1.js' => [ 'type' => 'script', 'content' => 'JS code' ],
@@ -241,29 +195,30 @@ abstract class Module implements LoggerAwareInterface {
 	 *     ],
 	 *     'main' => 'file1.js'
 	 * ]
-	 *
+	 * ```
 	 * For plain concatenated scripts, this can either return a string, or an
 	 * associative array similar to the one used for package files:
+	 * ```
 	 * [
 	 *     'plainScripts' => [
 	 *         [ 'content' => 'JS code' ],
 	 *         [ 'content' => 'JS code' ],
 	 *     ],
 	 * ]
-	 *
+	 * ```
 	 * @stable to override
 	 * @param Context $context
 	 * @return string|array JavaScript code (string), or multi-file array with the
 	 *   following keys:
-	 *     - files: An associative array mapping file name to file info structure
-	 *     - main: The name of the main script, a key in the files array
-	 *     - plainScripts: An array of file info structures to be concatenated and
-	 *       executed when the module is loaded.
+	 *   - files: An associative array mapping file name to file info structure
+	 *   - main: The name of the main script, a key in the files array
+	 *   - plainScripts: An array of file info structures to be concatenated and
+	 *     executed when the module is loaded.
 	 *   Each file info structure has the following keys:
-	 *     - type: May be "script", "script-vue" or "data". Optional, default "script".
-	 *     - content: The string content of the file
-	 *     - filePath: A FilePath object describing the location of the source file.
-	 *       This will be used to construct the source map during minification.
+	 *   - type: May be "script", "script-vue" or "data". Optional, default "script".
+	 *   - content: The string content of the file
+	 *   - filePath: A FilePath object describing the location of the source file.
+	 *     This will be used to construct the source map during minification.
 	 */
 	public function getScript( Context $context ) {
 		// Stub, override expected
@@ -305,7 +260,7 @@ abstract class Module implements LoggerAwareInterface {
 	 * @since 1.27
 	 * @param LoggerInterface $logger
 	 */
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
 	}
 
@@ -313,7 +268,7 @@ abstract class Module implements LoggerAwareInterface {
 	 * @since 1.27
 	 * @return LoggerInterface
 	 */
-	protected function getLogger() {
+	protected function getLogger(): LoggerInterface {
 		if ( !$this->logger ) {
 			$this->logger = new NullLogger();
 		}
@@ -337,49 +292,6 @@ abstract class Module implements LoggerAwareInterface {
 	 */
 	protected function getHookRunner(): HookRunner {
 		return $this->hookRunner;
-	}
-
-	/**
-	 * Get alternative script URLs for legacy debug mode.
-	 *
-	 * The default behavior is to return a `load.php?only=scripts&module=<name>` URL.
-	 *
-	 * Module classes that merely wrap one or more other script files in production mode, may
-	 * override this method to return an array of raw URLs for those underlying scripts,
-	 * if those are individually web-accessible.
-	 *
-	 * The mw.loader client will load and execute each URL consecutively. This has the caveat of
-	 * executing legacy debug scripts in the global scope, which is why non-package file modules
-	 * tend to use file closures (T50886).
-	 *
-	 * This function MUST NOT be called, unless all the following are true:
-	 *
-	 * 1. We're in debug mode,
-	 * 2. There is no `only=` parameter in the context,
-	 * 3. self::supportsURLLoading() has returned true.
-	 *
-	 * Point 2 prevents an infinite loop since we use the `only=` mechanism in the return value.
-	 * Overrides must similarly return with `only`, or return or a non-load.php URL.
-	 *
-	 * @stable to override
-	 * @param Context $context
-	 * @return string[]
-	 */
-	public function getScriptURLsForDebug( Context $context ) {
-		$rl = $context->getResourceLoader();
-		$derivative = new DerivativeContext( $context );
-		$derivative->setModules( [ $this->getName() ] );
-		$derivative->setOnly( 'scripts' );
-
-		$url = $rl->createLoaderURL(
-			$this->getSource(),
-			$derivative
-		);
-
-		// Expand debug URL in case we are another wiki's module source (T255367)
-		$url = $rl->expandUrl( $this->getConfig()->get( MainConfigNames::Server ), $url );
-
-		return [ $url ];
 	}
 
 	/**
@@ -420,7 +332,6 @@ abstract class Module implements LoggerAwareInterface {
 	 * 2. There is no `only=` parameter and,
 	 * 3. self::supportsURLLoading() returns true.
 	 *
-	 * See also getScriptURLsForDebug().
 	 *
 	 * @stable to override
 	 * @param Context $context
@@ -568,19 +479,16 @@ abstract class Module implements LoggerAwareInterface {
 	 * @see Module::setFileDependencies()
 	 * @see Module::saveFileDependencies()
 	 * @param Context $context
-	 * @return string[] List of absolute file paths
+	 * @return string[] List of relative file paths
 	 */
 	protected function getFileDependencies( Context $context ) {
 		$variant = self::getVary( $context );
 
 		if ( !isset( $this->fileDeps[$variant] ) ) {
-			if ( $this->depLoadCallback ) {
-				$this->fileDeps[$variant] =
-					call_user_func( $this->depLoadCallback, $this->getName(), $variant );
-			} else {
-				$this->getLogger()->info( __METHOD__ . ": no callback registered" );
-				$this->fileDeps[$variant] = [];
-			}
+			$depStore = $context->getResourceLoader()->getDependencyStore();
+			$moduleName = $this->getName();
+			$styleDependencies = $depStore->retrieve( "$moduleName|$variant" );
+			$this->fileDeps[$variant] = $styleDependencies['paths'];
 		}
 
 		return $this->fileDeps[$variant];
@@ -594,7 +502,7 @@ abstract class Module implements LoggerAwareInterface {
 	 * @see Module::getFileDependencies()
 	 * @see Module::saveFileDependencies()
 	 * @param Context $context
-	 * @param string[] $paths List of absolute file paths
+	 * @param string[] $paths List of relative file paths
 	 */
 	public function setFileDependencies( Context $context, array $paths ) {
 		$variant = self::getVary( $context );
@@ -609,37 +517,25 @@ abstract class Module implements LoggerAwareInterface {
 	 * @since 1.27
 	 */
 	protected function saveFileDependencies( Context $context, array $curFileRefs ) {
-		if ( !$this->depSaveCallback ) {
-			$this->getLogger()->info( __METHOD__ . ": no callback registered" );
+		// Pitfalls and performance considerations:
+		// 1. Don't keep updating the tracked paths due to duplicates or sorting.
+		// 2. Use relative paths to avoid ghost entries when $IP changes. (T111481)
+		// 3. Don't needlessly replace tracked paths with the same value
+		//    just because $IP changed (e.g. when upgrading a wiki).
+		// 4. Don't create an endless replace loop on every request for this
+		//    module when '../' is used anywhere. Even though both are expanded
+		//    (one expanded by getFileDependencies from the DB, the other is
+		//    still raw as originally read by RL), the latter has not
+		//    been normalized yet.
 
-			return;
-		}
+		$paths = self::getRelativePaths( $curFileRefs );
+		$priorPaths = $this->getFileDependencies( $context );
 
-		try {
-			// Pitfalls and performance considerations:
-			// 1. Don't keep updating the tracked paths due to duplicates or sorting.
-			// 2. Use relative paths to avoid ghost entries when $IP changes. (T111481)
-			// 3. Don't needlessly replace tracked paths with the same value
-			//    just because $IP changed (e.g. when upgrading a wiki).
-			// 4. Don't create an endless replace loop on every request for this
-			//    module when '../' is used anywhere. Even though both are expanded
-			//    (one expanded by getFileDependencies from the DB, the other is
-			//    still raw as originally read by RL), the latter has not
-			//    been normalized yet.
-			call_user_func(
-				$this->depSaveCallback,
-				$this->getName(),
-				self::getVary( $context ),
-				self::getRelativePaths( $curFileRefs ),
-				self::getRelativePaths( $this->getFileDependencies( $context ) )
-			);
-		} catch ( TimeoutException $e ) {
-			throw $e;
-		} catch ( Exception $e ) {
-			$this->getLogger()->warning(
-				__METHOD__ . ": failed to update dependencies: {$e->getMessage()}",
-				[ 'exception' => $e ]
-			);
+		if ( array_diff( $paths, $priorPaths ) || array_diff( $priorPaths, $paths ) ) {
+			$depStore = $context->getResourceLoader()->getDependencyStore();
+			$variant = self::getVary( $context );
+			$moduleName = $this->getName();
+			$depStore->storeMulti( [ "$moduleName|$variant" => $paths ] );
 		}
 	}
 
@@ -782,7 +678,6 @@ abstract class Module implements LoggerAwareInterface {
 	 * @param Context $context
 	 * @return array Keyed by url, values must be an array containing
 	 *  at least an 'as' key. Optionally a 'media' key as well.
-	 *
 	 */
 	protected function getPreloadLinks( Context $context ) {
 		return [];
@@ -826,7 +721,9 @@ abstract class Module implements LoggerAwareInterface {
 	 */
 	final protected function buildContent( Context $context ) {
 		$statsFactory = MediaWikiServices::getInstance()->getStatsFactory();
-		$statStart = microtime( true );
+		$timer = $statsFactory->getTiming( 'resourceloader_build_seconds' )
+			->setLabel( 'name', strtr( $this->getName(), '.', '_' ) )
+			->start();
 
 		// This MUST build both scripts and styles, regardless of whether $context->getOnly()
 		// is 'scripts' or 'styles' because the result is used by getVersionHash which
@@ -837,16 +734,9 @@ abstract class Module implements LoggerAwareInterface {
 		$content = [];
 
 		// Scripts
-		if ( $context->getDebug() === $context::DEBUG_LEGACY && !$context->getOnly() && $this->supportsURLLoading() ) {
-			// In legacy debug mode, let supporting modules like FileModule replace the bundled
-			// script closure with an array of alternative script URLs to consecutively load instead.
-			// See self::getScriptURLsForDebug() more details.
-			$scripts = $this->getScriptURLsForDebug( $context );
-		} else {
-			$scripts = $this->getScript( $context );
-			if ( is_string( $scripts ) ) {
-				$scripts = [ 'plainScripts' => [ [ 'content' => $scripts ] ] ];
-			}
+		$scripts = $this->getScript( $context );
+		if ( is_string( $scripts ) ) {
+			$scripts = [ 'plainScripts' => [ [ 'content' => $scripts ] ] ];
 		}
 		$content['scripts'] = $scripts;
 
@@ -909,16 +799,7 @@ abstract class Module implements LoggerAwareInterface {
 			$content['deprecationWarning'] = $deprecationWarning;
 		}
 
-		$statTiming = microtime( true ) - $statStart;
-		$statName = strtr( $this->getName(), '.', '_' );
-
-		$statsFactory->getTiming( 'resourceloader_build_seconds' )
-			->setLabel( 'name', $statName )
-			->copyToStatsdAt( [
-				'resourceloader_build.all',
-				"resourceloader_build.$statName",
-			] )
-			->observe( 1000 * $statTiming );
+		$timer->stop();
 
 		return $content;
 	}
@@ -1081,7 +962,7 @@ abstract class Module implements LoggerAwareInterface {
 	/**
 	 * Validate a user-provided JavaScript blob.
 	 *
-	 * @param string $fileName
+	 * @param string $fileName Page title
 	 * @param string $contents JavaScript code
 	 * @return string JavaScript code, either the original content or a replacement
 	 *  that uses `mw.log.error()` to communicate a syntax error.
@@ -1091,10 +972,14 @@ abstract class Module implements LoggerAwareInterface {
 			return $contents;
 		}
 		$cache = MediaWikiServices::getInstance()->getMainWANObjectCache();
-		// Cache potentially slow parsing of JavaScript code during the
-		// critical path. This happens lazily when responding to requests
-		// for modules=site, modules=user, and Gadgets.
+		// Cache potentially slow parsing of JavaScript code during the critical path.
+		// This happens during load.php requests for modules=site, modules=user, and Gadgets.
 		$error = $cache->getWithSetCallback(
+			// A content hash is included in the cache key so that this is immediately
+			// correct and re-computed after edits without relying on TTL or purges.
+			//
+			// We avoid accidental or abusive conflicts with other pages by including the
+			// wiki (makeKey vs makeGlobalKey) and page, because hashes are not unique.
 			$cache->makeKey(
 				'resourceloader-userjsparse',
 				self::USERJSPARSE_CACHE_VERSION,
@@ -1102,9 +987,9 @@ abstract class Module implements LoggerAwareInterface {
 				$fileName
 			),
 			$cache::TTL_WEEK,
-			static function () use ( $contents, $fileName ) {
+			static function () use ( $contents ) {
 				try {
-					Peast::ES2016( $contents )->parse();
+					Peast::ES2019( $contents )->parse();
 				} catch ( PeastSyntaxException $e ) {
 					return $e->getMessage() . " on line " . $e->getPosition()->getLine();
 				}
@@ -1116,16 +1001,44 @@ abstract class Module implements LoggerAwareInterface {
 		if ( $error ) {
 			// Send the error to the browser console client-side.
 			// By returning this as replacement for the actual script,
-			// we ensure user-provided scripts are safe to include in a batch
-			// request, without risk of a syntax error in this blob breaking
-			// the response itself.
+			// we ensure user-provided scripts are safe to serve to a browser,
+			// without breaking unrelated modules in the same response.
 			return 'mw.log.error(' .
 				json_encode(
-					'Parse error: ' . $error
+					"Parse error: $error in $fileName"
 				) .
 				');';
 		}
 		return $contents;
+	}
+
+	/**
+	 * @param Context $context
+	 * @param string $content
+	 * @return array
+	 * @throws InvalidArgumentException If the input is invalid
+	 */
+	protected function parseVueContent( Context $context, string $content ): array {
+		$this->vueComponentParser ??= new VueComponentParser;
+		$parsedComponent = $this->vueComponentParser->parse(
+			$content,
+			[ 'minifyTemplate' => !$context->getDebug() ]
+		);
+		$encodedTemplate = json_encode( $parsedComponent['template'] );
+		if ( $context->getDebug() ) {
+			// Replace \n (backslash-n) with space + backslash-n + backslash-newline in debug mode
+			// The \n has to be preserved to prevent Vue parser issues (T351771)
+			// We only replace \n if not preceded by a backslash, to avoid breaking '\\n'
+			$encodedTemplate = preg_replace( '/(?<!\\\\)\\\\n/', " \\n\\\n", $encodedTemplate );
+			// Expand \t to real tabs in debug mode
+			$encodedTemplate = strtr( $encodedTemplate, [ "\\t" => "\t" ] );
+		}
+		return [
+			'script' => $parsedComponent['script'] .
+				";\nmodule.exports.template = $encodedTemplate;",
+			'style' => $parsedComponent['style'] ?? '',
+			'styleLang' => $parsedComponent['styleLang'] ?? 'css'
+		];
 	}
 
 	/**

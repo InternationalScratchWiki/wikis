@@ -51,7 +51,8 @@ class Renderer
         "TryStatement",
         "WhileStatement",
         "WithStatement",
-        "MethodDefinition"
+        "MethodDefinition",
+        "BlockStatement"
     );
     
     /**
@@ -200,6 +201,10 @@ class Renderer
                 $code .= $codeRight;
             break;
             case "BlockStatement":
+                $code .= trim($this->renderStatementBlock(
+                    $node, $node->getBody(), true, false, true, true
+                ));
+            break;
             case "ClassBody":
             case "Program":
                 $code .= $this->renderStatementBlock(
@@ -1071,6 +1076,12 @@ class Renderer
         if (!is_array($node)) {
             $node = array($node);
         }
+        //"using" and "await using" declarations must always be inside blocks
+        if (count($node) === 1 &&
+            $node[0]->getType() === "VariableDeclaration" &&
+            ($node[0]->getKind() === $node[0]::KIND_USING || $node[0]->getKind() === $node[0]::KIND_AWAIT_USING)) {
+            return true;
+        }
         $addBrackets = false;
         $optBracketNodes = array(
             "DoWhileStatement", "ForInStatement", "ForOfStatement",
@@ -1119,7 +1130,7 @@ class Renderer
      * 
      * @param Syntax\Node\Node  $node             Node
      * @param bool              $leading          False to render trailing comments
-     * @param bool|null         $blockContent     This paramater can have 3 values:
+     * @param bool|null         $blockContent     This parameter can have 3 values:
      *                                            - null: the node is not a block
      *                                            - false: the node is an empty block
      *                                            - true: the node is a block with content

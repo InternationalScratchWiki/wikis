@@ -4,13 +4,14 @@ declare( strict_types = 1 );
 namespace Wikimedia\Parsoid\Wt2Html;
 
 use Wikimedia\Assert\Assert;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Comment;
 use Wikimedia\Parsoid\DOM\Document;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\DOM\Text;
-use Wikimedia\Parsoid\Utils\DOMCompat;
+use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\WTUtils;
 use Wikimedia\Parsoid\Wikitext\Consts;
@@ -45,22 +46,9 @@ class XHtmlSerializer {
 		'listing' => true
 	];
 
-	private const ENTITY_ENCODINGS = [
-		'single' => [ '<' => '&lt;', '&' => '&amp;', "'" => '&apos;' ],
-		'double' => [ '<' => '&lt;', '&' => '&amp;', '"' => '&quot;' ],
-		'xml' => [ '<' => '&lt;', '&' => '&amp;', "\u{0338}" => '&#x338;' ],
-	];
-
-	/**
-	 * HTML entity encoder helper.
-	 * Only supports the few entities we'll actually need: <&'"
-	 * @param string $raw Input string
-	 * @param string $encodeChars Set of characters to encode, "single", "double", or "xml"
-	 * @return string
-	 */
-	private static function encodeHtmlEntities( string $raw, string $encodeChars ): string {
-		return strtr( $raw, self::ENTITY_ENCODINGS[$encodeChars] );
-	}
+	private const ENTITY_ENCODINGS_SINGLE = [ '<' => '&lt;', '&' => '&amp;', "'" => '&apos;' ];
+	private const ENTITY_ENCODINGS_DOUBLE = [ '<' => '&lt;', '&' => '&amp;', '"' => '&quot;' ];
+	private const ENTITY_ENCODINGS_XML = [ '<' => '&lt;', '&' => '&amp;', "\u{0338}" => '&#x338;' ];
 
 	/**
 	 * Serialize an HTML DOM3 node to XHTML. The XHTML and associated information will be fed
@@ -74,29 +62,46 @@ class XHtmlSerializer {
 	 */
 	private static function serializeToString( Node $node, array $options, callable $accum ): void {
 		$smartQuote = $options['smartQuote'];
+		$noSideEffects = $options['noSideEffects'] &&
+			// Don't bother dumping rich attributes if this isn't a prepare document
+			DOMDataUtils::isPreparedAndLoaded( $node->ownerDocument );
 		switch ( $node->nodeType ) {
 			case XML_ELEMENT_NODE:
 				'@phan-var Element $node'; // @var Element $node
-				$nodeName = DOMCompat::nodeName( $node );
+				$nodeName = DOMUtils::nodeName( $node );
 				$child = $nodeName === 'template' ?
 					DOMCompat::getTemplateElementContent( $node )->firstChild :
 					$node->firstChild;
 				$localName = $node->localName;
 				$accum( '<' . $localName, $node );
-				$attrs = DOMUtils::attributes( $node );
+				if ( $noSideEffects ) {
+					// Ensure that embedded HTML is properly dumped --
+					// note that this isn't *exactly* "no side effects" (sigh)
+					$attrs = DOMDataUtils::dumpRichAttribs( $node, $options['keepTmp'], $options['storeDiffMark'] );
+				} else {
+					$attrs = DOMCompat::attributes( $node );
+				}
+				if ( $options['sortAttrs'] ) {
+					# sort on attribute name to reduce test case dependency on
+					# attribute order
+					ksort( $attrs );
+				}
 				foreach ( $attrs as $an => $av ) {
 					if ( $smartQuote
-						// More double quotes than single quotes in value?
-						&& substr_count( $av, '"' ) > substr_count( $av, "'" )
+						&& str_contains( $av, '"' )
+						&& ( !str_contains( $av, "'" )
+							// More double quotes than single quotes in value?
+							|| substr_count( $av, '"' ) > substr_count( $av, "'" )
+						)
 					) {
 						// use single quotes
 						$accum( ' ' . $an . "='"
-							. self::encodeHtmlEntities( $av, 'single' ) . "'",
+							. strtr( $av, self::ENTITY_ENCODINGS_SINGLE ) . "'",
 							$node );
 					} else {
 						// use double quotes
 						$accum( ' ' . $an . '="'
-							. self::encodeHtmlEntities( $av, 'double' ) . '"',
+							. strtr( $av, self::ENTITY_ENCODINGS_DOUBLE ) . '"',
 							$node );
 					}
 				}
@@ -152,7 +157,7 @@ class XHtmlSerializer {
 
 			case XML_TEXT_NODE:
 				'@phan-var Text $node'; // @var Text $node
-				$accum( self::encodeHtmlEntities( $node->nodeValue, 'xml' ), $node );
+				$accum( strtr( $node->nodeValue, self::ENTITY_ENCODINGS_XML ), $node );
 				return;
 
 			case XML_COMMENT_NODE:
@@ -167,7 +172,7 @@ class XHtmlSerializer {
 				return;
 
 			default:
-				$accum( '??' . DOMCompat::nodeName( $node ), $node );
+				$accum( '??' . DOMUtils::nodeName( $node ), $node );
 		}
 	}
 
@@ -245,7 +250,12 @@ class XHtmlSerializer {
 	 *   - innerXML (bool, default false): only serialize the contents of $node, exclude $node itself
 	 *   - captureOffsets (bool, default false): return tag position data (see below)
 	 *   - addDoctype (bool, default true): prepend a DOCTYPE when a full HTML document is serialized
+	 *   - noSideEffects (bool, default false): Copy the NodeData into JSON attributes. This is for
+	 *     debugging purposes only, the normal code path is to use DOMDataUtils::storeDataAttribs().
 	 *   - keepTmp (bool, default false): When saving data, include DataParsoid::$tmp.
+	 *   - sortAttrs (bool, default false): Sort all attributes when serializing.
+	 *      This helps ensure non-semantic differences in test cases don't
+	 *      cause spurious failures.
 	 * @return array An array with the following data:
 	 *   - html: the serialized HTML
 	 *   - offsets: the start and end position of each element in the HTML, in a
@@ -262,8 +272,10 @@ class XHtmlSerializer {
 			'innerXML' => false,
 			'captureOffsets' => false,
 			'addDoctype' => true,
+			'noSideEffects' => false,
 			'keepTmp' => false,
 			'storeDiffMark' => false,
+			'sortAttrs' => false,
 		];
 		if ( $node instanceof Document ) {
 			$node = $node->documentElement;
@@ -285,7 +297,7 @@ class XHtmlSerializer {
 			self::serializeToString( $node, $options, $accum );
 		}
 		// Ensure there's a doctype for documents.
-		if ( !$options['innerXML'] && DOMCompat::nodeName( $node ) === 'html' && $options['addDoctype'] ) {
+		if ( !$options['innerXML'] && DOMUtils::nodeName( $node ) === 'html' && $options['addDoctype'] ) {
 			$out['html'] = "<!DOCTYPE html>\n" . $out['html'];
 		}
 		// Drop the bookkeeping

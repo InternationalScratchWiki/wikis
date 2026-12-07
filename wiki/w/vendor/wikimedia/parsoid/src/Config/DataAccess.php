@@ -5,6 +5,9 @@ namespace Wikimedia\Parsoid\Config;
 
 use Wikimedia\Parsoid\Core\ContentMetadataCollector;
 use Wikimedia\Parsoid\Core\LinkTarget;
+use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
+use Wikimedia\Parsoid\Fragments\PFragment;
+use Wikimedia\Parsoid\Utils\UrlUtils;
 
 /**
  * MediaWiki data access abstract class for Parsoid
@@ -28,6 +31,9 @@ abstract class DataAccess {
 	 *  Either a PageConfig or else just the context title from the PageConfig
 	 *  (as a LinkTarget)
 	 * @param string[] $titles
+	 * @param bool $defaultLinkCaption Whether the links have default captions. This flag
+	 *  may affect the link classes returned. For definition of "default caption", see
+	 *  LinkRenderer::isDefaultLinkCaption() in MediaWiki core.
 	 * @return array<string,array> [ string Title => array ], where the array contains
 	 *  - pageId: (int|null) Page ID
 	 *  - revId: (int|null) Current revision of the page
@@ -37,7 +43,7 @@ abstract class DataAccess {
 	 *  - linkclasses: (string[]) Extensible "link color" information; see
 	 *      ApiQueryInfo::getLinkClasses() in MediaWiki core
 	 */
-	abstract public function getPageInfo( $pageConfigOrTitle, array $titles ): array;
+	abstract public function getPageInfo( $pageConfigOrTitle, array $titles, bool $defaultLinkCaption = false ): array;
 
 	/**
 	 * Return information about files (images)
@@ -72,33 +78,62 @@ abstract class DataAccess {
 	abstract public function getFileInfo( PageConfig $pageConfig, array $files ): array;
 
 	/**
-	 * Perform a pre-save transform on wikitext
+	 * Return information about blocked/rewritten external URLs.
 	 *
-	 * This replaces PHPParseRequest with onlypst = true
-	 *
-	 * @todo Parsoid should be able to do this itself.
-	 * @param PageConfig $pageConfig
-	 * @param string $wikitext
-	 * @return string Processed wikitext
+	 * @param SiteConfig $siteConfig
+	 * @param list<string> $hrefList The external URLs to query.
+	 * @param LinkTarget $contextTitle The context title, for
+	 *   wgNoFollowNsExceptions lookups.
+	 * @return list<array{originalHref:string,href:?string,class:?string,rel:?string,title:?string}>
+	 *   Information about the external URL: the href can be rewritten
+	 *   or blocked (null), and optional class, title, and rel attributes can
+	 *   be added (if non-null).  The results are in the same order as
+	 *   the input $hrefList.
 	 */
-	abstract public function doPst( PageConfig $pageConfig, string $wikitext ): string;
+	public function getExternalUrlInfo(
+		SiteConfig $siteConfig,
+		array $hrefList,
+		LinkTarget $contextTitle
+	): array {
+		$ns = $contextTitle->getNamespace();
+		$noFollowConfig = $siteConfig->getNoFollowConfig();
+		$checkDomain = ( $noFollowConfig['nofollow'] ?? true ) &&
+			!in_array( $ns, ( $noFollowConfig['nsexceptions'] ?? [] ), true );
+		// Cast to an array because parserTests sets it as a string
+		$domainExceptions = (array)( $noFollowConfig['domainexceptions'] ?? [] );
+		// default implementation: return 'nofollow' where appropriate
+		return array_map( static fn ( $href ) => [
+			'originalHref' => $href,
+			'href' => $href,
+			'class' => null,
+			'rel' => (
+				$checkDomain &&
+				!UrlUtils::matchesDomainList( $href, $domainExceptions )
+			) ? 'nofollow' : null,
+			'title' => null,
+		], $hrefList );
+	}
 
 	/**
-	 * Perform a parse on wikitext
+	 * Perform a parse on wikitext with an optional title override
 	 *
 	 * This replaces PHPParseRequest with onlypst = false, and Batcher.parse()
 	 *
-	 * @todo Parsoid should be able to do this itself.
+	 * @todo This is used mostly for expanding legacy extensions, but Parsoid
+	 * should be able to/could? do this itself.
 	 * @param PageConfig $pageConfig
 	 * @param ContentMetadataCollector $metadata Will collect metadata about
 	 *   the parsed content.
-	 * @param string $wikitext
+	 * @param string|PFragment $wikitext
+	 * @param ?LinkTarget $titleOverride
 	 * @return string Output HTML
 	 */
-	abstract public function parseWikitext(
+	abstract public function parseWikitextWithTitle(
 		PageConfig $pageConfig,
 		ContentMetadataCollector $metadata,
-		string $wikitext
+		string|PFragment $wikitext,
+		?LinkTarget $titleOverride = null,
+		?ParsoidExtensionAPI $extApi = null,
 	): string;
 
 	/**
@@ -110,14 +145,14 @@ abstract class DataAccess {
 	 * @param PageConfig $pageConfig
 	 * @param ContentMetadataCollector $metadata Will collect metadata about
 	 *   the preprocessed content.
-	 * @param string $wikitext
-	 * @return string Expanded wikitext
+	 * @param string|PFragment $wikitext
+	 * @return string|PFragment Expanded wikitext
 	 */
 	abstract public function preprocessWikitext(
 		PageConfig $pageConfig,
 		ContentMetadataCollector $metadata,
-		string $wikitext
-	): string;
+		$wikitext
+	);
 
 	/**
 	 * Fetch latest revision of article/template content for transclusion.

@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -94,7 +80,7 @@ class OOUIImageModule extends ImageModule {
 	 *
 	 * @since 1.34
 	 * @param string $theme
-	 * @param string $module
+	 * @param string $module Possibly empty, for backwards-compatibility
 	 * @return array|false
 	 * @suppress PhanTypeArraySuspiciousNullable
 	 */
@@ -117,7 +103,7 @@ class OOUIImageModule extends ImageModule {
 	 * Read JSON from a file, and transform all paths in it to be relative to the module's base path.
 	 *
 	 * @since 1.34
-	 * @param string $dataPath Path relative to the module's base bath
+	 * @param string|FilePath $dataPath Path relative to the module's base bath
 	 * @return array|false
 	 */
 	protected function readJSONFile( $dataPath ) {
@@ -131,17 +117,18 @@ class OOUIImageModule extends ImageModule {
 
 		// Expand the paths to images (since they are relative to the JSON file that defines them, not
 		// our base directory)
-		$fixPath = static function ( &$path ) use ( $dataPath ) {
-			if ( $dataPath instanceof FilePath ) {
+		$fixPath = $dataPath instanceof FilePath ?
+			static function ( &$path ) use ( $dataPath ) {
 				$path = new FilePath(
 					dirname( $dataPath->getPath() ) . '/' . $path,
 					$dataPath->getLocalBasePath(),
 					$dataPath->getRemoteBasePath()
 				);
-			} else {
+			} :
+			static function ( &$path ) use ( $dataPath ) {
 				$path = dirname( $dataPath ) . '/' . $path;
-			}
-		};
+			};
+
 		// @phan-suppress-next-line PhanTypeArraySuspiciousNullable
 		array_walk( $data['images'], static function ( &$value ) use ( $fixPath ) {
 			if ( is_string( $value['file'] ) ) {
