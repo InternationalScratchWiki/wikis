@@ -1,4 +1,5 @@
 <?php
+declare( strict_types = 1 );
 /**
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -300,7 +301,7 @@ class OptsProcessor {
 					$arg = next( $argv );
 				}
 				break;
-			} elseif ( substr( $arg, 0, 2 ) == '--' ) {
+			} elseif ( str_starts_with( $arg, '--' ) ) {
 				# Long options
 				$option = substr( $arg, 2 );
 				if ( isset( $this->params[$option] ) && $this->params[$option]['withArg'] ) {
@@ -318,7 +319,7 @@ class OptsProcessor {
 			} elseif ( $arg == '-' ) {
 				# Lonely "-", often used to indicate stdin or stdout.
 				$args[] = $arg;
-			} elseif ( substr( $arg, 0, 1 ) == '-' ) {
+			} elseif ( str_starts_with( $arg, '-' ) ) {
 				# Short options
 				$argLength = strlen( $arg );
 				for ( $p = 1; $p < $argLength; $p++ ) {
@@ -572,4 +573,17 @@ class OptsProcessor {
 	protected function output( string $out ): void {
 		print $out;
 	}
+
+	/**
+	 * Override to redirect opts processor fatal errors.
+	 *
+	 * @param string|StatusValue $msg Error message
+	 * @param int $exitCode PHP exit status. Should be in range 1-254.
+	 * @return never
+	 */
+	protected function fatalError( $msg, $exitCode = 1 ) {
+		$this->error( $msg );
+		exit( $exitCode );
+	}
+
 }

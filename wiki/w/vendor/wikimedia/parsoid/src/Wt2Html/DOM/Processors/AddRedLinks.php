@@ -3,14 +3,12 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Wt2Html\DOM\Processors;
 
-use DOMDocument;
+use MediaWiki\Parser\Parsoid\Config\DataAccess;
 use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
-use Wikimedia\Parsoid\Language\LanguageConverter;
-use Wikimedia\Parsoid\Utils\DOMCompat;
-use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
 use Wikimedia\Parsoid\Utils\UrlUtils;
 use Wikimedia\Parsoid\Utils\WTUtils;
@@ -20,8 +18,13 @@ class AddRedLinks implements Wt2HtmlDOMProcessor {
 
 	/**
 	 * Batch size to use for fetching page data to avoid exceeding LinkCache::MAX_SIZE
+	 * @note LinkBatch works by warming up LinkCache, which is then consulted by Title.
+	 * Parsoid is requesting data in batches, which cannot overflow the cache (otherwise,
+	 * the performance gains from batching would be lost).
+	 * @note This constant is also present at AddMediaInfo::LINK_BATCH_SIZE
+	 * @see DataAccess::getPageInfo()
 	 */
-	private const LINK_BATCH_SIZE = 1000;
+	private const LINK_BATCH_SIZE = 5000;
 
 	/**
 	 * Add red links to a document.
@@ -36,6 +39,15 @@ class AddRedLinks implements Wt2HtmlDOMProcessor {
 			DOMCompat::querySelectorAll( $root, 'a[rel~="mw:WikiLink"]' )
 		);
 
+		[ $customCaptionLinks, $defaultCaptionLinks ] = $this->splitByLinkCaption( $allLinks );
+
+		$this->runInternal( $env, $root, $customCaptionLinks, false );
+		$this->runInternal( $env, $root, $defaultCaptionLinks, true );
+	}
+
+	private function runInternal(
+		Env $env, Node $root, array $allLinks, bool $isDefaultCaptionLinks
+	) {
 		// Split up processing into chunks of 1000 so that we don't exceed LinkCache::MAX_SIZE
 		$chunks = array_chunk( $allLinks, self::LINK_BATCH_SIZE );
 		foreach ( $chunks as $links ) {
@@ -51,22 +63,19 @@ class AddRedLinks implements Wt2HtmlDOMProcessor {
 				return;
 			}
 
-			$start = microtime( true );
-			$titleMap = $env->getDataAccess()->getPageInfo( $env->getPageConfig(), array_keys( $titles ) );
+			$start = hrtime( true );
+			$titleMap = $env->getDataAccess()->getPageInfo(
+				$env->getPageConfig(),
+				array_keys( $titles ),
+				$isDefaultCaptionLinks
+			);
 			if ( $env->profiling() ) {
 				$profile = $env->getCurrentProfile();
-				$profile->bumpMWTime( "RedLinks", 1000 * ( microtime( true ) - $start ), "api" );
+				$profile->bumpMWTime( "RedLinks", hrtime( true ) - $start, "api" );
 				$profile->bumpCount( "RedLinks" );
 			}
 
 			$prefixedTitleText = $env->getContextTitle()->getPrefixedText();
-
-			$variantMap = $this->getVariantTitles(
-				$env,
-				$root->ownerDocument,
-				$titles,
-				$titleMap
-			);
 
 			foreach ( $links as $a ) {
 				$k = DOMCompat::getAttribute( $a, 'title' );
@@ -74,48 +83,13 @@ class AddRedLinks implements Wt2HtmlDOMProcessor {
 					continue;
 				}
 
-				$variantData = $variantMap[$k] ?? null;
-				$data = $variantData ?? $titleMap[$k] ?? null;
+				$data = $titleMap[$k] ?? null;
 
 				if ( $data === null ) {
 					// Likely a consequence of T237535; can be removed once
 					// that is fixed.
 					$env->log( 'warn', 'We should have data for the title: ' . $k );
 					continue;
-				}
-
-				// Convert links pointing to a variant title (T258856)
-				if ( $variantData !== null ) {
-					$variantTitle = $env->makeTitleFromURLDecodedStr(
-						$variantData['variantTitle']
-					);
-
-					$origHref = DOMCompat::getAttribute( $a, 'href' );
-					$origUrl = UrlUtils::parseUrl( $origHref ?? '' );
-
-					$newUrl = UrlUtils::parseUrl( $env->makeLink( $variantTitle ) );
-					$newUrl['query'] = $origUrl['query'];
-					$newUrl['fragment'] = $origUrl['fragment'];
-
-					$variantPrefixedText = $variantTitle->getPrefixedText();
-					DOMDataUtils::addNormalizedAttribute(
-						$a, 'title', $variantPrefixedText, $k
-					);
-					// Set $k to the new title for the selflink check below.
-					// Note that getVariantTitles doesn't set $variantData for
-					// missing titles, so we won't be in this block for the
-					// red-link-title case below.
-					$k = $variantPrefixedText;
-
-					DOMDataUtils::addNormalizedAttribute(
-						$a,
-						'href',
-						UrlUtils::assembleUrl( $newUrl ),
-						$origHref,
-						// Ensure we preserve the real original value
-						// added during initial link parsing.
-						true
-					);
 				}
 
 				$a->removeAttribute( 'class' ); // Clear all, if we're doing a pb2pb refresh
@@ -177,74 +151,86 @@ class AddRedLinks implements Wt2HtmlDOMProcessor {
 	}
 
 	/**
-	 * Attempt to resolve nonexistent link targets using their variants (T258856)
+	 * Splits the array of links into two arrays: those with custom captions
+	 * and those with default captions.
 	 *
-	 * @param Env $env
-	 * @param DOMDocument $doc
-	 * @param array $titles map keyed by page titles
-	 * @param array $titleMap map of resolved page data keyed by title
-	 * @return array map of resolved variant page data keyed by original title
+	 * For the definition of "default caption", see {@see isDefaultLinkCaption()}.
+	 * @param Element[] $links
+	 * @return array{0:list<Element>,1:list<Element>} A pair, where the first element
+	 *   is the list of links with non-default captions, and the second element is the list
+	 *   of links with default captions.
 	 */
-	private function getVariantTitles(
-		Env $env,
-		DOMDocument $doc,
-		array $titles,
-		array $titleMap
-	): array {
-		// Optimize for the common case where the page language has no variants
-		if ( !$env->langConverterEnabled() ) {
-			return [];
-		}
+	private function splitByLinkCaption( array $links ): array {
+		$nonDefaultCaptionLinks = [];
+		$defaultCaptionLinks = [];
 
-		$origsByVariant = [];
+		foreach ( $links as $link ) {
+			$title = DOMCompat::getAttribute( $link, 'title' );
+			$caption = $link->textContent;
 
-		// Gather all nonexistent page titles to search for their variants
-		foreach ( array_keys( $titles ) as $title ) {
-			if (
-				// T237535
-				isset( $titleMap[$title] ) &&
-				( empty( $titleMap[$title]['missing'] ) || !empty( $titleMap[$title]['known'] ) )
-			) {
-				continue;
-			}
+			$isDefaultCaption = $this->isDefaultLinkCaption( $title, $caption );
 
-			// array_keys converts strings representing numbers to ints.
-			// So, cast $title to string explicitly.
-			$variantTitles = LanguageConverter::autoConvertToAllVariants( $env, $doc, (string)$title );
-
-			foreach ( $variantTitles as $variantTitle ) {
-				$origsByVariant[$variantTitle][] = $title;
+			if ( $isDefaultCaption ) {
+				$defaultCaptionLinks[] = $link;
+			} else {
+				$nonDefaultCaptionLinks[] = $link;
 			}
 		}
+		return [ $nonDefaultCaptionLinks, $defaultCaptionLinks ];
+	}
 
-		$variantsByOrig = [];
-		$variantTitles = array_keys( $origsByVariant );
-
-		foreach ( array_chunk( $variantTitles, self::LINK_BATCH_SIZE ) as $variantChunk ) {
-			$variantChunkData = $env->getDataAccess()->getPageInfo(
-				$env->getPageConfig(),
-				$variantChunk
-			);
-
-			// Map resolved variant titles to their corresponding originals
-			foreach ( $variantChunkData as $variantTitle => $pageData ) {
-				// Handle invalid titles
-				// For example, a conversion might result in a title that's too long.
-				if ( !empty( $pageData['invalid'] ) ) {
-					continue;
-				}
-
-				// Handle non-existent variant titles
-				if ( !empty( $pageData['missing'] ) && empty( $pageData['known'] ) ) {
-					continue;
-				}
-
-				foreach ( $origsByVariant[$variantTitle] as $origTitle ) {
-					$variantsByOrig[$origTitle] = [ 'variantTitle' => $variantTitle ] + $pageData;
-				}
-			}
+	/**
+	 * Checks if the provided caption can be considered a default link caption
+	 * for the given target page.
+	 *
+	 * A caption is default if, after stripping HTML tags and decoding HTML entities in it:
+	 *   - it's a suffix of the target's prefixed title, and
+	 *   - the target's prefixed title, after stripping the caption from the end,
+	 *     ends with a colon, slash, or is empty.
+	 *
+	 * NOTE: For a given title, there may be multiple captions that are considered default.
+	 *   For example, for "User:Admin/Sandbox", the default captions will be: "Sandbox",
+	 *   "Admin/Sandbox", and "User:Admin/Sandbox".
+	 *
+	 * Examples:
+	 *  - Target: "Help:Contents", Caption: "Contents" => true
+	 *  - Target: "Help:Contents", Caption: "Help:Contents" => true
+	 *  - Target: "Help:Contents", Caption: "ents" => false
+	 *  - Target: "User:~2025-1", Caption: "&#126;2025-1" => true
+	 *
+	 * @see LinkRenderer::isDefaultLinkCaption in MediaWiki core
+	 * @return bool
+	 */
+	public function isDefaultLinkCaption(
+		?string $targetPage,
+		string $caption
+	): bool {
+		// If the target page is invalid, it has no default caption
+		if ( $targetPage === null ) {
+			return false;
 		}
 
-		return $variantsByOrig;
+		$caption = html_entity_decode( strip_tags( $caption ) );
+		$captionLength = mb_strlen( $caption );
+		$titleLength = mb_strlen( $targetPage );
+
+		if ( $captionLength > $titleLength ) {
+			return false;
+		}
+
+		$titleSuffix = mb_substr( $targetPage, -$captionLength );
+		if ( $titleSuffix !== $caption ) {
+			return false;
+		}
+
+		if ( $titleLength === $captionLength ) {
+			return true;
+		}
+
+		$precedingChar = mb_substr( $targetPage, -$captionLength - 1, 1 );
+		if ( $precedingChar === ':' || $precedingChar === '/' ) {
+			return true;
+		}
+		return false;
 	}
 }

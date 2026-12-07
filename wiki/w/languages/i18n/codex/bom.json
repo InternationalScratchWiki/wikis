@@ -12,6 +12,7 @@
 	"cdx-dialog-close-button-label": "Bang",
 	"cdx-label-optional-flag": "Vit a bwing",
 	"cdx-message-dismiss-button-label": "Babg",
+	"cdx-popover-close-button-label": "Bang",
 	"cdx-search-input-search-button-label": "Jama",
 	"cdx-table-select-all-label": "Kasa mwa jōt o",
 	"cdx-table-select-row-label": "Kasa jòt $1 ye $2",
@@ -28,5 +29,6 @@
 	"cdx-table-pagination-status-message-indeterminate-long": "Wa se nunga $1-$2 wo pyàk",
 	"cdx-table-pagination-status-message-indeterminate-short": "$1-$2 wo pyàk",
 	"cdx-table-pagination-status-message-indeterminate-final": "Dura wo yene {{PLURAL:$1|$1 result |$1 results}}",
-	"cdx-table-pagination-status-message-pending": "Sé tê nehà"
+	"cdx-table-pagination-status-message-pending": "Sé tê nehà",
+	"cdx-table-no-data-message": "Vit à dyâm"
 }

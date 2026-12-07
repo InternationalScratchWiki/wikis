@@ -1,16 +1,16 @@
 {
 	"@metadata": {
 		"authors": [
-			"Nwonwu Uchechukwu P",
-			"Oby Ezeilo",
-			"Ucmbachu",
-			"Ukabia",
+			"Anastesia chi",
 			"Chiraldine",
 			"Iwuala Lucy",
 			"King ChristLike",
 			"Nachi kim",
+			"Nwonwu Uchechukwu P",
+			"Oby Ezeilo",
 			"Sylvaline39",
-			"Anastesia chi"
+			"Ucmbachu",
+			"Ukabia"
 		]
 	},
 	"preferences": "Nhọrọ",
@@ -83,7 +83,7 @@
 	"prefs-help-email": "Aha nji ọwaozi ịntanetị dị nhọrọ, mana achọrọ ya maka nrụpụta okwungafe, ọ bụrụ na ichefuo okwungafe gị.",
 	"prefs-help-email-required": "Á chọrọ aha nji ọwaozi ịntanetị.",
 	"prefs-help-email-others": "I nwekwara ike ịhọrọ ikwe ka ndị ọzọ kpọtụrụ gị site na ọwaozi ịntanetị, site na njikọ dị na ibe ngosi ọrụ gị ma ọ bụ ibe mkparịta ụka gị.\nAnaghị egosi aha nji ọwaozi ịntanetị gị mgbe ndị ọzọ na-akpọtụrụ gị.",
-	"tog-requireemail": "Zite akara imelu njiri ngafe naani mgbe igosiri  imelu na aha njiri abanye gi",
+	"tog-requireemail": "Zipụ ozi ọwaozi ịntanetị nrụpụta okwungafe naanị mgbe enyere ma aha nji ọwaozi ịntanetị na aha njirimara",
 	"prefs-help-requireemail": "Nke a na-eme ka nzuzo dịkwuo mma ma na-enyekwa aka igbochi ozi ọwaozi ịntanetị ndị a na-arịọghị.",
 	"noemailprefs": "Kọwaa aha nji ọwaozi ịntanetị n’ime ntọala gị ka atụmatụ ndị a rụọ ọrụ.",
 	"emailnotauthenticated": "Ekwetabeghị Aha nji ọwaozi ịntanetị gị.\nA gaghị ezipu ozi ọwaozi ịntanetị ọ bụla maka njirimara ndị a.",
@@ -203,6 +203,8 @@
 	"rcfilters-watchlist-preference-label": "Jiri ntụgharị ọrụ na-enweghị JavaScrip",
 	"rcfilters-watchlist-preference-help": "\n\nNa-ebunye [[{{#special:Watchlist}}|ndepụta nche]] na-enweghị ọrụ nchịkọta, ọchụchọ, ma ọ bụ ngosipụta ngosi.",
 	"prefs-changeswatchlist": " Ndi mmegharị e gosipụtara",
+	"tog-watchstar-expiry": "Oge ndabere na ndepụta nche maka ibe e tinyere aka:",
+	"tog-watch-expiry": " Oge ndabere",
 	"tog-watchlisthideminor": "Zonari orü ntakịrị fwuör ndetu ihem ne lé",
 	"tog-watchlisthidebots": "Zonari orü bot fwuör ndetu ihem ne lé",
 	"tog-watchlisthideown": "Zonari orüm fwuör ndetu ihem ne lé",
@@ -230,6 +232,7 @@
 	"search-thumbnail-extra-namespaces-label": "Gosi obere onyonyo na Special:Search na desktọọpụ",
 	"search-thumbnail-extra-namespaces-message": " Na-egosi onyonyo nta maka nsonaazụ $1 {{PLURAL:$2|namespace}} n’ime peeji ọchụchọ {{#special:chọọ}}.",
 	"prefs-advancedsearchoptions": "Nhọrọ ndị gara n’ihu",
+	"prefs-misc": "Mcheta-ma-mchetaghim",
 	"prefs-reset-intro": "Ị nwere ike iji ibe a tọgharịa ntọala gị gaa na ndabere saịtị.\nA pụghị ihichapụ nke a ma ọ bụ gbanwee ya azụ.",
 	"prefs-reset-confirm": "Ee, achọrọ m ịtọgharịa ntọala m.",
 	"restoreprefs": "Weghachite ntọala ndabere niile"

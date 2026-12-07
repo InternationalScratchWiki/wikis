@@ -12,9 +12,9 @@ namespace Wikimedia\Parsoid\Html2Wt\ConstrainedText;
  * tried by `fromSelSer`.
  */
 abstract class RegExpConstrainedText extends ConstrainedText {
-	/** @var \Closure(string):bool */
+	/** @var callable(string):bool */
 	public $prefixMatcher;
-	/** @var \Closure(string):bool */
+	/** @var callable(string):bool */
 	public $suffixMatcher;
 
 	protected function __construct( array $args ) {
@@ -45,10 +45,10 @@ abstract class RegExpConstrainedText extends ConstrainedText {
 	/** @inheritDoc */
 	public function escape( State $state ): Result {
 		$result = new Result( $this->text );
-		if ( call_user_func( $this->prefixMatcher, $state->leftContext ) ) {
+		if ( ( $this->prefixMatcher )( $state->leftContext ) ) {
 			$result->prefix = $this->prefix;
 		}
-		if ( call_user_func( $this->suffixMatcher, $state->rightContext ) ) {
+		if ( ( $this->suffixMatcher )( $state->rightContext ) ) {
 			$result->suffix = $this->suffix;
 		}
 		return $result;

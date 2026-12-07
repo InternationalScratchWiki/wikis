@@ -1,19 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -21,6 +8,7 @@ declare( strict_types=1 );
 
 namespace Wikimedia\Stats\Metrics;
 
+use InvalidArgumentException;
 use Wikimedia\Stats\Exceptions\IllegalOperationException;
 use Wikimedia\Stats\Sample;
 
@@ -44,8 +32,6 @@ class CounterMetric implements MetricInterface {
 
 	/**
 	 * Increments metric by one.
-	 *
-	 * @return void
 	 */
 	public function increment(): void {
 		$this->incrementBy( 1 );
@@ -58,16 +44,42 @@ class CounterMetric implements MetricInterface {
 	 * @return void
 	 */
 	public function incrementBy( float $value ): void {
-		foreach ( $this->baseMetric->getStatsdNamespaces() as $namespace ) {
-			$this->baseMetric->getStatsdDataFactory()->updateCount( $namespace, $value );
+		if ( $value < 0 ) {
+			trigger_error( "Stats: ({$this->getName()}) Counter got negative value", E_USER_WARNING );
+			return;
 		}
 
 		try {
-			$this->baseMetric->addSample( new Sample( $this->baseMetric->getLabelValues(), $value ) );
+			$labelValues = $this->baseMetric->getLabelValues();
+			if ( $this->bucket ) {
+				$labelValues[] = $this->bucket;
+			}
+			$this->baseMetric->addSample( new Sample( $labelValues, $value ) );
 		} catch ( IllegalOperationException $ex ) {
 			// Log the condition and give the caller something that will absorb calls.
-			trigger_error( $ex->getMessage(), E_USER_WARNING );
+			trigger_error( "Stats: ({$this->getName()}): {$ex->getMessage()}", E_USER_WARNING );
 		}
+	}
+
+	/**
+	 * Sets the bucket value
+	 *
+	 * Only allows float, int, or literal '+Inf' as value.
+	 *
+	 * WARNING: This function exists to support HistogramMetric. It should not be used elsewhere.
+	 *
+	 * @internal
+	 * @param float|int|string $value
+	 * @return $this
+	 */
+	public function setBucket( $value ) {
+		if ( $value == "+Inf" || ( is_float( $value ) || is_int( $value ) ) ) {
+			$this->bucket = "{$value}";
+			return $this;
+		}
+		throw new InvalidArgumentException(
+			"Stats: ({$this->getName()}) Got illegal bucket value '{$value}' - must be float or '+Inf'"
+		);
 	}
 
 	/** @inheritDoc */

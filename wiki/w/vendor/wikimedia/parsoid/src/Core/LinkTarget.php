@@ -22,12 +22,14 @@ declare( strict_types = 1 );
  */
 namespace Wikimedia\Parsoid\Core;
 
+use Stringable;
+
 /**
  * Represents the target of a wiki link.
  *
  * @see https://www.mediawiki.org/wiki/Manual:Modeling_pages
  */
-interface LinkTarget {
+interface LinkTarget extends Stringable {
 
 	/**
 	 * Get the namespace index.
@@ -94,6 +96,16 @@ interface LinkTarget {
 	 * @return LinkTarget
 	 */
 	public function createFragmentTarget( string $fragment );
+
+	/**
+	 * Create a new LinkTarget with no fragment on the same page.
+	 *
+	 * It is expected that the same type of object will be returned, but the
+	 * only requirement is that it is a LinkTarget.
+	 *
+	 * @return LinkTarget
+	 */
+	public function removeFragmentTarget(): LinkTarget;
 
 	/**
 	 * Whether this LinkTarget has an interwiki component.

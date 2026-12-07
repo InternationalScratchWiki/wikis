@@ -256,5 +256,8 @@
 	"exif-usepanoramaviewer-true": "ਹਾਂ",
 	"exif-usepanoramaviewer-false": "ਨਹੀਂ",
 	"exif-exposurelockused-true": "ਹਾਂ",
-	"exif-exposurelockused-false": "ਨਹੀਂ"
+	"exif-exposurelockused-false": "ਨਹੀਂ",
+	"exif-digitalsourcetype-softwareimage": "software ਵੱਲੋਂ ਸਿਰਜਿਆ",
+	"exif-digitalsourcetype-digitalart": "ਮਨੁੱਖ ਵੱਲੋਂ digital ਸੰਦਾਂ ਨਾਲ ਬਣਾਇਆ",
+	"exif-digitalsourcetype-digitalcreation": "ਮਨੁੱਖ ਵੱਲੋਂ ਗ਼ੈਰ AI ਸੰਦਾਂ ਨਾਲ ਸਿਰਜਿਆ ਮੀਡੀਆ"
 }

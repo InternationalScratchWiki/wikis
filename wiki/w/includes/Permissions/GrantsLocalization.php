@@ -1,31 +1,17 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Permissions;
 
-use HtmlArmor;
 use MediaWiki\Html\Html;
 use MediaWiki\Language\Language;
-use MediaWiki\Languages\LanguageFactory;
+use MediaWiki\Language\LanguageFactory;
 use MediaWiki\Linker\LinkRenderer;
 use MediaWiki\SpecialPage\SpecialPage;
+use Wikimedia\HtmlArmor\HtmlArmor;
 
 /**
  * This separate service is needed because the ::getGrantsLink method requires a LinkRenderer
@@ -123,11 +109,13 @@ class GrantsLocalization {
 			}
 			if ( $riskGroupMsg->exists() ) {
 				$riskDescription = $riskGroupMsg->text();
+				$riskDescriptionHTML = ' ' .
+					Html::element( 'span', [ 'class' => "mw-grant mw-grantriskgroup-$riskGroup" ], $riskDescription );
 			} else {
 				$riskDescription = '';
+				$riskDescriptionHTML = '';
 			}
-			$results[] = htmlspecialchars( $description ) . ' ' .
-				Html::element( 'span', [ 'class' => "mw-grant mw-grantriskgroup-$riskGroup" ], $riskDescription );
+			$results[] = htmlspecialchars( $description ) . $riskDescriptionHTML;
 		}
 		return $results;
 	}
@@ -152,10 +140,12 @@ class GrantsLocalization {
 	}
 
 	/**
-	 * Generate wikitext to display a list of grants. It will be in the format
-	 *     * <grant-group-$group>
-	 *     : <grant-$grant>; <grant-$grant>; ...
-	 *     * ...
+	 * Generate wikitext to display a list of grants. It will be in the format:
+	 * ```
+	 * ; <grant-group-$group>
+	 * : <grant-$grant>; <grant-$grant>; ...
+	 * * ...
+	 * ```
 	 * with some HTML classes for styling.
 	 * @param string[]|null $grantsFilter If non-null, only display these grants.
 	 * @param Language|string|null $lang
@@ -180,7 +170,7 @@ class GrantsLocalization {
 			// grant-group-high-volume, grant-group-customization,
 			// grant-group-administration, grant-group-private-information,
 			// grant-group-other
-			$s .= "*<span class=\"mw-grantgroup\">" .
+			$s .= ";<span class=\"mw-grantgroup\">" .
 				// TODO: replace wfMessage with something that can be injected like TextFormatter
 				wfMessage( "grant-group-$group" )->inLanguage( $lang )->text() . "</span>\n";
 			$s .= ":" . $lang->semicolonList( $grantDescriptionsWithClasses ) . "\n";

@@ -1,4 +1,5 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Wikimedia\RemexHtml\TreeBuilder;
 
@@ -66,13 +67,13 @@ class Element implements FormattingElement {
 
 	/**
 	 * Internal to ActiveFormattingElements.
-	 * @var FormattingElement|null
+	 * @var Element|Marker|null
 	 */
 	public $prevAFE;
 
 	/**
 	 * Internal to ActiveFormattingElements.
-	 * @var FormattingElement|null
+	 * @var Element|Marker|null
 	 */
 	public $nextAFE;
 

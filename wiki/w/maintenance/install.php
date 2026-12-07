@@ -2,21 +2,7 @@
 /**
  * CLI-based MediaWiki installation and configuration.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Maintenance
  */
@@ -24,8 +10,8 @@
 use MediaWiki\Installer\Installer;
 use MediaWiki\Installer\InstallerOverrides;
 use MediaWiki\Installer\InstallException;
+use MediaWiki\Maintenance\Maintenance;
 use MediaWiki\Settings\SettingsBuilder;
-use Wikimedia\AtEase\AtEase;
 
 // @codeCoverageIgnoreStart
 require_once __DIR__ . '/Maintenance.php';
@@ -46,8 +32,6 @@ define( 'MEDIAWIKI_INSTALL', true );
 class CommandLineInstaller extends Maintenance {
 	public function __construct() {
 		parent::__construct();
-		global $IP;
-
 		$this->addDescription( "CLI-based MediaWiki installation and configuration.\n" .
 			"Default options are indicated in parentheses.\n" .
 			"If no options are provided, the script will run in interactive mode." );
@@ -82,7 +66,7 @@ class CommandLineInstaller extends Maintenance {
 		$this->addOption( 'dbssl', 'Connect to the database over SSL' );
 		$this->addOption( 'dbport', 'The database port; only for PostgreSQL (5432)', false, true );
 		$this->addOption( 'dbname', 'The database name (my_wiki)', false, true );
-		$this->addOption( 'dbpath', 'The path for the SQLite DB ($IP/data)', false, true );
+		$this->addOption( 'dbpath', 'The path for the SQLite DB (MW_INSTALL_PATH/data)', false, true );
 		$this->addOption( 'dbprefix', 'Optional database table name prefix', false, true );
 		$this->addOption( 'installdbuser', 'The user to use for installing (root)', false, true );
 		$this->addOption( 'installdbpass', 'The password for the DB user to install as.', false, true );
@@ -94,7 +78,7 @@ class CommandLineInstaller extends Maintenance {
 			false,
 			true
 		);
-		$this->addOption( 'confpath', "Path to write LocalSettings.php to ($IP)", false, true );
+		$this->addOption( 'confpath', 'Path to write LocalSettings.php to (' . MW_INSTALL_PATH . ')', false, true );
 		$this->addOption( 'dbschema', 'The schema for the MediaWiki DB in '
 			. 'PostgreSQL (mediawiki)', false, true );
 
@@ -117,6 +101,7 @@ class CommandLineInstaller extends Maintenance {
 		Installer::overrideConfig( $settingsBuilder );
 	}
 
+	/** @inheritDoc */
 	public function getDbType() {
 		if ( $this->hasOption( 'env-checks' ) ) {
 			return Maintenance::DB_NONE;
@@ -124,9 +109,8 @@ class CommandLineInstaller extends Maintenance {
 		return parent::getDbType();
 	}
 
+	/** @inheritDoc */
 	public function execute() {
-		global $IP;
-
 		if ( $this->hasOption( 'help' ) ) {
 			$this->maybeHelp();
 			return;
@@ -160,7 +144,7 @@ class CommandLineInstaller extends Maintenance {
 			$dbPath = $dbType == 'sqlite' ?
 				$this->prompt(
 					'Enter the path for the SQLite DB (advised to be outside the web root):',
-					"$IP/data"
+					MW_INSTALL_PATH . '/data'
 				) :
 				null;
 			$dbName = $this->prompt( 'Enter the name of the database:', 'my_wiki' );
@@ -181,6 +165,10 @@ class CommandLineInstaller extends Maintenance {
 			$this->setOption( 'dbuser', $dbUser );
 			$this->setOption( 'dbpass', $dbPass );
 			$this->setOption( 'dbserver', $dbServer );
+			if ( !$this->promptYesNo( 'Do you want to continue with the installation?', true ) ) {
+				$this->output( "Installation aborted.\n" );
+				return false;
+			}
 		}
 
 		$siteName = $this->getArg( 0, 'MediaWiki' ); // Will not be set if used with --env-checks
@@ -215,7 +203,7 @@ class CommandLineInstaller extends Maintenance {
 			if ( !$status->isGood() ) {
 				return false;
 			}
-			$installer->writeConfigurationFile( $this->getOption( 'confpath', $IP ) );
+			$installer->writeConfigurationFile( $this->getOption( 'confpath', MW_INSTALL_PATH ) );
 			$installer->showMessage(
 				'config-install-success',
 				$installer->getVar( 'wgServer' ),
@@ -225,7 +213,7 @@ class CommandLineInstaller extends Maintenance {
 		return true;
 	}
 
-	private function generateStrongPassword() {
+	private function generateStrongPassword(): string {
 		$strongPassword = '';
 		$strongPasswordLength = 20;
 		$strongPasswordChars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*()_+-={}|;:,.<>?';
@@ -243,9 +231,8 @@ class CommandLineInstaller extends Maintenance {
 				$this->error( 'WARNING: You have provided the options "dbpass" and "dbpassfile". '
 					. 'The content of "dbpassfile" overrides "dbpass".' );
 			}
-			AtEase::suppressWarnings();
-			$dbpass = file_get_contents( $dbpassfile ); // returns false on failure
-			AtEase::restoreWarnings();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			$dbpass = @file_get_contents( $dbpassfile ); // returns false on failure
 			if ( $dbpass === false ) {
 				$this->fatalError( "Couldn't open $dbpassfile" );
 			}
@@ -260,9 +247,8 @@ class CommandLineInstaller extends Maintenance {
 				$this->error( 'WARNING: You have provided the option --pass or --passfile. '
 					. 'The content of "passfile" overrides "pass".' );
 			}
-			AtEase::suppressWarnings();
-			$pass = file_get_contents( $passfile ); // returns false on failure
-			AtEase::restoreWarnings();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			$pass = @file_get_contents( $passfile ); // returns false on failure
 			if ( $pass === false ) {
 				$this->fatalError( "Couldn't open $passfile" );
 			}

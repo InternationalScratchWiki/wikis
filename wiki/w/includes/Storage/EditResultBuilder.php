@@ -1,26 +1,13 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Storage;
 
 use MediaWiki\Config\ServiceOptions;
+use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\RevisionStore;
@@ -73,15 +60,6 @@ class EditResultBuilder {
 	/** @var int|null */
 	private $revertAfterRevId = null;
 
-	/** @var RevisionStore */
-	private $revisionStore;
-
-	/** @var string[] */
-	private $softwareTags;
-
-	/** @var ServiceOptions */
-	private $options;
-
 	/**
 	 * @param RevisionStore $revisionStore
 	 * @param string[] $softwareTags Array of currently enabled software change tags. Can be
@@ -89,26 +67,22 @@ class EditResultBuilder {
 	 * @param ServiceOptions $options Options for this instance.
 	 */
 	public function __construct(
-		RevisionStore $revisionStore,
-		array $softwareTags,
-		ServiceOptions $options
+		private readonly RevisionStore $revisionStore,
+		private readonly array $softwareTags,
+		private readonly ServiceOptions $options,
 	) {
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
-
-		$this->revisionStore = $revisionStore;
-		$this->softwareTags = $softwareTags;
-		$this->options = $options;
 	}
 
-	/**
-	 * @return EditResult
-	 */
 	public function buildEditResult(): EditResult {
 		if ( $this->revisionRecord === null ) {
 			throw new PageUpdateException(
 				'Revision was not set prior to building an EditResult'
 			);
 		}
+
+		// Check that the allegedly reverted/restored edits belong to the edited page
+		$this->validateRevertedRevisions();
 
 		// If we don't know the original revision ID, but know which one was undone, try to find out
 		$this->guessOriginalRevisionId();
@@ -131,8 +105,6 @@ class EditResultBuilder {
 	/**
 	 * Set the revision associated with this edit.
 	 * Should only be called by PageUpdater when saving an edit.
-	 *
-	 * @param RevisionRecord $revisionRecord
 	 */
 	public function setRevisionRecord( RevisionRecord $revisionRecord ) {
 		$this->revisionRecord = $revisionRecord;
@@ -141,8 +113,6 @@ class EditResultBuilder {
 	/**
 	 * Set whether the edit created a new page.
 	 * Should only be called by PageUpdater when saving an edit.
-	 *
-	 * @param bool $isNew
 	 */
 	public function setIsNew( bool $isNew ) {
 		$this->isNew = $isNew;
@@ -186,6 +156,35 @@ class EditResultBuilder {
 				// Can't find the oldest reverted revision.
 				// Oh well, just mark the one we know was undone.
 				$this->oldestRevertedRevId = $this->newestRevertedRevId;
+			}
+		}
+	}
+
+	/**
+	 * Check that the revisions set by markAsRevert() actually belong to the page being edited. (T436399)
+	 * If they don't, clear them.
+	 */
+	private function validateRevertedRevisions() {
+		$ids = array_filter( [ $this->newestRevertedRevId, $this->oldestRevertedRevId, $this->revertAfterRevId ] );
+		foreach ( $ids as $id ) {
+			$rev = $this->revisionStore->getRevisionById( $id );
+			if ( !$rev || !$rev->getPage()->isSamePageAs( $this->revisionRecord->getPage() ) ) {
+				LoggerFactory::getInstance( 'editpage' )->warning(
+					'Revisions marked as reverted or restored did not belong to the edited page "{page}"',
+					[
+						'page' => (string)$this->revisionRecord->getPage(),
+						'rev_newestRevertedRevId' => $this->newestRevertedRevId,
+						'rev_oldestRevertedRevId' => $this->oldestRevertedRevId,
+						'rev_revertAfterRevId' => $this->revertAfterRevId,
+					]
+				);
+
+				$this->revertMethod = null;
+				$this->newestRevertedRevId = null;
+				$this->oldestRevertedRevId = null;
+				$this->revertAfterRevId = null;
+
+				break;
 			}
 		}
 	}
@@ -273,6 +272,9 @@ class EditResultBuilder {
 
 	/**
 	 * Returns the revision that is being repeated or restored.
+	 * The contents of the original revision should be the same as the contents
+	 * of the new revision.
+	 *
 	 * Returns null if not set for this edit.
 	 *
 	 * @return RevisionRecord|null
@@ -292,8 +294,6 @@ class EditResultBuilder {
 	/**
 	 * Whether the edit was an exact revert, i.e. the contents of the revert
 	 * revision and restored revision match
-	 *
-	 * @return bool
 	 */
 	private function isExactRevert(): bool {
 		if ( $this->isNew || $this->oldestRevertedRevId === null ) {
@@ -312,7 +312,8 @@ class EditResultBuilder {
 	/**
 	 * An edit is a null edit if the original revision is equal to the parent revision.
 	 *
-	 * @return bool
+	 * @note The term "null edit" is here understood to include dummy revisions,
+	 * which is different from how that term is used elsewhere in the code.
 	 */
 	private function isNullEdit(): bool {
 		if ( $this->isNew ) {

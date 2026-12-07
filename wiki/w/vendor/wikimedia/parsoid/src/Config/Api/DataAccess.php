@@ -12,6 +12,9 @@ use Wikimedia\Parsoid\Config\SiteConfig as ISiteConfig;
 use Wikimedia\Parsoid\Core\ContentMetadataCollector;
 use Wikimedia\Parsoid\Core\ContentMetadataCollectorStringSets as CMCSS;
 use Wikimedia\Parsoid\Core\LinkTarget;
+use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
+use Wikimedia\Parsoid\Fragments\PFragment;
+use Wikimedia\Parsoid\Fragments\StripState;
 use Wikimedia\Parsoid\Mocks\MockPageContent;
 use Wikimedia\Parsoid\Utils\PHPUtils;
 use Wikimedia\Parsoid\Utils\Title;
@@ -103,7 +106,7 @@ class DataAccess extends IDataAccess {
 	}
 
 	/** @inheritDoc */
-	public function getPageInfo( $pageConfigOrTitle, array $titles ): array {
+	public function getPageInfo( $pageConfigOrTitle, array $titles, bool $defaultLinkCaption = false ): array {
 		$contextTitle = $pageConfigOrTitle instanceof PageConfig ?
 			$pageConfigOrTitle->getLinkTarget() : $pageConfigOrTitle;
 
@@ -119,6 +122,7 @@ class DataAccess extends IDataAccess {
 				'prop' => 'info',
 				'inprop' => 'linkclasses',
 				'inlinkcontext' => $pageConfigTitle,
+				'indefaultlinkcaption' => $defaultLinkCaption,
 				'titles' => implode( '|', $batch ),
 			] )['query'];
 			$norm = [];
@@ -178,7 +182,8 @@ class DataAccess extends IDataAccess {
 			'prop' => $propName,
 			"{$prefix}badfilecontexttitle" => $pageConfigTitle,
 			"{$prefix}prop" => implode( '|', [
-				'mediatype', 'mime', 'size', 'url', 'badfile', 'sha1', 'timestamp'
+				'mediatype', 'mime', 'size', 'url', 'badfile', 'sha1', 'timestamp',
+				'canonicaltitle'
 			] )
 		];
 		if ( $prefix === 'vi' ) {
@@ -244,16 +249,21 @@ class DataAccess extends IDataAccess {
 				$this->stripProto( $fileinfo, 'thumburl' );
 				$this->stripProto( $fileinfo, 'descriptionurl' );
 				$this->stripProto( $fileinfo, 'descriptionshorturl' );
-				foreach ( $fileinfo['responsiveUrls'] ?? [] as $density => $url ) {
+				foreach ( $fileinfo['responsiveUrls'] ?? [] as $density => $_url ) {
 					$this->stripProto( $fileinfo['responsiveUrls'], (string)$density );
 				}
 				if ( $prefix === 'vi' ) {
-					foreach ( $fileinfo['thumbdata']['derivatives'] ?? [] as $j => $d ) {
+					foreach ( $fileinfo['thumbdata']['derivatives'] ?? [] as $j => $_d ) {
 						$this->stripProto( $fileinfo['thumbdata']['derivatives'][$j], 'src' );
 					}
-					foreach ( $fileinfo['thumbdata']['timedtext'] ?? [] as $j => $d ) {
+					foreach ( $fileinfo['thumbdata']['timedtext'] ?? [] as $j => $_d ) {
 						$this->stripProto( $fileinfo['thumbdata']['timedtext'][$j], 'src' );
 					}
+				}
+				if ( isset( $fileinfo['canonicaltitle'] ) ) {
+					$fileinfo['canonicaltitle'] = Title::newFromText(
+						$fileinfo['canonicaltitle'], $sc
+					);
 				}
 			}
 			$ret[] = $fileinfo;
@@ -271,25 +281,6 @@ class DataAccess extends IDataAccess {
 		if ( $obj !== null && !empty( $obj[$key] ) && $this->stripProto ) {
 			$obj[$key] = preg_replace( '#^https?://#', '//', $obj[$key] );
 		}
-	}
-
-	/** @inheritDoc */
-	public function doPst( PageConfig $pageConfig, string $wikitext ): string {
-		$pageConfigTitle = $this->toPrefixedText( $pageConfig->getLinkTarget() );
-		$key = implode( ':', [ 'pst', md5( $pageConfigTitle ), md5( $wikitext ) ] );
-		$ret = $this->getCache( $key );
-		if ( $ret === null ) {
-			$data = $this->api->makeRequest( [
-				'action' => 'parse',
-				'title' => $pageConfigTitle,
-				'text' => $wikitext,
-				'contentmodel' => 'wikitext',
-				'onlypst' => 1,
-			] );
-			$ret = $data['parse']['text'];
-			$this->setCache( $key, $ret );
-		}
-		return $ret;
 	}
 
 	/**
@@ -317,17 +308,19 @@ class DataAccess extends IDataAccess {
 				unset( $value['_mw-strategy'] );
 			}
 			if ( $strategy === 'union' ) {
-				foreach ( $value as $item => $ignore ) {
-					$metadata->appendJsConfigVar( $key, $item );
+				// @phan-var array<string|int,true> $value
+				foreach ( $value as $item => $_ignore ) {
+					$metadata->appendJsConfigVar( (string)$key, (string)$item );
 				}
 			} else {
-				$metadata->setJsConfigVar( $key, $value );
+				$metadata->setJsConfigVar( (string)$key, $value );
 			}
 		}
 		foreach ( ( $data['externallinks'] ?? [] ) as $url ) {
 			$metadata->addExternalLink( $url );
 		}
 		foreach ( ( $data['properties'] ?? [] ) as $name => $value ) {
+			$name = (string)$name;
 			if ( is_string( $value ) ) {
 				$metadata->setUnsortedPageProperty( $name, $value );
 			} elseif ( is_numeric( $value ) ) {
@@ -342,13 +335,20 @@ class DataAccess extends IDataAccess {
 	}
 
 	/** @inheritDoc */
-	public function parseWikitext(
+	public function parseWikitextWithTitle(
 		PageConfig $pageConfig,
 		ContentMetadataCollector $metadata,
-		string $wikitext
+		string|PFragment $wikitext,
+		?LinkTarget $titleOverride = null,
+		?ParsoidExtensionAPI $extApi = null,
 	): string {
-		$revid = $pageConfig->getRevisionId();
-		$pageConfigTitle = $this->toPrefixedText( $pageConfig->getLinkTarget() );
+		$ss = null;
+		if ( $wikitext instanceof PFragment ) {
+			$ss = StripState::new();
+			$wikitext = $wikitext->asMarkedWikitext( $ss );
+		}
+		$pageConfigTitle = $this->toPrefixedText( $titleOverride ?? $pageConfig->getLinkTarget() );
+		$revid = $titleOverride ? null : $pageConfig->getRevisionId();
 		$key = implode( ':', [ 'parse', md5( $pageConfigTitle ), md5( $wikitext ), $revid ] );
 		$data = $this->getCache( $key );
 		if ( $data === null ) {
@@ -369,15 +369,34 @@ class DataAccess extends IDataAccess {
 			$this->setCache( $key, $data );
 		}
 		$this->mergeMetadata( $data, $metadata );
-		return $data['text']; # HTML
+		$html = $data['text'];
+		if ( $ss !== null && $extApi !== null ) {
+			// Replace our strip markers with their HTML rendering
+			$arr = $ss->splitWt( $html ); // html not wikitext
+			for ( $i = 1; $i < count( $arr ); $i += 2 ) {
+				// odd entries are PFragments
+				$arr[$i] = $arr[$i]->asHtmlString( $extApi );
+			}
+			$html = implode( '', $arr );
+		}
+		return $html;
 	}
 
 	/** @inheritDoc */
 	public function preprocessWikitext(
 		PageConfig $pageConfig,
 		ContentMetadataCollector $metadata,
-		string $wikitext
-	): string {
+		$wikitext
+	) {
+		$ss = StripState::new();
+		if ( !is_string( $wikitext ) ) {
+			// This is a bit of a hack -- we pass our parsoid strip markers
+			// through core, then find them in the output and map them back
+			// to fragments.  This is the only external exposure of our
+			// Parsoid-internal strip markers, and they must not conflict
+			// with core's: see StripState::MARKER_PREFIX for more details.
+			$wikitext = $wikitext->asMarkedWikitext( $ss );
+		}
 		$revid = $pageConfig->getRevisionId();
 		$pageConfigTitle = $this->toPrefixedText( $pageConfig->getLinkTarget() );
 		$key = implode( ':', [ 'preprocess', md5( $pageConfigTitle ), md5( $wikitext ), $revid ] );
@@ -399,7 +418,9 @@ class DataAccess extends IDataAccess {
 
 		$this->mergeMetadata( $data, $metadata );
 
-		return $data['wikitext'];
+		// Find our strip markers in the API result and map them back to
+		// fragments using our stored strip state
+		return PFragment::fromSplitWt( $ss->splitWt( $data['wikitext'] ) );
 	}
 
 	/** @inheritDoc */
@@ -413,10 +434,12 @@ class DataAccess extends IDataAccess {
 			$params = [
 				'action' => 'query',
 				'prop' => 'revisions',
-				'rvprop' => 'content',
+				'rvprop' => 'content|ids',
 				'rvslots' => '*',
 				'titles' => $title,
 				'rvlimit' => 1,
+				'redirects' => 1,
+				'formatversion' => 2,
 			];
 
 			$data = $this->api->makeRequest( $params );
@@ -424,12 +447,17 @@ class DataAccess extends IDataAccess {
 			if ( isset( $pageData['missing'] ) ) {
 				return null;
 			} else {
-				$ret = $pageData['revisions'][0]['slots'];
-				// PORT-FIXME set the redirect field if needed
+				$ret = [
+					'data' => $pageData['revisions'][0]['slots'],
+					'revid' => $pageData['revisions'][0]['revid'],
+					'title' => Title::newFromText(
+						$pageData['title'], $this->siteConfig
+					),
+				];
 				$this->setCache( $key, $ret );
 			}
 		}
-		return new MockPageContent( $ret );
+		return new MockPageContent( $ret['data'], $ret['title'], $ret['revid'] );
 	}
 
 	/** @inheritDoc */

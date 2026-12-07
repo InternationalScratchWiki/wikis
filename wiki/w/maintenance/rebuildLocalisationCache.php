@@ -10,29 +10,18 @@
  * Use --force to rebuild all files, even the ones that are not out of date.
  * Use --threads=N to fork more threads.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Maintenance
  */
 
 use MediaWiki\Config\ServiceOptions;
-use MediaWiki\Languages\LanguageNameUtils;
+use MediaWiki\Language\LanguageNameUtils;
+use MediaWiki\Language\LocalisationCache;
+use MediaWiki\Language\LocalisationCacheBulkLoad;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Maintenance\Maintenance;
 use MediaWiki\ResourceLoader\MessageBlobStore;
 use MediaWiki\Settings\SettingsBuilder;
 
@@ -251,8 +240,9 @@ class RebuildLocalisationCache extends Maintenance {
 
 		foreach ( $codes as $code ) {
 			if ( $force || $lc->isExpired( $code ) ) {
+				$expiredReason = $force ? "Forced" : $lc->getExpiredReason( $code );
 				if ( !$this->hasOption( 'no-progress' ) ) {
-					$this->output( "$operation $code...\n" );
+					$this->output( "$operation $code ($expiredReason)...\n" );
 				}
 				if ( !$this->hasOption( 'dry-run' ) ) {
 					$lc->recache( $code );

@@ -6,6 +6,8 @@ namespace Wikimedia\Parsoid\Tokens;
 use Wikimedia\Assert\Assert;
 use Wikimedia\JsonCodec\JsonCodecable;
 use Wikimedia\JsonCodec\JsonCodecableTrait;
+use Wikimedia\Parsoid\Core\Source;
+use Wikimedia\Parsoid\Core\SourceRange;
 
 /**
  * Represents a source offset range for a key-value pair.
@@ -15,15 +17,13 @@ class KVSourceRange implements JsonCodecable {
 
 	/**
 	 * Source range for the key.
-	 * @var SourceRange
 	 */
-	public $key;
+	public SourceRange $key;
 
 	/**
 	 * Source range for the value.
-	 * @var SourceRange
 	 */
-	public $value;
+	public SourceRange $value;
 
 	/**
 	 * Create a new key-value source offset range.
@@ -35,10 +35,20 @@ class KVSourceRange implements JsonCodecable {
 	 *   (unicode code points, inclusive)
 	 * @param int $valueEnd The end index of the value
 	 *   (unicode code points, exclusive)
+	 * @param ?Source $keySource
+	 * @param ?Source $valueSource
 	 */
-	public function __construct( int $keyStart, int $keyEnd, int $valueStart, int $valueEnd ) {
-		$this->key = new SourceRange( $keyStart, $keyEnd );
-		$this->value = new SourceRange( $valueStart, $valueEnd );
+	public function __construct(
+		int $keyStart, int $keyEnd, int $valueStart, int $valueEnd,
+			?Source $keySource = null, ?Source $valueSource = null
+	) {
+		$this->key = new SourceRange( $keyStart, $keyEnd, $keySource );
+		$this->value = new SourceRange( $valueStart, $valueEnd, $valueSource );
+	}
+
+	public function __clone() {
+		$this->key = clone $this->key;
+		$this->value = clone $this->value;
 	}
 
 	/**
@@ -51,22 +61,35 @@ class KVSourceRange implements JsonCodecable {
 			$this->key->start + $amount,
 			$this->key->end + $amount,
 			$this->value->start + $amount,
-			$this->value->end + $amount
+			$this->value->end + $amount,
+			$this->key->source,
+			$this->value->source,
 		);
+	}
+
+	/**
+	 * Return a new source range spanning both the key and value of
+	 * this KVSourceRange.
+	 */
+	public function span(): SourceRange {
+		Assert::invariant( $this->key->source === $this->value->source, "Key and Value come from different sources" );
+		return new SourceRange( $this->key->start, $this->value->end, $this->key->source );
 	}
 
 	/**
 	 * Create a new key-value source offset range from an array of
 	 * integers (such as created during JSON serialization).
-	 * @param int[] $so
+	 *
+	 * @param int[] $json
+	 *
 	 * @return KVSourceRange
 	 */
-	public static function newFromJsonArray( array $so ): KVSourceRange {
+	public static function newFromJsonArray( array $json ): KVSourceRange {
 		Assert::invariant(
-			count( $so ) === 4,
+			count( $json ) === 4,
 			'Not enough elements in KVSourceRange array'
 		);
-		return new KVSourceRange( $so[0], $so[1], $so[2], $so[3] );
+		return new KVSourceRange( $json[0], $json[1], $json[2], $json[3] );
 	}
 
 	/**

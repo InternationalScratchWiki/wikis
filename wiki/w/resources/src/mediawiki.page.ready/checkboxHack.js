@@ -163,19 +163,8 @@ function updateAriaExpanded( checkbox, button ) {
  */
 function setCheckedState( checkbox, checked ) {
 	checkbox.checked = checked;
-	// Chrome and Firefox sends the builtin Event with .bubbles == true and .composed == true.
-	/** @type {Event} */
-	let e;
-	if ( typeof Event === 'function' ) {
-		e = new Event( 'input', { bubbles: true, composed: true } );
-	} else {
-		// IE 9-11, FF 6-10, Chrome 9-14, Safari 5.1, Opera 11.5, Android 3-4.3
-		e = document.createEvent( 'CustomEvent' );
-		if ( !e ) {
-			return;
-		}
-		e.initCustomEvent( 'input', true /* canBubble */, false, false );
-	}
+
+	const e = new Event( 'input', { bubbles: true, composed: true } );
 	checkbox.dispatchEvent( e );
 }
 
@@ -282,7 +271,7 @@ function bindToggleOnSpaceEnter( checkbox, button ) {
 		// Prevent the browser from scrolling when pressing space. The browser will
 		// try to do this unless the "button" element is a button or a checkbox.
 		// Depending on the actual "button" element, this also possibly prevents a
-		// native click event from being triggered so we programatically trigger a
+		// native click event from being triggered so we programmatically trigger a
 		// click event in the keyup handler.
 		event.preventDefault();
 	}
@@ -386,11 +375,11 @@ function bindDismissOnFocusLoss( window, checkbox, button, target ) {
  */
 function bindDismissOnClickLink( checkbox, target ) {
 	function dismissIfClickLinkEvent( event ) {
-		// Handle clicks to links and link children elements
+		// Handle clicks to links and to elements inside links, however deeply nested
 		if (
 			// check that the element wasn't removed from the DOM.
 			event.target && event.target.parentNode &&
-			( event.target.nodeName === 'A' || event.target.parentNode.nodeName === 'A' )
+			event.target.closest( 'a' )
 		) {
 			setCheckedState( checkbox, false );
 		}

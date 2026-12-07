@@ -15,7 +15,7 @@ mw.hook( 'htmlform.enhance' ).add( ( $root ) => {
 	// validate correctly. Currently, this is only used for forms containing fields with 'hide-if'.
 	$root.find( '.mw-htmlform' ).removeAttr( 'novalidate' );
 
-	// Enable collapsible forms
+	// Enable collapsible forms (CollapsibleFieldsetLayout)
 	const $collapsible = $root.find( '.mw-htmlform-ooui .oo-ui-fieldsetLayout.mw-collapsible' );
 	if ( $collapsible.length ) {
 		mw.loader.using( 'jquery.makeCollapsible' ).then( () => {
@@ -29,7 +29,6 @@ require( './autocomplete.js' );
 require( './autoinfuse.js' );
 require( './cloner.js' );
 require( './cond-state.js' );
-require( './multiselect.js' );
 require( './selectandother.js' );
 require( './selectorother.js' );
 require( './timezone.js' );

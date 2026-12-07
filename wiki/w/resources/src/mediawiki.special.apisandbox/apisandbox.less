@@ -6,14 +6,32 @@
 	.position-sticky();
 	top: 0;
 	padding: 0.5em 0;
-	box-shadow: @box-shadow-drop-small;
+	box-shadow: 0 2px 0 0 rgba( 0, 0, 0, 0.1 );
 	text-align: right;
 	z-index: 1;
+}
+
+#mw-apisandbox-ui .mw-apisandbox-api-help-general > .oo-ui-fieldLayout-body > .oo-ui-fieldLayout-header {
+	// Avoid awkward line wrapping in this long introduction message
+	max-width: none;
 }
 
 #mw-apisandbox-ui .mw-apisandbox-link {
 	display: none;
 }
+
+// stylelint-disable selector-class-pattern
+#mw-apisandbox-ui .api-pretty-content,
+#mw-apisandbox-ui .api-pretty-content pre {
+	// Break long strings without spaces (for example long URLs or inline styles
+	// in parsed HTML). Otherwise the result widens the whole sandbox, and the
+	// request URL field moves off screen (T423049). 'break-word' is not enough,
+	// because it does not reduce the minimum width that the layout table uses.
+	// The <pre> needs it too: with SyntaxHighlight, the result is a <pre> inside
+	// .api-pretty-content that sets its own 'overflow-wrap: break-word'.
+	overflow-wrap: anywhere;
+}
+// stylelint-enable selector-class-pattern
 
 .mw-apisandbox-popup {
 	.oo-ui-popupWidget-body > .oo-ui-widget {
@@ -111,6 +129,11 @@
 	.oo-ui-textInputWidget {
 		/* Leave at least enough space for icon, indicator, and a sliver of text */
 		min-width: 6em;
+	}
+
+	.oo-ui-textInputWidget textarea {
+		min-height: 8em;
+		resize: vertical;
 	}
 
 	&.oo-ui-labelElement.oo-ui-fieldLayout-align-left > .oo-ui-fieldLayout-body {

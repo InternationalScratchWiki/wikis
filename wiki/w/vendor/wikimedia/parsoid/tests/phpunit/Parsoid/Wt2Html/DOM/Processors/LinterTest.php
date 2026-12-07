@@ -4,11 +4,14 @@ declare( strict_types = 1 );
 namespace Test\Parsoid\Wt2Html\DOM\Processors;
 
 use PHPUnit\Framework\TestCase;
+use Wikimedia\Parsoid\Mocks\LinterTag;
 use Wikimedia\Parsoid\Mocks\MockDataAccess;
 use Wikimedia\Parsoid\Mocks\MockPageConfig;
 use Wikimedia\Parsoid\Mocks\MockPageContent;
 use Wikimedia\Parsoid\Mocks\MockSiteConfig;
 use Wikimedia\Parsoid\Parsoid;
+use Wikimedia\Parsoid\Utils\Title;
+use Wikimedia\Parsoid\Wt2Html\DOM\Processors\Linter;
 
 /**
  * Test cases for the linter
@@ -18,23 +21,30 @@ use Wikimedia\Parsoid\Parsoid;
 class LinterTest extends TestCase {
 
 	private function wtToLint(
-		string $wt, array $linterOverrides = [], ?string $title = null
+		string $wt, array $linterOverrides = [], ?string $title = null, ?int $namespace = null
 	): array {
 		$siteOptions = [
 			'linting' => true,
 			'linterOverrides' => $linterOverrides,
 		];
 		$siteConfig = new MockSiteConfig( $siteOptions );
+		$siteConfig->registerExtensionModule( LinterTag::class );
 
 		$dataAccess = new MockDataAccess( $siteConfig, [] );
 		$parsoid = new Parsoid( $siteConfig, $dataAccess );
 
-		$content = new MockPageContent( [ 'main' => $wt ] );
+		$title = Title::newFromText( $title ?? 'TestPage', $siteConfig, $namespace );
+		$content = new MockPageContent( [ 'main' => $wt ], $title );
 		$pageConfig = new MockPageConfig(
-			$siteConfig, [ 'title' => $title ], $content
+			$siteConfig, [], $content
 		);
 
 		return $parsoid->wikitext2lint( $pageConfig, [] );
+	}
+
+	protected function setUp(): void {
+		parent::setUp();
+		Linter::$enableTemplateInsideLink = true;
 	}
 
 	private function filterLints( array $result, string $cat ): array {
@@ -249,6 +259,13 @@ class LinterTest extends TestCase {
 		$this->assertEquals( 'obsolete-tag', $result[0]['type'], $desc );
 		$this->assertFalse( isset( $result[0]['templateInfo'] ), $desc );
 		$this->assertEquals( [ 24, 36, 4, 5 ], $result[0]['dsr'], $desc );
+
+		$desc = 'should lint obsolete tag from parser function argument';
+		$result = $this->wtToLint( "{{#tag:div|<tt>foo</tt>bar}}" );
+		$this->assertCount( 1, $result, $desc );
+		$this->assertEquals( 'obsolete-tag', $result[0]['type'], $desc );
+		$this->assertEquals( [ 0, 28, null, null ], $result[0]['dsr'], $desc );
+		$this->assertTrue( $result[0]['templateInfo']['parserFunction'] ?? false, $desc );
 	}
 
 	/**
@@ -505,6 +522,20 @@ class LinterTest extends TestCase {
 		$this->assertEquals( [ 0, 51, 9, 10 ], $result[0]['dsr'], $desc );
 		$this->assertTrue( isset( $result[0]['params'] ), $desc );
 		$this->assertEquals( '500px', $result[0]['params']['items'][0], $desc );
+
+		$desc = 'should lint bogus image options in embedded content';
+		$result = $this->wtToLint( '<indicator name="test">[[File:a.jpg|foo|bar]]</indicator>' );
+		$this->assertCount( 1, $result, $desc );
+		$this->assertEquals( 'bogus-image-options', $result[0]['type'], $desc );
+		$this->assertEquals( [ 23, 45, null, null ], $result[0]['dsr'], $desc );
+		$this->assertEquals( 'foo', $result[0]['params']['items'][0] ?? '', $desc );
+
+		$desc = 'should lint bogus image options in embedded content in template';
+		$result = $this->wtToLint( '{{1x|<indicator name="test">[[File:a.jpg|foo|bar]]</indicator>}}' );
+		$this->assertCount( 1, $result, $desc );
+		$this->assertEquals( 'bogus-image-options', $result[0]['type'], $desc );
+		$this->assertEquals( [ 0, 64, null, null ], $result[0]['dsr'], $desc );
+		$this->assertEquals( 'foo', $result[0]['params']['items'][0] ?? '', $desc );
 	}
 
 	/**
@@ -1121,126 +1152,142 @@ class LinterTest extends TestCase {
 
 	/**
 	 * @covers \Wikimedia\Parsoid\Wt2Html\DOM\Processors\Linter::lintWikilinksInExtlink
+	 * @dataProvider provideWikilinkInExternalLink
 	 */
-	public function testWikilinkInExternalLink(): void {
-		$desc = "should lint wikilink in external link correctly";
-		$result = $this->wtToLint( "[http://google.com This is [[Google]]'s search page]" );
-		$this->assertCount( 1, $result, $desc );
-		$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'], $desc );
-		$this->assertEquals( [ 0, 52, 19, 1 ], $result[0]['dsr'], $desc );
+	public function testWikilinkInExternalLink(
+		string $wikitext, ?array $dsr, bool $filterLints = false,
+		?callable $extraAssertions = null
+	): void {
+		$result = $this->wtToLint( $wikitext );
+		if ( $filterLints ) {
+			$result = $this->filterLints( $result, 'wikilink-in-extlink' );
+		}
+		if ( $dsr === null ) {
+			$this->assertCount( 0, $result );
+		} else {
+			$this->assertCount( 1, $result );
+			$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'] );
+			$this->assertEquals( $dsr, $result[0]['dsr'] );
+		}
+		if ( $extraAssertions ) {
+			$extraAssertions( $this, $result );
+		}
+	}
 
-		$desc = "should lint wikilink in external link correctly";
-		$result = $this->wtToLint(
-			"[http://stackexchange.com is the official website for [[Stack Exchange]]]" );
-		$this->assertCount( 1, $result, $desc );
-		$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'], $desc );
-		$this->assertEquals( [ 0, 73, 26, 1 ], $result[0]['dsr'], $desc );
+	public static function provideWikilinkInExternalLink() {
+		yield "should lint wikilink in external link correctly (1)" => [
+			"[http://google.com This is [[Google]]'s search page]",
+			[ 0, 52, 19, 1 ],
+		];
 
-		$desc = "should lint wikilink in external link correctly";
-		$result = $this->wtToLint(
-			"{{1x|foo <div> and [http://google.com [[Google]] bar] baz </div>}}" );
-		$this->assertCount( 1, $result, $desc );
-		$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'], $desc );
-		$this->assertEquals( [ 0, 66, null, null ], $result[0]['dsr'], $desc );
-		$this->assertTrue( isset( $result[0]['templateInfo'] ), $desc );
-		$this->assertEquals( 'Template:1x', $result[0]['templateInfo']['name'], $desc );
+		yield "should lint wikilink in external link correctly (2)" => [
+			"[http://stackexchange.com is the official website for [[Stack Exchange]]]",
+			[ 0, 73, 26, 1 ],
+		];
 
-		$desc = "should lint wikilink set in italics in external link correctly";
-		$result = $this->wtToLint(
-			"[http://stackexchange.com is the official website for ''[[Stack Exchange]]'']" );
-		$this->assertCount( 1, $result, $desc );
-		$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'], $desc );
-		$this->assertEquals( [ 0, 77, 26, 1 ], $result[0]['dsr'], $desc );
+		yield "should lint wikilink in external link correctly (3)" => [
+			"{{1x|foo <div> and [http://google.com [[Google]] bar] baz </div>}}",
+			[ 0, 66, null, null ],
+			false,
+			static function ( $testCase, $result ) {
+				$testCase->assertTrue( isset( $result[0]['templateInfo'] ) );
+				$testCase->assertEquals( 'Template:1x', $result[0]['templateInfo']['name'] );
+			},
+		];
 
-		$desc = "should lint wikilink set in bold in external link correctly";
-		$result = $this->wtToLint(
-			"[http://stackexchange.com is the official website for '''[[Stack Exchange]]''']" );
-		$this->assertCount( 1, $result, $desc );
-		$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'], $desc );
-		$this->assertEquals( [ 0, 79, 26, 1 ], $result[0]['dsr'], $desc );
+		yield "should lint wikilink set in italics in external link correctly" => [
+			"[http://stackexchange.com is the official website for ''[[Stack Exchange]]'']",
+			[ 0, 77, 26, 1 ],
+		];
 
-		$desc = "should lint wikilink set in italics and bold in external link correctly";
-		$result = $this->wtToLint(
-			"[http://stackexchange.com is the official website for '''''[[Stack Exchange]]''''']" );
-		$this->assertCount( 1, $result, $desc );
-		$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'], $desc );
-		$this->assertEquals( [ 0, 83, 26, 1 ], $result[0]['dsr'], $desc );
+		yield "should lint wikilink set in bold in external link correctly" => [
+			"[http://stackexchange.com is the official website for '''[[Stack Exchange]]''']",
+			[ 0, 79, 26, 1 ],
+		];
 
-		$desc = "should lint figure wikilink in external link correctly";
-		$result = $this->wtToLint(
-			"[http://foo.bar/some.link [[File:Foobar.jpg|scale=0.5]] image]" );
-		$this->assertCount( 1, $result, $desc );
-		$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'], $desc );
-		$this->assertEquals( [ 0, 62, 26, 1 ], $result[0]['dsr'], $desc );
+		yield "should lint wikilink set in italics and bold in external link correctly" => [
+			"[http://stackexchange.com is the official website for '''''[[Stack Exchange]]''''']",
+			[ 0, 83, 26, 1 ],
+		];
 
-		$desc = "should lint image wikilink in external link correctly";
-		$result = $this->wtToLint(
-			"[http://foo.bar/other.link [[File:Foobar.jpg|thumb]] image]" );
-		$result = $this->filterLints( $result, 'wikilink-in-extlink' );
-		$this->assertCount( 1, $result, $desc );
-		$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'], $desc );
-		$this->assertEquals( [ 0, 59, 27, 1 ], $result[0]['dsr'], $desc );
+		yield "should lint figure wikilink in external link correctly" => [
+			"[http://foo.bar/some.link [[File:Foobar.jpg|scale=0.5]] image]",
+			[ 0, 62, 26, 1 ],
+		];
 
-		$desc = "should lint image wikilink in external link with |link= correctly";
-		$result = $this->wtToLint(
-			"[http://foo.bar/other.link [[File:Foobar.jpg|link=]] image]" );
-		$result = $this->filterLints( $result, 'wikilink-in-extlink' );
-		$this->assertCount( 0, $result, $desc );
+		yield "should lint image wikilink in external link correctly" => [
+			"[http://foo.bar/other.link [[File:Foobar.jpg|thumb]] image]",
+			[ 0, 59, 27, 1 ],
+			true,
+		];
 
-		$desc = "should not generate lint error for image wikilink following external link";
-		$result = $this->wtToLint(
-			"[http://foo.bar/other.link testing123][[File:Foobar.jpg]]" );
-		$result = $this->filterLints( $result, 'wikilink-in-extlink' );
-		$this->assertCount( 0, $result, $desc );
+		yield "should lint image wikilink in external link with |link= correctly" => [
+			"[http://foo.bar/other.link [[File:Foobar.jpg|link=]] image]",
+			null, // no lints
+			true,
+		];
 
-		$desc = "should lint audio wikilink in external link correctly";
-		$result = $this->wtToLint(
-			"[http://foo.bar/other.link [[File:Audio.oga]] audio]" );
-		$this->assertCount( 1, $result, $desc );
-		$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'], $desc );
-		$this->assertEquals( [ 0, 52, 27, 1 ], $result[0]['dsr'], $desc );
+		yield "should not generate lint error for image wikilink following external link" => [
+			"[http://foo.bar/other.link testing123][[File:Foobar.jpg]]",
+			null, // no lints
+			true,
+		];
 
-		$desc = "should lint video wikilink in external link correctly";
-		$result = $this->wtToLint(
-			"[http://foo.bar/other.link [[File:Video.ogv]] video]" );
-		$this->assertCount( 1, $result, $desc );
-		$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'], $desc );
-		$this->assertEquals( [ 0, 52, 27, 1 ], $result[0]['dsr'], $desc );
+		yield "should lint audio wikilink in external link correctly" => [
+			"[http://foo.bar/other.link [[File:Audio.oga]] audio]",
+			[ 0, 52, 27, 1 ],
+		];
 
-		$desc = "should lint audio wikilink with preceding text in external link correctly";
-		$result = $this->wtToLint(
-			"[http://foo.bar/other.link first_child [[File:Audio.oga]] audio]" );
-		$this->assertCount( 1, $result, $desc );
-		$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'], $desc );
-		$this->assertEquals( [ 0, 64, 27, 1 ], $result[0]['dsr'], $desc );
+		yield "should lint video wikilink in external link correctly" => [
+			"[http://foo.bar/other.link [[File:Video.ogv]] video]",
+			[ 0, 52, 27, 1 ],
+		];
 
-		$desc = "should lint video wikilink with prededing bold text in external link correctly";
-		$result = $this->wtToLint(
-			"[http://foo.bar/other.link '''first_child''' [[File:Video.ogv]] video]" );
-		$this->assertCount( 1, $result, $desc );
-		$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'], $desc );
-		$this->assertEquals( [ 0, 70, 27, 1 ], $result[0]['dsr'], $desc );
+		yield "should lint audio wikilink with preceding text in external link correctly" => [
+			"[http://foo.bar/other.link first_child [[File:Audio.oga]] audio]",
+			[ 0, 64, 27, 1 ],
+		];
 
-		$desc = "should lint audio wikilink in extlink followed by span correctly";
-		$result = $this->wtToLint(
-			"[http://foo.bar/other.link [[File:Audio.oga]] audio]<span>this is an Element</span>" );
-		$this->assertCount( 1, $result, $desc );
-		$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'], $desc );
-		$this->assertEquals( [ 0, 52, 27, 1 ], $result[0]['dsr'], $desc );
+		yield "should lint video wikilink with prededing bold text in external link correctly" => [
+			"[http://foo.bar/other.link '''first_child''' [[File:Video.ogv]] video]",
+			[ 0, 70, 27, 1 ],
+		];
 
-		$desc = "should lint audio wikilink in extlink with preceding text followed by span correctly";
-		$result = $this->wtToLint(
-			"[http://foo.bar/other.link text content [[File:Audio.oga]] audio]<span>this is an Element</span>" );
-		$this->assertCount( 1, $result, $desc );
-		$this->assertEquals( 'wikilink-in-extlink', $result[0]['type'], $desc );
-		$this->assertEquals( [ 0, 65, 27, 1 ], $result[0]['dsr'], $desc );
+		yield "should lint audio wikilink in extlink followed by span correctly" => [
+			"[http://foo.bar/other.link [[File:Audio.oga]] audio]<span>this is an Element</span>",
+			[ 0, 52, 27, 1 ],
+		];
+
+		yield "should lint audio wikilink in extlink with preceding text followed by span correctly" => [
+			"[http://foo.bar/other.link text content [[File:Audio.oga]] audio]<span>this is an Element</span>",
+			[ 0, 65, 27, 1 ],
+		];
+
+		yield "should lint template-generated wikilink in external link" => [
+			'[http://google.com {{1x|[[Google]]}}]',
+			[ 0, 37, 19, 1 ],
+			false,
+			static function ( $testCase, $result ) {
+				$testCase->assertFalse( isset( $result[0]['templateInfo'] ) );
+			},
+		];
+
+		yield "should lint template-generated link-in-link not at top level" => [
+			'foo {{1x|foo [http://google.com [[Google]]] bar}} bar',
+			[ 4, 49, null, null ],
+			false,
+			static function ( $testCase, $result ) {
+				$testCase->assertTrue( isset( $result[0]['templateInfo'] ) );
+				$testCase->assertEquals( 'Template:1x', $result[0]['templateInfo']['name'] );
+			},
+		];
 	}
 
 	/**
 	 * Provide test cases for large tables
 	 * @return array[]
 	 */
-	public function provideLargeTablesTests(): array {
+	public static function provideLargeTablesTests(): array {
 		$noLongRowsTable = [
 			"{|",
 			"|-",
@@ -1639,7 +1686,7 @@ class LinterTest extends TestCase {
 	 * - there is nothing unusual DSR-wise about this lint that
 	 *   needs special verification.
 	 */
-	public function provideLogInlineBackgroundWithoutColor(): array {
+	public static function provideLogInlineBackgroundWithoutColor(): array {
 		return [
 			[
 				'should not lint when style attribute is missing',
@@ -1683,107 +1730,6 @@ class LinterTest extends TestCase {
 	}
 
 	/**
-	 * Provide test cases for image alt text
-	 * @return array[]
-	 */
-	public function provideMissingImageAltTextTests() {
-		return [
-			[
-				'wikiText' => '[[File:Foobar.jpg]]',
-				'count' => 1,
-				'desc' => 'Inline image, no alt or caption',
-			],
-			[
-				'wikiText' => '[[File:Foobar.jpg|alt=Painting depicting a gazebo]]',
-				'count' => 0,
-				'desc' => 'Inline image, explicit alt',
-			],
-			[
-				'wikiText' => '[[File:Foobar.jpg|Painting depicting a gazebo]]',
-				'count' => 0,
-				'desc' => 'Inline image, implicit alt as caption',
-			],
-			[
-				'wikiText' => '[[File:Foobar.jpg|thumb|On display]]',
-				'count' => 1,
-				'desc' => 'Thumbnail image, no alt, has caption',
-			],
-			[
-				'wikiText' => '[[File:Foobar.jpg|thumb|alt=Painting depicting a gazebo]]',
-				'count' => 0,
-				'desc' => 'Thumbnail image, explicit alt, no caption',
-			],
-			[
-				'wikiText' => '[[File:Foobar.jpg|thumb|alt=Painting depicting a gazebo|On display]]',
-				'count' => 0,
-				'desc' => 'Thumbnail image, explicit alt, has caption',
-			],
-
-			// Currently an explicitly empty alt does not trigger the lint.
-			[
-				'wikiText' => '[[File:Foobar.jpg|alt=]]',
-				'count' => 0,
-				'desc' => 'Inline image, explicit empty alt',
-			],
-			[
-				'wikiText' => '[[File:Foobar.jpg|thumb|alt=]]',
-				'count' => 0,
-				'desc' => 'Thumbnail image, explicit empty alt, no caption',
-			],
-			[
-				'wikiText' => '[[File:Foobar.jpg|thumb|alt=|On display]]',
-				'count' => 0,
-				'desc' => 'Thumbnail image, explicit empty alt, has caption',
-			],
-
-			// Use of aria-hidden=true or role=presentation/role=none suppresses
-			// the lint on the whole subtree.
-			[
-				'wikiText' =>
-					"<div aria-hidden=true>\n" .
-					"<div>\n" .
-					"[[File:Foobar.jpg]]\n" .
-					"</div>\n" .
-					"</div>",
-				'count' => 0,
-				'desc' => 'Image in an aria-hidden=true div',
-			],
-			// It's common to use aria-hidden=true and role=presentation together
-			// for backwards compatibility reasons; treat them equivalently here.
-			[
-				'wikiText' =>
-					"<div aria-hidden=true role=presentation>\n" .
-					"<div>\n" .
-					"[[File:Foobar.jpg]]\n" .
-					"</div>\n" .
-					"</div>",
-				'count' => 0,
-				'desc' => 'Image in an aria-hidden=true role=presentation div',
-			],
-			[
-				'wikiText' =>
-					"<div role=presentation>\n" .
-					"<div>\n" .
-					"[[File:Foobar.jpg]]\n" .
-					"</div>\n" .
-					"</div>",
-				'count' => 0,
-				'desc' => 'Image inside a bare role=presentation div',
-			],
-			[
-				'wikiText' =>
-					"<div role=none>\n" .
-					"<div>\n" .
-					"[[File:Foobar.jpg]]\n" .
-					"</div>\n" .
-					"</div>",
-				'count' => 0,
-				'desc' => 'Image inside a bare role=none div',
-			],
-		];
-	}
-
-	/**
 	 * @covers \Wikimedia\Parsoid\Wt2Html\DOM\Processors\Linter::lintNightModeUnawareBackgroundColor
 	 * @see https://phabricator.wikimedia.org/T358238
 	 * @dataProvider provideLogInlineBackgroundWithoutColor
@@ -1805,26 +1751,15 @@ class LinterTest extends TestCase {
 	}
 
 	/**
-	 * @covers \Wikimedia\Parsoid\Wt2Html\DOM\Processors\Linter::lintMissingAltText
-	 *
-	 * @param string[] $wikiText input text
-	 * @param int $count of expected lint results
-	 * @param string $desc description of test case
-	 *
-	 * @dataProvider provideMissingImageAltTextTests
-	 */
-	public function testMissingImageAltText( $wikiText, $count, $desc ): void {
-		$result = $this->wtToLint( $wikiText );
-		$result = $this->filterLints( $result, 'missing-image-alt-text' );
-		$this->assertCount( $count, $result, $desc );
-	}
-
-	/**
 	 * @covers \Wikimedia\Parsoid\Wt2Html\DOM\Handlers\Headings::dedupeHeadingIds
 	 */
 	public function testDuplicateIds(): void {
 		$desc = 'should not lint unique ids';
 		$result = $this->wtToLint( "<div id='one'>Hi</div><div id='two'>Ho</div>" );
+		$this->assertCount( 0, $result, $desc );
+
+		$desc = 'should not lint empty ids';
+		$result = $this->wtToLint( "<div id=''>Hi</div><div id=''>Ho</div>" );
 		$this->assertCount( 0, $result, $desc );
 
 		$desc = 'should lint duplicate ids';
@@ -1848,8 +1783,211 @@ class LinterTest extends TestCase {
 		$result = $this->wtToLint( "== Hi ho ==\n== Hi ho ==" );
 		$this->assertCount( 0, $result, $desc );
 
+		$desc = 'should not lint duplicate ids from headings with fallback ids';
+		$result = $this->wtToLint( "== Hi 'ho' ==\n== Hi 'ho' ==" );
+		$this->assertCount( 0, $result, $desc );
+
 		$desc = 'should maybe lint ids that would conflict with headings';
 		$result = $this->wtToLint( "==hi==\n<div id='hi'>ho</div>" );
+		$this->assertCount( 0, $result, $desc );
+	}
+
+	/**
+	 * @covers \Wikimedia\Parsoid\Wt2Html\DOM\Handlers\Headings::genAnchors
+	 */
+	public function testEmptyHeadings(): void {
+		$desc = 'should not lint headings with content';
+		$result = $this->wtToLint( "== hi ==" );
+		$this->assertCount( 0, $result, $desc );
+
+		$desc = 'should lint headings without content';
+		$result = $this->wtToLint( "== ==" );
+		$this->assertCount( 1, $result, $desc );
+		$this->assertEquals( 'empty-heading', $result[0]['type'], $desc );
+		$this->assertEquals( [ 0, 5, 2, 2 ], $result[0]['dsr'], $desc );
+
+		$desc = 'should lint templated headings without content';
+		$result = $this->wtToLint( "{{1x|== ==}}" );
+		$this->assertCount( 1, $result, $desc );
+		$this->assertEquals( 'empty-heading', $result[0]['type'], $desc );
+		$this->assertEquals( [ 0, 12, null, null ], $result[0]['dsr'], $desc );
+		$this->assertEquals( 'Template:1x', $result[0]['templateInfo']['name'], $desc );
+
+		$desc = 'should lint headings with only transparent content';
+		$result = $this->wtToLint( "== <!-- test -->[[Category:123]] ==" );
+		$this->assertCount( 1, $result, $desc );
+		$this->assertEquals( 'empty-heading', $result[0]['type'], $desc );
+		$this->assertEquals( [ 0, 35, 2, 2 ], $result[0]['dsr'], $desc );
+
+		$desc = 'should lint headings with only underscores because they are normalized away';
+		$result = $this->wtToLint( "== ____ ==" );
+		$this->assertCount( 1, $result, $desc );
+		$this->assertEquals( 'empty-heading', $result[0]['type'], $desc );
+		$this->assertEquals( [ 0, 10, 2, 2 ], $result[0]['dsr'], $desc );
+
+		$desc = 'should lint multiple empty headings before deduplication';
+		$result = $this->wtToLint( "== ==\n\n== ==" );
+		$this->assertCount( 2, $result, $desc );
+		$this->assertEquals( 'empty-heading', $result[0]['type'], $desc );
+		$this->assertEquals( 'empty-heading', $result[1]['type'], $desc );
+	}
+
+	/**
+	 * @covers \Wikimedia\Parsoid\Ext\ExtensionTagHandler::lintHandler
+	 */
+	public function testLintHandler(): void {
+		$desc = "should skip node when linting";
+		$result = $this->wtToLint(
+			"<linter>" .
+			"[[File:Foobar.jpg|bogus|caption]]" .
+			"<div class='skip'>[[File:Foobar.jpg|bogus|caption]]</div>" .
+			"</linter>"
+		);
+		$this->assertCount( 2, $result, $desc );
+		$this->assertEquals( 'bogus-image-options', $result[0]['type'], $desc );
+		$this->assertEquals( [ 8, 41, null, null ], $result[0]['dsr'], $desc );
+	}
+
+	public function testLintLinksContainsTemplate(): void {
+		$desc = "should not lint link contains template (autolink)";
+		$result = $this->wtToLint(
+			"http://wikimedia.org https://wikimedia.org {{1x|test.com"
+			. "}}smtp://wikimedia.org/test/;{{1x|https://wikipedia.org}}"
+		);
+		$this->assertCount( 0, $result, $desc );
+
+		$desc = "should not lint link contains template (extlink)";
+		$result = $this->wtToLint(
+			"[http://wikimedia.org] [wikimedia.org/test description] [https://wikimedia.org {{1x|wikimedia.org}}]"
+		);
+		$this->assertCount( 0, $result, $desc );
+
+		$desc = "should lint link contains template (extlink)";
+		$result = $this->wtToLint(
+			"text[https://wikimedia.org/wiki/{{1x|Mathematics}}][https://wikimedia.org{{1x|/test}} link]"
+		);
+		$this->assertCount( 2, $result, $desc );
+		$this->assertEquals( 'extlink-contains-template', $result[0]['type'], $desc );
+		$this->assertEquals( [ 4, 51, 46, 1 ], $result[0]['dsr'], $desc );
+		$this->assertEquals( 'extlink-contains-template', $result[1]['type'], $desc );
+		$this->assertEquals( [ 51, 91, 35, 1 ], $result[1]['dsr'], $desc );
+
+		$desc = "should lint link contains template (autolink)";
+		$result = $this->wtToLint(
+			"text https://wikimedia.org/wiki/{{1x|Mathematics}} https://wikimedia.org{{1x|/test}}"
+			. "https://wikimedia.org {{1x|/test}}"
+		);
+		$this->assertCount( 2, $result, $desc );
+		$this->assertEquals( 'extlink-contains-template', $result[0]['type'], $desc );
+		$this->assertEquals( [ 5, 50, 0, 0 ], $result[0]['dsr'], $desc );
+		$this->assertEquals( 'extlink-contains-template', $result[1]['type'], $desc );
+		$this->assertEquals( [ 51, 105, 0, 0 ], $result[1]['dsr'], $desc );
+	}
+
+	/**
+	 * @covers \Wikimedia\Parsoid\Wt2Html\DOM\Processors\Linter::lintTemplateArgInExtensionTag
+	 * @see https://phabricator.wikimedia.org/T348722
+	 */
+	public function testLintTemplateArgInExtensionTag(): void {
+		$desc = "should not lint template argument in extension tag (no parameter inside)";
+		$result = $this->wtToLint(
+			"text {{{1|sort of}}} front <gallery>File:Foobar.jpg</gallery> text {{{2|sort of}}} behind"
+		);
+		$this->assertCount( 0, $result, $desc );
+
+		$desc = "should not lint template argument in extension tag (new syntax)";
+		$result = $this->wtToLint(
+			"text behind {{#tag:gallery|File:{{{1|some}}}.jpg}} text behind"
+		);
+		$this->assertCount( 0, $result, $desc );
+
+		$desc = "should not lint template argument in extension tag (non extension tag)";
+		$result = $this->wtToLint(
+			"text front <small>with {{{1|some}}} text</small> text behind"
+		);
+		$this->assertCount( 0, $result, $desc );
+
+		$desc = "should not lint template argument in extension tag (nowiki)";
+		$result = $this->wtToLint(
+			"text front <gallery>File:<nowiki>{{{1}}}.jpg</nowiki>\n" .
+			"File:<nowiki>Foobar.jpg</nowiki></gallery> text behind"
+		);
+		$this->assertCount( 0, $result, $desc );
+
+		$desc = "should not lint template argument in extension tag (extension without wikitext)";
+		$result = $this->wtToLint(
+			"text front <math>with {{{1|some}}} text</math> text behind"
+		);
+		$this->assertCount( 0, $result, $desc );
+
+		$desc = "should not lint template argument in extension tag (template namespace)";
+		$siteOptions = [
+			'linting' => true,
+		];
+		$siteConfig = new MockSiteConfig( $siteOptions );
+		$result = $this->wtToLint(
+			"text front <gallery>File:{{{1|some}}}-{{{2|name}}}.jpg</gallery> text behind",
+			[],
+			null,
+			$siteConfig->canonicalNamespaceId( 'template' ) // Template namespace
+		);
+		$this->assertCount( 0, $result, $desc );
+
+		$desc = "should lint template argument in extension tag (basic)";
+		$result = $this->wtToLint(
+			"text front <gallery>File:{{{1|some}}}-{{{2|name}}}.jpg</gallery> text behind"
+		);
+		$this->assertCount( 1, $result, $desc );
+		$this->assertEquals( 'template-arg-in-extension-tag', $result[0]['type'], $desc );
+		$this->assertEquals( [ 11, 64, 9, 10 ], $result[0]['dsr'], $desc );
+		$this->assertTrue( isset( $result[0]['params']['ext-name'] ), $desc );
+		$this->assertEquals( 'gallery', $result[0]['params']['ext-name'], $desc );
+		$this->assertCount( 2, $result[0]['params']['details'] );
+		$this->assertEquals( '{{{1|some}}}', $result[0]['params']['details'][0], $desc );
+		$this->assertEquals( '{{{2|name}}}', $result[0]['params']['details'][1], $desc );
+
+		$desc = "should lint template argument in extension tag (tag inside template)";
+		$result = $this->wtToLint(
+			"text front {{template with ext tag}} text behind"
+		);
+		$this->assertCount( 1, $result, $desc );
+		$this->assertEquals( 'template-arg-in-extension-tag', $result[0]['type'], $desc );
+		$this->assertEquals( [ 11, 36, null, null ], $result[0]['dsr'], $desc );
+		$this->assertTrue( isset( $result[0]['params']['ext-name'] ), $desc );
+		$this->assertEquals( 'gallery', $result[0]['params']['ext-name'], $desc );
+		$this->assertCount( 2, $result[0]['params']['details'] );
+		$this->assertEquals( '{{{1|some}}}', $result[0]['params']['details'][0], $desc );
+		$this->assertEquals( '{{{2|name}}}', $result[0]['params']['details'][1], $desc );
+
+		$desc = "should lint template argument in extension tag (nowiki front))";
+		$result = $this->wtToLint(
+			"text front <gallery><nowiki>File:{{{name|should not show}}}.jpg</nowiki>\n"
+			. "File:{{{name}}}.jpg</gallery> text behind"
+		);
+		$this->assertCount( 1, $result, $desc );
+		$this->assertEquals( 'template-arg-in-extension-tag', $result[0]['type'], $desc );
+		$this->assertEquals( [ 11, 102, 9, 10 ], $result[0]['dsr'], $desc );
+		$this->assertTrue( isset( $result[0]['params']['ext-name'] ), $desc );
+		$this->assertEquals( 'gallery', $result[0]['params']['ext-name'], $desc );
+		$this->assertCount( 1, $result[0]['params']['details'] );
+		$this->assertEquals( '{{{name}}}', $result[0]['params']['details'][0], $desc );
+	}
+
+	/**
+	 * @covers \Wikimedia\Parsoid\Wt2Html\TT\TemplateHandler::onTemplate
+	 */
+	public function testPreExpansion(): void {
+		$desc = 'should not lint expansion in direct use';
+		$result = $this->wtToLint( "<pre format='wikitext'>{{1x|test}}</pre>" );
+		$this->assertCount( 0, $result, $desc );
+
+		$desc = "should lint expansion nested in a template";
+		$result = $this->wtToLint( '{{pretest}}' );
+		$this->assertCount( 1, $result, $desc );
+		$this->assertEquals( 'pre-expansion', $result[0]['type'], $desc );
+
+		$desc = "should not lint expansion nested in a template if template is aborted";
+		$result = $this->wtToLint( '{{pretest2}}' );
 		$this->assertCount( 0, $result, $desc );
 	}
 

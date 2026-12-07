@@ -27,6 +27,7 @@
 	"tog-prefershttps": "လၟိုန်သုၚ်စောဲကေတ် လာၚ်မမၞုံဂီုကၠီု အခိၚ်မလုပ်လံက်အေန်",
 	"prefs-user-downloaddata-label": "စရၚ်ဒေတာအကံက်:",
 	"prefs-user-downloaddata-info": "နူပရဝ်ဂျေတ်ဏအ် စရင်အကံက်ဇကု",
+	"prefs-accountsecurity": "ပ​ရေၚ်ဗၠးၜးအကံက်",
 	"prefs-i18n": "ပွမလုပ်သ္ပကေတ်ဒဒှ်ကၟိန်ဍုၚ်နာနာ",
 	"yourlanguage": "အရေဝ်ဘာသာ :",
 	"yourgender": "ဗီုလဵုပံက်ထ္ၜးတုဲ မၞးဒးပၟိက်ရော?",
@@ -42,7 +43,7 @@
 	"prefs-email": "အဳမေလ် (ဒးစုတ်ဟေင်)",
 	"youremail": "အဳမေလ်:",
 	"prefs-help-email-required": "ယၟုအဳမေလ် ဂပ်ဝ်နွံပၟိက်.",
-	"tog-requireemail": "ပ္ဍဲအခိင်ကာလ လိက်စာအဳမေလ် ကီု သီုကဵု ယၟုညးလွပ် သီုၜါ ကိတ်ညဳတုပ်ဟေင် ပလံင် မဂၞန်ပၞုက် ကုအဳမလေ် မဒုင်တဲညိ။",
+	"tog-requireemail": "ပ္ဍဲ အခိင်ကာလ ဌာန်ဒတန်အဳမေလ် ကု ယၟုညးလွပ် သီုၜါ ကိတ်ညဳတုပ်ဟေင် ပလံင် မဂၞန်ပၞုက် ကုအဳမေလ်ဂှ် ဒုင်တဲရောင်။",
 	"emailconfirmlink": "သ္ပဒတန် ဌာန်ဒတန်အဳမေလ် မၞး",
 	"prefs-emailconfirm-label": "ပွမသ္ပဒတန် အီမေး:",
 	"emailauthenticated": "ဌာန်ဒတန်အဳမေလ်မၞး သ္ပဒတန်တုဲ ပ္ဍဲ $2 ပ္ဍဲ $3။",
@@ -146,5 +147,6 @@
 	"prefs-tokenwatchlist": "မဟီုတုဲ",
 	"prefs-searchoptions": "ဂၠာဲ",
 	"prefs-searchmisc": "နာနာ",
-	"prefs-advancedsearchoptions": "အရာမနွံသွက်ဂွံရုဲစှ် မတၟေၚ်တအ်"
+	"prefs-advancedsearchoptions": "အရာမနွံသွက်ဂွံရုဲစှ် မတၟေၚ်တအ်",
+	"prefs-misc": "တဏဟ်"
 }

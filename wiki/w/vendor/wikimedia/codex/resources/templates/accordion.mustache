@@ -1,0 +1,18 @@
+<details class="cdx-accordion{{!
+  }}{{#separation}} cdx-accordion--separation-{{ separation }}{{/separation}}{{!
+  }}{{{ extraClasses }}}"{{!
+  }}{{#id}} id="{{ id }}"{{/id}}{{!
+  }}{{{ attributes }}}{{!
+  }}{{#isOpen}} open{{/isOpen}}>
+  <summary>
+    <h3 class="cdx-accordion__header">
+      <span class="cdx-accordion__header__title">{{{ title-html }}}</span>
+      {{#description-html}}{{!
+      }}<span class="cdx-accordion__header__description">{{{ description-html }}}</span>
+      {{/description-html}}
+    </h3>
+  </summary>
+  <div class="cdx-accordion__content">
+    {{{ content-html }}}
+  </div>
+</details>

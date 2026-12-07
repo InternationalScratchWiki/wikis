@@ -1,4 +1,5 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Shellbox\Command;
 
@@ -11,22 +12,21 @@ use Shellbox\ShellboxError;
 abstract class OutputGlob {
 	use UserDataTrait;
 
-	/** @var string */
-	protected $prefix;
-	/** @var string */
-	protected $extension;
+	protected string $prefix;
 	/** @var OutputFile[] */
-	protected $files = [];
+	protected array $files = [];
 
 	/**
 	 * @internal
 	 * @param string $prefix
 	 * @param string $extension
 	 */
-	public function __construct( $prefix, $extension ) {
+	public function __construct(
+		string $prefix,
+		protected readonly string $extension,
+	) {
 		$this->prefix = Shellbox::normalizePath( $prefix );
 		Shellbox::checkExtension( $extension );
-		$this->extension = $extension;
 	}
 
 	/**
@@ -108,7 +108,7 @@ abstract class OutputGlob {
 	 */
 	public function isMatch( $boxedName ) {
 		$ext = '.' . $this->extension;
-		return substr_compare( $boxedName, $this->prefix, 0, strlen( $this->prefix ) ) === 0
-			&& substr_compare( $boxedName, $ext, -strlen( $ext ) ) === 0;
+		return str_starts_with( $boxedName, $this->prefix )
+			&& str_ends_with( $boxedName, $ext );
 	}
 }

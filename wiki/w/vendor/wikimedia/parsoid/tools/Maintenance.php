@@ -1,4 +1,5 @@
 <?php
+declare( strict_types = 1 );
 // phpcs:disable Generic.Files.LineLength.TooLong
 
 namespace Wikimedia\Parsoid\Tools;
@@ -49,25 +50,12 @@ if ( $parsoidMode === 'integrated' ) {
 	// @phan-suppress-next-line PhanUndeclaredClassStaticProperty
 	\AutoLoader::registerNamespaces( [
 		// Keep this in sync with the "autoload" clause in /composer.json!
-		'Wikimedia\\Parsoid\\' => __DIR__ . "/../src",
+		'Wikimedia\\Parsoid\\' => __DIR__ . "/../src/",
 		// And this is from autoload-dev
 		'Wikimedia\\Parsoid\\Tools\\' => __DIR__ . "/../tools/",
 	] );
 
 	abstract class Maintenance extends \Maintenance {
-		private $requiresParsoid;
-
-		/**
-		 * @param bool $requiresParsoid Whether parsoid-specific processing
-		 *   should be done (default: true)
-		 */
-		public function __construct( bool $requiresParsoid = true ) {
-			parent::__construct();
-			$this->requiresParsoid = $requiresParsoid;
-			if ( $this->requiresParsoid ) {
-				$this->requireExtension( 'Parsoid' );
-			}
-		}
 
 		/**
 		 * @inheritDoc
@@ -77,22 +65,20 @@ if ( $parsoidMode === 'integrated' ) {
 		}
 
 		public function addDefaultParams(): void {
-			if ( $this->requiresParsoid ) {
-				$this->addOption(
-					'integrated',
-					'Run parsoid integrated with a host MediaWiki installation ' .
+			$this->addOption(
+				'integrated',
+				'Run parsoid integrated with a host MediaWiki installation ' .
 					'at MW_INSTALL_PATH'
-				);
-				$this->addOption(
-					'standalone',
-					'Run parsoid standalone, communicating with a host MediaWiki ' .
+			);
+			$this->addOption(
+				'standalone',
+				'Run parsoid standalone, communicating with a host MediaWiki ' .
 					'using network API (see --domain option)'
-				);
-				$this->addOption(
-					'mock',
-					'Use mock environment instead of api or standalone'
-				);
-			}
+			);
+			$this->addOption(
+				'mock',
+				'Use mock environment instead of api or standalone'
+			);
 			parent::addDefaultParams();
 		}
 
@@ -130,38 +116,34 @@ if ( $parsoidMode === 'integrated' ) {
 } else {
 	/* Use Parsoid's stand-alone clone of the Maintenance framework */
 	require_once __DIR__ . '/../vendor/autoload.php';
+	error_reporting( E_ALL );
 
 	abstract class Maintenance extends OptsProcessor {
-		/** @var bool Whether to perform Parsoid-specific processing */
-		private $requiresParsoid;
-
-		/**
-		 * @param bool $requiresParsoid Whether parsoid-specific processing
-		 *   should be done (default: true)
-		 */
-		public function __construct( bool $requiresParsoid = true ) {
-			parent::__construct();
-			$this->requiresParsoid = $requiresParsoid;
+		public function addDefaultParams(): void {
+			if ( $this->suppressParsoidModeOptions() ) {
+				parent::addDefaultParams();
+				return;
+			}
+			$this->addOption(
+				'integrated',
+				'Run parsoid integrated with a host MediaWiki installation ' .
+					'at MW_INSTALL_PATH'
+			);
+			$this->addOption(
+				'standalone',
+				'Run parsoid standalone, communicating with a host MediaWiki ' .
+					'using network API (see --domain option)'
+			);
+			$this->addOption(
+				'mock',
+				'Use mock environment instead of api or standalone'
+			);
+			parent::addDefaultParams();
 		}
 
-		public function addDefaultParams(): void {
-			if ( $this->requiresParsoid ) {
-				$this->addOption(
-					'integrated',
-					'Run parsoid integrated with a host MediaWiki installation ' .
-					'at MW_INSTALL_PATH'
-				);
-				$this->addOption(
-					'standalone',
-					'Run parsoid standalone, communicating with a host MediaWiki ' .
-					'using network API (see --domain option)'
-				);
-				$this->addOption(
-					'mock',
-					'Use mock environment instead of api or standalone'
-				);
-			}
-			parent::addDefaultParams();
+		/** Allow subclasses to suppress the --integrated/--standalone options */
+		public function suppressParsoidModeOptions(): bool {
+			return false;
 		}
 
 		/**

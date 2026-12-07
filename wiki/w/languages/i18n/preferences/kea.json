@@ -1,10 +1,10 @@
 {
 	"@metadata": {
 		"authors": [
-			"Quintino Lopes Castro Tavares",
-			"Waldyrious",
 			"GrogeXaKaba",
-			"Letra.berdi"
+			"Letra.berdi",
+			"Quintino Lopes Castro Tavares",
+			"Waldyrious"
 		]
 	},
 	"preferences": "Prifirénsas",
@@ -129,6 +129,8 @@
 	"prefs-description-watchlist": "Jiria i kustumiza lista di pájinas ki bu ta kunpanha.",
 	"prefs-editwatchlist": "Idita lista di pájinas biziadu",
 	"prefs-editwatchlist-label": "Idita antradas di bu lista di pájinas biziadu:",
+	"prefs-editwatchlistlabels-label": "Idita itikétas di lista di pájinas biziadu:",
+	"prefs-managewatchlistlabels": "Udja i jiria itikétas di bu lista di pájinas biziadu",
 	"prefs-editwatchlist-edit": "Udja i ramuve titlus di bu lista di pájinas biziadu",
 	"prefs-editwatchlist-raw": "Idita lista di pájinas biziadu na fórma di testu",
 	"prefs-editwatchlist-clear": "Sbazia bu lista di pájinas biziadu",
@@ -140,6 +142,8 @@
 	"tog-watchlistunwatchlinks": "Pui markadoris dirétu pa bizia/txa di bizia ({{int:Watchlist-unwatch}}/{{int:Watchlist-unwatch-undo}}) na pájinas biziadu ki tevi alterasons (ta mesti JavaScript pa funsona)",
 	"rcfilters-watchlist-preference-label": "Uza nterfási diferenti di JavaScript",
 	"prefs-changeswatchlist": "Alterasons izibidu",
+	"tog-watchstar-expiry": "Priúdu di ténpu padron na lista di pájinas biziadu pa pájinas podu manualmenti na el:",
+	"tog-watch-expiry": "Priúdu di ténpu padron:",
 	"tog-watchlisthideminor": "Sukundi alterasons pikénu di lista di pájinas biziadu",
 	"tog-watchlisthidebots": "Sukundi idisons di robô di lista di pájinas biziadu",
 	"tog-watchlisthideown": "Sukundi nhas idison di lista di pájinas biziadu",
@@ -163,6 +167,7 @@
 	"searchlimit-help": "Nunbru másimu: $1",
 	"search-thumbnail-extra-namespaces-label": "Izibi miniaturas na Spisial:Piskiza na kunputadoris di méza",
 	"prefs-advancedsearchoptions": "Opusons vansadu",
+	"prefs-misc": "Divérsus",
 	"prefs-reset-confirm": "Aian, N kre radifini nhas prifirénsa.",
 	"restoreprefs": "Rastora tudu kunfigurason padron"
 }

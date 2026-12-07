@@ -1,18 +1,21 @@
 {
 	"@metadata": {
 		"authors": [
-			"Mbs262",
-			"Mansil alfalb",
 			"GoEThe",
-			"Maria Manuela Silva"
+			"Mansil alfalb",
+			"Maria Manuela Silva",
+			"Mbs262"
 		]
 	},
+	"cdx-breadcrumb-navigation-label": "Trilho de navegação",
+	"cdx-breadcrumb-overflow-label": "Mais opções de navegação",
 	"cdx-chip-input-chip-added": "Chip $1 foi adicionado.",
 	"cdx-chip-input-chip-removed": "Chip $1 foi removido.",
 	"cdx-input-chip-aria-description": "Pressione \"Enter\" para editar ou \"Delete\" para remover.",
 	"cdx-dialog-close-button-label": "Fechar",
 	"cdx-label-optional-flag": "(opcional)",
 	"cdx-message-dismiss-button-label": "Fechar",
+	"cdx-popover-close-button-label": "Fechar",
 	"cdx-search-input-search-button-label": "Pesquisar",
 	"cdx-table-select-all-label": "Selecionar todas as linhas",
 	"cdx-table-select-row-label": "Selecionar linha $1 de $2",
@@ -29,5 +32,6 @@
 	"cdx-table-pagination-status-message-indeterminate-long": "A mostrar resultados $1–$2 de muitos",
 	"cdx-table-pagination-status-message-indeterminate-short": "$1–$2 de muitos",
 	"cdx-table-pagination-status-message-indeterminate-final": "A mostrar o(s) último(s) {{PLURAL:$1|$1 resultado|$1 resultados}}",
-	"cdx-table-pagination-status-message-pending": "A carregar resultados..."
+	"cdx-table-pagination-status-message-pending": "A carregar resultados...",
+	"cdx-table-no-data-message": "Não há dados disponíveis."
 }

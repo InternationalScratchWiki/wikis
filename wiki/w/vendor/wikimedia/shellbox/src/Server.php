@@ -1,4 +1,5 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Shellbox;
 
@@ -21,19 +22,15 @@ use Throwable;
  *
  *   require __DIR__ . '/vendor/autoload.php';
  *   Shellbox\Server::main();
- *
  */
 class Server {
-	/** @var array */
-	private $config;
+	private array $config;
 	/** @var bool[] */
-	private $forgottenConfig = [];
-	/** @var Logger */
-	private $logger;
-	/** @var ClientLogHandler|null */
-	private $clientLogHandler;
+	private array $forgottenConfig = [];
+	private Logger $logger;
+	private ?ClientLogHandler $clientLogHandler;
 
-	private const DEFAULT_CONFIG = [
+	private const array DEFAULT_CONFIG = [
 		'allowedActions' => [ 'call', 'shell' ],
 		'allowedRoutes' => null,
 		'routeSpecs' => [],
@@ -97,7 +94,7 @@ class Server {
 		if ( $base[-1] !== '/' ) {
 			$base .= '/';
 		}
-		if ( substr_compare( $url, $base, 0, strlen( $base ) ) !== 0 ) {
+		if ( !str_starts_with( $url, $base ) ) {
 			throw new ShellboxError( "Request URL does not match configured base path", 404 );
 		}
 		$baseLength = strlen( $base );
@@ -228,12 +225,12 @@ class Server {
 		$formatter = new LineFormatter( $this->getConfig( 'logFormat' ) );
 		$jsonFormatter = new JsonFormatter( JsonFormatter::BATCH_MODE_NEWLINES );
 
-		if ( strlen( $this->getConfig( 'logFile' ) ) ) {
+		if ( $this->getConfig( 'logFile' ) ) {
 			$handler = new StreamHandler( $this->getConfig( 'logFile' ) );
 			$handler->setFormatter( $formatter );
 			$this->logger->pushHandler( $handler );
 		}
-		if ( strlen( $this->getConfig( 'jsonLogFile' ) ) ) {
+		if ( $this->getConfig( 'jsonLogFile' ) ) {
 			$handler = new StreamHandler( $this->getConfig( 'jsonLogFile' ) );
 			$handler->setFormatter( $jsonFormatter );
 			$this->logger->pushHandler( $handler );
@@ -310,14 +307,14 @@ class Server {
 
 	/**
 	 * Handle an error
-	 * @param int $level
-	 * @param string $message
-	 * @param string $file
-	 * @param int $line
-	 * @return never
+	 * @throws ShellboxError
 	 */
-	public function handleError( $level, $message, $file, $line ) {
-		throw new ShellboxError( "PHP error in $file line $line: $message" );
+	public function handleError( int $level, string $message, string $file, int $line ): void {
+		if ( ( error_reporting() & $level ) === 0 ) {
+			// ignore suppressed errors, and any levels not covered by error_reporting()
+		} else {
+			throw new ShellboxError( "PHP error in $file line $line: $message" );
+		}
 	}
 
 	/**

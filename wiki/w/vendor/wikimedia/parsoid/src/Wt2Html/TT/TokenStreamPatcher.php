@@ -3,19 +3,22 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Wt2Html\TT;
 
-use Wikimedia\Parsoid\NodeData\DataParsoid;
+use Wikimedia\Parsoid\Core\SourceRange;
+use Wikimedia\Parsoid\Core\SourceString;
+use Wikimedia\Parsoid\Tokens\CommentTk;
+use Wikimedia\Parsoid\Tokens\EmptyLineTk;
 use Wikimedia\Parsoid\Tokens\EndTagTk;
 use Wikimedia\Parsoid\Tokens\EOFTk;
-use Wikimedia\Parsoid\Tokens\KV;
 use Wikimedia\Parsoid\Tokens\NlTk;
 use Wikimedia\Parsoid\Tokens\SelfclosingTagTk;
 use Wikimedia\Parsoid\Tokens\TagTk;
 use Wikimedia\Parsoid\Tokens\Token;
+use Wikimedia\Parsoid\Tokens\XMLTagTk;
 use Wikimedia\Parsoid\Utils\PHPUtils;
 use Wikimedia\Parsoid\Utils\PipelineUtils;
 use Wikimedia\Parsoid\Utils\TokenUtils;
-use Wikimedia\Parsoid\Wt2Html\PegTokenizer;
-use Wikimedia\Parsoid\Wt2Html\TokenTransformManager;
+use Wikimedia\Parsoid\Wt2Html\TokenHandlerPipeline;
+use Wikimedia\WikiPEG\SyntaxError;
 
 /**
  * This class is an attempt to fixup the token stream to reparse strings
@@ -27,266 +30,403 @@ use Wikimedia\Parsoid\Wt2Html\TokenTransformManager;
  * given that we dont have a preprocessor.  This will be a grab-bag of
  * heuristics and tricks to handle different scenarios.
  */
-class TokenStreamPatcher extends TokenHandler {
-	private PegTokenizer $tokenizer;
-
-	/** @var int|null */
-	private $srcOffset;
-
+class TokenStreamPatcher extends LineBasedHandler {
+	private ?SourceRange $srcOffset;
 	private bool $sol;
-
-	private array $tokenBuf;
+	/**
+	 * This buffers whitespace, nls, and rendering-transparent tokens
+	 * like category link tags.
+	 */
+	private array $nlWsMetaTokenBuf;
 	private int $wikiTableNesting;
 	/** True only for top-level & attribute value pipelines */
 	private bool $inIndependentParse;
+	private ?array $tplInfo;
+	private ?array $trReparseBuf;
 
-	/** @var Token|null */
-	private $lastConvertedTableCellToken;
-
-	/** @var SelfclosingTagTk|null */
-	private $tplStartToken = null;
-
-	/** @var NlTk|null */
-	private $discardableNlTk = null;
-
-	public function __construct( TokenTransformManager $manager, array $options ) {
+	public function __construct( TokenHandlerPipeline $manager, array $options ) {
 		$newOptions = [ 'tsp' => true ] + $options;
 		parent::__construct( $manager, $newOptions );
-		$this->tokenizer = new PegTokenizer( $this->env );
 		$this->reset();
 	}
 
 	/**
 	 * Resets any internal state for this token handler.
 	 *
-	 * @param array $parseOpts
+	 * @param array $options
 	 */
-	public function resetState( array $parseOpts ): void {
-		parent::resetState( $parseOpts );
-		$this->inIndependentParse = $this->atTopLevel || isset( $this->options['attrExpansion'] );
+	public function resetState( array $options ): void {
+		parent::resetState( $options );
+		$this->inIndependentParse = $this->atTopLevel
+			// Attribute expansion is effectively its own document context
+			|| isset( $this->options['attrExpansion'] )
+			// Ext-tag processing is effectively its own document context
+			|| isset( $this->options['extTag'] );
 	}
 
-	private function reset() {
-		$this->srcOffset = 0;
+	private function reset(): void {
+		// XXX: T405759 should initialize source better
+		$this->srcOffset = new SourceRange( 0, 0, $this->env->topFrame->getSource() );
 		$this->sol = true;
-		$this->tokenBuf = [];
+		$this->nlWsMetaTokenBuf = [];
 		$this->wikiTableNesting = 0;
-		// This marker tries to track the most recent table-cell token (td/th)
-		// that was converted to string. For those, we want to get rid
-		// of their corresponding mw:TSRMarker meta tag.
-		//
-		// This marker is set when we convert a td/th token to string
-		//
-		// This marker is cleared in one of the following scenarios:
-		// 1. When we clear a mw:TSRMarker corresponding to the token set earlier
-		// 2. When we change table nesting
-		// 3. When we hit a tr/td/th/caption token that wasn't converted to string
-		$this->lastConvertedTableCellToken = null;
+		$this->tplInfo = null;
+		$this->trReparseBuf = null;
+	}
+
+	private function getResultTokens( array $ret ): array {
+		// Emit buffered newlines (and a transclusion meta-token, if any)
+		if ( count( $this->nlWsMetaTokenBuf ) > 0 ) {
+			$ret = array_merge( $this->nlWsMetaTokenBuf, $ret );
+			$this->nlWsMetaTokenBuf = [];
+		}
+		return $ret;
 	}
 
 	/**
 	 * @inheritDoc
 	 */
-	public function onNewline( NlTk $token ): ?TokenHandlerResult {
-		$self = $this;
-		$this->env->log( 'trace/tsp', $this->pipelineId,
-			static function () use ( $self, $token ) {
-				return "(indep=" . ( $self->inIndependentParse ? "yes" : "no " ) .
-					";sol=" . ( $self->sol ? "yes" : "no " ) . ') ' .
+	public function onNewline( NlTk $token ): ?array {
+		$this->env->trace( 'tsp', $this->pipelineId,
+			function () use ( $token ) {
+				return "(indep=" . ( $this->inIndependentParse ? "yes" : "no " ) .
+					";sol=" . ( $this->sol ? "yes" : "no " ) . ') ' .
 					PHPUtils::jsonEncode( $token );
 			}
 		);
-		$this->srcOffset = $token->dataParsoid->tsr->end ?? null;
-		if ( $this->sol && $this->tplStartToken ) {
-			// When using core preprocessor, start-of-line start is forced by
-			// inserting a newline in certain cases (the "T2529 hack"). In the
-			// legacy parser, the T2529 hack is never applied if the template was
-			// already at the start of the line (the `!$piece['lineStart']`
-			// check in Parser::braceSubstitution where T2529 is handled), but
-			// that context (`$this->sol`) isn't passed through when Parsoid
-			// invokes the core preprocessor. Thus, when $this->sol is true,
-			// prepare to (if the following tokens warrant it) remove an unnecessary
-			// T2529 newline added by the legacy preprocessor.
-			$this->discardableNlTk = $token;
+		if ( $this->trReparseBuf ) {
+			$ret = $this->processTrReparseBuf( $token );
+			$this->trReparseBuf = null;
+		} else {
+			$ret = [];
 		}
-		$this->tokenBuf[] = $token;
+		// These need to be after reprocessing to ensure
+		// we always end up in the correct state after.
+		$this->resetSrcOffset( $token->dataParsoid->tsr ?? null );
 		$this->sol = true;
-		return new TokenHandlerResult( [] );
+		$this->nlWsMetaTokenBuf[] = $token;
+		$this->env->trace( 'tsp', $this->pipelineId, " ---> ", $ret );
+		return $ret;
 	}
 
 	/**
 	 * @inheritDoc
 	 */
-	public function onEnd( EOFTk $token ): ?TokenHandlerResult {
-		$res = $this->onAny( $token );
+	public function onEnd( EOFTk $token ): ?array {
+		if ( $this->trReparseBuf ) {
+			$ret = $this->processTrReparseBuf();
+			$this->trReparseBuf = null;
+		} else {
+			$ret = [];
+		}
+		PHPUtils::pushArray( $ret, $this->onAny( $token ) );
 		$this->reset();
-		return $res;
+		$this->env->trace( 'tsp', $this->pipelineId, " ---> ", $ret );
+		return $ret;
 	}
 
 	/**
 	 * Clear start of line info
 	 */
-	private function clearSOL() {
+	private function clearSOL(): void {
 		// clear tsr and sol flag
 		$this->srcOffset = null;
 		$this->sol = false;
 	}
 
 	/**
-	 * Fully reprocess the output tokens from the tokenizer through
-	 * all the other handlers in stage 2.
-	 *
-	 * @param int|false $srcOffset See TokenUtils::shiftTokenTSR, which has b/c for null
-	 * @param array $toks
-	 * @param bool $popEOF
-	 * @return array
+	 * Reprocess source to tokens as they would be entering the
+	 * TokenStreamPatcher, ie. expanded to the end of stage 2
 	 */
-	private function reprocessTokens( $srcOffset, array $toks, bool $popEOF = false ): array {
-		// Update tsr
-		TokenUtils::shiftTokenTSR( $toks, $srcOffset );
-
+	private function reprocessTokens(
+		?SourceRange $srcOffsets, string $str, bool $sol, ?string $startRule = null
+	): array {
+		$missingSrcOffsets = ( $srcOffsets === null );
+		// Use 'start' and 'source' of $srcOffsets but recompute the 'end'
+		$srcOffsets = new SourceRange(
+			( $srcOffsets->start ?? 0 ),
+			( $srcOffsets->start ?? 0 ) + strlen( $str ),
+			$srcOffsets->source ?? new SourceString( $str )
+		);
+		// This string effectively came from a template, so tag it as 'inTemplate'
+		$inTemplate = ( $this->tplInfo !== null );
+		$pipelineOpts = [
+			'inTemplate' => $inTemplate,
+			'expandTemplates' => !$inTemplate,
+		];
 		$toks = (array)PipelineUtils::processContentInPipeline(
 			$this->env,
 			$this->manager->getFrame(),
-			$toks,
+			$str,
 			[
-				'pipelineType' => 'peg-tokens-to-expanded-tokens',
-				'pipelineOpts' => [],
-				'sol' => true,
-				'toplevel' => $this->atTopLevel,
-			]
+				'pipelineType' => 'wikitext-to-expanded-tokens',
+				'pipelineOpts' => $pipelineOpts,
+				'sol' => $sol,
+				// processTrReparseBuf gets us here from a top-level content pipeline,
+				// but the content itself came from a template. In that situation, the
+				// pipeline isn't processing top-level content, and isn't at 'toplevel'.
+				'toplevel' => $this->atTopLevel && !$inTemplate,
+				'srcOffsets' => $srcOffsets,
+			] + ( $startRule !== null ? [ 'startRule' => $startRule ] : [] )
 		);
-
-		if ( $popEOF ) {
-			array_pop( $toks ); // pop EOFTk
+		TokenUtils::stripEOFTkFromTokens( $toks );
+		if ( $missingSrcOffsets ) {
+			// Clear the TSR information from these tokens
+			TokenUtils::shiftTokenTSR( $toks, null );
 		}
 		return $toks;
 	}
 
-	private function convertTokenToString( Token $token ): array {
-		$da = $token->dataParsoid;
-		$tsr = $da->tsr ?? null;
+	private function reprocessTrReparseBufViaOnAny(): array {
+		// Reset state for reprocessing
+		$this->tplInfo = $this->trReparseBuf['trTplInfo'];
+		$this->clearSOL();
+		// Pop tr & reset trReparseBuf -- we don't want to repopulate trReparseBuf!
+		$tokens = $this->trReparseBuf['tokens'];
+		$ret = $this->nlWsMetaTokenBuf;
+		$ret[] = array_shift( $tokens );
+		$this->nlWsMetaTokenBuf = [];
+		$this->trReparseBuf = null;
+
+		// Reprocess the rest
+		$this->env->trace( 'tsp', $this->pipelineId, "*** START REPROCESSING BUFFER VIA ONANY ***" );
+		// @phan-suppress-next-line PhanTypeSuspiciousNonTraversableForeach
+		foreach ( $tokens as $tok ) {
+			$res = $this->onAnyInternal( $tok );
+			if ( $res ) {
+				PHPUtils::pushArray( $ret, $res );
+			}
+		}
+		$this->env->trace( 'tsp', $this->pipelineId, "*** END REPROCESSING BUFFER ***" );
+		return $ret;
+	}
+
+	/**
+	 * If $nlTk is null, this is EOF scenario
+	 */
+	private function processTrReparseBuf( ?NlTk $nlTk = null ): array {
+		if ( !isset( $this->trReparseBuf['endMeta'] ) ) {
+			return $this->reprocessTrReparseBufViaOnAny();
+		}
+
+		// We have to parse these buffered tokens as attribute of the <tr>
+		if ( $this->tplInfo !== null ) {
+			// FIXME: Cannot reliably support this when we need to
+			// glue part of this unclosed template's content into
+			// the <tr>'s attributes that came from a different template.
+			//
+			// So, bail and let things be as is.
+			return $this->reprocessTrReparseBufViaOnAny();
+		}
+
+		$frameSrc = $this->manager->getFrame()->getSource();
+		$srcOffsets = $this->manager->getSrcOffsets();
+
+		// Both these TSR properties will exist because they come from
+		// the top-level content and the tokenizer sets TSR offsets.
+		$tr = $this->trReparseBuf['tr'];
+		$endMeta = $this->trReparseBuf['endMeta'];
+		$source = $endMeta->dataParsoid->tsr->source ?? $srcOffsets->source ?? $frameSrc;
+		$metaEndTSR = $endMeta->dataParsoid->tsr->end;
+		$lineEndTSR = $nlTk ? $nlTk->dataParsoid->tsr->start : $srcOffsets->end;
+
+		// Stitch new wikitext to include content found after template-end-meta
+		$extraAttrSrc = PHPUtils::safeSubstr(
+			$source->getSrcText(),
+			$metaEndTSR, $lineEndTSR - $metaEndTSR
+		);
+		if ( !$extraAttrSrc ) {
+			return $this->reprocessTrReparseBufViaOnAny();
+		}
+
+		$toks = $this->trReparseBuf['tokens'];
+		$this->env->trace( 'tsp', $this->pipelineId,
+			static function () use ( $toks ) {
+				return "*** REPROCESSING TR WITH TOKENS ***" .
+					PHPUtils::jsonEncode( $toks );
+			}
+		);
+
+		$freshSrc = ( $tr->dataParsoid->startTagSrc ?? '|-' ) .
+			( $tr->dataParsoid->getTemp()->attrSrc ?? '' ) .
+			$extraAttrSrc;
+
+		$newTRTokens = $this->reprocessTokens(
+			null, $freshSrc, true, "table_row_tag"
+		);
+		// Remove mw:ExpandedAttributes info since this is already
+		// embedded inside an outer template wrapper.
+		$newTR = $newTRTokens[0];
+		$newTR->removeAttribute( 'typeof' );
+		$newTR->removeAttribute( 'about' );
+		$newTR->dataMw = null;
+
+		// Drop the original TR from the buffered tokens
+		array_shift( $this->trReparseBuf['tokens'] );
+
+		// * Tokens between tr & endMeta have to be trailing comments or WS
+		//   because anything else would have been tokenized by the grammar
+		//   as the tr's attributes.
+		// * All tokens after this have been absorbed into $tr's attributes
+		$newTRTokens[] = $endMeta;
+
+		// Update endMeta TSR since it now wraps the entire line
+		$endMeta->dataParsoid->tsr->end = $lineEndTSR;
+		return $this->getResultTokens( $newTRTokens );
+	}
+
+	/**
+	 * @return array<string|Token>
+	 */
+	private function convertNonHTMLTokenToString( Token $token ): array {
+		$dp = $token->dataParsoid;
+		$tsr = $dp->tsr ?? null;
 
 		if ( $tsr && $tsr->end > $tsr->start ) {
 			// > will only hold if these are valid numbers
-			$str = $tsr->substr( $this->manager->getFrame()->getSrcText() );
+			$str = $tsr->substr( $this->manager->getFrame()->getSource() );
 			// sol === false ensures that the pipe will not be parsed as a <td>/listItem again
-			$toks = $this->tokenizer->tokenizeSync( $str, [ 'sol' => false ] );
-			return $this->reprocessTokens( $tsr->start, $toks, true );
-		} elseif ( !empty( $da->autoInsertedStart ) && !empty( $da->autoInsertedEnd ) ) {
+			return $this->reprocessTokens( $tsr, $str, false );
+		} elseif ( !empty( $dp->autoInsertedStart ) && !empty( $dp->autoInsertedEnd ) ) {
 			return [ '' ];
 		} else {
-			// SSS FIXME: What about "!!" and "||"??
-			switch ( $token->getName() ) {
-				case 'td':
-					return [ '|' ];
-				case 'th':
-					return [ '!' ];
-				case 'tr':
-					return [ '|-' ];
-				case 'caption':
-					return [ $token instanceof TagTk ? '|+' : '' ];
-				case 'table':
-					return [ $token instanceof EndTagTk ? '|}' : $token ];
-				case 'listItem':
-					return [ implode( '', $token->getAttributeV( 'bullets' ) ) ];
+			$tokenName = ( $token instanceof XMLTagTk ) ? $token->getName() : '';
+			if ( $tokenName === 'listItem' ) {
+				return [ implode( '', $token->getAttributeV( 'bullets' ) ) ];
+			} elseif ( !in_array( $tokenName, [ 'table', 'caption', 'tr', 'td', 'th' ], true ) ) {
+				return [ $token ];
 			}
 
-			// No conversion if we get here
-			return [ $token ];
+			// Only table tags from here on
+			$buf = $dp->startTagSrc ?? null;
+			if ( !$buf ) {
+				switch ( $tokenName ) {
+					case 'td':
+						$buf = ( $dp->stx ?? '' ) === 'row' ? '||' : '|';
+						break;
+					case 'th':
+						$buf = ( $dp->stx ?? '' ) === 'row' ? '!!' : '!';
+						break;
+					case 'tr':
+						$buf = '|-';
+						break;
+					case 'caption':
+						$buf = $token instanceof TagTk ? '|+' : '';
+						break;
+					case 'table':
+						if ( $token instanceof EndTagTk ) {
+							// Won't have attributes. Bail early!
+							return [ '|}' ];
+						}
+						$buf = '{|';
+						break;
+				}
+			}
+
+			// Extract attributes
+			$needsRetokenization = false;
+			$cellAttrSrc = $dp->getTemp()->attrSrc ?? null;
+			if ( $cellAttrSrc ) {
+				// Copied from TableFixups::convertAttribsToContent
+				if ( preg_match( "#['[{<]#", $cellAttrSrc ) ) {
+					$needsRetokenization = true;
+				}
+				$buf .= $cellAttrSrc;
+				if ( in_array( $tokenName, [ 'caption', 'td', 'th' ], true ) ) {
+					$buf .= $dp->attrSepSrc ?? '|';
+				}
+			} else {
+				$buf .= $dp->attrSepSrc ?? '';
+			}
+
+			if ( $needsRetokenization ) {
+				// sol === false ensures that the pipe will not be parsed as td/th/tr/table/caption
+				$useTsr = $tsr?->start !== null;
+				return $this->reprocessTokens(
+					$useTsr ? $tsr : $this->srcOffset,
+					$buf, false );
+			} else {
+				return [ $buf ];
+			}
 		}
 	}
 
 	/**
 	 * @inheritDoc
 	 */
-	public function onAny( $token ): ?TokenHandlerResult {
+	public function onAny( $token ): ?array {
 		try {
 			return $this->onAnyInternal( $token );
 		} finally {
-			// Ensure we always clean up discardableNlTk and tplStartToken even
+			// Ensure we always clean up 'atStart' even
 			// in the presence of exceptions.
-			$this->discardableNlTk = null;
-			if ( $this->tplStartToken !== $token ) {
-				$this->tplStartToken = null;
+			if ( $this->tplInfo && $this->tplInfo['startMeta'] !== $token ) {
+				$this->tplInfo['atStart'] = false;
 			}
 		}
 	}
 
 	/**
-	 * The legacy parser's "T2529 hack" attempts to ensure templates are
-	 * always evaluated in start-of-line context by prepending a newline
-	 * if necessary.  However, it is inconsistent: in particular it
-	 * only treats }| : ; # * as SOL-sensitive tokens, neglecting ==
-	 * (headings) and ! | |} (in table context).
-	 *
-	 * If we're using the core preprocessor for template expansion:
-	 *  - The core preprocessor as invoked by Parsoid will always insert the
-	 *    newline in the "T2529 cases" (even though it's not necessary; Parsoid
-	 *    is already in SOL mode) *HOWEVER*
-	 *  - As described in ::onNewline() above, the newline insertion is
-	 *    /supposed/ to be suppressed if the template was *already*
-	 *    at the start of the line.  So we need to strip the unnecessarily
-	 *    added NlTk to avoid "extra" whitespace in Parsoid's expansion.
-	 *     Ex: "{{my-tpl}}" in sol-context which will get expanded to "\n*foo"
-	 *     but the "\n" wasn't necessary
-	 *
-	 * If we're in native preprocessor mode:
-	 *  - If we are in SOL state, we don't need to add a newline.
-	 *  - If we are not in SOL state, we need to insert a newline in 'T2529' cases.
-	 *    Ex: "{{my-tpl}}" in sol-context which expands to "*foo" but in
-	 *    non-sol context expands to "\n*foo"
-	 *
-	 * @param string $tokenName
+	 * @param string|Token $token
+	 * @return ?array<string|Token>
 	 */
-	private function handleT2529Hack( string $tokenName ): void {
-		// Core's
-		if ( $tokenName === 'table' || $tokenName === 'listItem' ) {
-			// We're in a context when the core preprocessor would apply
-			// the "T2529 hack" to ensure start-of-line context.
-			if ( $this->discardableNlTk ) {
-				// We're using core preprocessor and were already at
-				// the start of the line, so the core preprocessor wouldn't
-				// actually have inserted a newline here.  Swallow up ours.
-				array_pop( $this->tokenBuf );
-			} elseif ( !$this->sol &&
-				$this->tplStartToken &&
-				$this->env->nativeTemplateExpansionEnabled()
+	public function onAnyInternal( $token ): ?array {
+		$abortedTrReparse = false;
+		if ( $this->trReparseBuf !== null ) {
+			if ( $token instanceof XMLTagTk &&
+				in_array( $token->getName(), [ 'td', 'th', 'tr', 'caption', 'table' ], true )
 			) {
-				// Native preprocessor; add a newline in "T2529 cases"
-				// for correct whitespace. (Remember that this only happens
-				// if we weren't already at the start of the line.)
-				// Add a newline & force SOL
-				$this->tokenBuf[] = new NlTk( null );
-				$this->sol = true;
+				// Abort token gluing if we encounter a table tag. This effectively
+				// implies that we are missing a newline in the token stream.
+				// This can happen because we lost a newline during preprocessing.
+				// Ex: {{1x|1=\nx\n}} strips the newlines.
+				$tokens = $this->reprocessTrReparseBufViaOnAny();
+				$abortedTrReparse = true;
+			} elseif ( $token instanceof SelfclosingTagTk &&
+				TokenUtils::hasTypeOf( $token, 'mw:Includes/IncludeOnly' )
+			) {
+				// includeonly directives should be entirely skipped and
+				// make everything messy if they include "\n" internally.
+				// So, we abort tr-reprocessing support if we encounter them.
+				$tokens = $this->reprocessTrReparseBufViaOnAny();
+				$abortedTrReparse = true;
+			} else {
+				if ( $token instanceof SelfclosingTagTk ) {
+					if ( TokenUtils::hasTypeOf( $token, 'mw:Transclusion/End' ) ) {
+						if ( !isset( $this->trReparseBuf['endMeta'] ) ) {
+							$this->trReparseBuf['endMeta'] = $token;
+						}
+						$this->tplInfo = null;
+					} elseif ( TokenUtils::hasTypeOf( $token, 'mw:Transclusion' ) ) {
+						$this->tplInfo = [ 'startMeta' => $token, 'atStart' => true ];
+					}
+				}
+				// Buffer and return.
+				// The buffer will be reprocessed when a NlTk is encountered.
+				$this->trReparseBuf['tokens'][] = $token;
+				return [];
 			}
+		} else {
+			$tokens = [];
 		}
-	}
 
-	/**
-	 * @param mixed $token
-	 * @return ?TokenHandlerResult
-	 */
-	public function onAnyInternal( $token ): ?TokenHandlerResult {
-		$self = $this;
-		$this->env->log( 'trace/tsp', $this->pipelineId,
-			static function () use ( $self, $token ) {
-				return "(indep=" . ( $self->inIndependentParse ? "yes" : "no " ) .
-					";sol=" . ( $self->sol ? "yes" : "no " ) . ') ' .
+		$this->env->trace( 'tsp', $this->pipelineId,
+			function () use ( $token ) {
+				return "(indep=" . ( $this->inIndependentParse ? "yes" : "no " ) .
+					";sol=" . ( $this->sol ? "yes" : "no " ) . ') ' .
 					PHPUtils::jsonEncode( $token );
 			}
 		);
 
-		$tokens = [ $token ];
-		$tc = TokenUtils::getTokenType( $token );
-		switch ( $tc ) {
-			case 'string':
+		$tokens[] = $token;
+		switch ( true ) {
+			case is_string( $token ):
 				// While we are buffering newlines to suppress them
 				// in case we see a category, buffer all intervening
 				// white-space as well.
-				if ( count( $this->tokenBuf ) > 0 && preg_match( '/^\s*$/D', $token ) ) {
-					$this->tokenBuf[] = $token;
-					return new TokenHandlerResult( [] );
+				if ( count( $this->nlWsMetaTokenBuf ) > 0 && preg_match( '/^\s*$/D', $token ) ) {
+					$this->nlWsMetaTokenBuf[] = $token;
+					return [];
 				}
 
 				// This is only applicable where we use Parsoid's (broken) native preprocessor.
@@ -297,7 +437,7 @@ class TokenStreamPatcher extends TokenHandler {
 				// fix to T2529.
 				$T2529hack = false;
 				if ( $this->env->nativeTemplateExpansionEnabled() &&
-					$this->tplStartToken &&
+					( $this->tplInfo['atStart'] ?? false ) &&
 					preg_match( '/^(?:{\\||[:;#*])/', $token )
 				) {
 					// Add a newline & force SOL
@@ -306,7 +446,7 @@ class TokenStreamPatcher extends TokenHandler {
 					// only occurs if we weren't already at the start of
 					// the line (see discussion in ::onNewline() above).
 					if ( !$this->sol ) {
-						$this->tokenBuf[] = new NlTk( null );
+						$this->nlWsMetaTokenBuf[] = new NlTk( null );
 						$this->sol = true;
 					}
 				}
@@ -317,30 +457,32 @@ class TokenStreamPatcher extends TokenHandler {
 					if ( $this->inIndependentParse && str_starts_with( $token, '{|' ) ) {
 						// Reparse string with the 'table_start_tag' rule
 						// and fully reprocess them.
-						$retoks = $this->tokenizer->tokenizeAs( $token, 'table_start_tag', /* sol */true );
-						if ( $retoks === false ) {
+						try {
+							$tokens = $this->reprocessTokens(
+								$this->srcOffset, $token,
+								true, 'table_start_tag' );
+							$this->wikiTableNesting++;
+						} catch ( SyntaxError ) {
 							// XXX: The string begins with table start syntax,
 							// we really shouldn't be here. Anything else on the
 							// line would get swallowed up as attributes.
 							$this->env->log( 'error', 'Failed to tokenize table start tag.' );
 							$this->clearSOL();
-						} else {
-							$tokens = $this->reprocessTokens( $this->srcOffset, $retoks );
-							$this->wikiTableNesting++;
-							$this->lastConvertedTableCellToken = null;
 						}
 					} elseif ( $this->inIndependentParse && $T2529hack ) { // {| has been handled above
-						$retoks = $this->tokenizer->tokenizeAs( $token, 'list_item', /* sol */true );
-						if ( $retoks === false ) {
+						try {
+							$tokens = $this->reprocessTokens(
+								$this->srcOffset, $token,
+								true, 'list_item' );
+						} catch ( SyntaxError ) {
 							$this->env->log( 'error', 'Failed to tokenize list item.' );
 							$this->clearSOL();
-						} else {
-							$tokens = $this->reprocessTokens( $this->srcOffset, $retoks );
 						}
 					} elseif ( preg_match( '/^\s*$/D', $token ) ) {
-						// White-space doesn't change SOL state
-						// Update srcOffset
-						$this->srcOffset += strlen( $token );
+						// White-space doesn't change SOL state. Update srcOffset.
+						if ( $this->srcOffset !== null ) {
+							$this->srcOffset = $this->srcOffset->offset( strlen( $token ) );
+						}
 					} else {
 						$this->clearSOL();
 					}
@@ -349,61 +491,52 @@ class TokenStreamPatcher extends TokenHandler {
 				}
 				break;
 
-			case 'CommentTk':
-				// Comments don't change SOL state
+			case $token instanceof CommentTk:
+			case $token instanceof EmptyLineTk:
+				// Comments / EmptyLines don't change SOL state
 				// Update srcOffset
-				$this->srcOffset = $token->dataParsoid->tsr->end ?? null;
+				$this->resetSrcOffset( $token->dataParsoid->tsr ?? null );
 				break;
 
-			case 'SelfclosingTagTk':
+			case $token instanceof SelfclosingTagTk:
 				if ( $token->getName() === 'meta' && ( $token->dataParsoid->stx ?? '' ) !== 'html' ) {
+					$this->resetSrcOffset( $token->dataParsoid->tsr ?? null );
 					if ( TokenUtils::hasTypeOf( $token, 'mw:Transclusion' ) ) {
-						$this->tplStartToken = $token;
-					}
-					$this->srcOffset = $token->dataParsoid->tsr->end ?? null;
-					if ( count( $this->tokenBuf ) > 0 &&
-						TokenUtils::hasTypeOf( $token, 'mw:Transclusion' )
-					) {
-						// If we have buffered newlines, we might very well encounter
-						// a category link, so continue buffering.
-						$this->tokenBuf[] = $token;
-						return new TokenHandlerResult( [] );
+						$this->tplInfo = [ 'startMeta' => $token, 'atStart' => true ];
+						if ( count( $this->nlWsMetaTokenBuf ) > 0 ) {
+							// If we have buffered newlines, we might very well encounter
+							// a category link, so continue buffering.
+							$this->nlWsMetaTokenBuf[] = $token;
+							return [];
+						}
+					} elseif ( TokenUtils::hasTypeOf( $token, 'mw:Transclusion/End' ) ) {
+						$this->tplInfo = null;
 					}
 				} elseif ( TokenUtils::isSolTransparentLinkTag( $token ) ) {
-					// Replace buffered newline & whitespace tokens with mw:EmptyLine
-					// meta-tokens. This tunnels them through the rest of the transformations
+					// Replace buffered newline & whitespace tokens with EmptyLineTk tokens.
+					// This tunnels them through the rest of the transformations
 					// without affecting them. During HTML building, they are expanded
 					// back to newlines / whitespace.
-					$n = count( $this->tokenBuf );
+					$n = count( $this->nlWsMetaTokenBuf );
 					if ( $n > 0 ) {
 						$i = 0;
 						while ( $i < $n &&
-							!( $this->tokenBuf[$i] instanceof SelfclosingTagTk )
+							!( $this->nlWsMetaTokenBuf[$i] instanceof SelfclosingTagTk )
 						) {
 							$i++;
 						}
 
-						$dp = new DataParsoid;
-						$dp->tokens = array_slice( $this->tokenBuf, 0, $i );
 						$toks = [
-							new SelfclosingTagTk( 'meta',
-								[ new KV( 'typeof', 'mw:EmptyLine' ) ],
-								$dp
-							)
+							new EmptyLineTk( array_slice( $this->nlWsMetaTokenBuf, 0, $i ) )
 						];
 						if ( $i < $n ) {
-							$toks[] = $this->tokenBuf[$i];
+							$toks[] = $this->nlWsMetaTokenBuf[$i];
 							if ( $i + 1 < $n ) {
-								$dp = new DataParsoid;
-								$dp->tokens = array_slice( $this->tokenBuf, $i + 1 );
-								$toks[] = new SelfclosingTagTk( 'meta',
-									[ new KV( 'typeof', 'mw:EmptyLine' ) ],
-									$dp
-								);
+								$toks[] = new EmptyLineTk( array_slice( $this->nlWsMetaTokenBuf, $i + 1 ) );
 							}
 						}
 						$tokens = array_merge( $toks, $tokens );
-						$this->tokenBuf = [];
+						$this->nlWsMetaTokenBuf = [];
 					}
 					$this->clearSOL();
 				} else {
@@ -411,40 +544,47 @@ class TokenStreamPatcher extends TokenHandler {
 				}
 				break;
 
-			case 'TagTk':
+			case $token instanceof TagTk:
 				if ( $this->inIndependentParse && !TokenUtils::isHTMLTag( $token ) ) {
 					$tokenName = $token->getName();
-					$this->handleT2529Hack( $tokenName );
 					if ( $tokenName === 'listItem' && isset( $this->options['attrExpansion'] ) ) {
 						// Convert list items back to bullet wikitext in attribute context
-						$tokens = $this->convertTokenToString( $token );
+						$tokens = $this->convertNonHTMLTokenToString( $token );
 					} elseif ( $tokenName === 'table' ) {
-						$this->lastConvertedTableCellToken = null;
 						$this->wikiTableNesting++;
 					} elseif ( in_array( $tokenName, [ 'td', 'th', 'tr', 'caption' ], true ) ) {
 						if ( $this->wikiTableNesting === 0 ) {
-							if ( $token->getName() === 'td' || $token->getName() === 'th' ) {
-								$this->lastConvertedTableCellToken = $token;
+							$tokens = $this->convertNonHTMLTokenToString( $token );
+						} elseif ( $this->tplInfo && $tokenName === 'tr' ) {
+							// We may have to reparse attributes of this <tr>.
+							// So, track relevant info.
+							$this->trReparseBuf = [
+								'tr' => $token,
+								'trTplInfo' => $this->tplInfo,
+								'tokens' => [ $token ]
+							];
+							if ( $abortedTrReparse ) {
+								// If we have tokens from a previous trReparseBuf that was
+								// aborted and reprocessed above, we need to emit them now.
+								// So, dont return []. But, pop the $tr we are buffering above.
+								array_pop( $tokens );
+							} else {
+								return [];
 							}
-							$tokens = $this->convertTokenToString( $token );
-						} else {
-							$this->lastConvertedTableCellToken = null;
 						}
 					}
 				}
 				$this->clearSOL();
 				break;
 
-			case 'EndTagTk':
+			case $token instanceof EndTagTk:
 				if ( $this->inIndependentParse && !TokenUtils::isHTMLTag( $token ) ) {
 					if ( $this->wikiTableNesting > 0 ) {
 						if ( $token->getName() === 'table' ) {
-							$this->lastConvertedTableCellToken = null;
 							$this->wikiTableNesting--;
 						}
 					} elseif ( $token->getName() === 'table' || $token->getName() === 'caption' ) {
-						// Convert this to "|}"
-						$tokens = $this->convertTokenToString( $token );
+						$tokens = $this->convertNonHTMLTokenToString( $token );
 					}
 				}
 				$this->clearSOL();
@@ -454,11 +594,16 @@ class TokenStreamPatcher extends TokenHandler {
 				break;
 		}
 
-		// Emit buffered newlines (and a transclusion meta-token, if any)
-		if ( count( $this->tokenBuf ) > 0 ) {
-			$tokens = array_merge( $this->tokenBuf, $tokens );
-			$this->tokenBuf = [];
+		$tokens = $this->getResultTokens( $tokens );
+		$this->env->trace( 'tsp', $this->pipelineId, " ---> ", $tokens );
+		return $tokens;
+	}
+
+	private function resetSrcOffset( ?SourceRange $tsr ): void {
+		if ( $tsr?->end === null ) {
+			$this->srcOffset = null;
+		} else {
+			$this->srcOffset = new SourceRange( $tsr->end, $tsr->end, $tsr->source );
 		}
-		return new TokenHandlerResult( $tokens );
 	}
 }
