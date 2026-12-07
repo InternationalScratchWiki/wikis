@@ -114,10 +114,9 @@ $wgLocaltimezone = "UTC";
 # modified to use extension on Sept 19, 2020 by Kenny2scratch
 wfLoadExtension( 'OSBlocks' );
 
-# Wikis must be able to connect to each other.
-wfLoadExtension( 'Interwiki' );
-# Bureaucrats must be able to configure that connection.
+# Bureaucrats must be able to configure interwikis.
 $wgGroupPermissions['bureaucrat']['interwiki'] = true;
+
 # WikiEditor extension is mandatory.
 wfLoadExtension( 'WikiEditor' );
 
