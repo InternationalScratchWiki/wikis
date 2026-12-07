@@ -16,7 +16,7 @@ $wgSitename = "Scratch Wiki";
 $wgLanguageCode = "en";
 $wgLogo	= "/w/images/Wiki.png";
 
-// This was the setting that broke everything, goddamnit.
+// This was the setting that broke everything, dagnabbit.
 //$wgArticlePath = "$wgScriptPath/$1";
 // from Kenny2scratch: I kept this ^ here because it's so hilarious
 

@@ -46,7 +46,7 @@ if (!$wiki) {
 
 $wgCacheEpoch = max( $wgCacheEpoch, gmdate( 'YmdHis', @filemtime( __FILE__ ) ) );
 
-$confRoot = '/home/scratchwiki/web/config';
-require_once "$confRoot/DefaultCS.php";
-require_once "$confRoot/$wiki/LocalSettings.php";
-require_once "$confRoot/CommonSettings.php";
+$swgRepoRoot = dirname(dirname(__DIR__));
+require_once "$swgRepoRoot/config/DefaultCS.php";
+require_once "$swgRepoRoot/config/$wiki/LocalSettings.php";
+require_once "$swgRepoRoot/config/CommonSettings.php";
