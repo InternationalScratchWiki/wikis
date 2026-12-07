@@ -72,7 +72,8 @@ wfLoadExtension( 'scratch-confirmaccount-v3-webhooks' );
 # MobileDetect extension - added 2023-04-09 by Kenny2scratch at request of Gohoski
 wfLoadExtension('MobileDetect');
 
-wfLoadExtension('mediawiki-elections');
+// Disabled until next election by PR #3
+//wfLoadExtension('mediawiki-elections');
 $wgElectionActive = false;
 $wgElectionId = '25409c21-00d2-498e-8569-5bfa48b1705c';
 $wgElectionCandidates = ['Scratch_craft_2', 'Idey_programm', 'Veniamin6'];
