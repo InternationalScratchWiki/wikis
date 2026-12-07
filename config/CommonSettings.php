@@ -32,10 +32,10 @@ $wgDBTableOptions = 'ENGINE=InnoDB, DEFAULT CHARSET=' . $swgDB[$wiki]['charset']
 $wgMainCacheType = CACHE_ACCEL;
 $wgSessionCacheType = CACHE_DB;
 $wgMemCachedServers = [];
-$wgCacheDirectory = "/home/scratchwiki/web/cache/$wiki";
-// file cache originally enabled Janaury 13, 2019
+$wgCacheDirectory = "$swgRepoRoot/cache/$wiki";
+// file cache originally enabled January 13, 2019
 $wgUseFileCache = true;
-$wgFileCacheDirectory = "/home/scratchwiki/web/cache/$wiki";
+$wgFileCacheDirectory = "$swgRepoRoot/cache/$wiki";
 
 # Wikis must have account request emails.
 $wgEmergencyContact = "contact@scratch-wiki.info";
@@ -63,6 +63,10 @@ $wgHashedUploadDirectory = $swgDB[$wiki]['uploadHashing'];
 // do not run jobs since we have a cron job for that
 $wgJobRunRate = 0.0;// 0.25;
 $wgRunJobsAsync = true;
+
+// Many of our extensions do not support Parsoid yet.
+// added Dec 2026 by Kenny2scratch
+$wgUseParsoidParser = false;
 
 // manually set search type because it defaults to dummy for some reason
 // added Oct 25, 2020 by Kenny2scratch
@@ -339,7 +343,7 @@ if ($swgUseForeignFiles) {
 			'class' => 'ForeignDBRepo',
 			'name' => $code . 'wiki',
 			'url' => "https://$code.scratch-wiki.info/w/images",
-			'directory' => "/home/scratchwiki/web/wiki/w/images/$code",
+			'directory' => "$swgRepoRoot/wiki/w/images/$code",
 			'hashLevels' => $data['uploadHashing'] ? 2 : 0,
 			'dbType' => 'mysql',
 			'dbServer' => 'localhost',
@@ -347,6 +351,7 @@ if ($swgUseForeignFiles) {
 			'dbPassword' => $data['password'],
 			'dbName' => $data['name'],
 			'dbFlags' => DBO_DEFAULT,
+			'dbSchema' => null,
 			'hasSharedCache' => false,
 			'tablePrefix' => $data['prefix'],
 			'descBaseUrl' => "https://$code.scratch-wiki.info/wiki/File:",
@@ -364,7 +369,7 @@ if ($swgDebugLogs) {
 		// 'rdbms', // serverprofis 2026-10-02: abgeschaltet (/home voll)
 		'ratelimit',
 	] as $logger ) {
-		$wgDebugLogGroups[$logger] = "/home/scratchwiki/web/logs/$wiki/$date-$logger.log";
+		$wgDebugLogGroups[$logger] = "$swgRepoRoot/logs/$wiki/$date-$logger.log";
 	}
 }
 
