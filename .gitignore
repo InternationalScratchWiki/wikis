@@ -1,8 +1,10 @@
 /wiki/w/cache
 /wiki/w/images
 /wiki/w/logs
+/wiki/w/tests
 /wiki/w/maintenance/.mw*_history
-cache/
+cache/*
+!/wiki/w/includes
 logs/
 error_log
 .ftpquota
