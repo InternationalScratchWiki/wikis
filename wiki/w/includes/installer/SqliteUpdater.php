@@ -3,21 +3,7 @@
 /**
  * Sqlite-specific updater.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Installer
  */
@@ -25,12 +11,11 @@
 namespace MediaWiki\Installer;
 
 use FixInconsistentRedirects;
+use FixWrongPasswordPrefixes;
 use MediaWiki\Maintenance\FixAutoblockLogTitles;
 use MigrateExternallinks;
-use MigrateRevisionActorTemp;
 use MigrateRevisionCommentTemp;
 use PopulateUserIsTemp;
-use UpdateRestrictions;
 
 /**
  * Class for handling updates to Sqlite databases.
@@ -41,84 +26,9 @@ use UpdateRestrictions;
  */
 class SqliteUpdater extends DatabaseUpdater {
 
+	/** @inheritDoc */
 	protected function getCoreUpdateList() {
 		return [
-			// 1.36
-			[ 'modifyField', 'content', 'content_id', 'patch-content-content_id-fix_not_null.sql' ],
-			[ 'modifyField', 'redirect', 'rd_title', 'patch-redirect-rd_title-varbinary.sql' ],
-			[ 'modifyField', 'pagelinks', 'pl_title', 'patch-pagelinks-pl_title-varbinary.sql' ],
-			[ 'modifyField', 'templatelinks', 'tl_title', 'patch-templatelinks-tl_title-varbinary.sql' ],
-			[ 'modifyField', 'imagelinks', 'il_to', 'patch-imagelinks-il_to-varbinary.sql' ],
-			[ 'modifyField', 'langlinks', 'll_title', 'patch-langlinks-ll_title-varbinary.sql' ],
-			[ 'modifyField', 'iwlinks', 'iwl_title', 'patch-iwlinks-iwl_title-varbinary.sql' ],
-			[ 'modifyField', 'category', 'cat_title', 'patch-category-cat_title-varbinary.sql' ],
-			[ 'modifyField', 'querycache', 'qc_title', 'patch-querycache-qc_title-varbinary.sql' ],
-			[ 'modifyField', 'querycachetwo', 'qcc_title', 'patch-querycachetwo-qcc_title-varbinary.sql' ],
-			[ 'modifyField', 'watchlist', 'wl_title', 'patch-watchlist-wl_title-varbinary.sql' ],
-			[ 'modifyField', 'protected_titles', 'pt_title', 'patch-protected_titles-pt_title-varbinary.sql' ],
-			[ 'modifyField', 'protected_titles', 'pt_expiry', 'patch-protected_titles-pt_expiry-drop-default.sql' ],
-			[ 'modifyField', 'ip_changes', 'ipc_rev_timestamp', 'patch-ip_changes-pc_rev_timestamp-drop-default.sql' ],
-			[ 'renameIndex', 'watchlist', 'namespace_title', 'wl_namespace_title', false,
-				'patch-watchlist-namespace_title-rename-index.sql' ],
-			[ 'modifyField', 'job', 'job_title', 'patch-job-job_title-varbinary.sql' ],
-			[ 'modifyField', 'slot_roles', 'role_id', 'patch-slot_roles-role_id-fix_not_null.sql' ],
-			[ 'modifyField', 'content_models', 'model_id', 'patch-content_models-model_id-fix_not_null.sql' ],
-			[ 'modifyField', 'categorylinks', 'cl_to', 'patch-categorylinks-cl_to-varbinary.sql' ],
-			[ 'modifyField', 'logging', 'log_title', 'patch-logging-log_title-varbinary.sql' ],
-			[ 'renameIndex', 'user_properties', 'user_properties_property', 'up_property', false,
-				'patch-user_properties-rename-index.sql' ],
-			[ 'renameIndex', 'sites', 'sites_global_key', 'site_global_key', false, 'patch-sites-rename-indexes.sql' ],
-			[ 'renameIndex', 'logging', 'type_time', 'log_type_time', false, 'patch-logging-rename-indexes.sql' ],
-			[ 'modifyField', 'filearchive', 'fa_name', 'patch-filearchive-fa_name.sql' ],
-			[ 'modifyField', 'oldimage', 'oi_name', 'patch-oldimage-oi_name-varbinary.sql' ],
-			[ 'modifyField', 'objectcache', 'exptime', 'patch-objectcache-exptime-notnull.sql' ],
-			[ 'modifyField', 'ipblocks', 'ipb_timestamp', 'patch-ipblocks-ipb_timestamp-drop-default.sql' ],
-			[ 'renameIndex', 'archive', 'name_title_timestamp', 'ar_name_title_timestamp', false,
-				'patch-archive-rename-name_title_timestamp-index.sql' ],
-			[ 'modifyField', 'image', 'img_name', 'patch-image-img_name-varbinary.sql' ],
-			[ 'renameIndex', 'site_identifiers', 'site_ids_key', 'si_key', false,
-				'patch-site_identifiers-rename-indexes.sql' ],
-			[ 'modifyField', 'recentchanges', 'rc_title', 'patch-recentchanges-rc_title-varbinary.sql' ],
-			[ 'renameIndex', 'recentchanges', 'new_name_timestamp', 'rc_new_name_timestamp', false,
-				'patch-recentchanges-rc_new_name_timestamp.sql' ],
-			[ 'modifyField', 'archive', 'ar_title', 'patch-archive-ar_title-varbinary.sql' ],
-			[ 'modifyField', 'page', 'page_title', 'patch-page-page_title-varbinary.sql' ],
-			[ 'modifyField', 'user', 'user_name', 'patch-user_table-updates.sql' ],
-
-			// 1.37
-			[ 'renameIndex', 'revision', 'page_timestamp', 'rev_page_timestamp', false,
-				'patch-revision-rename-index.sql' ],
-			[ 'addField', 'objectcache', 'modtoken', 'patch-objectcache-modtoken.sql' ],
-			[ 'modifyField', 'revision', 'rev_timestamp', 'patch-revision-rev_timestamp-drop-default.sql' ],
-			[ 'addIndex', 'oldimage', 'oi_timestamp', 'patch-oldimage-oi_timestamp.sql' ],
-			[ 'renameIndex', 'page', 'name_title', 'page_name_title', false,
-				'patch-page-rename-name_title-index.sql' ],
-			[ 'renameIndex', 'change_tag', 'change_tag_rc_tag_id', 'ct_rc_tag_id', false,
-				'patch-change_tag-rename-indexes.sql' ],
-
-			// 1.38
-			[ 'doConvertDjvuMetadata' ],
-			[ 'dropField', 'page_restrictions', 'pr_user', 'patch-drop-page_restrictions-pr_user.sql' ],
-			[ 'addTable', 'linktarget', 'patch-linktarget.sql' ],
-			[ 'dropIndex', 'revision', 'rev_page_id', 'patch-drop-rev_page_id.sql' ],
-			[ 'modifyField', 'page_restrictions', 'pr_page', 'patch-page_restrictions-pr_page.sql' ],
-			[ 'modifyField', 'page_props', 'pp_page', 'patch-page_props-pp_page.sql' ],
-			[ 'modifyField', 'ipblocks_restrictions', 'ir_value', 'patch-ipblocks_restrictions-ir_value.sql' ],
-			[ 'addField', 'templatelinks', 'tl_target_id', 'patch-templatelinks-target_id.sql' ],
-
-			// 1.39
-			[ 'addTable', 'user_autocreate_serial', 'patch-user_autocreate_serial.sql' ],
-			[ 'modifyField', 'ipblocks_restrictions', 'ir_ipb_id', 'patch-ipblocks_restrictions-ir_ipb_id.sql' ],
-			[ 'modifyField', 'ipblocks', 'ipb_id', 'patch-ipblocks-ipb_id.sql' ],
-			[ 'modifyField', 'user', 'user_editcount', 'patch-user-user_editcount.sql' ],
-			[ 'runMaintenance', MigrateRevisionActorTemp::class ],
-			[ 'dropTable', 'revision_actor_temp' ],
-			[ 'runMaintenance', UpdateRestrictions::class ],
-			[ 'dropField', 'page', 'page_restrictions', 'patch-page-drop-page_restrictions.sql' ],
-			[ 'migrateTemplatelinks' ],
-			[ 'modifyField', 'templatelinks', 'tl_namespace', 'patch-templatelinks-tl_title-nullable.sql' ],
-			[ 'dropField', 'templatelinks', 'tl_title', 'patch-templatelinks-drop-tl_title.sql' ],
-
 			// 1.40
 			[ 'addField', 'externallinks', 'el_to_path', 'patch-externallinks-el_to_path.sql' ],
 
@@ -146,15 +56,51 @@ class SqliteUpdater extends DatabaseUpdater {
 
 			// 1.43
 			[ 'migratePagelinks' ],
-			[ 'modifyField', 'revision', 'rev_id', 'patch-revision-cleanup.sql' ],
 			[ 'modifyField', 'change_tag', 'ct_rc_id', 'patch-change_tag-ct_rc_id.sql' ],
 			[ 'runMaintenance', \MigrateBlocks::class ],
 			[ 'dropTable', 'ipblocks' ],
 			[ 'dropField', 'pagelinks', 'pl_title', 'patch-pagelinks-drop-pl_title.sql' ],
 			[ 'addPostDatabaseUpdateMaintenance', FixAutoblockLogTitles::class ],
+
+			// 1.44
+			[ 'addTable', 'file', 'patch-file.sql' ],
+			[ 'addField', 'categorylinks', 'cl_target_id', 'patch-categorylinks-target_id.sql' ],
+			[ 'addTable', 'collation', 'patch-collation.sql' ],
+			[ 'dropTable', 'module_deps' ],
+
+			// 1.45
+			[ 'addTable', 'existencelinks', 'patch-existencelinks.sql' ],
+			[ 'runMaintenance', FixWrongPasswordPrefixes::class ],
+			[ 'addIndex', 'categorylinks', 'cl_timestamp_id', 'patch-categorylinks-cl_timestamp_id.sql' ],
+			[ 'migrateCategorylinks' ],
+			[ 'normalizeCollation' ],
+			[ 'modifyPrimaryKey', 'categorylinks', [ 'cl_from', 'cl_target_id' ], 'patch-categorylinks-pk.sql' ],
+			[ 'addIndex', 'recentchanges', 'rc_source_name_timestamp',
+				'patch-recentchanges-rc_source_name_timestamp.sql' ],
+			[ 'addIndex', 'recentchanges', 'rc_name_source_patrolled_timestamp',
+				'patch-recentchanges-rc_name_source_patrolled_timestamp.sql' ],
+			[ 'dropField', 'recentchanges', 'rc_new', 'patch-recentchanges-drop-rc_new.sql' ],
+			[ 'dropField', 'categorylinks', 'cl_to', 'patch-categorylinks-drop-cl_to-cl_collation.sql' ],
+
+			// 1.46
+			[ 'addTable', 'watchlist_label', 'patch-watchlist_label.sql' ],
+			[ 'dropField', 'recentchanges', 'rc_type', 'patch-recentchanges-drop-rc_type.sql' ],
+			[ 'dropField', 'archive', 'ar_sha1', 'patch-archive-drop-ar_sha1.sql' ],
+			[ 'dropField', 'revision', 'rev_sha1', 'patch-revision-drop-rev_sha1.sql' ],
+			[ 'dropField', 'objectcache', 'modtoken', 'patch-objectcache-drop-modtoken.sql' ],
+			[ 'addField', 'imagelinks', 'il_target_id', 'patch-imagelinks-add-il_target_id.sql' ],
+			[ 'migrateImagelinks' ],
+			[ 'modifyPrimaryKey', 'imagelinks', [ 'il_from', 'il_target_id' ], 'patch-imagelinks-pk.sql' ],
+			[ 'addMissingTalkPageWatchlistLabels' ],
+			[ 'dropField', 'imagelinks', 'il_to', 'patch-imagelinks-drop-il_to.sql' ],
+
+			// 1.47
+			[ 'addField', 'site_stats', 'ss_temp_users', 'patch-site_stats-temp_users.sql' ],
+			[ 'addIndex', 'file', 'file_type_name', 'patch-file-file_type_name.sql' ],
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getInitialUpdateKeys() {
 		return [
 			'filearchive-fa_major_mime-patch-fa_major_mime-chemical.sql',

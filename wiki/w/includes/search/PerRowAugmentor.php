@@ -1,15 +1,14 @@
 <?php
 
+namespace MediaWiki\Search;
+
 /**
  * Perform augmentation of each row and return composite result,
  * indexed by ID.
  */
 class PerRowAugmentor implements ResultSetAugmentor {
 
-	/**
-	 * @var ResultAugmentor
-	 */
-	private $rowAugmentor;
+	private ResultAugmentor $rowAugmentor;
 
 	/**
 	 * @param ResultAugmentor $augmentor Per-result augmentor to use.
@@ -35,3 +34,6 @@ class PerRowAugmentor implements ResultSetAugmentor {
 		return $data;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( PerRowAugmentor::class, 'PerRowAugmentor' );

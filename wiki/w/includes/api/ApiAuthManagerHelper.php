@@ -2,21 +2,7 @@
 /**
  * Copyright © 2016 Wikimedia Foundation and contributors
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @since 1.27
  */
@@ -27,10 +13,13 @@ use MediaWiki\Auth\AuthenticationRequest;
 use MediaWiki\Auth\AuthenticationResponse;
 use MediaWiki\Auth\AuthManager;
 use MediaWiki\Auth\CreateFromLoginAuthenticationRequest;
+use MediaWiki\Language\RawMessage;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
 use MediaWiki\Parser\Parser;
+use MediaWiki\User\UserIdentity;
+use MediaWiki\User\UserIdentityUtils;
 use UnexpectedValueException;
 use Wikimedia\ParamValidator\ParamValidator;
 
@@ -42,31 +31,35 @@ use Wikimedia\ParamValidator\ParamValidator;
  */
 class ApiAuthManagerHelper {
 
-	/** @var ApiBase API module, for context and parameters */
-	private $module;
-
 	/** @var string Message output format */
-	private $messageFormat;
+	private string $messageFormat;
 
 	private AuthManager $authManager;
+
+	private UserIdentityUtils $identityUtils;
 
 	/**
 	 * @param ApiBase $module API module, for context and parameters
 	 * @param AuthManager|null $authManager
+	 * @param UserIdentityUtils|null $identityUtils
 	 */
-	public function __construct( ApiBase $module, ?AuthManager $authManager = null ) {
-		$this->module = $module;
-
+	public function __construct(
+		private readonly ApiBase $module,
+		?AuthManager $authManager = null,
+		?UserIdentityUtils $identityUtils = null,
+	) {
 		$params = $module->extractRequestParams();
 		$this->messageFormat = $params['messageformat'] ?? 'wikitext';
-		$this->authManager = $authManager ?: MediaWikiServices::getInstance()->getAuthManager();
+		$this->authManager = $authManager ?? MediaWikiServices::getInstance()->getAuthManager();
+		// TODO: inject this as currently it's always taken from container
+		$this->identityUtils = $identityUtils ?? MediaWikiServices::getInstance()->getUserIdentityUtils();
 	}
 
 	/**
 	 * Static version of the constructor, for chaining
 	 * @param ApiBase $module API module, for context and parameters
 	 * @param AuthManager|null $authManager
-	 * @return ApiAuthManagerHelper
+	 * @return self
 	 */
 	public static function newForModule( ApiBase $module, ?AuthManager $authManager = null ) {
 		return new self( $module, $authManager );
@@ -112,10 +105,12 @@ class ApiAuthManagerHelper {
 		$status = $this->authManager->securitySensitiveOperationStatus( $operation );
 		switch ( $status ) {
 			case AuthManager::SEC_OK:
+				$this->authManager->securitySensitiveOperationDone( $operation );
 				return;
 
 			case AuthManager::SEC_REAUTH:
-				$this->module->dieWithError( 'apierror-reauthenticate' );
+				$this->module->dieWithError( [ 'apierror-reauthenticate', $operation ],
+					null, [ 'operation' => $operation ] );
 				// dieWithError prevents continuation
 
 			case AuthManager::SEC_FAIL:
@@ -146,12 +141,13 @@ class ApiAuthManagerHelper {
 	/**
 	 * Fetch and load the AuthenticationRequests for an action
 	 * @param string $action One of the AuthManager::ACTION_* constants
+	 * @param array $options Options to pass to AuthManager::getAuthenticationRequests()
 	 * @return AuthenticationRequest[]
 	 */
-	public function loadAuthenticationRequests( $action ) {
+	public function loadAuthenticationRequests( $action, $options = [] ) {
 		$params = $this->module->extractRequestParams();
 
-		$reqs = $this->authManager->getAuthenticationRequests( $action, $this->module->getUser() );
+		$reqs = $this->authManager->getAuthenticationRequests( $action, $this->module->getUser(), $options );
 
 		// Filter requests, if requested to do so
 		$wantedRequests = null;
@@ -225,6 +221,7 @@ class ApiAuthManagerHelper {
 			$res->status === AuthenticationResponse::UI ||
 			$res->status === AuthenticationResponse::RESTART
 		) {
+			$res->message ??= new RawMessage( '' );
 			$this->formatMessage( $ret, 'message', $res->message );
 			$ret['messagecode'] = ApiMessage::create( $res->message )->getApiCode();
 		}
@@ -247,18 +244,21 @@ class ApiAuthManagerHelper {
 	/**
 	 * Logs successful or failed authentication.
 	 * @param string $event Event type (e.g. 'accountcreation')
+	 * @param UserIdentity $performer
 	 * @param AuthenticationResponse $result Response or error message
 	 */
-	public function logAuthenticationResult( $event, AuthenticationResponse $result ) {
+	public function logAuthenticationResult( $event, UserIdentity $performer, AuthenticationResponse $result ) {
 		if ( !in_array( $result->status, [ AuthenticationResponse::PASS, AuthenticationResponse::FAIL ] ) ) {
 			return;
 		}
+		$accountType = $this->identityUtils->getShortUserTypeInternal( $performer );
 
 		$module = $this->module->getModuleName();
 		LoggerFactory::getInstance( 'authevents' )->info( "$module API attempt", [
 			'event' => $event,
 			'successful' => $result->status === AuthenticationResponse::PASS,
 			'status' => $result->message ? $result->message->getKey() : '-',
+			'accountType' => $accountType,
 			'module' => $module,
 		] );
 	}
@@ -287,8 +287,9 @@ class ApiAuthManagerHelper {
 			$describe = $req->describeCredentials();
 			$reqInfo = [
 				'id' => $req->getUniqueId(),
-				'metadata' => $req->getMetadata() + [ ApiResult::META_TYPE => 'assoc' ],
+				'metadata' => $req->getMetadata(),
 			];
+			ApiResult::setArrayType( $reqInfo['metadata'], 'assoc' );
 			switch ( $req->required ) {
 				case AuthenticationRequest::OPTIONAL:
 					$reqInfo['required'] = 'optional';
@@ -320,7 +321,7 @@ class ApiAuthManagerHelper {
 	 * Clean up a field array for output
 	 * @param array $fields
 	 * @phpcs:ignore Generic.Files.LineLength
-	 * @phan-param array{type:string,options:array,value:string,label:Message,help:Message,optional:bool,sensitive:bool,skippable:bool} $fields
+	 * @phan-param array{type:string,options?:array,value:string,label?:Message,help:Message,optional:bool,sensitive:bool,skippable:bool} $fields
 	 * @return array
 	 */
 	private function formatFields( array $fields ) {
@@ -341,7 +342,7 @@ class ApiAuthManagerHelper {
 				}, $field['options'] );
 				ApiResult::setArrayType( $ret['options'], 'assoc' );
 			}
-			$this->formatMessage( $ret, 'label', $field['label'] );
+			$this->formatMessage( $ret, 'label', $field['label'] ?? new RawMessage( '' ) );
 			$this->formatMessage( $ret, 'help', $field['help'] );
 			$ret['optional'] = !empty( $field['optional'] );
 			$ret['sensitive'] = !empty( $field['sensitive'] );

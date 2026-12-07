@@ -6,11 +6,11 @@
 	 *
 	 * A simple example:
 	 * ```
-	 * var file = new OO.ui.SelectFileWidget(),
+	 * var file = new OO.ui.SelectFileInputWidget(),
 	 *   button = new OO.ui.ButtonWidget( { label: 'Save' } ),
 	 *   upload = new mw.Upload;
 	 *
-	 * button.on( 'click', function () {
+	 * button.on( 'click', () => {
 	 *   upload.setFile( file.getValue() );
 	 *   upload.setFilename( file.getValue().name );
 	 *   upload.upload();
@@ -26,14 +26,14 @@
 	 *   stashPromise = $.Deferred();
 	 *
 	 * upload.setFile( file );
-	 * upload.uploadToStash().then( function () {
+	 * upload.uploadToStash().then( () => {
 	 *   stashPromise.resolve();
 	 * } );
 	 *
-	 * stashPromise.then( function () {
+	 * stashPromise.then( () => {
 	 *   upload.setFilename( 'foo' );
 	 *   upload.setText( 'bar' );
-	 *   upload.finishStashUpload().then( function () {
+	 *   upload.finishStashUpload().then( () => {
 	 *     console.log( 'Done!' );
 	 *   } );
 	 * } );
@@ -50,9 +50,15 @@
 
 		this.watchlist = false;
 		this.text = '';
+		this.autotext = false;
 		this.comment = '';
+		this.license = '';
+		this.copyStatus = '';
+		this.source = '';
 		this.filename = null;
 		this.file = null;
+		this.ignoreWarnings = false;
+		this.chunkSize = 5 * 1024 * 1024;
 		this.setState( Upload.State.NEW );
 
 		this.imageinfo = undefined;
@@ -83,6 +89,18 @@
 	};
 
 	/**
+	 * Set whether the file page wikitext should be generated server-side from
+	 * the comment, license, copyright status and source, overriding the text.
+	 *
+	 * @name mw.Upload.prototype.setAutoText
+	 * @method
+	 * @param {boolean} autotext
+	 */
+	UP.setAutoText = function ( autotext ) {
+		this.autotext = autotext;
+	};
+
+	/**
 	 * Set the filename, to be finalized on upload.
 	 *
 	 * @name mw.Upload.prototype.setFilename
@@ -101,10 +119,8 @@
 	 * @param {string} filekey
 	 */
 	UP.setFilekey = function ( filekey ) {
-		const upload = this;
-
 		this.setState( Upload.State.STASHED );
-		this.stashPromise = $.Deferred().resolve( ( data ) => upload.api.uploadFromStash( filekey, data ) );
+		this.stashPromise = $.Deferred().resolve( ( data ) => this.api.uploadFromStash( filekey, data ) );
 	};
 
 	/**
@@ -164,6 +180,61 @@
 	};
 
 	/**
+	 * Set the license template for the upload.
+	 *
+	 * @name mw.Upload.prototype.setLicense
+	 * @method
+	 * @param {string} license
+	 */
+	UP.setLicense = function ( license ) {
+		this.license = license;
+	};
+
+	/**
+	 * Set the copyright status for the upload.
+	 *
+	 * @name mw.Upload.prototype.setCopyStatus
+	 * @method
+	 * @param {string} copyStatus
+	 */
+	UP.setCopyStatus = function ( copyStatus ) {
+		this.copyStatus = copyStatus;
+	};
+
+	/**
+	 * Set the source for the upload.
+	 *
+	 * @name mw.Upload.prototype.setSource
+	 * @method
+	 * @param {string} source
+	 */
+	UP.setSource = function ( source ) {
+		this.source = source;
+	};
+
+	/**
+	 * Set whether to ignore upload warnings when publishing.
+	 *
+	 * @name mw.Upload.prototype.setIgnoreWarnings
+	 * @method
+	 * @param {boolean} ignoreWarnings
+	 */
+	UP.setIgnoreWarnings = function ( ignoreWarnings ) {
+		this.ignoreWarnings = ignoreWarnings;
+	};
+
+	/**
+	 * Set the chunk size used for chunked uploads, in bytes.
+	 *
+	 * @name mw.Upload.prototype.setChunkSize
+	 * @method
+	 * @param {number} chunkSize
+	 */
+	UP.setChunkSize = function ( chunkSize ) {
+		this.chunkSize = chunkSize;
+	};
+
+	/**
 	 * Get the text of the file page, to be created on file upload.
 	 *
 	 * @name mw.Upload.prototype.getText
@@ -172,6 +243,17 @@
 	 */
 	UP.getText = function () {
 		return this.text;
+	};
+
+	/**
+	 * Get whether the file page wikitext should be generated server-side.
+	 *
+	 * @name mw.Upload.prototype.getAutoText
+	 * @method
+	 * @return {boolean}
+	 */
+	UP.getAutoText = function () {
+		return this.autotext;
 	};
 
 	/**
@@ -216,6 +298,61 @@
 	 */
 	UP.getComment = function () {
 		return this.comment;
+	};
+
+	/**
+	 * Get the license for the upload.
+	 *
+	 * @name mw.Upload.prototype.getLicense
+	 * @method
+	 * @return {string}
+	 */
+	UP.getLicense = function () {
+		return this.license;
+	};
+
+	/**
+	 * Get the copyright status for the upload.
+	 *
+	 * @name mw.Upload.prototype.getCopyStatus
+	 * @method
+	 * @return {string}
+	 */
+	UP.getCopyStatus = function () {
+		return this.copyStatus;
+	};
+
+	/**
+	 * Get the source for the upload.
+	 *
+	 * @name mw.Upload.prototype.getSource
+	 * @method
+	 * @return {string}
+	 */
+	UP.getSource = function () {
+		return this.source;
+	};
+
+	/**
+	 * Check if upload warnings will be ignored when publishing.
+	 *
+	 * @name mw.Upload.prototype.getIgnoreWarnings
+	 * @method
+	 * @return {boolean}
+	 */
+	UP.getIgnoreWarnings = function () {
+		return this.ignoreWarnings;
+	};
+
+	/**
+	 * Get the chunk size used for chunked uploads, in bytes.
+	 *
+	 * @name mw.Upload.prototype.getChunkSize
+	 * @method
+	 * @return {number}
+	 */
+	UP.getChunkSize = function () {
+		return this.chunkSize;
 	};
 
 	/**
@@ -297,8 +434,6 @@
 	 * @return {jQuery.Promise}
 	 */
 	UP.upload = function () {
-		const upload = this;
-
 		if ( !this.getFile() ) {
 			return $.Deferred().reject( 'No file to upload. Call setFile to add one.' );
 		}
@@ -310,19 +445,20 @@
 		this.setState( Upload.State.UPLOADING );
 
 		return this.api.chunkedUpload( this.getFile(), {
-			watchlist: ( this.getWatchlist() ) ? 1 : undefined,
+			watchlist: ( this.getWatchlist() ) ? 'watch' : undefined,
+			ignorewarnings: this.getIgnoreWarnings(),
 			comment: this.getComment(),
 			filename: this.getFilename(),
 			text: this.getText()
-		} ).then( ( result ) => {
-			upload.setState( Upload.State.UPLOADED );
-			upload.imageinfo = result.upload.imageinfo;
+		}, this.getChunkSize() ).then( ( result ) => {
+			this.setState( Upload.State.UPLOADED );
+			this.imageinfo = result.upload.imageinfo;
 			return result;
 		}, ( errorCode, result ) => {
 			if ( result && result.upload && result.upload.warnings ) {
-				upload.setState( Upload.State.WARNING, result );
+				this.setState( Upload.State.WARNING, result );
 			} else {
-				upload.setState( Upload.State.ERROR, result );
+				this.setState( Upload.State.ERROR, result );
 			}
 			return $.Deferred().reject( errorCode, result );
 		} );
@@ -336,8 +472,6 @@
 	 * @return {jQuery.Promise}
 	 */
 	UP.uploadToStash = function () {
-		const upload = this;
-
 		if ( !this.getFile() ) {
 			return $.Deferred().reject( 'No file to upload. Call setFile to add one.' );
 		}
@@ -351,17 +485,19 @@
 		this.stashPromise = this.api.chunkedUploadToStash( this.getFile(), {
 			ignorewarnings: true,
 			filename: this.getFilename()
-		} ).then( ( finishStash ) => {
-			upload.setState( Upload.State.STASHED );
+		}, this.getChunkSize() ).then( ( finishStash ) => {
+			this.setState( Upload.State.STASHED );
 			return finishStash;
 		}, ( errorCode, result ) => {
 			if ( result && result.upload && result.upload.warnings ) {
-				upload.setState( Upload.State.WARNING, result );
+				this.setState( Upload.State.WARNING, result );
 			} else {
-				upload.setState( Upload.State.ERROR, result );
+				this.setState( Upload.State.ERROR, result );
 			}
 			return $.Deferred().reject( errorCode, result );
-		} );
+		},
+		// jQuery's .then() only relays progress notifications with a filter.
+		( progressValue ) => progressValue );
 
 		return this.stashPromise;
 	};
@@ -374,30 +510,32 @@
 	 * @return {jQuery.Promise}
 	 */
 	UP.finishStashUpload = function () {
-		const upload = this;
-
 		if ( !this.stashPromise ) {
 			return $.Deferred().reject( 'This upload has not been stashed, please upload it to the stash first.' );
 		}
 
 		return this.stashPromise.then( ( finishStash ) => {
-			upload.setState( Upload.State.UPLOADING );
+			this.setState( Upload.State.UPLOADING );
 
 			return finishStash( {
-				ignorewarnings: false,
-				watchlist: ( upload.getWatchlist() ) ? 1 : undefined,
-				comment: upload.getComment(),
-				filename: upload.getFilename(),
-				text: upload.getText()
+				watchlist: ( this.getWatchlist() ) ? 'watch' : undefined,
+				ignorewarnings: this.getIgnoreWarnings(),
+				comment: this.getComment(),
+				filename: this.getFilename(),
+				text: this.getText(),
+				license: this.getLicense(),
+				copystatus: this.getCopyStatus(),
+				source: this.getSource(),
+				autotext: this.getAutoText()
 			} ).then( ( result ) => {
-				upload.setState( Upload.State.UPLOADED );
-				upload.imageinfo = result.upload.imageinfo;
+				this.setState( Upload.State.UPLOADED );
+				this.imageinfo = result.upload.imageinfo;
 				return result;
 			}, ( errorCode, result ) => {
 				if ( result && result.upload && result.upload.warnings ) {
-					upload.setState( Upload.State.WARNING, result );
+					this.setState( Upload.State.WARNING, result );
 				} else {
-					upload.setState( Upload.State.ERROR, result );
+					this.setState( Upload.State.ERROR, result );
 				}
 				return $.Deferred().reject( errorCode, result );
 			} );

@@ -1,9 +1,9 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Context\Hook;
 
 use MediaWiki\Context\IContextSource;
-use Skin;
+use MediaWiki\Skin\Skin;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -27,3 +27,6 @@ interface RequestContextCreateSkinHook {
 	 */
 	public function onRequestContextCreateSkin( $context, &$skin );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( RequestContextCreateSkinHook::class, 'MediaWiki\\Hook\\RequestContextCreateSkinHook' );

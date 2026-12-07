@@ -2,35 +2,23 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use HttpStatus;
+use MediaWiki\Content\CodeHighlighterOptions;
 use MediaWiki\Context\DerivativeContext;
 use MediaWiki\Html\Html;
 use MediaWiki\Json\FormatJson;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Output\OutputPage;
+use MediaWiki\Request\ContentSecurityPolicy;
 use MediaWiki\ResourceLoader as RL;
 use MediaWiki\SpecialPage\SpecialPage;
+use Wikimedia\Http\HttpStatus;
 use Wikimedia\ParamValidator\ParamValidator;
 
 /**
@@ -229,6 +217,9 @@ abstract class ApiFormatBase extends ApiBase {
 			return; // skip any initialization
 		}
 
+		if ( $mime !== 'text/html' ) {
+			ContentSecurityPolicy::sendRestrictiveHeader();
+		}
 		$this->getMain()->getRequest()->response()->header( "Content-Type: $mime; charset=utf-8" );
 
 		// Set X-Frame-Options API results (T41180)
@@ -293,13 +284,13 @@ abstract class ApiFormatBase extends ApiBase {
 					if ( !$this->getRequest()->wasPosted() ) {
 						$nonHtmlUrl = strtok( $this->getRequest()->getFullRequestURL(), '?' )
 							. '?' . $this->getRequest()->appendQueryValue( 'format', $lcformat );
-						$msg = $context->msg( 'api-format-prettyprint-header-hyperlinked' )
-							->params( $format, $lcformat, $nonHtmlUrl );
+						$msg = $context->msg( 'api-format-prettyprint-header-hyperlinked',
+							$format, $lcformat, $nonHtmlUrl );
 					} else {
-						$msg = $context->msg( 'api-format-prettyprint-header' )->params( $format, $lcformat );
+						$msg = $context->msg( 'api-format-prettyprint-header', $format, $lcformat );
 					}
 				} else {
-					$msg = $context->msg( 'api-format-prettyprint-header-only-html' )->params( $format );
+					$msg = $context->msg( 'api-format-prettyprint-header-only-html', $format );
 				}
 
 				$header = $msg->parseAsBlock();
@@ -323,9 +314,19 @@ abstract class ApiFormatBase extends ApiBase {
 			}
 
 			if ( $this->getHookRunner()->onApiFormatHighlight( $context, $result, $mime, $format ) ) {
-				$out->addHTML(
-					Html::element( 'pre', [ 'class' => 'api-pretty-content' ], $result )
-				);
+				$codeHighlighter = MediaWikiServices::getInstance()->getCodeHighlighter();
+				$codeLang = match ( $mime ) {
+					'text/javascript', 'application/json' => 'javascript',
+					'text/xml' => 'xml',
+					// pass unknown mime type as-is
+					default => $mime,
+				};
+				$highlightOutput = $codeHighlighter->highlight( $result, new CodeHighlighterOptions(
+					language: $codeLang,
+					classes: [ 'api-pretty-content' ],
+				) );
+				$out->addHTML( $highlightOutput->getHtml() );
+				$highlightOutput->getMetadata()->addToOutputPage( $out );
 			}
 
 			if ( $this->getIsWrappedHtml() ) {
@@ -378,6 +379,7 @@ abstract class ApiFormatBase extends ApiBase {
 		return $this->mBuffer;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		$ret = [];
 		if ( $this->getIsHtml() ) {
@@ -389,6 +391,7 @@ abstract class ApiFormatBase extends ApiBase {
 		return $ret;
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&meta=siteinfo&siprop=namespaces&format=' . $this->getModuleName()
@@ -396,6 +399,7 @@ abstract class ApiFormatBase extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Data_formats';
 	}

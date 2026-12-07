@@ -1,24 +1,10 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-use Wikimedia\AtEase\AtEase;
+namespace MediaWiki\Language\Dependency;
 
 /**
  * Depend on a file.
@@ -27,10 +13,16 @@ use Wikimedia\AtEase\AtEase;
  * @ingroup Language
  */
 class FileDependency extends CacheDependency {
-	/** @var string */
-	private $filename;
-	/** @var null|false|int */
-	private $timestamp;
+	/**
+	 * @var string
+	 * @private Make private when FileDependency_compat.php is removed
+	 */
+	protected $filename;
+	/**
+	 * @var null|false|int
+	 * @private Make private when FileDependency_compat.php is removed
+	 */
+	protected $timestamp;
 
 	/**
 	 * Create a file dependency
@@ -62,18 +54,15 @@ class FileDependency extends CacheDependency {
 
 	public function loadDependencyValues() {
 		if ( $this->timestamp === null ) {
-			AtEase::suppressWarnings();
 			# Dependency on a non-existent file stores "false"
 			# This is a valid concept!
-			$this->timestamp = filemtime( $this->filename );
-			AtEase::restoreWarnings();
+			$this->timestamp = self::getMTime( $this->filename );
 		}
 	}
 
-	public function isExpired() {
-		AtEase::suppressWarnings();
-		$lastmod = filemtime( $this->filename );
-		AtEase::restoreWarnings();
+	/** @inheritDoc */
+	public function isExpired( $callback = null ) {
+		$lastmod = self::getMTime( $this->filename );
 		if ( $lastmod === false ) {
 			if ( $this->timestamp === false ) {
 				# Still nonexistent
@@ -83,6 +72,9 @@ class FileDependency extends CacheDependency {
 			# Deleted
 			wfDebug( "Dependency triggered: {$this->filename} deleted." );
 
+			if ( is_callable( $callback ) ) {
+				$callback( "{$this->filename} was deleted" );
+			}
 			return true;
 		}
 
@@ -90,10 +82,26 @@ class FileDependency extends CacheDependency {
 			# Modified or created
 			wfDebug( "Dependency triggered: {$this->filename} changed." );
 
+			if ( is_callable( $callback ) ) {
+				$callback( "{$this->filename} mtime changed from {$this->timestamp} to $lastmod" );
+			}
 			return true;
 		}
 
 		# Not modified
 		return false;
+	}
+
+	/**
+	 * Like filemtime(), but returns false without a warning if the file does not exist.
+	 *
+	 * Optimization: Avoid error handling overhead during RebuildLocalisationCache for many files
+	 * expected to be missing. Warnings suppressed with the silence operator are still handled.
+	 *
+	 * @param string $filename
+	 * @return int|false
+	 */
+	private static function getMTime( string $filename ) {
+		return is_file( $filename ) ? filemtime( $filename ) : false;
 	}
 }

@@ -1,11 +1,14 @@
 <?php
+declare( strict_types = 1 );
 
 namespace MediaWiki\Parser\Parsoid;
 
-use MediaWiki\Languages\LanguageConverterFactory;
+use MediaWiki\Category\TrackingCategories;
+use MediaWiki\Language\LanguageConverterFactory;
 use MediaWiki\Parser\ParserFactory;
+use MediaWiki\Parser\Parsoid\Config\DataAccess;
 use MediaWiki\Parser\Parsoid\Config\PageConfigFactory;
-use Wikimedia\Parsoid\Config\DataAccess;
+use MediaWiki\Title\NamespaceInfo;
 use Wikimedia\Parsoid\Config\SiteConfig;
 use Wikimedia\Parsoid\Parsoid;
 
@@ -19,35 +22,21 @@ use Wikimedia\Parsoid\Parsoid;
  * @since 1.41
  * @internal May be combined with \ParserFactory or otherwise refactored
  *
- * @file
  * @ingroup Parser
+ *
+ * @note Eventually this may extend \ParserFactory
  */
-class ParsoidParserFactory /* eventually this may extend \ParserFactory */ {
-	private SiteConfig $siteConfig;
-	private DataAccess $dataAccess;
-	private PageConfigFactory $pageConfigFactory;
-	private LanguageConverterFactory $languageConverterFactory;
-	private ParserFactory $legacyParserFactory;
-
-	/**
-	 * @param SiteConfig $siteConfig
-	 * @param DataAccess $dataAccess
-	 * @param PageConfigFactory $pageConfigFactory
-	 * @param LanguageConverterFactory $languageConverterFactory
-	 * @param ParserFactory $legacyParserFactory
-	 */
+class ParsoidParserFactory {
 	public function __construct(
-		SiteConfig $siteConfig,
-		DataAccess $dataAccess,
-		PageConfigFactory $pageConfigFactory,
-		LanguageConverterFactory $languageConverterFactory,
-		ParserFactory $legacyParserFactory
+		private readonly SiteConfig $siteConfig,
+		private readonly DataAccess $dataAccess,
+		private readonly PageConfigFactory $pageConfigFactory,
+		private readonly LanguageConverterFactory $languageConverterFactory,
+		private readonly NamespaceInfo $namespaceInfo,
+		private readonly TrackingCategories $trackingCategories,
+		private readonly ParserFactory $legacyParserFactory,
+		private readonly PageBundleParserOutputConverter $pageBundleParserOutputConverter,
 	) {
-		$this->siteConfig = $siteConfig;
-		$this->dataAccess = $dataAccess;
-		$this->pageConfigFactory = $pageConfigFactory;
-		$this->languageConverterFactory = $languageConverterFactory;
-		$this->legacyParserFactory = $legacyParserFactory;
 	}
 
 	/**
@@ -61,7 +50,11 @@ class ParsoidParserFactory /* eventually this may extend \ParserFactory */ {
 			new Parsoid( $this->siteConfig, $this->dataAccess ),
 			$this->pageConfigFactory,
 			$this->languageConverterFactory,
-			$this->legacyParserFactory
+			$this->siteConfig,
+			$this->dataAccess,
+			$this->namespaceInfo,
+			$this->trackingCategories,
+			$this->pageBundleParserOutputConverter,
 		);
 	}
 }

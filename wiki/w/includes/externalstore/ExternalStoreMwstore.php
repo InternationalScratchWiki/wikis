@@ -1,23 +1,12 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\ExternalStore;
+
+use InvalidArgumentException;
 use MediaWiki\FileBackend\FileBackendGroup;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\WikiMap\WikiMap;
@@ -94,10 +83,11 @@ class ExternalStoreMwstore extends ExternalStoreMedium {
 		return $blobs;
 	}
 
+	/** @inheritDoc */
 	public function store( $backend, $data ) {
 		$be = $this->fbGroup->get( $backend );
 		// Get three random base 36 characters to act as shard directories
-		$rand = Wikimedia\base_convert( (string)mt_rand( 0, 46655 ), 10, 36, 3 );
+		$rand = \Wikimedia\base_convert( (string)mt_rand( 0, 46655 ), 10, 36, 3 );
 		// Make sure ID is roughly lexicographically increasing for performance
 		$gen = MediaWikiServices::getInstance()->getGlobalIdGenerator();
 		$id = str_pad( $gen->newTimestampedUID128( 32 ), 26, '0', STR_PAD_LEFT );
@@ -122,6 +112,7 @@ class ExternalStoreMwstore extends ExternalStoreMedium {
 		throw new ExternalStoreException( __METHOD__ . ": operation failed: $status" );
 	}
 
+	/** @inheritDoc */
 	public function isReadOnly( $backend ) {
 		if ( parent::isReadOnly( $backend ) ) {
 			return true;
@@ -132,3 +123,6 @@ class ExternalStoreMwstore extends ExternalStoreMedium {
 		return $be->isReadOnly();
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ExternalStoreMwstore::class, 'ExternalStoreMwstore' );

@@ -76,8 +76,7 @@ OO.mixinClass( FiltersViewModel, OO.EmitterList );
  *  method will go over the state of all items
  */
 FiltersViewModel.prototype.reassessFilterInteractions = function ( item ) {
-	const model = this,
-		iterationItems = item !== undefined ? [ item ] : this.getItems();
+	const iterationItems = item !== undefined ? [ item ] : this.getItems();
 
 	iterationItems.forEach( ( checkedItem ) => {
 		const allCheckedItems = checkedItem.getSubset().concat( [ checkedItem.getName() ] ),
@@ -85,12 +84,12 @@ FiltersViewModel.prototype.reassessFilterInteractions = function ( item ) {
 
 		// Check for subsets (included filters) plus the item itself:
 		allCheckedItems.forEach( ( filterItemName ) => {
-			const itemInSubset = model.getItemByName( filterItemName );
+			const itemInSubset = this.getItemByName( filterItemName );
 
 			itemInSubset.toggleIncluded(
 				// If any of itemInSubset's supersets are selected, this item
 				// is included
-				itemInSubset.getSuperset().some( ( supersetName ) => ( model.getItemByName( supersetName ).isSelected() ) )
+				itemInSubset.getSuperset().some( ( supersetName ) => ( this.getItemByName( supersetName ).isSelected() ) )
 			);
 		} );
 
@@ -114,7 +113,7 @@ FiltersViewModel.prototype.reassessFilterInteractions = function ( item ) {
 
 		// For each item, see if that item is still conflicting
 		// eslint-disable-next-line no-jquery/no-each-util
-		$.each( model.groups, ( groupName, groupModel ) => {
+		$.each( this.groups, ( groupName, groupModel ) => {
 			if ( filterItem.getGroupName() === groupName ) {
 				// Check inside the group
 				inConflict = groupModel.areAnySelectedInConflictWith( filterItem );
@@ -221,8 +220,7 @@ FiltersViewModel.prototype.getFirstConflictedItem = function () {
  *  }
  */
 FiltersViewModel.prototype.initializeFilters = function ( filterGroups, views ) {
-	const model = this,
-		items = [],
+	const items = [],
 		groupConflictMap = {},
 		filterConflictMap = {},
 		/*!
@@ -235,7 +233,7 @@ FiltersViewModel.prototype.initializeFilters = function ( filterGroups, views ) 
 		 * @param {Object} obj Conflict definition
 		 * @return {Object} Expanded conflict definition
 		 */
-		expandConflictDefinitions = function ( obj ) {
+		expandConflictDefinitions = ( obj ) => {
 			const result = {};
 
 			// eslint-disable-next-line no-jquery/no-each-util
@@ -246,8 +244,8 @@ FiltersViewModel.prototype.initializeFilters = function ( filterGroups, views ) 
 					let filter;
 
 					if ( conflict.filter ) {
-						const filterName = model.groups[ conflict.group ].getPrefixedName( conflict.filter );
-						filter = model.getItemByName( filterName );
+						const filterName = this.groups[ conflict.group ].getPrefixedName( conflict.filter );
+						filter = this.getItemByName( filterName );
 
 						// Rename
 						adjustedConflicts[ filterName ] = Object.assign(
@@ -263,7 +261,7 @@ FiltersViewModel.prototype.initializeFilters = function ( filterGroups, views ) 
 						// represent each filter
 
 						// Get the relevant group items
-						model.groups[ conflict.group ].getItems().forEach( ( groupItem ) => {
+						this.groups[ conflict.group ].getItems().forEach( ( groupItem ) => {
 							// Rebuild the conflict
 							adjustedConflicts[ groupItem.getName() ] = Object.assign(
 								{},
@@ -303,15 +301,15 @@ FiltersViewModel.prototype.initializeFilters = function ( filterGroups, views ) 
 		};
 
 		// Title is a msg-key
-		// eslint-disable-next-line mediawiki/msg-doc
+
 		data.title = data.title ? mw.msg( data.title ) : data.name;
 
 		// Filters are given to us with msg-keys, we need
 		// to translate those before we hand them off
 		for ( i = 0; i < data.filters.length; i++ ) {
-			// eslint-disable-next-line mediawiki/msg-doc
+
 			data.filters[ i ].label = data.filters[ i ].label ? mw.msg( data.filters[ i ].label ) : data.filters[ i ].name;
-			// eslint-disable-next-line mediawiki/msg-doc
+
 			data.filters[ i ].description = data.filters[ i ].description ? mw.msg( data.filters[ i ].description ) : '';
 		}
 	} );
@@ -328,7 +326,7 @@ FiltersViewModel.prototype.initializeFilters = function ( filterGroups, views ) 
 	// eslint-disable-next-line no-jquery/no-each-util
 	$.each( allViews, ( viewName, viewData ) => {
 		// Define the view
-		model.views[ viewName ] = {
+		this.views[ viewName ] = {
 			name: viewData.name,
 			title: viewData.title,
 			trigger: viewData.trigger
@@ -338,15 +336,15 @@ FiltersViewModel.prototype.initializeFilters = function ( filterGroups, views ) 
 		viewData.groups.forEach( ( groupData ) => {
 			const group = groupData.name;
 
-			if ( !model.groups[ group ] ) {
-				model.groups[ group ] = new FilterGroup(
+			if ( !this.groups[ group ] ) {
+				this.groups[ group ] = new FilterGroup(
 					group,
 					$.extend( true, {}, groupData, { view: viewName } )
 				);
 			}
 
-			model.groups[ group ].initializeFilters( groupData.filters, groupData.default );
-			items.push( ...model.groups[ group ].getItems() );
+			this.groups[ group ].initializeFilters( groupData.filters, groupData.default );
+			items.push( ...this.groups[ group ].getItems() );
 
 			// Prepare conflicts
 			if ( groupData.conflicts ) {
@@ -355,7 +353,7 @@ FiltersViewModel.prototype.initializeFilters = function ( filterGroups, views ) 
 			}
 
 			groupData.filters.forEach( ( itemData ) => {
-				const filterItem = model.groups[ group ].getItemByParamName( itemData.name );
+				const filterItem = this.groups[ group ].getItemByParamName( itemData.name );
 				// Filter conflicts
 				if ( itemData.conflicts ) {
 					filterConflictMap[ filterItem.getName() ] = itemData.conflicts;
@@ -374,13 +372,13 @@ FiltersViewModel.prototype.initializeFilters = function ( filterGroups, views ) 
 	// Set conflicts for groups
 	// eslint-disable-next-line no-jquery/no-each-util
 	$.each( groupConflictResult, ( group, conflicts ) => {
-		model.groups[ group ].setConflicts( conflicts );
+		this.groups[ group ].setConflicts( conflicts );
 	} );
 
 	// Set conflicts for items
 	// eslint-disable-next-line no-jquery/no-each-util
 	$.each( filterConflictResult, ( filterName, conflicts ) => {
-		const filterItem = model.getItemByName( filterName );
+		const filterItem = this.getItemByName( filterName );
 		// set conflicts for items in the group
 		filterItem.setConflicts( conflicts );
 	} );
@@ -395,14 +393,14 @@ FiltersViewModel.prototype.initializeFilters = function ( filterGroups, views ) 
 		) {
 			// Individual filters
 			groupModel.getItems().forEach( ( filterItem ) => {
-				model.parameterMap[ filterItem.getParamName() ] = filterItem;
+				this.parameterMap[ filterItem.getParamName() ] = filterItem;
 			} );
 		} else if (
 			groupModel.getType() === 'string_options' ||
 			groupModel.getType() === 'single_option'
 		) {
 			// Group
-			model.parameterMap[ groupModel.getName() ] = groupModel;
+			this.parameterMap[ groupModel.getName() ] = groupModel;
 		}
 	} );
 
@@ -429,9 +427,9 @@ FiltersViewModel.prototype.updateStateFromParams = function ( params ) {
 
 	// Update filter values
 	const filtersValue = this.getFiltersFromParameters( params );
-	Object.keys( filtersValue ).forEach( ( filterName ) => {
+	for ( const filterName in filtersValue ) {
 		this.getItemByName( filterName ).setValue( filtersValue[ filterName ] );
-	} );
+	}
 
 	// Update highlight state
 	this.getItemsSupportingHighlights().forEach( ( filterItem ) => {
@@ -486,13 +484,13 @@ FiltersViewModel.prototype.getMinimizedParamRepresentation = function ( paramete
 	} );
 
 	// Highlights
-	Object.keys( this.getEmptyHighlightParameters() ).forEach( ( param ) => {
+	for ( const param in this.getEmptyHighlightParameters() ) {
 		if ( parameters[ param ] ) {
 			// If a highlight parameter is not undefined and not null
 			// add it to the result
 			result[ param ] = parameters[ param ];
 		}
-	} );
+	}
 
 	return result;
 };
@@ -773,8 +771,7 @@ FiltersViewModel.prototype.getParametersFromFilters = function ( filterDefinitio
  * @return {Object} Filter state object
  */
 FiltersViewModel.prototype.getFiltersFromParameters = function ( params ) {
-	const groupMap = {},
-		model = this;
+	const groupMap = {};
 	let result = {};
 
 	// Go over the given parameters, break apart to groupings
@@ -790,7 +787,7 @@ FiltersViewModel.prototype.getFiltersFromParameters = function ( params ) {
 	// }
 	// eslint-disable-next-line no-jquery/no-each-util
 	$.each( params, ( paramName, paramValue ) => {
-		const itemOrGroup = model.parameterMap[ paramName ];
+		const itemOrGroup = this.parameterMap[ paramName ];
 
 		if ( itemOrGroup ) {
 			const groupName = itemOrGroup instanceof FilterItem ?
@@ -861,7 +858,7 @@ FiltersViewModel.prototype.getCurrentlyUsedHighlightColors = function () {
 		this.getHighlightedItems().forEach( ( filterItem ) => {
 			const color = filterItem.getHighlightColor();
 
-			if ( result.indexOf( color ) === -1 ) {
+			if ( !result.includes( color ) ) {
 				result.push( color );
 			}
 		} );
@@ -935,6 +932,21 @@ FiltersViewModel.prototype.areTagsEffectivelyInverted = function () {
 };
 
 /**
+ * Check whether the label invert state is a valid one. A valid invert state is one
+ * where there are actual labels selected.
+ *
+ * This is done to compare states to previous ones that may have had the invert model
+ * selected but effectively had no tags, so are not effectively different than
+ * ones where invert is not selected.
+ *
+ * @return {boolean} Invert is effectively selected
+ */
+FiltersViewModel.prototype.areWLLabelsEffectivelyInverted = function () {
+	return this.getWLLabelsInvertModel().isSelected() &&
+		this.findSelectedItems().some( ( itemModel ) => itemModel.getGroupModel().getName() === 'wllabel' );
+};
+
+/**
  * Get the item that matches the given name
  *
  * @ignore
@@ -977,9 +989,9 @@ FiltersViewModel.prototype.toggleFilterSelected = function ( name, isSelected ) 
  * @param {Object} filterDef Filter definitions
  */
 FiltersViewModel.prototype.toggleFiltersSelected = function ( filterDef ) {
-	Object.keys( filterDef ).forEach( ( name ) => {
+	for ( const name in filterDef ) {
 		this.toggleFilterSelected( name, filterDef[ name ] );
-	} );
+	}
 };
 
 /**
@@ -1038,11 +1050,11 @@ FiltersViewModel.prototype.findMatches = function ( query, returnFlat ) {
 	for ( let i = 0; i < items.length; i++ ) {
 		if (
 			searchIsEmpty ||
-			items[ i ].getLabel().toLowerCase().indexOf( query ) === 0 ||
+			items[ i ].getLabel().toLowerCase().startsWith( query ) ||
 			(
 				// For tags, we want the parameter name to be included in the search
 				view === 'tags' &&
-				items[ i ].getParamName().toLowerCase().indexOf( query ) > -1
+				items[ i ].getParamName().toLowerCase().includes( query )
 			)
 		) {
 			result[ items[ i ].getGroupName() ] = result[ items[ i ].getGroupName() ] || [];
@@ -1057,13 +1069,13 @@ FiltersViewModel.prototype.findMatches = function ( query, returnFlat ) {
 			const groupTitle = items[ i ].getGroupModel().getTitle();
 			if (
 				searchIsEmpty ||
-				items[ i ].getLabel().toLowerCase().indexOf( query ) > -1 ||
-				items[ i ].getDescription().toLowerCase().indexOf( query ) > -1 ||
-				groupTitle.toLowerCase().indexOf( query ) > -1 ||
+				items[ i ].getLabel().toLowerCase().includes( query ) ||
+				items[ i ].getDescription().toLowerCase().includes( query ) ||
+				groupTitle.toLowerCase().includes( query ) ||
 				(
 					// For tags, we want the parameter name to be included in the search
 					view === 'tags' &&
-					items[ i ].getParamName().toLowerCase().indexOf( query ) > -1
+					items[ i ].getParamName().toLowerCase().includes( query )
 				)
 			) {
 				result[ items[ i ].getGroupName() ] = result[ items[ i ].getGroupName() ] || [];
@@ -1201,7 +1213,7 @@ FiltersViewModel.prototype.setSearch = function ( searchQuery ) {
 		// eslint-disable-next-line no-jquery/no-each-util
 		$.each( this.getFilterGroups(), ( groupName, groupModel ) => {
 			// Check if the group is visible at all
-			groupModel.toggleVisible( visibleGroupNames.indexOf( groupName ) !== -1 );
+			groupModel.toggleVisible( visibleGroupNames.includes( groupName ) );
 			groupModel.setVisibleItems( visibleGroups[ groupName ] || [] );
 		} );
 
@@ -1267,6 +1279,16 @@ FiltersViewModel.prototype.toggleInvertedTags = function ( enable ) {
 };
 
 /**
+ * Toggle the inverted labels property on and off.
+ * Propagate the change to tag filter items.
+ *
+ * @param {boolean} enable Inverted property is enabled
+ */
+FiltersViewModel.prototype.toggleInvertedWLLabels = function ( enable ) {
+	this.toggleFilterSelected( this.getWLLabelsInvertModel().getName(), enable );
+};
+
+/**
  * Toggle the inverted namespaces property on and off.
  * Propagate the change to namespace filter items.
  *
@@ -1290,12 +1312,15 @@ FiltersViewModel.prototype.getInvertModel = function ( view ) {
 	if ( view === 'tags' ) {
 		return this.getTagsInvertModel();
 	}
+	if ( view === 'wllabels' ) {
+		return this.getWLLabelsInvertModel();
+	}
 
 	return null;
 };
 
 /**
- * Get the model object that represents the 'invert' filter
+ * Get the model object that represents the 'invert' filter for namespaces
  *
  * @ignore
  * @return {mw.rcfilters.dm.FilterItem}
@@ -1305,13 +1330,23 @@ FiltersViewModel.prototype.getNamespacesInvertModel = function () {
 };
 
 /**
- * Get the model object that represents the 'invert' filter
+ * Get the model object that represents the 'invert' filter for tags
  *
  * @ignore
  * @return {mw.rcfilters.dm.FilterItem}
  */
 FiltersViewModel.prototype.getTagsInvertModel = function () {
 	return this.getGroup( 'invertTagsGroup' ).getItemByParamName( 'inverttags' );
+};
+
+/**
+ * Get the model object that represents the 'invert' filter for labels
+ *
+ * @ignore
+ * @return {mw.rcfilters.dm.FilterItem}
+ */
+FiltersViewModel.prototype.getWLLabelsInvertModel = function () {
+	return this.getGroup( 'invertWLLabelsGroup' ).getItemByParamName( 'invertwllabels' );
 };
 
 /**

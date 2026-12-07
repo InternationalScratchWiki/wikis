@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\FileRepo\Hook;
 
-use File;
+use MediaWiki\FileRepo\File\File;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -24,3 +24,6 @@ interface LocalFilePurgeThumbnailsHook {
 	 */
 	public function onLocalFilePurgeThumbnails( $file, $archiveName, $urls );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( LocalFilePurgeThumbnailsHook::class, 'MediaWiki\\Hook\\LocalFilePurgeThumbnailsHook' );

@@ -3,12 +3,15 @@
 namespace MediaWiki\Navigation;
 
 use MediaWiki\Html\Html;
+use MediaWiki\Language\MessageLocalizer;
 use MediaWiki\Language\RawMessage;
 use MediaWiki\Message\Message;
 use MediaWiki\Page\PageReference;
 use MediaWiki\Title\Title;
-use MessageLocalizer;
 use RuntimeException;
+use Wikimedia\Message\ListType;
+use Wikimedia\Message\MessageParam;
+use Wikimedia\Message\MessageSpecifier;
 
 /**
  * Build the navigation for a pager, with links to prev/next page, links to change limits, and
@@ -18,53 +21,50 @@ use RuntimeException;
  */
 class PagerNavigationBuilder {
 	/** @var MessageLocalizer */
-	private $messageLocalizer;
+	protected $messageLocalizer;
 
-	/** @var PageReference */
+	/** @var PageReference|null */
 	protected $page;
-	/** @var array<string,?string> */
+	/** @var array<string,string|int|null> */
 	protected $linkQuery = [];
 
-	/** @var array<string,?string>|null */
-	private $prevLinkQuery = null;
+	/** @var array<string,string|int|null>|null */
+	protected $prevLinkQuery = null;
 	/** @var string */
-	private $prevMsg = 'prevn';
+	protected $prevMsg = 'prevn';
 	/** @var string|null */
-	private $prevTooltipMsg = null;
+	protected $prevTooltipMsg = null;
 
-	/** @var array<string,?string>|null */
-	private $nextLinkQuery = null;
+	/** @var array<string,string|int|null>|null */
+	protected $nextLinkQuery = null;
 	/** @var string */
-	private $nextMsg = 'nextn';
+	protected $nextMsg = 'nextn';
 	/** @var string|null */
-	private $nextTooltipMsg = null;
+	protected $nextTooltipMsg = null;
 
-	/** @var array<string,?string>|null */
-	private $firstLinkQuery = null;
+	/** @var array<string,string|int|null>|null */
+	protected $firstLinkQuery = null;
 	/** @var string|null */
-	private $firstMsg = null;
+	protected $firstMsg = null;
 	/** @var string|null */
-	private $firstTooltipMsg = null;
+	protected $firstTooltipMsg = null;
 
-	/** @var array<string,?string>|null */
-	private $lastLinkQuery = null;
+	/** @var array<string,string|int|null>|null */
+	protected $lastLinkQuery = null;
 	/** @var string|null */
-	private $lastMsg = null;
+	protected $lastMsg = null;
 	/** @var string|null */
-	private $lastTooltipMsg = null;
+	protected $lastTooltipMsg = null;
 
 	/** @var int */
-	private $currentLimit = 50;
+	protected $currentLimit = 50;
 	/** @var int[] */
-	private $limits = [ 20, 50, 100, 250, 500 ];
+	protected $limits = [ 20, 50, 100, 250, 500 ];
 	/** @var string */
-	private $limitLinkQueryParam = 'limit';
+	protected $limitLinkQueryParam = 'limit';
 	/** @var string|null */
-	private $limitTooltipMsg = null;
+	protected $limitTooltipMsg = null;
 
-	/**
-	 * @param MessageLocalizer $messageLocalizer
-	 */
 	public function __construct( MessageLocalizer $messageLocalizer ) {
 		$this->messageLocalizer = $messageLocalizer;
 	}
@@ -79,7 +79,7 @@ class PagerNavigationBuilder {
 	}
 
 	/**
-	 * @param array<string,?string> $linkQuery
+	 * @param array<string,string|int|null> $linkQuery
 	 * @return $this
 	 */
 	public function setLinkQuery( array $linkQuery ): PagerNavigationBuilder {
@@ -88,7 +88,7 @@ class PagerNavigationBuilder {
 	}
 
 	/**
-	 * @param array<string,?string>|null $prevLinkQuery
+	 * @param array<string,string|int|null>|null $prevLinkQuery
 	 * @return $this
 	 */
 	public function setPrevLinkQuery( ?array $prevLinkQuery ): PagerNavigationBuilder {
@@ -115,7 +115,7 @@ class PagerNavigationBuilder {
 	}
 
 	/**
-	 * @param array<string,?string>|null $nextLinkQuery
+	 * @param array<string,string|int|null>|null $nextLinkQuery
 	 * @return $this
 	 */
 	public function setNextLinkQuery( ?array $nextLinkQuery ): PagerNavigationBuilder {
@@ -142,7 +142,7 @@ class PagerNavigationBuilder {
 	}
 
 	/**
-	 * @param array<string,?string>|null $firstLinkQuery
+	 * @param array<string,string|int|null>|null $firstLinkQuery
 	 * @return $this
 	 */
 	public function setFirstLinkQuery( ?array $firstLinkQuery ): PagerNavigationBuilder {
@@ -169,7 +169,7 @@ class PagerNavigationBuilder {
 	}
 
 	/**
-	 * @param array<string,?string>|null $lastLinkQuery
+	 * @param array<string,string|int|null>|null $lastLinkQuery
 	 * @return $this
 	 */
 	public function setLastLinkQuery( ?array $lastLinkQuery ): PagerNavigationBuilder {
@@ -232,11 +232,14 @@ class PagerNavigationBuilder {
 	}
 
 	/**
-	 * @param mixed $key
-	 * @param mixed ...$params
+	 * @param string|string[]|MessageSpecifier $key Message key, or array of keys,
+	 *   or a MessageSpecifier.
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param MessageParam|MessageSpecifier|string|int|float|list<MessageParam|MessageSpecifier|string|int|float> ...$params
+	 *   See Message::params()
 	 * @return Message
 	 */
-	private function msg( $key, ...$params ): Message {
+	protected function msg( $key, ...$params ): Message {
 		return $this->messageLocalizer
 			->msg( $key, ...$params )
 			->page( $this->page );
@@ -282,10 +285,10 @@ class PagerNavigationBuilder {
 	 * @return string HTML
 	 */
 	public function getHtml(): string {
-		if ( !isset( $this->page ) ) {
+		if ( !$this->page ) {
 			throw new RuntimeException( 'page must be set' );
 		}
-		if ( isset( $this->firstMsg ) !== isset( $this->lastMsg ) ) {
+		if ( (bool)$this->firstMsg !== (bool)$this->lastMsg ) {
 			throw new RuntimeException( 'firstMsg and lastMsg must be both set or both unset' );
 		}
 
@@ -333,15 +336,13 @@ class PagerNavigationBuilder {
 				Message::listParam( [
 					Message::rawParam( $firstLink ),
 					Message::rawParam( $lastLink )
-				], 'pipe' )
+				], ListType::PIPE )
 			)->escaped() . ' ';
 		}
 		$html .= $this->msg( 'viewprevnext' )->params(
 			Message::rawParam( $prevLink ),
 			Message::rawParam( $nextLink ),
-			Message::listParam( array_map( static function ( $limitLink ) {
-				return Message::rawParam( $limitLink );
-			}, $limitLinks ), 'pipe' )
+			Message::listParam( array_map( Message::rawParam( ... ), $limitLinks ), ListType::PIPE )
 		)->escaped();
 
 		return Html::rawElement( 'div', [ 'class' => 'mw-pager-navigation-bar' ], $html );

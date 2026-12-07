@@ -2,21 +2,7 @@
 /**
  * Extraction and validation of image metadata.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @ingroup Media
  * @author Ævar Arnfjörð Bjarmason <avarab@gmail.com>
  * @copyright Copyright © 2005, Ævar Arnfjörð Bjarmason, 2009 Brent Garber
@@ -25,8 +11,9 @@
  * @file
  */
 
+namespace MediaWiki\Media;
+
 use MediaWiki\Config\ConfigException;
-use Wikimedia\AtEase\AtEase;
 
 /**
  * Class to extract and validate Exif data from jpeg (and possibly tiff) files.
@@ -108,6 +95,13 @@ class Exif {
 	 *   Possibly should treat 0/0 = 0. need to read exif spec on that.
 	 */
 	public function __construct( $file, $byteOrder = '' ) {
+		if ( !function_exists( 'exif_read_data' ) ) {
+			throw new ConfigException(
+				"Internal error: exif_read_data not present. " .
+				"\$wgShowEXIF may be incorrectly set or not checked by an extension."
+			);
+		}
+
 		/**
 		 * Page numbers here refer to pages in the Exif 2.2 standard
 		 *
@@ -411,14 +405,10 @@ class Exif {
 		}
 
 		$this->debugFile( __FUNCTION__, true );
-		if ( function_exists( 'exif_read_data' ) ) {
-			AtEase::suppressWarnings();
-			$data = exif_read_data( $this->file, '', true );
-			AtEase::restoreWarnings();
-		} else {
-			throw new ConfigException( "Internal error: exif_read_data not present. " .
-				"\$wgShowEXIF may be incorrectly set or not checked by an extension." );
-		}
+
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$data = @exif_read_data( $this->file, '', true );
+
 		/**
 		 * exif_read_data() will return false on invalid input, such as
 		 * when somebody uploads a file called something.jpeg
@@ -583,36 +573,27 @@ class Exif {
 			$charCode = substr( $this->mFilteredExifData[$prop], 0, 8 );
 			$val = substr( $this->mFilteredExifData[$prop], 8 );
 
-			switch ( $charCode ) {
-				case "JIS\x00\x00\x00\x00\x00":
-					$charset = "Shift-JIS";
-					break;
-				case "UNICODE\x00":
-					$charset = "UTF-16" . $this->byteOrder;
-					break;
-				default:
-					// ascii or undefined.
-					$charset = "";
-					break;
-			}
+			$charset = match ( $charCode ) {
+				"JIS\x00\x00\x00\x00\x00" => 'Shift-JIS',
+				"UNICODE\x00" => 'UTF-16' . $this->byteOrder,
+				default => null
+			};
 			if ( $charset ) {
-				AtEase::suppressWarnings();
-				$val = iconv( $charset, 'UTF-8//IGNORE', $val );
-				AtEase::restoreWarnings();
+				// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+				$val = @iconv( $charset, 'UTF-8//IGNORE', $val );
 			} else {
 				// if valid utf-8, assume that, otherwise assume windows-1252
 				$valCopy = $val;
-				UtfNormal\Validator::quickIsNFCVerify( $valCopy );
+				\UtfNormal\Validator::quickIsNFCVerify( $valCopy );
 				if ( $valCopy !== $val ) {
-					AtEase::suppressWarnings();
-					$val = iconv( 'Windows-1252', 'UTF-8//IGNORE', $val );
-					AtEase::restoreWarnings();
+					// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+					$val = @iconv( 'Windows-1252', 'UTF-8//IGNORE', $val );
 				}
 			}
 
 			// trim and check to make sure not only whitespace.
 			$val = trim( $val );
-			if ( strlen( $val ) === 0 ) {
+			if ( $val === '' ) {
 				// only whitespace.
 				$this->debug( $this->mFilteredExifData[$prop], __FUNCTION__, "$prop: Is only whitespace" );
 				unset( $this->mFilteredExifData[$prop] );
@@ -990,3 +971,6 @@ class Exif {
 		}
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( Exif::class, 'Exif' );

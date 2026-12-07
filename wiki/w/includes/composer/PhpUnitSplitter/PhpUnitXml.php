@@ -12,8 +12,6 @@ use SimpleXMLElement;
  */
 class PhpUnitXml {
 
-	public const PHP_UNIT_XML_FILE = "phpunit.xml";
-
 	private SimpleXMLElement $xml;
 
 	public function __construct( string $phpUnitXmlFile ) {
@@ -35,7 +33,7 @@ class PhpUnitXml {
 		}
 		foreach ( $this->xml->testsuites->testsuite as $child ) {
 			if ( isset( $child->attributes()["name"] ) &&
-				strpos( (string)$child->attributes()["name"], "split_group_" ) === 0 ) {
+				str_starts_with( (string)$child->attributes()["name"], "split_group_" ) ) {
 				return true;
 			}
 		}
@@ -67,19 +65,6 @@ class PhpUnitXml {
 			}
 		}
 		throw new SuiteGenerationException( $groupId );
-	}
-
-	/**
-	 * There are some tests suites / classes where the test listing does not work because test
-	 * cases are generated dynamically. For this special cases, we need to add the classes
-	 * manually back into the suites list to ensure that they get included in a test run.
-	 * @see T345481
-	 * @throws SuiteGenerationException
-	 */
-	public function addSpecialCaseTests( int $groupCount ) {
-		$suite = $this->xml->testsuites->addChild( "testsuite" );
-		$suite->addAttribute( "name", "split_group_" . ( $groupCount - 1 ) );
-		$suite->addChild( "file", "tests/phpunit/suites/ExtensionsParserTestSuite.php" );
 	}
 
 	public function saveToDisk( string $targetXml ) {

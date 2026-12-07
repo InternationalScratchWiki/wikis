@@ -4,68 +4,59 @@
  *
  * See Title.md
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Title;
 
-use HTMLCacheUpdateJob;
 use InvalidArgumentException;
-use MapCacheLRU;
-use MediaWiki\Cache\LinkCache;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\DAO\WikiAwareEntityTrait;
 use MediaWiki\Deferred\AutoCommitUpdate;
 use MediaWiki\Deferred\DeferredUpdates;
+use MediaWiki\Deferred\LinksUpdate\CategoryLinksTable;
+use MediaWiki\Deferred\LinksUpdate\ImageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\PageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\TemplateLinksTable;
+use MediaWiki\Exception\MWException;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Html\Html;
 use MediaWiki\Interwiki\InterwikiLookup;
+use MediaWiki\JobQueue\Jobs\HTMLCacheUpdateJob;
 use MediaWiki\Language\ILanguageConverter;
 use MediaWiki\Language\Language;
+use MediaWiki\Language\MessageLocalizer;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
 use MediaWiki\Page\ExistingPageRecord;
+use MediaWiki\Page\LinkCache;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Page\PageIdentityValue;
 use MediaWiki\Page\PageReference;
+use MediaWiki\Page\PageReferenceValue;
 use MediaWiki\Page\PageStoreRecord;
 use MediaWiki\Page\ProperPageIdentity;
+use MediaWiki\Page\WikiPage;
 use MediaWiki\Parser\Sanitizer;
 use MediaWiki\Request\PathRouter;
-use MediaWiki\ResourceLoader\WikiModule;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Utils\MWTimestamp;
-use MessageLocalizer;
-use MWException;
 use RuntimeException;
 use stdClass;
 use Stringable;
 use Wikimedia\Assert\Assert;
 use Wikimedia\Assert\PreconditionException;
+use Wikimedia\ObjectCache\MapCacheLRU;
 use Wikimedia\Parsoid\Core\LinkTarget as ParsoidLinkTarget;
 use Wikimedia\Parsoid\Core\LinkTargetTrait;
 use Wikimedia\Rdbms\DBAccessObjectUtils;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\Rdbms\IDBAccessObject;
-use WikiPage;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Represents a title within MediaWiki.
@@ -216,7 +207,6 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 
 	/**
 	 * Shorthand for getting a Language Converter for page's language
-	 * @return ILanguageConverter
 	 */
 	private function getPageLanguageConverter(): ILanguageConverter {
 		return $this->getLanguageConverter( $this->getPageLanguage() );
@@ -224,7 +214,6 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 
 	/**
 	 * Shorthand for getting a database connection provider
-	 * @return IConnectionProvider
 	 */
 	private function getDbProvider(): IConnectionProvider {
 		return MediaWikiServices::getInstance()->getConnectionProvider();
@@ -271,7 +260,7 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 		try {
 			$t->secureAndSplit( $key );
 			return $t;
-		} catch ( MalformedTitleException $ex ) {
+		} catch ( MalformedTitleException ) {
 			return null;
 		}
 	}
@@ -407,7 +396,7 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 
 		try {
 			return self::newFromTextThrow( (string)$text, (int)$defaultNamespace );
-		} catch ( MalformedTitleException $ex ) {
+		} catch ( MalformedTitleException ) {
 			return null;
 		}
 	}
@@ -508,7 +497,7 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 		try {
 			$t->secureAndSplit( $dbKeyForm );
 			return $t;
-		} catch ( MalformedTitleException $ex ) {
+		} catch ( MalformedTitleException ) {
 			return null;
 		}
 	}
@@ -662,7 +651,7 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 		try {
 			$t->secureAndSplit( $dbKeyForm );
 			return $t;
-		} catch ( MalformedTitleException $ex ) {
+		} catch ( MalformedTitleException ) {
 			return null;
 		}
 	}
@@ -687,28 +676,25 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	public static function newMainPage( ?MessageLocalizer $localizer = null ) {
 		static $recursionGuard = false;
 
-		$title = null;
-
-		if ( !$recursionGuard ) {
-			$msg = $localizer ? $localizer->msg( 'mainpage' ) : wfMessage( 'mainpage' );
-
-			$recursionGuard = true;
-			$title = self::newFromText( $msg->inContentLanguage()->text() );
-			$recursionGuard = false;
+		if ( $recursionGuard ) {
+			// Every page renders at least one link to the Main Page (e.g. sidebar).
+			// Don't produce fatal errors that would make the wiki inaccessible, and hard to fix the
+			// invalid message.
+			//
+			// Fallback scenarios:
+			// * Recursion guard
+			//   If the message contains a bare local interwiki (T297571), then
+			//   Title::newFromText via TitleParser::splitTitleString can get back here.
+			// * Invalid title
+			//   If the 'mainpage' message contains something that is invalid,  Title::newFromText
+			//   will return null.
+			return self::makeTitle( NS_MAIN, 'Main Page' );
 		}
 
-		// Every page renders at least one link to the Main Page (e.g. sidebar).
-		// Don't produce fatal errors that would make the wiki inaccessible, and hard to fix the
-		// invalid message.
-		//
-		// Fallback scenarios:
-		// * Recursion guard
-		//   If the message contains a bare local interwiki (T297571), then
-		//   Title::newFromText via MediaWikiTitleCodec::splitTitleString can get back here.
-		// * Invalid title
-		//   If the 'mainpage' message contains something that is invalid,  Title::newFromText
-		//   will return null.
-
+		$msg = $localizer ? $localizer->msg( 'mainpage' ) : wfMessage( 'mainpage' );
+		$recursionGuard = true;
+		$title = self::newFromText( $msg->inContentLanguage()->text() );
+		$recursionGuard = false;
 		return $title ?? self::makeTitle( NS_MAIN, 'Main Page' );
 	}
 
@@ -784,7 +770,7 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 				$r0 = sprintf( '\x%02x', $ord0 );
 				$allowUnicode = true;
 				// @phan-suppress-next-line PhanParamSuspiciousOrder false positive
-			} elseif ( strpos( '-\\[]^', $d0 ) !== false ) {
+			} elseif ( str_contains( '-\\[]^', $d0 ) ) {
 				$r0 = '\\' . $d0;
 			} else {
 				$r0 = $d0;
@@ -813,7 +799,7 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 				$out .= $r2;
 			}
 		}
-		// @phan-suppress-next-line PhanSuspiciousValueComparison
+		// @phan-suppress-next-line PhanRedundantValueComparison
 		if ( $ord1 < 0x80 ) {
 			$out .= $r1;
 		}
@@ -898,10 +884,9 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 			// Optimization: Avoid Title::getFullText because that involves GenderCache
 			// and (unbatched) database queries. For validation, canonical namespace suffices.
 			$text = self::makeName( $this->mNamespace, $this->mDbkeyform, $this->mFragment, $this->mInterwiki, true );
-			$titleCodec = MediaWikiServices::getInstance()->getTitleParser();
+			$titleParser = MediaWikiServices::getInstance()->getTitleParser();
 
-			'@phan-var MediaWikiTitleCodec $titleCodec';
-			$parts = $titleCodec->splitTitleString( $text, $this->mNamespace );
+			$parts = $titleParser->splitTitleString( $text, $this->mNamespace );
 
 			// Check that nothing changed!
 			// This ensures that $text was already properly normalized.
@@ -914,7 +899,7 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 				$this->mIsValid = false;
 				return $this->mIsValid;
 			}
-		} catch ( MalformedTitleException $ex ) {
+		} catch ( MalformedTitleException ) {
 			$this->mIsValid = false;
 			return $this->mIsValid;
 		}
@@ -1290,7 +1275,7 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 			if ( $canonicalName ) {
 				$localName = $spFactory->getLocalNameFor( $canonicalName, $par );
 				if ( $localName != $this->mDbkeyform ) {
-					return self::makeTitle( NS_SPECIAL, $localName );
+					return self::makeTitle( NS_SPECIAL, $localName, $this->mFragment );
 				}
 			}
 		}
@@ -1317,17 +1302,11 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	 * @since 1.19
 	 */
 	public function inNamespaces( ...$namespaces ) {
-		if ( count( $namespaces ) > 0 && is_array( $namespaces[0] ) ) {
+		if ( count( $namespaces ) === 1 && is_array( $namespaces[0] ) ) {
 			$namespaces = $namespaces[0];
 		}
 
-		foreach ( $namespaces as $ns ) {
-			if ( $this->inNamespace( $ns ) ) {
-				return true;
-			}
-		}
-
-		return false;
+		return array_any( $namespaces, $this->inNamespace( ... ) );
 	}
 
 	/**
@@ -1430,7 +1409,7 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	/**
 	 * Could this MediaWiki namespace page contain custom CSS, JSON, or JavaScript for the
 	 * global UI. This is generally true for pages in the MediaWiki namespace having
-	 * CONTENT_MODEL_CSS, CONTENT_MODEL_JSON, or CONTENT_MODEL_JAVASCRIPT.
+	 * CONTENT_MODEL_CSS, CONTENT_MODEL_JSON, CONTENT_MODEL_JAVASCRIPT or CONTENT_MODEL_VUE.
 	 *
 	 * This method does *not* return true for per-user JS/JSON/CSS. Use isUserConfigPage()
 	 * for that!
@@ -1522,7 +1501,9 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 		return (
 			$this->mNamespace === NS_USER
 			&& $this->isSubpage()
-			&& $this->hasContentModel( CONTENT_MODEL_JAVASCRIPT )
+			&& ( $this->hasContentModel( CONTENT_MODEL_JAVASCRIPT ) ||
+				$this->hasContentModel( CONTENT_MODEL_VUE )
+			)
 		);
 	}
 
@@ -1572,10 +1553,15 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 		return (
 			$this->mNamespace === NS_MEDIAWIKI
 			&& (
-				$this->hasContentModel( CONTENT_MODEL_JAVASCRIPT )
-				// paranoia - a MediaWiki: namespace page with mismatching extension and content
-				// model is probably by mistake and might get handled incorrectly (see e.g. T112937)
-				|| str_ends_with( $this->mDbkeyform, '.js' )
+				(
+					$this->hasContentModel( CONTENT_MODEL_JAVASCRIPT )
+					// paranoia - a MediaWiki: namespace page with mismatching extension and content
+					// model is probably by mistake and might get handled incorrectly (see e.g. T112937)
+					|| str_ends_with( $this->mDbkeyform, '.js' )
+				) || (
+					$this->hasContentModel( CONTENT_MODEL_VUE )
+					|| str_ends_with( $this->mDbkeyform, '.vue' )
+				)
 			)
 		);
 	}
@@ -1698,7 +1684,7 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 			return true;
 		}
 
-		if ( $this->getInterwiki() !== '' ) {
+		if ( $this->isExternal() ) {
 			wfLogWarning(
 				$method . ': called on interwiki title ' . $this->getFullText() . ', returning '
 				. $title->getFullText()
@@ -1714,14 +1700,16 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	 * Get the other title for this page, if this is a subject page
 	 * get the talk page, if it is a subject page get the talk page
 	 *
-	 * @deprecated since 1.34, use NamespaceInfo::getAssociatedPage
+	 * @deprecated since 1.34, use NamespaceInfo::getAssociatedPage. Emits deprecation warnings since 1.47.
 	 * @since 1.25
 	 * @throws MWException If the page doesn't have an other page
 	 * @return Title
 	 */
 	public function getOtherPage() {
+		wfDeprecated( __METHOD__, '1.34' );
+
 		// NOTE: Depend on the methods in this class instead of their equivalent in NamespaceInfo,
-		//       until their semantics has become exactly the same.
+		//       as their semantics are not exactly the same.
 		//       See the discussion on T227817.
 		if ( $this->isSpecialPage() ) {
 			throw new MWException( 'Special pages cannot have other pages' );
@@ -1734,9 +1722,6 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 			}
 			return $this->getTalkPage();
 		}
-		// TODO: replace the above with the code below:
-		// return self::castFromLinkTarget(
-		// MediaWikiServices::getInstance()->getNamespaceInfo()->getAssociatedPage( $this ) );
 	}
 
 	/**
@@ -1782,6 +1767,9 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	 */
 	public function setFragment( $fragment ) {
 		$this->uncache();
+		if ( str_starts_with( $fragment, '#' ) ) {
+			$fragment = substr( $fragment, 1 );
+		}
 		$this->mFragment = self::normalizeFragment( $fragment );
 	}
 
@@ -1808,9 +1796,6 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	 * @return string
 	 */
 	private static function normalizeFragment( $fragment ) {
-		if ( str_starts_with( $fragment, '#' ) ) {
-			$fragment = substr( $fragment, 1 );
-		}
 		return strtr( $fragment, '_', ' ' );
 	}
 
@@ -2099,6 +2084,29 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	}
 
 	/**
+	 * Get the entire subpage string of a title
+	 *
+	 * @par Example:
+	 * @code
+	 * Title::newFromText('Special:Page/Foo/Bar/Baz')->getFullSubpageText();
+	 * # returns: "Foo/Bar/Baz"
+	 * @endcode
+	 *
+	 * @return string Subpage name
+	 * @since 1.46
+	 */
+	public function getFullSubpageText() {
+		$text = $this->getText();
+		$slashPos = strpos( $text, '/' );
+
+		if ( $slashPos === false ) {
+			return '';
+		}
+
+		return substr( $text, $slashPos + 1 );
+	}
+
+	/**
 	 * Get a URL-encoded form of the subpage text
 	 *
 	 * @return string URL-encoded subpage name
@@ -2112,11 +2120,15 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	/**
 	 * Get a URL-encoded title (not an actual URL) including interwiki
 	 *
+	 * @param string $query An optional query string (since 1.47)
 	 * @return string The URL-encoded form
 	 */
-	public function getPrefixedURL() {
+	public function getPrefixedURL( string $query = '' ) {
 		$s = $this->prefix( $this->mDbkeyform );
 		$s = wfUrlencode( strtr( $s, ' ', '_' ) );
+		if ( $query !== '' ) {
+			$s = wfAppendQuery( $s, $query );
+		}
 		return $s;
 	}
 
@@ -2153,7 +2165,7 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	/**
 	 * Get a url appropriate for making redirects based on an untrusted url arg
 	 *
-	 * This is basically the same as getFullUrl(), but in the case of external
+	 * This is basically the same as getFullUrl(), but in the case of non-local
 	 * interwikis, we send the user to a landing page, to prevent possible
 	 * phishing attacks and the like.
 	 *
@@ -2168,7 +2180,7 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	 */
 	public function getFullUrlForRedirect( $query = '', $proto = PROTO_CURRENT ) {
 		$target = $this;
-		if ( $this->isExternal() ) {
+		if ( $this->isExternal() && !$this->isLocal() ) {
 			$target = SpecialPage::getTitleFor(
 				'GoToInterwiki',
 				$this->getPrefixedDBkey()
@@ -2371,55 +2383,6 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 		$s = $this->getLocalURL( 'action=edit' );
 
 		return $s;
-	}
-
-	/**
-	 * Is this title subject to title protection?
-	 * Title protection is the one applied against creation of such title.
-	 *
-	 * @deprecated since 1.37, use RestrictionStore::getCreateProtection() instead;
-	 *   hard-deprecated since 1.43
-	 *
-	 * @return array|bool An associative array representing any existent title
-	 *   protection, or false if there's none.
-	 */
-	public function getTitleProtection() {
-		wfDeprecated( __METHOD__, '1.37' );
-		return MediaWikiServices::getInstance()->getRestrictionStore()->getCreateProtection( $this )
-			?: false;
-	}
-
-	/**
-	 * Remove any title protection due to page existing
-	 *
-	 * @deprecated since 1.37, do not use (this is only for WikiPage::onArticleCreate)
-	 */
-	public function deleteTitleProtection() {
-		MediaWikiServices::getInstance()->getRestrictionStore()->deleteCreateProtection( $this );
-	}
-
-	/**
-	 * Load restrictions from the page_restrictions table
-	 *
-	 * @deprecated since 1.37, no public replacement; hard-deprecated since 1.43
-	 *
-	 * @param int $flags A bit field. If IDBAccessObject::READ_LATEST is set, skip replicas and read
-	 *  from the primary DB.
-	 */
-	public function loadRestrictions( $flags = 0 ) {
-		wfDeprecated( __METHOD__, '1.37' );
-		MediaWikiServices::getInstance()->getRestrictionStore()->loadRestrictions( $this, $flags );
-	}
-
-	/**
-	 * Flush the protection cache in this object and force reload from the database.
-	 * This is used when updating protection from WikiPage::doUpdateRestrictions().
-	 *
-	 * @deprecated since 1.37, now internal; hard-deprecated since 1.43
-	 */
-	public function flushRestrictions() {
-		wfDeprecated( __METHOD__, '1.37' );
-		MediaWikiServices::getInstance()->getRestrictionStore()->flushRestrictions( $this );
 	}
 
 	/**
@@ -2701,8 +2664,12 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	}
 
 	public static function clearCaches() {
-		$linkCache = MediaWikiServices::getInstance()->getLinkCache();
-		$linkCache->clear();
+		if ( MediaWikiServices::hasInstance() ) {
+			$linkCache = MediaWikiServices::getInstance()->getLinkCache();
+			$linkCache->clear();
+			$pageProps = MediaWikiServices::getInstance()->getPageProps();
+			$pageProps->clear();
+		}
 
 		// Reset cached main page instance (T395214).
 		self::$cachedMainPage = null;
@@ -2746,16 +2713,12 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	private function secureAndSplit( $text, $defaultNamespace = null ) {
 		$defaultNamespace ??= self::DEFAULT_NAMESPACE;
 
-		// @note: splitTitleString() is a temporary hack to allow MediaWikiTitleCodec to share
+		// @note: splitTitleString() is a temporary hack to allow TitleParser to share
 		//        the parsing code with Title, while avoiding massive refactoring.
 		// @todo: get rid of secureAndSplit, refactor parsing code.
-		// @note: getTitleParser() returns a TitleParser implementation which does not have a
-		//        splitTitleString method, but the only implementation (MediaWikiTitleCodec) does
-		/** @var MediaWikiTitleCodec $titleCodec */
-		$titleCodec = MediaWikiServices::getInstance()->getTitleParser();
-		'@phan-var MediaWikiTitleCodec $titleCodec';
+		$titleParser = MediaWikiServices::getInstance()->getTitleParser();
 		// MalformedTitleException can be thrown here
-		$parts = $titleCodec->splitTitleString( $text, $defaultNamespace );
+		$parts = $titleParser->splitTitleString( $text, $defaultNamespace );
 
 		# Fill fields
 		$this->setFragment( '#' . $parts['fragment'] );
@@ -2789,10 +2752,18 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	 * @return Title[]
 	 */
 	public function getLinksTo( $options = [], $table = 'pagelinks', $prefix = 'pl' ) {
+		$domainMap = [
+			'categorylinks' => CategoryLinksTable::VIRTUAL_DOMAIN,
+			'imagelinks' => ImageLinksTable::VIRTUAL_DOMAIN,
+			'pagelinks' => PageLinksTable::VIRTUAL_DOMAIN,
+			'templatelinks' => TemplateLinksTable::VIRTUAL_DOMAIN,
+		];
+		$domain = $domainMap[$table] ?? false;
+
 		if ( count( $options ) > 0 ) {
-			$db = $this->getDbProvider()->getPrimaryDatabase();
+			$db = $this->getDbProvider()->getPrimaryDatabase( $domain );
 		} else {
-			$db = $this->getDbProvider()->getReplicaDatabase();
+			$db = $this->getDbProvider()->getReplicaDatabase( $domain );
 		}
 
 		$linksMigration = MediaWikiServices::getInstance()->getLinksMigration();
@@ -2862,7 +2833,15 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 			return [];
 		}
 
-		$db = $this->getDbProvider()->getReplicaDatabase();
+		$domainMap = [
+			'categorylinks' => CategoryLinksTable::VIRTUAL_DOMAIN,
+			'imagelinks' => ImageLinksTable::VIRTUAL_DOMAIN,
+			'pagelinks' => PageLinksTable::VIRTUAL_DOMAIN,
+			'templatelinks' => TemplateLinksTable::VIRTUAL_DOMAIN,
+		];
+		$domain = $domainMap[$table] ?? false;
+
+		$db = $this->getDbProvider()->getReplicaDatabase( $domain );
 		$linksMigration = MediaWikiServices::getInstance()->getLinksMigration();
 
 		$queryBuilder = $db->newSelectQueryBuilder();
@@ -2967,19 +2946,20 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 			return $data;
 		}
 
-		$dbr = $this->getDbProvider()->getReplicaDatabase();
-
+		$dbr = $this->getDbProvider()->getReplicaDatabase( CategoryLinksTable::VIRTUAL_DOMAIN );
 		$res = $dbr->newSelectQueryBuilder()
-			->select( 'cl_to' )
+			->select( 'lt_title' )
 			->from( 'categorylinks' )
-			->where( [ 'cl_from' => $titleKey ] )
-			->caller( __METHOD__ )->fetchResultSet();
+			->join( 'linktarget', null, 'cl_target_id = lt_id' )
+			->where( [ 'cl_from' => $titleKey, 'lt_namespace' => NS_CATEGORY ] )
+			->caller( __METHOD__ )
+			->fetchResultSet();
 
 		if ( $res->numRows() > 0 ) {
 			$contLang = MediaWikiServices::getInstance()->getContentLanguage();
 			foreach ( $res as $row ) {
-				// $data[] = Title::newFromText( $contLang->getNsText ( NS_CATEGORY ).':'.$row->cl_to);
-				$data[$contLang->getNsText( NS_CATEGORY ) . ':' . $row->cl_to] =
+				// $data[] = Title::newFromText( $contLang->getNsText ( NS_CATEGORY ).':'.$row->lt_title);
+				$data[$contLang->getNsText( NS_CATEGORY ) . ':' . $row->lt_title] =
 					$this->getFullText();
 			}
 		}
@@ -3072,9 +3052,13 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	/**
 	 * Get the approximate revision count of this page.
 	 *
+	 * @deprecated since 1.47
+	 *
 	 * @return int
 	 */
 	public function estimateRevisionCount() {
+		wfDeprecated( __METHOD__, '1.47' );
+
 		if ( !$this->exists() ) {
 			return 0;
 		}
@@ -3098,13 +3082,13 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	 * A Title object is considered equal to another Title if it has the same text,
 	 * the same interwiki prefix, and the same namespace.
 	 *
-	 * @note This is different from isSameLinkAs(), which also compares the fragment part,
-	 *       and from isSamePageAs(), which takes into account the page ID.
+	 * @note This is different from {@see LinkTarget::isSameLinkAs} which also compares the fragment
+	 * part.
 	 *
 	 * @phpcs:disable MediaWiki.Commenting.FunctionComment.ObjectTypeHintParam
 	 * @param Title|object $other
 	 *
-	 * @return bool true if $other is a Title and refers to the same page.
+	 * @return bool
 	 */
 	public function equals( object $other ) {
 		// NOTE: In contrast to isSameLinkAs(), this ignores the fragment part!
@@ -3160,48 +3144,19 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	 * "bluelinks"), even if there's no record by this title in the page
 	 * table?
 	 *
-	 * This function is semi-deprecated for public use, as well as somewhat
-	 * misleadingly named.  You probably just want to call isKnown(), which
-	 * calls this function internally.
-	 *
 	 * (ISSUE: Most of these checks are cheap, but the file existence check
 	 * can potentially be quite expensive.  Including it here fixes a lot of
 	 * existing code, but we might want to add an optional parameter to skip
 	 * it and any other expensive checks.)
 	 *
+	 * @deprecated since 1.47, use LinkAlwaysKnownLookup
 	 * @return bool
 	 */
 	public function isAlwaysKnown() {
-		$isKnown = null;
+		wfDeprecated( __METHOD__, '1.47' );
 
 		$services = MediaWikiServices::getInstance();
-		( new HookRunner( $services->getHookContainer() ) )->onTitleIsAlwaysKnown( $this, $isKnown );
-
-		if ( $isKnown !== null ) {
-			return $isKnown;
-		}
-
-		if ( $this->isExternal() ) {
-			return true; // any interwiki link might be viewable, for all we know
-		}
-
-		switch ( $this->mNamespace ) {
-			case NS_MEDIA:
-			case NS_FILE:
-				// file exists, possibly in a foreign repo
-				return (bool)$services->getRepoGroup()->findFile( $this );
-			case NS_SPECIAL:
-				// valid special page
-				return $services->getSpecialPageFactory()->exists( $this->mDbkeyform );
-			case NS_MAIN:
-				// selflink, possibly with fragment
-				return $this->mDbkeyform == '';
-			case NS_MEDIAWIKI:
-				// known system message
-				return $this->hasSourceText() !== false;
-			default:
-				return false;
-		}
+		return $services->getLinkAlwaysKnownLookup()->isAlwaysKnown( $this );
 	}
 
 	/**
@@ -3210,21 +3165,24 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	 * links to the title should be rendered as "bluelinks" (as opposed to
 	 * "redlinks" to non-existent pages).
 	 * Adding something else to this function will cause inconsistency
-	 * since LinkHolderArray calls isAlwaysKnown() and does its own
-	 * page existence check.
+	 * since LinkHolderArray calls LinkAlwaysKnownLookup::isAlwaysKnown() and
+	 * does its own page existence check.
 	 *
 	 * @return bool
 	 */
 	public function isKnown() {
-		return $this->isAlwaysKnown() || $this->exists();
+		$services = MediaWikiServices::getInstance();
+		return $services->getLinkAlwaysKnownLookup()->isAlwaysKnown( $this ) || $this->exists();
 	}
 
 	/**
 	 * Does this page have source text?
 	 *
+	 * @deprecated since 1.47 use ShadowPageLoader
 	 * @return bool
 	 */
 	public function hasSourceText() {
+		wfDeprecated( __METHOD__, '1.47' );
 		if ( $this->exists() ) {
 			return true;
 		}
@@ -3250,40 +3208,11 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	 * Get the default (plain) message contents for a page that overrides an
 	 * interface message key.
 	 *
-	 * Primary use cases:
-	 *
-	 * - Article:
-	 *    - Show default when viewing the page. The Article::getSubstituteContent
-	 *      method displays the default message content, instead of the
-	 *      'noarticletext' placeholder message normally used.
-	 *
-	 * - EditPage:
-	 *    - Title of edit page. When creating an interface message override,
-	 *      the editor is told they are "Editing the page", instead of
-	 *      "Creating the page". (EditPage::setHeaders)
-	 *    - Edit notice. The 'translateinterface' edit notice is shown when creating
-	 *      or editing an interface message override. (EditPage::showIntro)
-	 *    - Opening the editor. The contents of the localisation message are used
-	 *      as contents of the editor when creating a new page in the MediaWiki
-	 *      namespace. This simplifies the process for editors when "changing"
-	 *      an interface message by creating an override. (EditPage::getContentObject)
-	 *    - Showing a diff. The left-hand side of a diff when an editor is
-	 *      previewing their changes before saving the creation of a page in the
-	 *      MediaWiki namespace. (EditPage::showDiff)
-	 *    - Disallowing a save. When attempting to create a MediaWiki-namespace
-	 *      page with the proposed content matching the interface message default,
-	 *      the save is rejected, the same way we disallow blank pages from being
-	 *      created. (EditPage using DefaultTextConstraint)
-	 *
-	 * - ApiEditPage:
-	 *    - Default content, when using the 'prepend' or 'append' feature.
-	 *
-	 * - SkinTemplate:
-	 *    - Label the create action as "Edit", if the page can be an override.
-	 *
+	 * @deprecated since 1.47 use ShadowPageLoader
 	 * @return string|false
 	 */
 	public function getDefaultMessageText() {
+		wfDeprecated( __METHOD__, '1.47' );
 		$message = $this->getDefaultSystemMessage();
 
 		return $message ? $message->plain() : false;
@@ -3293,10 +3222,12 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	 * Same as getDefaultMessageText, but returns a Message object.
 	 *
 	 * @see ::getDefaultMessageText
+	 * @deprecated since 1.47 use ShadowPageLoader
 	 *
 	 * @return ?Message
 	 */
 	public function getDefaultSystemMessage(): ?Message {
+		wfDeprecated( __METHOD__, '1.47' );
 		if ( $this->mNamespace !== NS_MEDIAWIKI ) { // Just in case
 			return null;
 		}
@@ -3315,7 +3246,7 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	/**
 	 * Updates page_touched for this page; called from LinksUpdate.php
 	 *
-	 * @param string|null $purgeTime [optional] TS_MW timestamp
+	 * @param string|null $purgeTime [optional] TS::MW timestamp
 	 * @return bool True if the update succeeded
 	 */
 	public function invalidateCache( $purgeTime = null ) {
@@ -3352,11 +3283,9 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 					}
 
 					$update->caller( $fname )->execute();
+					MediaWikiServices::getInstance()->getLinkWriteDuplicator()->duplicate( $update );
 
 					MediaWikiServices::getInstance()->getLinkCache()->invalidateTitle( $this );
-
-					WikiModule::invalidateModuleCache(
-						$this, null, null, $dbw->getDomainID() );
 				}
 			),
 			DeferredUpdates::PRESEND
@@ -3377,6 +3306,11 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 			'pagelinks',
 			[ 'causeAction' => 'page-touch' ]
 		);
+		$jobs[] = HTMLCacheUpdateJob::newForBacklinks(
+			$this,
+			'existencelinks',
+			[ 'causeAction' => 'existence-touch' ]
+		);
 		if ( $this->mNamespace === NS_CATEGORY ) {
 			$jobs[] = HTMLCacheUpdateJob::newForBacklinks(
 				$this,
@@ -3396,7 +3330,7 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	 */
 	public function getTouched( int $flags = IDBAccessObject::READ_NORMAL ) {
 		$touched = $this->getFieldFromPageStore( 'page_touched', $flags );
-		return $touched ? MWTimestamp::convert( TS_MW, $touched ) : false;
+		return $touched ? MWTimestamp::convert( TS::MW, $touched ) : false;
 	}
 
 	/**
@@ -3485,14 +3419,13 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 	 * Whether the magic words __INDEX__ and __NOINDEX__ function for this page.
 	 *
 	 * @return bool
+	 * @deprecated since 1.47; use NamespaceInfo::canUseNoindex() instead.
 	 */
 	public function canUseNoindex() {
-		global $wgExemptFromUserRobotsControl;
-
-		$bannedNamespaces = $wgExemptFromUserRobotsControl ??
-			MediaWikiServices::getInstance()->getNamespaceInfo()->getContentNamespaces();
-
-		return !in_array( $this->mNamespace, $bannedNamespaces );
+		wfDeprecated( __METHOD__, '1.47' );
+		return MediaWikiServices::getInstance()->getNamespaceInfo()->canUseNoindex(
+			$this->mNamespace
+		);
 	}
 
 	/**
@@ -3604,54 +3537,6 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 		}
 
 		return $langObj;
-	}
-
-	/**
-	 * Get the language in which the content of this page is written when
-	 * viewed by user. Defaults to content language, but in certain cases it can be
-	 * e.g. the user language (such as special pages).
-	 *
-	 * @deprecated since 1.42 Use ParserOutput::getLanguage instead. See also OutputPage::getContLangForJS.
-	 *   Hard-deprecated since 1.43.
-	 * @since 1.20
-	 * @return Language
-	 */
-	public function getPageViewLanguage() {
-		wfDeprecated( __METHOD__, '1.42' );
-		$services = MediaWikiServices::getInstance();
-
-		if ( $this->isSpecialPage() ) {
-			// If the user chooses a variant, the content is actually
-			// in a language whose code is the variant code.
-			$userLang = RequestContext::getMain()->getLanguage();
-			$variant = $this->getLanguageConverter( $userLang )->getPreferredVariant();
-			if ( $userLang->getCode() !== $variant ) {
-				return $services->getLanguageFactory()
-					->getLanguage( $variant );
-			}
-
-			return $userLang;
-		}
-
-		// Checking if DB language is set
-		$pageLang = $this->getDbPageLanguage();
-		if ( $pageLang ) {
-			$variant = $this->getLanguageConverter( $pageLang )->getPreferredVariant();
-			if ( $pageLang->getCode() !== $variant ) {
-				return $services->getLanguageFactory()
-					->getLanguage( $variant );
-			}
-
-			return $pageLang;
-		}
-
-		// @note Can't be cached persistently, depends on user settings.
-		// @note ContentHandler::getPageViewLanguage() may need to load the
-		//   content to determine the page language!
-		$contentHandler = $services->getContentHandlerFactory()
-			->getContentHandler( $this->getContentModel() );
-		$pageLang = $contentHandler->getPageViewLanguage( $this );
-		return $pageLang;
 	}
 
 	/**
@@ -3898,7 +3783,20 @@ class Title implements Stringable, LinkTarget, PageIdentity {
 		);
 	}
 
-}
+	/**
+	 * Returns the page represented by this Title as a PageReferenceValue.
+	 * This is an object which implements PageReference but not PageIdentity.
+	 *
+	 * @since 1.46
+	 * @return PageReference
+	 */
+	public function toPageReference(): PageReference {
+		$this->assertProperPage();
+		return new PageReferenceValue(
+			$this->getNamespace(),
+			$this->getDBkey(),
+			PageReferenceValue::LOCAL
+		);
+	}
 
-/** @deprecated class alias since 1.40 */
-class_alias( Title::class, 'Title' );
+}

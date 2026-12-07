@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -24,12 +10,14 @@ use MediaWiki\Config\Config;
 use MediaWiki\Http\HttpRequestFactory;
 use MediaWiki\Json\FormatJson;
 use MediaWiki\MainConfigNames;
-use MWCryptRand;
+use MediaWiki\Utils\MWCryptRand;
 use Psr\Log\LoggerInterface;
+use Wikimedia\LockManager\ILockManager;
 use Wikimedia\ObjectCache\BagOStuff;
 use Wikimedia\Rdbms\DBError;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Send information about this MediaWiki instance to mediawiki.org.
@@ -89,6 +77,7 @@ class Pingback {
 	protected $key;
 	/** @var string */
 	protected $eventIntakeUri;
+	private ILockManager $lockManager;
 
 	/**
 	 * @param Config $config
@@ -103,6 +92,7 @@ class Pingback {
 		BagOStuff $cache,
 		HttpRequestFactory $http,
 		LoggerInterface $logger,
+		ILockManager $lockManager,
 		string $eventIntakeUrl = self::EVENT_PLATFORM_EVENT_INTAKE_SERVICE_URI
 	) {
 		$this->config = $config;
@@ -112,6 +102,7 @@ class Pingback {
 		$this->logger = $logger;
 		$this->key = 'Pingback-' . MW_VERSION;
 		$this->eventIntakeUri = $eventIntakeUrl;
+		$this->lockManager = $lockManager;
 	}
 
 	/**
@@ -156,8 +147,6 @@ class Pingback {
 
 	/**
 	 * Was a pingback sent in the last month for this MediaWiki version?
-	 *
-	 * @return bool
 	 */
 	private function wasRecentlySent(): bool {
 		$timestamp = $this->dbProvider->getReplicaDatabase()->newSelectQueryBuilder()
@@ -190,8 +179,7 @@ class Pingback {
 			return false;
 		}
 
-		$dbw = $this->dbProvider->getPrimaryDatabase();
-		if ( !$dbw->lock( $this->key, __METHOD__, 0 ) ) {
+		if ( !$this->lockManager->lockKey( $this->key ) ) {
 			// already in progress
 			return false;
 		}
@@ -220,7 +208,7 @@ class Pingback {
 			// https://gerrit.wikimedia.org/g/mediawiki/extensions/EventLogging/+/d47dbc10455bcb6dbc98a49fa169f75d6131c3da/includes/EventLogging.php#274
 			// onwards.
 			'$schema' => self::EVENT_PLATFORM_SCHEMA_ID,
-			'client_dt' => ConvertibleTimestamp::now( TS_ISO_8601 ),
+			'client_dt' => ConvertibleTimestamp::now( TS::ISO_8601 ),
 
 			// This would be added by
 			// https://gerrit.wikimedia.org/r/plugins/gitiles/mediawiki/extensions/EventLogging/+/d47dbc10455bcb6dbc98a49fa169f75d6131c3da/includes/EventSubmitter/EventBusEventSubmitter.php#81

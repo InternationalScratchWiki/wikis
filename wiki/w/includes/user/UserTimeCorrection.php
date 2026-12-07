@@ -1,23 +1,7 @@
 <?php
-
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @author Derk-Jan Hartman <hartman.wiki@gmail.com>
  */
 
 namespace MediaWiki\User;
@@ -40,6 +24,8 @@ use Wikimedia\RequestTimeout\TimeoutException;
  * taking into account DST etc.
  *
  * @since 1.37
+ * @ingroup User
+ * @author Derk-Jan Hartman <hartman.wiki@gmail.com>
  */
 class UserTimeCorrection implements Stringable {
 
@@ -55,11 +41,9 @@ class UserTimeCorrection implements Stringable {
 	/** @var string Time correction based on a user defined timezone */
 	public const ZONEINFO = 'ZoneInfo';
 
-	/** @var DateTime */
-	private $date;
+	private readonly DateTime $date;
 
-	/** @var bool */
-	private $valid;
+	private bool $valid;
 
 	/** @var string */
 	private $correctionType;
@@ -79,7 +63,7 @@ class UserTimeCorrection implements Stringable {
 	public function __construct(
 		string $timeCorrection,
 		?DateTime $relativeToDate = null,
-		int $systemOffset = 0
+		int $systemOffset = 0,
 	) {
 		$this->date = $relativeToDate ?? new DateTime( '@' . MWTimestamp::time() );
 		$this->valid = false;
@@ -129,7 +113,6 @@ class UserTimeCorrection implements Stringable {
 
 	/**
 	 * Was the original correction specification valid
-	 * @return bool
 	 */
 	public function isValid(): bool {
 		return $this->valid;
@@ -168,7 +151,7 @@ class UserTimeCorrection implements Stringable {
 		$data = explode( '|', $timeCorrection, 3 );
 
 		// First handle the case of an actual timezone being specified.
-		if ( $data[0] === self::ZONEINFO ) {
+		if ( $data[0] === self::ZONEINFO && isset( $data[2] ) ) {
 			try {
 				$this->correctionType = self::ZONEINFO;
 				$this->timeZone = new DateTimeZone( $data[2] );
@@ -177,7 +160,7 @@ class UserTimeCorrection implements Stringable {
 				return;
 			} catch ( TimeoutException $e ) {
 				throw $e;
-			} catch ( Exception $e ) {
+			} catch ( Exception ) {
 				// Not a valid/known timezone.
 				// Fall back to any specified offset
 			}

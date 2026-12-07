@@ -1,23 +1,12 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Logging;
+
+use MediaWiki\Page\PageReference;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserIdentity;
 
@@ -79,9 +68,15 @@ interface LogEntry {
 	public function getTarget();
 
 	/**
+	 * Get the target page of this action.
+	 * @since 1.46
+	 */
+	public function getTargetPage(): PageReference;
+
+	/**
 	 * Get the timestamp when the action was executed.
 	 *
-	 * @return string TS_MW timestamp, a string with 14 digits
+	 * @return string TS::MW timestamp, a string with 14 digits
 	 */
 	public function getTimestamp();
 
@@ -104,4 +99,13 @@ interface LogEntry {
 	 * @return bool
 	 */
 	public function isDeleted( $field );
+
+	/**
+	 * Whether the parameters for this log are stored in new or
+	 * old format.
+	 */
+	public function isLegacy(): bool;
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( LogEntry::class, 'LogEntry' );

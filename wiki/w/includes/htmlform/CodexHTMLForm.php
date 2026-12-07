@@ -3,21 +3,7 @@
 /**
  * HTML form generation using Codex components.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -38,6 +24,7 @@ class CodexHTMLForm extends HTMLForm {
 	/** @inheritDoc */
 	protected $displayFormat = 'codex';
 
+	/** @inheritDoc */
 	public static function loadInputFromParameters( $fieldname, $descriptor,
 		?HTMLForm $parent = null
 	) {
@@ -46,6 +33,7 @@ class CodexHTMLForm extends HTMLForm {
 		return $field;
 	}
 
+	/** @inheritDoc */
 	public function getHTML( $submitResult ) {
 		$this->getOutput()->addModuleStyles( [
 			'mediawiki.htmlform.codex.styles',
@@ -61,18 +49,21 @@ class CodexHTMLForm extends HTMLForm {
 		return $field->getCodex( $value );
 	}
 
+	/** @inheritDoc */
 	protected function getFormAttributes() {
 		$attribs = parent::getFormAttributes();
 		$attribs['class'] = [ 'mw-htmlform', 'mw-htmlform-codex' ];
 		return $attribs;
 	}
 
+	/** @inheritDoc */
 	public function wrapForm( $html ) {
 		return Html::rawElement( 'form', $this->getFormAttributes(), $html );
 	}
 
+	/** @inheritDoc */
 	protected function wrapFieldSetSection( $legend, $section, $attributes, $isRoot ) {
-		$attributes['class'] = 'cdx-field';
+		$attributes['class'] = 'cdx-field cdx-field--is-fieldset';
 		$legendElement = Html::rawElement( 'legend', [ 'class' => [ 'cdx-label' ] ], $legend );
 		return Html::rawElement( 'fieldset', $attributes, "$legendElement\n$section" ) . "\n";
 	}
@@ -128,6 +119,7 @@ class CodexHTMLForm extends HTMLForm {
 		) . $descriptionMarkup;
 	}
 
+	/** @inheritDoc */
 	protected function formatSection( array $fieldsHtml, $sectionName, $anyFieldHasLabel ) {
 		if ( !$fieldsHtml ) {
 			// Do not generate any wrappers for empty sections. Sections may be empty if they only
@@ -168,7 +160,7 @@ class CodexHTMLForm extends HTMLForm {
 			$submitName = $this->mSubmitName;
 			$submitTooltip = [];
 
-			if ( isset( $this->mSubmitTooltip ) ) {
+			if ( $this->mSubmitTooltip !== null ) {
 				$submitTooltip += Linker::tooltipAndAccesskeyAttribs( $this->mSubmitTooltip );
 			}
 
@@ -226,9 +218,7 @@ class CodexHTMLForm extends HTMLForm {
 				$label = htmlspecialchars( $button['value'] );
 			}
 
-			// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Always set in self::addButton
 			if ( $button['attribs'] ) {
-				// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Always set in self::addButton
 				$attrs += $button['attribs'];
 			}
 
@@ -236,13 +226,7 @@ class CodexHTMLForm extends HTMLForm {
 				$attrs['id'] = $button['id'];
 			}
 
-			if ( isset( $attrs['class'] ) ) {
-				// Ensure $attrs['class'] is always treated as an array whether it's initially set
-				// as an array or a string.
-				$attrs['class'] = (array)( $attrs['class'] ?? [] );
-			}
-
-			$attrs['class'][] = 'cdx-button';
+			Html::addClass( $attrs['class'], 'cdx-button' );
 
 			$buttons[] = Html::rawElement( 'button', $attrs, $label ) . "\n";
 		}

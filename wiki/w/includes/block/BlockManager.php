@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -34,10 +20,11 @@ use MediaWiki\User\User;
 use MediaWiki\User\UserFactory;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityUtils;
-use MWCryptHash;
 use Psr\Log\LoggerInterface;
 use Wikimedia\IPSet;
 use Wikimedia\IPUtils;
+use Wikimedia\MWCryptHash;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * A service class for checking blocks.
@@ -67,6 +54,7 @@ class BlockManager {
 	private LoggerInterface $logger;
 	private HookRunner $hookRunner;
 	private DatabaseBlockStore $blockStore;
+	private BlockTargetFactory $blockTargetFactory;
 	private ProxyLookup $proxyLookup;
 
 	private BlockCache $userBlockCache;
@@ -79,6 +67,7 @@ class BlockManager {
 		LoggerInterface $logger,
 		HookContainer $hookContainer,
 		DatabaseBlockStore $blockStore,
+		BlockTargetFactory $blockTargetFactory,
 		ProxyLookup $proxyLookup
 	) {
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
@@ -88,69 +77,11 @@ class BlockManager {
 		$this->logger = $logger;
 		$this->hookRunner = new HookRunner( $hookContainer );
 		$this->blockStore = $blockStore;
+		$this->blockTargetFactory = $blockTargetFactory;
 		$this->proxyLookup = $proxyLookup;
 
 		$this->userBlockCache = new BlockCache;
 		$this->createAccountBlockCache = new BlockCache;
-	}
-
-	/**
-	 * Get the blocks that apply to a user. If there is only one, return that, otherwise
-	 * return a composite block that combines the strictest features of the applicable
-	 * blocks.
-	 *
-	 * Different blocks may be sought, depending on the user and their permissions. The
-	 * user may be:
-	 * (1) The global user (and can be affected by IP blocks). The global request object
-	 * is needed for checking the IP address, the XFF header and the cookies.
-	 * (2) The global user (and exempt from IP blocks). The global request object is
-	 * available.
-	 * (3) Another user (not the global user). No request object is available or needed;
-	 * just look for a block against the user account.
-	 *
-	 * Cases #1 and #2 check whether the global user is blocked in practice; the block
-	 * may due to their user account being blocked or to an IP address block or cookie
-	 * block (or multiple of these). Case #3 simply checks whether a user's account is
-	 * blocked, and does not determine whether the person using that account is affected
-	 * in practice by any IP address or cookie blocks.
-	 *
-	 * @deprecated since 1.42 Use getBlock(), which is the same except that it expects
-	 *   the caller to do ipblock-exempt permission checking and to set $request to null
-	 *   if the user is exempt from IP blocks.
-	 *
-	 * @param UserIdentity $user
-	 * @param WebRequest|null $request The global request object if the user is the
-	 *  global user (cases #1 and #2), otherwise null (case #3). The IP address and
-	 *  information from the request header are needed to find some types of blocks.
-	 * @param bool $fromReplica Whether to check the replica DB first.
-	 *  To improve performance, non-critical checks are done against replica DBs.
-	 *  Check when actually saving should be done against primary.
-	 * @param bool $disableIpBlockExemptChecking This is used internally to prevent
-	 *   a infinite recursion with autopromote. See T270145.
-	 * @return AbstractBlock|null The most relevant block, or null if there is no block.
-	 */
-	public function getUserBlock(
-		UserIdentity $user,
-		$request,
-		$fromReplica,
-		$disableIpBlockExemptChecking = false
-	) {
-		// If this is the global user, they may be affected by IP blocks (case #1),
-		// or they may be exempt (case #2). If affected, look for additional blocks
-		// against the IP address and referenced in a cookie.
-		$checkIpBlocks = $request &&
-			// Because calling getBlock within Autopromote leads back to here,
-			// thus causing a infinite recursion. We fix this by not checking for
-			// ipblock-exempt when calling getBlock within Autopromote.
-			// See T270145.
-			!$disableIpBlockExemptChecking &&
-			!$this->isIpBlockExempt( $user );
-
-		return $this->getBlock(
-			$user,
-			$checkIpBlocks ? $request : null,
-			$fromReplica
-		);
 	}
 
 	/**
@@ -228,8 +159,6 @@ class BlockManager {
 
 	/**
 	 * Clear the cache of any blocks that refer to the specified user
-	 *
-	 * @param UserIdentity $user
 	 */
 	public function clearUserCache( UserIdentity $user ) {
 		$this->userBlockCache->clearUser( $user );
@@ -301,11 +230,11 @@ class BlockManager {
 	 *   non-composite Block. It should return true, to keep that component,
 	 *   or false, to remove that component.
 	 * @return Block|null
-	 *    - If there are zero remaining elements, null will be returned.
-	 *    - If there is one remaining element, a DatabaseBlock or some other
-	 *      non-composite block will be returned.
-	 *    - If there is more than one remaining element, a CompositeBlock will
-	 *      be returned.
+	 *   - If there are zero remaining elements, null will be returned.
+	 *   - If there is one remaining element, a DatabaseBlock or some other
+	 *     non-composite block will be returned.
+	 *   - If there is more than one remaining element, a CompositeBlock will
+	 *     be returned.
 	 */
 	public function filter( ?Block $block, $callback ) {
 		if ( !$block ) {
@@ -359,7 +288,8 @@ class BlockManager {
 			return $blocks[ 0 ];
 		} else {
 			$compositeBlock = CompositeBlock::createFromBlocks( ...$blocks );
-			$compositeBlock->setTarget( $ip );
+			$target = $ip === null ? null : $this->blockTargetFactory->newAnonIpBlockTarget( $ip );
+			$compositeBlock->setTarget( $target );
 			return $compositeBlock;
 		}
 	}
@@ -384,6 +314,24 @@ class BlockManager {
 		);
 
 		return $this->createGetBlockResult( $ip, $blocks );
+	}
+
+	/**
+	 * Given an IP range, check if a block applies to that range specifically
+	 *
+	 * @since 1.46
+	 * @param string $ipRange
+	 * @param bool $fromReplica
+	 * @return DatabaseBlock|null
+	 */
+	public function getIpRangeBlock( string $ipRange, bool $fromReplica = true ): ?DatabaseBlock {
+		if ( !IPUtils::isValidRange( $ipRange ) ) {
+			return null;
+		}
+
+		return $this->blockStore->newFromTarget(
+			$ipRange, null, !$fromReplica
+		);
 	}
 
 	/**
@@ -413,32 +361,38 @@ class BlockManager {
 		if ( !in_array( $ip, $this->options->get( MainConfigNames::ProxyWhitelist ) ) ) {
 			// Local list
 			if ( $this->isLocallyBlockedProxy( $ip ) ) {
-				$blocks[] = new SystemBlock( [
-					'reason' => new Message( 'proxyblockreason' ),
-					'address' => $ip,
-					'systemBlock' => 'proxy',
-				] );
+				$blocks[] = $this->newSystemBlock( $ip, 'proxy', 'proxyblockreason', false );
 			} elseif ( $applySoftBlocks && $this->isDnsBlacklisted( $ip ) ) {
-				$blocks[] = new SystemBlock( [
-					'reason' => new Message( 'sorbsreason' ),
-					'address' => $ip,
-					'anonOnly' => true,
-					'systemBlock' => 'dnsbl',
-				] );
+				$blocks[] = $this->newSystemBlock( $ip, 'dnsbl', 'sorbsreason', true );
 			}
 		}
 
 		// Soft blocking
 		if ( $applySoftBlocks && IPUtils::isInRanges( $ip, $this->options->get( MainConfigNames::SoftBlockRanges ) ) ) {
-			$blocks[] = new SystemBlock( [
-				'address' => $ip,
-				'reason' => new Message( 'softblockrangesreason', [ $ip ] ),
-				'anonOnly' => true,
-				'systemBlock' => 'wgSoftBlockRanges',
-			] );
+			$blocks[] = $this->newSystemBlock(
+				$ip, 'wgSoftBlockRanges', 'softblockrangesreason', true );
 		}
 
 		return $blocks;
+	}
+
+	/**
+	 * Create a new system block
+	 *
+	 * @param string $ip
+	 * @param string $type The system block type
+	 * @param string $reasonMsg The message key to use as the reason
+	 * @param bool $anonOnly Whether the block is a soft block
+	 * @return SystemBlock
+	 */
+	private function newSystemBlock( string $ip, string $type, string $reasonMsg, bool $anonOnly
+	): SystemBlock {
+		return new SystemBlock( [
+			'reason' => new Message( $reasonMsg ),
+			'target' => $this->blockTargetFactory->newAnonIpBlockTarget( $ip ),
+			'systemBlock' => $type,
+			'anonOnly' => $anonOnly
+		] );
 	}
 
 	/**
@@ -788,7 +742,7 @@ class BlockManager {
 	 */
 	private function setBlockCookie( DatabaseBlock $block, WebResponse $response ) {
 		// Calculate the default expiry time.
-		$maxExpiryTime = wfTimestamp( TS_MW, (int)wfTimestamp() + ( 24 * 60 * 60 ) );
+		$maxExpiryTime = wfTimestamp( TS::MW, (int)wfTimestamp() + ( 24 * 60 * 60 ) );
 
 		// Use the block's expiry time only if it's less than the default.
 		$expiryTime = $block->getExpiry();
@@ -797,7 +751,7 @@ class BlockManager {
 		}
 
 		// Set the cookie
-		$expiryValue = (int)wfTimestamp( TS_UNIX, $expiryTime );
+		$expiryValue = (int)wfTimestamp( TS::UNIX, $expiryTime );
 		$cookieOptions = [ 'httpOnly' => false ];
 		$cookieValue = $this->getCookieValue( $block );
 		$response->setCookie( 'BlockID', $cookieValue, $expiryValue, $cookieOptions );

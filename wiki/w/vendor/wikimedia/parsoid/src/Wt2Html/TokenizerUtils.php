@@ -9,21 +9,24 @@ declare( strict_types = 1 );
 namespace Wikimedia\Parsoid\Wt2Html;
 
 use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\Source;
+use Wikimedia\Parsoid\Core\SourceRange;
+use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
 use Wikimedia\Parsoid\NodeData\DataParsoid;
 use Wikimedia\Parsoid\NodeData\TempData;
 use Wikimedia\Parsoid\Tokens\CommentTk;
 use Wikimedia\Parsoid\Tokens\EndTagTk;
 use Wikimedia\Parsoid\Tokens\SelfclosingTagTk;
-use Wikimedia\Parsoid\Tokens\SourceRange;
 use Wikimedia\Parsoid\Tokens\TagTk;
 use Wikimedia\Parsoid\Tokens\Token;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
+use Wikimedia\Parsoid\Utils\PipelineUtils;
 use Wikimedia\Parsoid\Wikitext\Consts;
 
 class TokenizerUtils {
-	private static $protectAttrsRegExp;
-	private static $inclAnnRegExp;
+	private static ?string $protectAttrsRegExp = null;
+	private static ?string $inclAnnRegExp = null;
 
 	/**
 	 * @param mixed $e
@@ -37,27 +40,17 @@ class TokenizerUtils {
 			return $e;
 		}
 
-		for ( $i = 0;  $i < count( $e );  $i++ ) {
-			$v = $e[$i];
+		foreach ( $e as $i => $v ) {
 			if ( is_array( $v ) ) {
 				// Change in assumption from a shallow array to a nested array.
-				if ( $res === null ) {
-					$res = array_slice( $e, 0, $i );
-				}
+				$res ??= array_slice( $e, 0, $i );
 				self::internalFlatten( $v, $res );
-			} elseif ( $v !== null ) {
-				if ( $res !== null ) {
-					$res[] = $v;
-				}
-			} else {
-				throw new \RuntimeException( __METHOD__ . ": found falsy element $i" );
+			} elseif ( $res !== null ) {
+				$res[] = $v;
 			}
 		}
 
-		if ( $res !== null ) {
-			$e = $res;
-		}
-		return $e;
+		return $res ?? $e;
 	}
 
 	/**
@@ -71,8 +64,8 @@ class TokenizerUtils {
 
 	/**
 	 * FIXME: document
-	 * @param mixed $c
-	 * @return mixed
+	 * @param array $c
+	 * @return non-empty-string|list<non-empty-string|Token>
 	 */
 	public static function flattenString( $c ) {
 		$out = self::flattenStringlist( $c );
@@ -85,8 +78,10 @@ class TokenizerUtils {
 
 	/**
 	 * FIXME: document
+	 *
 	 * @param array $c
-	 * @return array
+	 *
+	 * @return list<non-empty-string|Token>
 	 */
 	public static function flattenStringlist( array $c ): array {
 		$out = [];
@@ -113,22 +108,25 @@ class TokenizerUtils {
 	}
 
 	/**
-	 * @param mixed $value
+	 * @template T
+	 * @param T $value
 	 * @param int $start start of TSR range
 	 * @param int $end end of TSR range
-	 * @return array
+	 * @param ?Source $source The Source for the TSR range
+	 * @return array{value: T, srcOffsets: SourceRange}
 	 */
-	public static function getAttrVal( $value, int $start, int $end ): array {
-		return [ 'value' => $value, 'srcOffsets' => new SourceRange( $start, $end ) ];
+	public static function getAttrVal( $value, int $start, int $end, ?Source $source ): array {
+		return [ 'value' => $value, 'srcOffsets' => new SourceRange( $start, $end, $source ) ];
 	}
 
 	/**
 	 * Build a token array representing <tag>$content</tag> alongwith
 	 * appropriate attributes and TSR info set on the tokens.
 	 *
+	 * @param string $pegSource
 	 * @param string $tagName
 	 * @param string $wtChar
-	 * @param mixed $attrInfo
+	 * @param ?array $attrInfo
 	 * @param SourceRange $tsr
 	 * @param int $endPos
 	 * @param mixed $content
@@ -136,8 +134,8 @@ class TokenizerUtils {
 	 * @return array (of tokens)
 	 */
 	public static function buildTableTokens(
-		string $tagName, string $wtChar, $attrInfo, SourceRange $tsr,
-		int $endPos, $content, bool $addEndTag = false
+		string $pegSource, string $tagName, string $wtChar, ?array $attrInfo,
+		SourceRange $tsr, int $endPos, $content, bool $addEndTag = false
 	): array {
 		$dp = new DataParsoid;
 		$dp->tsr = $tsr;
@@ -147,19 +145,21 @@ class TokenizerUtils {
 				// Add a flag that indicates that the tokenizer didn't
 				// encounter a "|...|" attribute box. This is useful when
 				// deciding which <td>/<th> cells need attribute fixups.
-				$dp->setTempFlag( TempData::NO_ATTRS );
-			} elseif ( !$attrInfo[0] && $attrInfo[1] === "" ) {
-				// FIXME: Skip comments between the two "|" chars
-				// [ [], "", "|"] => "||" syntax for first <td> on line
-				$dp->setTempFlag( TempData::NON_MERGEABLE_TABLE_CELL );
-				$dp->setTempFlag( TempData::NO_ATTRS );
+				$dp->setTempFlag( TempData::TABLE_CELL_WITH_NO_ATTRIBUTE_SYNTAX );
+			} else {
+				if ( !$attrInfo[0] && $attrInfo[1] === "" ) {
+					// FIXME: Skip comments between the two "|" chars
+					// [ [], "", "|"] => "||" syntax for first <td> on line
+					$dp->setTempFlag( TempData::NON_MERGEABLE_TABLE_CELL );
+					$dp->setTempFlag( TempData::TABLE_CELL_WITH_NO_ATTRIBUTE_SYNTAX );
+				}
 			}
 		} elseif ( $tagName === 'th' ) {
 			if ( !$attrInfo ) {
 				// Add a flag that indicates that the tokenizer didn't
-				// encounter a "|...|" attribute box. This is useful when
+				// encounter a "!...|" attribute box. This is useful when
 				// deciding which <td>/<th> cells need attribute fixups.
-				$dp->setTempFlag( TempData::NO_ATTRS );
+				$dp->setTempFlag( TempData::TABLE_CELL_WITH_NO_ATTRIBUTE_SYNTAX );
 
 				// FIXME: Skip comments between the two "!" chars
 				// "!!foo" in sol context parses as <th>!foo</th>
@@ -172,26 +172,45 @@ class TokenizerUtils {
 			}
 		}
 
-		$a = [];
+		$attrs = [];
 		if ( $attrInfo ) {
-			$a = $attrInfo[0];
-			if ( !$a ) {
+			$dp->getTemp()->attrSrc = substr(
+				$pegSource, $tsr->start, $tsr->end - $tsr->start - strlen( $attrInfo[2] )
+			);
+			$attrs = $attrInfo[0];
+			if ( !$attrs ) {
 				$dp->startTagSrc = $wtChar . $attrInfo[1];
+				$dp->getTemp()->attrSrc = '';
 			}
-			if ( ( !$a && $attrInfo[2] ) || $attrInfo[2] !== '|' ) {
+			if ( ( !$attrs && $attrInfo[2] ) || $attrInfo[2] !== '|' ) {
 				// Variation from default
 				// 1. Separator present with an empty attribute block
 				// 2. Not "|"
 				$dp->attrSepSrc = $attrInfo[2];
 			}
+		} else {
+			$dp->getTemp()->attrSrc = '';
 		}
 
-		$tokens = [ new TagTk( $tagName, $a, $dp ) ];
+		// We consider 1 (or 5) the start because the table_data_tag and table_heading_tag
+		// rules don't include the pipe (or `{{!}}`) so it isn't accounted for in the tsr passed
+		// to this function.  The rules making use of those rules do some extra
+		// bookkeeping to adjust for that on the start token returned from this
+		// function.  Of course, table_caption_tag doesn't follow that same pattern
+		// but that isn't a concern here.
+		$atSrcStart = preg_match(
+			'/^\s*([|!]|\{\{!\}\})$/', substr( $pegSource, 0, $tsr->start )
+		);
+		if ( $tagName !== 'caption' && $atSrcStart ) {
+			$dp->setTempFlag( TempData::AT_SRC_START );
+		}
+
+		$tokens = [ new TagTk( $tagName, $attrs, $dp ) ];
 		PHPUtils::pushArray( $tokens, $content );
 
 		if ( $addEndTag ) {
 			$dataParsoid = new DataParsoid;
-			$dataParsoid->tsr = new SourceRange( $endPos, $endPos );
+			$dataParsoid->tsr = new SourceRange( $endPos, $endPos, $tsr->source );
 			$tokens[] = new EndTagTk( $tagName, [], $dataParsoid );
 		} else {
 			// We rely on our tree builder to close the table cell (td/th) as needed.
@@ -223,7 +242,6 @@ class TokenizerUtils {
 	public static function buildXMLTag( string $name, string $lcName, array $attribs, $endTag,
 		bool $selfClose, SourceRange $tsr
 	): Token {
-		$tok = null;
 		$da = new DataParsoid;
 		$da->tsr = $tsr;
 		$da->stx = 'html';
@@ -265,7 +283,8 @@ class TokenizerUtils {
 				if ( $stops['arrow'] && $c2 === '>' ) {
 					return true;
 				}
-				if ( $stops['equal'] ) {
+				$htmlOrEmpty = ( $stops['tagType'] === 'html' || $stops['tagType'] === '' );
+				if ( $stops['equal'] && $htmlOrEmpty ) {
 					return true;
 				}
 				if ( $stops['h'] ) {
@@ -285,28 +304,33 @@ class TokenizerUtils {
 				return false;
 
 			case '|':
-				return !$stops['annOrExtTag'] && (
+				$htmlOrEmpty = ( $stops['tagType'] === 'html' || $stops['tagType'] === '' );
+				return $htmlOrEmpty && (
 					$stops['templateArg']
 					|| $stops['tableCellArg']
-					|| $stops['linkdesc']
+					|| ( $stops['linkdesc'] && $stops['tagType'] !== 'html' )
 					|| ( $stops['table']
 						&& $pos < strlen( $input ) - 1
-						&& preg_match( '/[}|]/', $input[$pos + 1] ) )
+						&& preg_match( '/[}|]/', $c2 ) )
+					|| ( $stops['table']
+						&& substr( $input, $pos, 6 ) === '|{{!}}' )
 				);
 
 			case '!':
 				return $stops['th']
-					&& !$stops['intemplate']
+					&& $stops['preproc'] !== '}}'
+					&& !$stops['linkdesc']
 					&& $c2 === '!';
 
 			case '{':
 				// {{!}} pipe templates..
 				// FIXME: Presumably these should mix with and match | above.
-				// phpcs:ignore Squiz.WhiteSpace.LanguageConstructSpacing.IncorrectSingle
 				return ( $stops['tableCellArg']
 						&& substr( $input, $pos, 5 ) === '{{!}}' )
 					|| ( $stops['table']
-						&& substr( $input, $pos, 10 ) === '{{!}}{{!}}' );
+						&& substr( $input, $pos, 10 ) === '{{!}}{{!}}' )
+					|| ( $stops['table']
+						&& substr( $input, $pos, 6 ) === '{{!}}|' );
 
 			case '}':
 				$preproc = $stops['preproc'];
@@ -316,9 +340,11 @@ class TokenizerUtils {
 			case ':':
 				return $stops['colon']
 					&& !$stops['extlink']
-					&& !$stops['intemplate']
 					&& !$stops['linkdesc']
-					&& !( $stops['preproc'] === '}-' );
+					// ':' inside -{ .. }- or {{ .. }} should
+					// not trigger the colon break
+					&& $stops['preproc'] !== '}-'
+					&& $stops['preproc'] !== '}}';
 
 			case ';':
 				return $stops['semicolon'];
@@ -336,7 +362,7 @@ class TokenizerUtils {
 				// It eliminates a substr on the string and eliminates
 				// a potential perf problem since "\n" and the inline_breaks
 				// test is common during tokenization.
-				if ( !$stops['table'] ) {
+				if ( !$stops['table'] || $stops['linkdesc'] ) {
 					return false;
 				}
 
@@ -356,15 +382,16 @@ class TokenizerUtils {
 					}
 				}
 				return false;
+
 			case '[':
-				// This is a special case in php's doTableStuff, added in
-				// response to T2553.  If it encounters a `[[`, it bails on
-				// parsing attributes and interprets it all as content.
+				// 'tableCellArg' check is a special case in php's doTableStuff
+				// added in response to T2553.  If it encounters a `[[`, it bails
+				// on parsing attributes and interprets it all as content.
 				return $stops['tableCellArg'] && $c2 === '[';
 
 			case '-':
-				// Same as above: a special case in doTableStuff, added
-				// as part of T153140
+				// Same as above for 'tableCellArg': a special case in doTableStuff,
+				// added as part of T153140
 				return $stops['tableCellArg'] && $c2 === '{';
 
 			case ']':
@@ -381,8 +408,9 @@ class TokenizerUtils {
 
 	/**
 	 * Pop off the end comments, if any.
+	 *
 	 * @param array &$attrs
-	 * @return array|null
+	 * @return ?array{buf: array, commentStartPos: int}
 	 */
 	public static function popComments( array &$attrs ): ?array {
 		$buf = [];
@@ -433,23 +461,17 @@ class TokenizerUtils {
 
 	/**
 	 * @param Env $env
-	 * @param mixed $token
+	 * @param Token|string $token
 	 */
-	public static function enforceParserResourceLimits( Env $env, $token ) {
+	public static function enforceParserResourceLimits( Env $env, $token ): void {
 		if ( $token instanceof TagTk || $token instanceof SelfclosingTagTk ) {
-			$resource = null;
-			switch ( $token->getName() ) {
-				case 'listItem':
-					$resource = 'listItem';
-					break;
-				case 'template':
-					$resource = 'transclusion';
-					break;
-				case 'td':
-				case 'th':
-					$resource = 'tableCell';
-					break;
-			}
+			$resource = match ( $token->getName() ) {
+				'listItem' => 'listItem',
+				'template', 'template3' => 'transclusion',
+				'td',
+				'th' => 'tableCell',
+				default => null
+			};
 			if (
 				$resource !== null &&
 				$env->bumpWt2HtmlResourceUse( $resource ) === false
@@ -484,4 +506,38 @@ class TokenizerUtils {
 		self::$inclAnnRegExp = null;
 	}
 
+	/**
+	 * Expands a parsoid fragment marker to a token array
+	 */
+	public static function parsoidFragmentMarkerToTokens(
+		Env $env, Frame $frame, string $marker, SourceRange $tsr
+	): array {
+		// See PipelineUtils::pFragmentToParsoidFragmentMarkers()
+		// This is an atomic DOM subtree/forest, and so we're going
+		// to process it all the way to DOM.  Contrast with our
+		// handling of a PFragment return value from a parser
+		// function in TemplateHandler, which is processed to tokens only.
+		$pFragment = $env->getPFragment( $marker );
+		$domFragment = $pFragment->asDom(
+			new ParsoidExtensionAPI(
+				$env, [
+					'wt2html' => [
+						'frame' => $frame,
+						'parseOpts' => [
+							// This fragment comes from a template and it is important to set
+							// the 'inTemplate' parse option for it.
+							'inTemplate' => true,
+							// There might be transclusions within this fragment and we want
+							// to expand them. Ex: {{1x|<ref>{{my-tpl}}foo</ref>}}
+							'expandTemplates' => true
+						]
+					]
+				]
+			)
+		);
+		$dp = new DataParsoid;
+		$dp->tsr = $tsr;
+		$token = new SelfclosingTagTk( 'template', [], $dp );
+		return PipelineUtils::tunnelDOMThroughTokens( $env, $token, $domFragment, [] );
+	}
 }

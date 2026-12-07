@@ -22,6 +22,7 @@
 	"username": "{{GENDER:$1|प्रयोगकर्तानाम}}:",
 	"prefs-memberingroups": "निम्न {{PLURAL:$1|समूहके}} {{GENDER:$2|सदस्य}}:",
 	"group-membership-link-with-expiry": "$1 ($2 तक)",
+	"prefs-memberingroupsdisabled": "{{GENDER:$2|अक्षम}} {{PLURAL:$1|समूह}}:",
 	"prefs-edits": "सम्पादनके सङ्ख्या:",
 	"prefs-registration": "पञ्जीकरण समय:",
 	"yourrealname": "असली नाम:",
@@ -41,6 +42,7 @@
 	"prefs-user-downloaddata-info": "ई परियोजनामे हमर डेटा",
 	"prefs-user-restoreprefs-label": "सेटिङ्ग बदलथिन:",
 	"prefs-user-restoreprefs-info": "पूर्वनिर्धारित प्राथमिकता पर जैथिन (सब अनुभागमे)",
+	"prefs-accountsecurity": "खाता सुरक्षा",
 	"prefs-i18n": "अन्तर्राष्ट्रियकरण",
 	"yourlanguage": "भाषा:",
 	"yourgender": "अपनेके कौची बोलल जाए ?",
@@ -62,7 +64,7 @@
 	"prefs-help-email": "ईमेल पता वैकल्पिक हे किन्तु यदि अपने अपन कूटशब्द भूला जा हथिन त कूटशब्द बदलेमे ई अपनेके काम ऐतै ।",
 	"prefs-help-email-required": "ईमेल पता आवश्यक हे ।",
 	"prefs-help-email-others": "अपने अपन प्रयोगकर्ता वा वार्ता पन्ना पर ईमेल द्वारा दोसराके अपनेसे सम्पर्क करेके विकल्प दे सक हथिन ।\nजखनि दोसरा अपनेसे सम्पर्क करथिन त अपनेके ईमेल पता उनका नै देखावल जैतै ।",
-	"tog-requireemail": "कूटशब्द रीसेट् करेके ई-पत्र तखनिये भेजी जखनि ई-पत्रपता आउ सदस्सनाम दुनो प्रदान कैल जाये ।",
+	"tog-requireemail": "कूटशब्द रीसेट करेके ईमेल तखनिए भेजथिन जखनि ईमेल पता आउ प्रयोगकर्तानाम दुनो प्रदान कैल जाए ।",
 	"prefs-help-requireemail": "एकरासे अपनेके गोपनीयता बरकरार रहतै आउ अपनेके खाली आवश्यक ईमेले भेजल जैतै ।",
 	"noemailprefs": "ई सुविधाके प्रयोग करेला अपन प्राथमिकतामे ईमेल पता निर्दिष्ट करथिन ।",
 	"emailnotauthenticated": "अपनेके ईमेल पताके पुष्टि नै होलै हे ।\nनीचे देल कौनो सुविधाला अपनेके कौनो ईमेल नै भेजल जैतै ।",
@@ -174,6 +176,7 @@
 	"prefs-searchoptions": "खोज",
 	"prefs-searchmisc": "सामान्य",
 	"prefs-advancedsearchoptions": "उन्नत विकल्प",
+	"prefs-misc": "विविध",
 	"prefs-reset-confirm": "हँ, हम अपन प्राथमिकता रीसेट कैल चाह ही ।",
 	"restoreprefs": "सभ पूर्वनिर्धारित सेटिङ्ग पुनः स्थापित करथिन"
 }

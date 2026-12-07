@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms;
@@ -27,9 +13,6 @@ use Wikimedia\ScopedCallback;
  * This group deals with database interface functions
  * and query specifics/optimisations.
  */
-
-// Very long type annotations :(
-// phpcs:disable Generic.Files.LineLength
 
 /**
  * Interface to a relational database
@@ -86,10 +69,26 @@ interface IDatabase extends IReadableDatabase {
 	/** Flag to return the lock acquisition timestamp (null if not acquired) */
 	public const LOCK_TIMESTAMP = 1;
 
-	/** Field for getLBInfo()/setLBInfo() */
-	public const LB_TRX_ROUND_ID = 'trxRoundId';
-	/** Field for getLBInfo()/setLBInfo() */
+	/**
+	 * Field for getLBInfo()/setLBInfo(); relevant transaction round level (1 or 0)
+	 * @internal For use in the rdbms library only
+	 */
+	public const LB_TRX_ROUND_LEVEL = 'trxRoundLevel';
+	/**
+	 * Field for getLBInfo()/setLBInfo(); relevant transaction round owner name or null
+	 * @internal For use in the rdbms library only
+	 */
+	public const LB_TRX_ROUND_FNAME = 'trxRoundOwner';
+	/**
+	 * Field for getLBInfo()/setLBInfo(); configured read-only mode explanation or false
+	 * @internal For use in the rdbms library only
+	 */
 	public const LB_READ_ONLY_REASON = 'readOnlyReason';
+	/**
+	 * Alias to LB_TRX_ROUND_FNAME
+	 * @deprecated Since 1.44
+	 */
+	public const LB_TRX_ROUND_ID = self::LB_TRX_ROUND_FNAME;
 
 	/** Primary server than can stream writes to replica servers */
 	public const ROLE_STREAMING_MASTER = 'streaming-master';
@@ -274,6 +273,7 @@ interface IDatabase extends IReadableDatabase {
 	 * Lock all rows meeting the given conditions/options FOR UPDATE
 	 *
 	 * @param string|string[] $table The unqualified name of table(s) (use an array for a join)
+	 * @phpcs:ignore Generic.Files.LineLength
 	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
 	 *   Condition in the format of IDatabase::select() conditions
 	 * @param string $fname Function name for profiling @phan-mandatory-param
@@ -307,8 +307,8 @@ interface IDatabase extends IReadableDatabase {
 	 * @param string|array $options Combination map/list where each string-keyed entry maps
 	 *   a non-boolean option to the option parameters and each integer-keyed value is the
 	 *   name of a boolean option. Supported options are:
-	 *     - IGNORE: Boolean: skip insertion of rows that would cause unique key conflicts.
-	 *       IDatabase::affectedRows() can be used to determine how many rows were inserted.
+	 *   - IGNORE: Boolean: skip insertion of rows that would cause unique key conflicts.
+	 *     IDatabase::affectedRows() can be used to determine how many rows were inserted.
 	 * @return bool Return true if no exception was thrown (deprecated since 1.33)
 	 * @throws DBError If an error occurs, {@see query}
 	 */
@@ -324,7 +324,7 @@ interface IDatabase extends IReadableDatabase {
 	 *
 	 * @param string $table The unqualified name of a table
 	 * @param-taint $table exec_sql
-	 * @param array<string,?scalar|RawSQLValue>|array<int,string> $set
+	 * @param array<string,?scalar|RawSQLValue|Blob>|array<int,string> $set
 	 *   Combination map/list where each string-keyed entry maps a column
 	 *   to a literal assigned value and each integer-keyed value is a SQL expression in the
 	 *   format of a column assignment within UPDATE...SET. The (column => value) entries are
@@ -333,7 +333,8 @@ interface IDatabase extends IReadableDatabase {
 	 *   have no defined execution order, so they should not depend on each other. Do not
 	 *   modify AUTOINCREMENT or UUID columns in assignments.
 	 * @param-taint $set exec_sql_numkey
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 *   Condition in the format of IDatabase::select() conditions.
 	 *   In order to prevent possible performance or replication issues or damaging a data
 	 *   accidentally, an empty condition for 'update' queries isn't allowed.
@@ -344,9 +345,9 @@ interface IDatabase extends IReadableDatabase {
 	 * @param string|array $options Combination map/list where each string-keyed entry maps
 	 *   a non-boolean option to the option parameters and each integer-keyed value is the
 	 *   name of a boolean option. Supported options are:
-	 *     - IGNORE: Boolean: skip update of rows that would cause unique key conflicts.
-	 *       IDatabase::affectedRows() includes all matching rows,
-	 *       that includes also rows not updated due to key conflict.
+	 *   - IGNORE: Boolean: skip update of rows that would cause unique key conflicts.
+	 *     IDatabase::affectedRows() includes all matching rows,
+	 *     that includes also rows not updated due to key conflict.
 	 * @param-taint $options none
 	 * @return bool Return true if no exception was thrown (deprecated since 1.33)
 	 * @return-taint none
@@ -362,12 +363,12 @@ interface IDatabase extends IReadableDatabase {
 	 * caller to de-duplicate such input beforehand.
 	 *
 	 * Note some important implications of the deletion semantics:
-	 *   - If the table has an AUTOINCREMENT column and $rows omit that column, then any
-	 *     conflicting existing rows will be replaced with newer having higher values for
-	 *     that column, even if nothing else changed.
-	 *   - There might be worse contention than upsert() due to the use of gap-locking.
-	 *     This does not apply to RDBMS types that use predicate locking nor those that
-	 *     just lock the whole table or databases anyway.
+	 * - If the table has an AUTOINCREMENT column and $rows omit that column, then any
+	 *   conflicting existing rows will be replaced with newer having higher values for
+	 *   that column, even if nothing else changed.
+	 * - There might be worse contention than upsert() due to the use of gap-locking.
+	 *   This does not apply to RDBMS types that use predicate locking nor those that
+	 *   just lock the whole table or databases anyway.
 	 *
 	 * This operation will be seen by affectedRows()/insertId() as one query statement,
 	 * regardless of how many statements are actually sent by the class implementation.
@@ -378,8 +379,8 @@ interface IDatabase extends IReadableDatabase {
 	 * @param string|string[]|string[][] $uniqueKeys Column name or non-empty list of column
 	 *   name lists that define all applicable unique keys on the table. There must only be
 	 *   one such key. Each unique key on the table is "applicable" unless either:
-	 *     - It involves an AUTOINCREMENT column for which no values are assigned in $rows
-	 *     - It involves a UUID column for which newly generated UUIDs are assigned in $rows
+	 *   - It involves an AUTOINCREMENT column for which no values are assigned in $rows
+	 *   - It involves a UUID column for which newly generated UUIDs are assigned in $rows
 	 * @param array|array[] $rows Row(s) to insert, in the form of either:
 	 *   - A string-keyed map of (column name => value) defining a new row. Values are
 	 *     treated as literals and quoted appropriately; null is interpreted as NULL.
@@ -415,9 +416,9 @@ interface IDatabase extends IReadableDatabase {
 	 * @param string|string[]|string[][] $uniqueKeys Column name or non-empty list of column
 	 *   name lists that define all applicable unique keys on the table. There must only be
 	 *   one such key. Each unique key on the table is "applicable" unless either:
-	 *     - It involves an AUTOINCREMENT column for which no values are assigned in $rows
-	 *     - It involves a UUID column for which newly generated UUIDs are assigned in $rows
-	 * @param array<string,?scalar|RawSQLValue>|array<int,string> $set
+	 *   - It involves an AUTOINCREMENT column for which no values are assigned in $rows
+	 *   - It involves a UUID column for which newly generated UUIDs are assigned in $rows
+	 * @param array<string,?scalar|RawSQLValue|Blob>|array<int,string> $set
 	 *   Combination map/list where each string-keyed entry maps a column
 	 *   to a literal assigned value and each integer-keyed value is a SQL assignment expression
 	 *   of the form "<unquoted alphanumeric column> = <SQL expression>". The (column => value)
@@ -451,7 +452,8 @@ interface IDatabase extends IReadableDatabase {
 	 * @param string $joinTable The unqualified name of the reference table to join on.
 	 * @param string $delVar The variable to join on, in the first table.
 	 * @param string $joinVar The variable to join on, in the second table.
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 *   Condition array of field names mapped to variables,
 	 *   ANDed together in the WHERE clause
 	 * @param string $fname Calling function name (use __METHOD__) for logs/profiling @phan-mandatory-param
@@ -476,7 +478,8 @@ interface IDatabase extends IReadableDatabase {
 	 *
 	 * @param string $table The unqualified name of a table
 	 * @param-taint $table exec_sql
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 *   Array of conditions. See $conds in IDatabase::select()
 	 *   In order to prevent possible performance or replication issues or damaging a data
 	 *   accidentally, an empty condition for 'delete' queries isn't allowed.
@@ -507,7 +510,8 @@ interface IDatabase extends IReadableDatabase {
 	 *    [ 'dest1' => 'source1', ... ]. Source items may be literals
 	 *    rather than field names, but strings should be quoted with
 	 *    IDatabase::addQuotes()
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 *    Condition array. See $conds in IDatabase::select() for
 	 *    the details of the format of condition arrays. May be "*" to copy the
 	 *    whole table.
@@ -554,13 +558,10 @@ interface IDatabase extends IReadableDatabase {
 	 * The callback takes the following arguments:
 	 *   - How the current atomic section (if any) or overall transaction (otherwise) ended
 	 *     (IDatabase::TRIGGER_COMMIT or IDatabase::TRIGGER_ROLLBACK)
-	 *   - This IDatabase instance (since 1.32)
 	 *
 	 * Callbacks will execute in the order they were enqueued.
 	 *
-	 * @note Use onAtomicSectionCancel() to take action as soon as an atomic section is cancelled
-	 *
-	 * @param callable $callback
+	 * @param callable(int):void $callback
 	 * @param string $fname Caller name @phan-mandatory-param
 	 * @throws DBError If an error occurs, {@see query}
 	 * @throws Exception If the callback runs immediately and an error occurs in it
@@ -592,11 +593,10 @@ interface IDatabase extends IReadableDatabase {
 	 *
 	 * The callback takes the following arguments:
 	 *   - How the transaction ended (IDatabase::TRIGGER_COMMIT or IDatabase::TRIGGER_IDLE)
-	 *   - This IDatabase instance (since 1.32)
 	 *
 	 * Callbacks will execute in the order they were enqueued.
 	 *
-	 * @param callable $callback
+	 * @param callable(int):void $callback
 	 * @param string $fname Caller name @phan-mandatory-param
 	 * @throws DBError If an error occurs, {@see query}
 	 * @throws Exception If the callback runs immediately and an error occurs in it
@@ -622,12 +622,9 @@ interface IDatabase extends IReadableDatabase {
 	 *        with respect to the updates in the current transaction (if any)
 	 *   - b) Purges to lightweight cache services due to RDBMS updates
 	 *
-	 * The callback takes the one argument:
-	 *   - This IDatabase instance (since 1.32)
-	 *
 	 * Callbacks will execute in the order they were enqueued.
 	 *
-	 * @param callable $callback
+	 * @param callable():void $callback
 	 * @param string $fname Caller name @phan-mandatory-param
 	 * @throws DBError If an error occurs, {@see query}
 	 * @throws Exception If the callback runs immediately and an error occurs in it
@@ -636,38 +633,13 @@ interface IDatabase extends IReadableDatabase {
 	public function onTransactionPreCommitOrIdle( callable $callback, $fname = __METHOD__ );
 
 	/**
-	 * Run a callback when the atomic section is cancelled
-	 *
-	 * The callback is run just after the current atomic section, any outer
-	 * atomic section, or the whole transaction is rolled back.
-	 *
-	 * An error is thrown if no atomic section is pending. The atomic section
-	 * need not have been created with the ATOMIC_CANCELABLE flag.
-	 *
-	 * Queries in the function may be running in the context of an outer
-	 * transaction or may be running in AUTOCOMMIT mode. The callback should
-	 * use atomic sections if necessary.
-	 *
-	 * @note do not assume that *other* IDatabase instances will be AUTOCOMMIT mode
-	 *
-	 * The callback takes the following arguments:
-	 *   - IDatabase::TRIGGER_CANCEL or IDatabase::TRIGGER_ROLLBACK
-	 *   - This IDatabase instance
-	 *
-	 * @param callable $callback
-	 * @param string $fname Caller name @phan-mandatory-param
-	 * @since 1.34
-	 */
-	public function onAtomicSectionCancel( callable $callback, $fname = __METHOD__ );
-
-	/**
 	 * Begin an atomic section of SQL statements
 	 *
 	 * Start an implicit transaction if no transaction is already active, set a savepoint
 	 * (if $cancelable is ATOMIC_CANCELABLE), and track the given section name to enforce
 	 * that the transaction is not committed prematurely. The end of the section must be
 	 * signified exactly once, either by endAtomic() or cancelAtomic(). Sections can have
-	 * have layers of inner sections (sub-sections), but all sections must be ended in order
+	 * layers of inner sections (sub-sections), but all sections must be ended in order
 	 * of innermost to outermost. Transactions cannot be started or committed until all
 	 * atomic sections are closed.
 	 *
@@ -837,11 +809,12 @@ interface IDatabase extends IReadableDatabase {
 	 * @see Database::endAtomic
 	 * @see Database::cancelAtomic
 	 *
+	 * @template R
 	 * @param string $fname Caller name (usually __METHOD__) @phan-mandatory-param
-	 * @param callable $callback Callback that issues write queries
+	 * @param callable(IDatabase,string):R $callback Callback that issues write queries
 	 * @param string $cancelable Pass self::ATOMIC_CANCELABLE to use a
 	 *  savepoint and enable self::cancelAtomic() for this section.
-	 * @return mixed Result of the callback (since 1.28)
+	 * @return R Result of the callback (since 1.28)
 	 * @throws DBError If an error occurs, {@see query}
 	 * @throws Exception If an error occurs in the callback
 	 * @since 1.27; prior to 1.31 this did a rollback() instead of
@@ -956,17 +929,6 @@ interface IDatabase extends IReadableDatabase {
 	public function setSessionOptions( array $options );
 
 	/**
-	 * Check to see if a named lock is not locked by any thread (non-blocking)
-	 *
-	 * @param string $lockName Name of lock to poll
-	 * @param string $method Name of method calling us
-	 * @return bool
-	 * @throws DBError If an error occurs, {@see query}
-	 * @since 1.20
-	 */
-	public function lockIsFree( $lockName, $method );
-
-	/**
 	 * Acquire a named lock
 	 *
 	 * Named locks are not related to transactions
@@ -1009,11 +971,12 @@ interface IDatabase extends IReadableDatabase {
 	 * @param string $lockKey Name of lock to release
 	 * @param string $fname Name of the calling method
 	 * @param int $timeout Acquisition timeout in seconds
-	 * @return ScopedCallback|null
 	 * @throws DBError If an error occurs, {@see query}
+	 * @deprecated since 1.47, use LockManager service instead.
 	 * @since 1.27
 	 */
-	public function getScopedLockAndFlush( $lockKey, $fname, $timeout );
+	#[\NoDiscard]
+	public function getScopedLockAndFlush( $lockKey, $fname, $timeout ): ?ScopedCallback;
 
 	/**
 	 * Check if this DB server is marked as read-only according to load balancer info

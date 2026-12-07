@@ -2,28 +2,19 @@
 /**
  * Formatter for protect log entries.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @license GPL-2.0-or-later
  * @since 1.26
  */
 
+namespace MediaWiki\Logging;
+
 use MediaWiki\Message\Message;
+use MediaWiki\Title\MalformedTitleException;
 use MediaWiki\Title\Title;
+use MediaWiki\Title\TitleParser;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * This class formats protect log entries.
@@ -31,15 +22,30 @@ use MediaWiki\Title\Title;
  * @since 1.26
  */
 class ProtectLogFormatter extends LogFormatter {
+	private TitleParser $titleParser;
+
+	public function __construct(
+		LogEntry $entry,
+		TitleParser $titleParser
+	) {
+		parent::__construct( $entry );
+		$this->titleParser = $titleParser;
+	}
+
+	/** @inheritDoc */
 	public function getPreloadTitles() {
 		$subtype = $this->entry->getSubtype();
 		if ( $subtype === 'move_prot' ) {
 			$params = $this->extractParameters();
-			return [ Title::newFromText( $params[3] ) ];
+			try {
+				return [ $this->titleParser->parseTitle( $params[3] ) ];
+			} catch ( MalformedTitleException ) {
+			}
 		}
 		return [];
 	}
 
+	/** @inheritDoc */
 	protected function getMessageKey() {
 		$key = parent::getMessageKey();
 		$params = $this->extractParameters();
@@ -51,6 +57,7 @@ class ProtectLogFormatter extends LogFormatter {
 		return $key;
 	}
 
+	/** @inheritDoc */
 	protected function getMessageParameters() {
 		$params = parent::getMessageParameters();
 
@@ -79,6 +86,7 @@ class ProtectLogFormatter extends LogFormatter {
 		return $params;
 	}
 
+	/** @inheritDoc */
 	public function getActionLinks() {
 		$linkRenderer = $this->getLinkRenderer();
 		$subtype = $this->entry->getSubtype();
@@ -121,6 +129,7 @@ class ProtectLogFormatter extends LogFormatter {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function getParametersForApi() {
 		$entry = $this->entry;
 		$subtype = $this->entry->getSubtype();
@@ -154,6 +163,7 @@ class ProtectLogFormatter extends LogFormatter {
 		return $params;
 	}
 
+	/** @inheritDoc */
 	public function formatParametersForApi() {
 		$ret = parent::formatParametersForApi();
 		if ( isset( $ret['details'] ) && is_array( $ret['details'] ) ) {
@@ -161,7 +171,7 @@ class ProtectLogFormatter extends LogFormatter {
 			foreach ( $ret['details'] as &$detail ) {
 				if ( isset( $detail['expiry'] ) ) {
 					$detail['expiry'] = $contLang->
-						formatExpiry( $detail['expiry'], TS_ISO_8601, 'infinite' );
+						formatExpiry( $detail['expiry'], TS::ISO_8601, 'infinite' );
 				}
 			}
 		}
@@ -206,7 +216,7 @@ class ProtectLogFormatter extends LogFormatter {
 		return $protectDescription;
 	}
 
-	private function formatExpiry( $expiry ) {
+	private function formatExpiry( string $expiry ): string {
 		if ( wfIsInfinity( $expiry ) ) {
 			return $this->context->msg( 'protect-expiry-indefinite' )->text();
 		}
@@ -221,3 +231,6 @@ class ProtectLogFormatter extends LogFormatter {
 	}
 
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ProtectLogFormatter::class, 'ProtectLogFormatter' );

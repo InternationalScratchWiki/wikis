@@ -1,53 +1,42 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Page;
 
-use ChangeTags;
-use HTMLCacheUpdateJob;
-use JobQueueGroup;
-use LocalFile;
-use ManualLogEntry;
+use MediaWiki\ChangeTags\ChangeTags;
 use MediaWiki\Content\IContentHandlerFactory;
 use MediaWiki\Content\ValidationParams;
+use MediaWiki\Exception\ReadOnlyError;
+use MediaWiki\FileRepo\File\LocalFile;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
+use MediaWiki\JobQueue\JobQueueGroup;
+use MediaWiki\JobQueue\Jobs\HTMLCacheUpdateJob;
+use MediaWiki\Logging\ManualLogEntry;
+use MediaWiki\Page\Event\PageLatestRevisionChangedEvent;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Permissions\PermissionStatus;
 use MediaWiki\Revision\ArchivedRevisionLookup;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\RevisionStore;
 use MediaWiki\Status\Status;
+use MediaWiki\Storage\PageUpdater;
 use MediaWiki\Storage\PageUpdaterFactory;
 use MediaWiki\Title\NamespaceInfo;
 use Psr\Log\LoggerInterface;
-use ReadOnlyError;
-use RepoGroup;
 use StatusValue;
+use Wikimedia\Assert\Assert;
 use Wikimedia\Message\ITextFormatter;
 use Wikimedia\Message\MessageValue;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\Rdbms\IDBAccessObject;
 use Wikimedia\Rdbms\ReadOnlyMode;
-use WikiPage;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Backend logic for performing a page undelete action.
@@ -62,7 +51,7 @@ class UndeletePage {
 
 	/** @var Status|null */
 	private $fileStatus;
-	/** @var StatusValue|null */
+	/** @var StatusValue<array{int, bool, ?RevisionRecord, array<int,true>}>|null */
 	private $revisionStatus;
 	/** @var string[] */
 	private $timestamps = [];
@@ -176,8 +165,7 @@ class UndeletePage {
 	/**
 	 * Tests whether it's probably possible to undelete the associated talk page. This checks the replica,
 	 * so it may not see the latest master change, and is useful e.g. for building the UI.
-	 *
-	 * @return StatusValue
+	 * @return StatusValue<never>
 	 */
 	public function canProbablyUndeleteAssociatedTalk(): StatusValue {
 		if ( $this->namespaceInfo->isTalk( $this->page->getNamespace() ) ) {
@@ -219,7 +207,7 @@ class UndeletePage {
 	 * Same as undeleteUnsafe, but checks permissions.
 	 *
 	 * @param string $comment
-	 * @return StatusValue
+	 * @return StatusValue<array{files:int, revs:int}>
 	 */
 	public function undeleteIfAllowed( string $comment ): StatusValue {
 		$status = $this->authorizeUndeletion();
@@ -230,9 +218,6 @@ class UndeletePage {
 		return $this->undeleteUnsafe( $comment );
 	}
 
-	/**
-	 * @return PermissionStatus
-	 */
 	private function authorizeUndeletion(): PermissionStatus {
 		$status = PermissionStatus::newEmpty();
 		$this->performer->authorizeWrite( 'undelete', $this->page, $status );
@@ -256,7 +241,7 @@ class UndeletePage {
 	 * @note This method doesn't check user permissions. Use undeleteIfAllowed for that.
 	 *
 	 * @param string $comment
-	 * @return StatusValue Good Status with the following value on success:
+	 * @return StatusValue<array{revs:int, files:int}> Good Status with the following value on success:
 	 *   [
 	 *     self::REVISIONS_RESTORED => number of text revisions restored,
 	 *     self::FILES_RESTORED => number of file revisions restored
@@ -294,8 +279,15 @@ class UndeletePage {
 		$restoredRevision = null;
 		$restoredPageIds = [];
 		if ( $restoreText ) {
-			$this->revisionStatus = $this->undeleteRevisions( $this->page, $this->timestamps, $comment );
+			// If we already restored files, then don't bail if there isn't any text to restore
+			$acceptNoRevisions = $filesRestored > 0;
+			$this->revisionStatus = $this->undeleteRevisions(
+				$this->page, $this->timestamps,
+				$comment, $acceptNoRevisions
+			);
 			if ( !$this->revisionStatus->isOK() ) {
+				// Type mismatch for status's value doesn't matter for non-OK status
+				// @phan-suppress-next-line PhanTypeMismatchReturn
 				return $this->revisionStatus;
 			}
 
@@ -311,8 +303,10 @@ class UndeletePage {
 			$talkStatus = $this->canProbablyUndeleteAssociatedTalk();
 			// if undeletion of the page fails we don't want to undelete the talk page
 			if ( $talkStatus->isGood() && $resStatus->isGood() ) {
-				$talkStatus = $this->undeleteRevisions( $this->associatedTalk, [], $comment );
+				$talkStatus = $this->undeleteRevisions( $this->associatedTalk, [], $comment, false );
 				if ( !$talkStatus->isOK() ) {
+					// Type mismatch for status's value doesn't matter for non-OK status
+					// @phan-suppress-next-line PhanTypeMismatchReturn
 					return $talkStatus;
 				}
 				[ $talkRestored, $talkCreated, $restoredTalkRevision, $restoredTalkPageIds ] = $talkStatus->getValue();
@@ -343,6 +337,7 @@ class UndeletePage {
 					$this->page,
 					$this->performer,
 					$comment,
+					// @phan-suppress-next-line PhanTypeMismatchArgumentNullable
 					$restoredRevision,
 					$logEntry,
 					$textRestored,
@@ -362,6 +357,7 @@ class UndeletePage {
 				$this->associatedTalk,
 				$this->performer,
 				$talkRestoredComment,
+				// @phan-suppress-next-line PhanTypeMismatchArgumentNullable
 				$restoredTalkRevision,
 				$logEntry,
 				$talkRestored,
@@ -374,8 +370,7 @@ class UndeletePage {
 	}
 
 	/**
-	 * @param string $comment
-	 * @return StatusValue
+	 * @return StatusValue<never>
 	 */
 	private function runPreUndeleteHook( string $comment ): StatusValue {
 		$checkPages = [ $this->page ];
@@ -440,10 +435,15 @@ class UndeletePage {
 	 * @param ProperPageIdentity $page
 	 * @param string[] $timestamps
 	 * @param string $comment
+	 * @param bool $acceptNoRevisions Whether to return a good status rather than an error
+	 * 	if no revisions are undeleted.
 	 * @throws ReadOnlyError
-	 * @return StatusValue Status object containing the number of revisions restored on success
+	 * @return StatusValue<array{int, bool, ?RevisionRecord, array<int,true>}>
 	 */
-	private function undeleteRevisions( ProperPageIdentity $page, array $timestamps, string $comment ): StatusValue {
+	private function undeleteRevisions(
+		ProperPageIdentity $page, array $timestamps,
+		string $comment, bool $acceptNoRevisions
+	): StatusValue {
 		if ( $this->readOnlyMode->isReadOnly() ) {
 			throw new ReadOnlyError();
 		}
@@ -456,7 +456,7 @@ class UndeletePage {
 			'ar_title' => $page->getDBkey(),
 		];
 		if ( $timestamps ) {
-			$oldWhere['ar_timestamp'] = array_map( [ $dbw, 'timestamp' ], $timestamps );
+			$oldWhere['ar_timestamp'] = array_map( $dbw->timestamp( ... ), $timestamps );
 		}
 
 		$revisionStore = $this->revisionStore;
@@ -475,7 +475,9 @@ class UndeletePage {
 			// Status value is count of revisions, whether the page has been created,
 			// last revision undeleted and all undeleted pages
 			$status = Status::newGood( [ 0, false, null, [] ] );
-			$status->error( "undelete-no-results" );
+			if ( !$acceptNoRevisions ) {
+				$status->error( "undelete-no-results" );
+			}
 			$dbw->endAtomic( __METHOD__ );
 
 			return $status;
@@ -521,6 +523,10 @@ class UndeletePage {
 			}
 		}
 
+		// Grab page state before changing it
+		$updater = $this->pageUpdaterFactory->newDerivedPageDataUpdater( $wikiPage );
+		$updater->grabLatestRevision();
+
 		$pageId = $wikiPage->insertOn( $dbw, $latestRestorableRow->ar_page_id );
 		if ( $pageId === false ) {
 			// The page ID is reserved; let's pick another
@@ -561,8 +567,18 @@ class UndeletePage {
 			$previousTimestamp = 0;
 		}
 
-		// Check if a deleted revision will become the current revision...
-		if ( $latestRestorableRow->ar_timestamp > $previousTimestamp ) {
+		// Re-create the PageIdentity using $pageId
+		$page = PageIdentityValue::localIdentity(
+			$pageId,
+			$page->getNamespace(),
+			$page->getDBkey()
+		);
+
+		Assert::postcondition( $page->exists(), 'The page should exist now' );
+
+		// Check if a deleted revision will become the latest revision...
+		$latestRestorableRowTimestamp = wfTimestamp( TS::MW, $latestRestorableRow->ar_timestamp );
+		if ( $latestRestorableRowTimestamp > $previousTimestamp ) {
 			// Check the state of the newest to-be version...
 			if ( !$this->unsuppress
 				&& ( $latestRestorableRow->ar_deleted & RevisionRecord::DELETED_TEXT )
@@ -624,16 +640,16 @@ class UndeletePage {
 
 			if ( $created || $wasnew ) {
 				// Update site stats, link tables, etc
-				$user = $revision->getUser( RevisionRecord::RAW );
 				$options = [
+					PageLatestRevisionChangedEvent::FLAG_SILENT => true,
+					PageLatestRevisionChangedEvent::FLAG_IMPLICIT => true,
 					'created' => $created,
 					'oldcountable' => $oldcountable,
-					'restored' => true,
-					'causeAction' => 'undelete-page',
-					'causeAgent' => $user->getName(),
+					'reason' => $comment
 				];
 
-				$updater = $this->pageUpdaterFactory->newDerivedPageDataUpdater( $wikiPage );
+				$updater->setCause( PageUpdater::CAUSE_UNDELETE );
+				$updater->setPerformer( $this->performer->getUser() );
 				$updater->prepareUpdate( $revision, $options );
 				$updater->doUpdates();
 			}
@@ -654,21 +670,5 @@ class UndeletePage {
 		$dbw->endAtomic( __METHOD__ );
 
 		return $status;
-	}
-
-	/**
-	 * @internal BC method to be used by PageArchive only
-	 * @return Status|null
-	 */
-	public function getFileStatus(): ?Status {
-		return $this->fileStatus;
-	}
-
-	/**
-	 * @internal BC methods to be used by PageArchive only
-	 * @return StatusValue|null
-	 */
-	public function getRevisionStatus(): ?StatusValue {
-		return $this->revisionStatus;
 	}
 }

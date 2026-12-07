@@ -2,26 +2,14 @@
 /**
  * Contains a class for formatting log entries
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author Niklas Laxström
  * @license GPL-2.0-or-later
  * @since 1.19
  */
+
+namespace MediaWiki\Logging;
 
 use MediaWiki\Api\ApiQueryBase;
 use MediaWiki\Api\ApiResult;
@@ -41,6 +29,11 @@ use MediaWiki\Title\Title;
 use MediaWiki\User\User;
 use MediaWiki\User\UserEditTracker;
 use MediaWiki\User\UserIdentity;
+use stdClass;
+use Wikimedia\HtmlArmor\HtmlArmor;
+use Wikimedia\Message\MessageParam;
+use Wikimedia\Message\MessageSpecifier;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Implements the default log formatting.
@@ -64,7 +57,7 @@ class LogFormatter {
 	/**
 	 * Constructs a new formatter suitable for given entry.
 	 * @param LogEntry $entry
-	 * @return LogFormatter
+	 * @return self
 	 * @deprecated since 1.42, use LogFormatterFactory instead, hard-deprecated since 1.43
 	 */
 	public static function newFromEntry( LogEntry $entry ) {
@@ -77,7 +70,7 @@ class LogFormatter {
 	 * database row.
 	 * @param stdClass|array $row
 	 * @see DatabaseLogEntry::getSelectQueryData
-	 * @return LogFormatter
+	 * @return self
 	 * @deprecated since 1.42, use LogFormatterFactory instead, hard-deprecated since 1.43
 	 */
 	public static function newFromRow( $row ) {
@@ -87,7 +80,7 @@ class LogFormatter {
 
 	// Nonstatic->
 
-	/** @var LogEntryBase */
+	/** @var LogEntry */
 	protected $entry;
 
 	/** @var int Constant for handling log_deleted */
@@ -125,7 +118,7 @@ class LogFormatter {
 
 	/**
 	 * @see LogFormatter::getMessageParameters
-	 * @var array
+	 * @var array|null
 	 */
 	protected $parsedParameters;
 
@@ -141,7 +134,6 @@ class LogFormatter {
 
 	/**
 	 * Replace the default context
-	 * @param IContextSource $context
 	 */
 	public function setContext( IContextSource $context ) {
 		$this->context = $context;
@@ -465,9 +457,17 @@ class LogFormatter {
 				break;
 
 			case 'merge':
-				$text = wfMessage( 'pagemerge-logentry' )
-					->rawParams( $target, $parameters['4::dest'], $parameters['5::mergepoint'] )
-					->inContentLanguage()->escaped();
+				switch ( $entry->getSubtype() ) {
+					case 'merge':
+						$text = wfMessage( 'pagemerge-logentry' )
+							->rawParams( $target, $parameters['4::dest'], $parameters['5::mergepoint'] )
+							->inContentLanguage()->escaped();
+						break;
+
+					case 'merge-into':
+						// Nothing for IRC (already covered by the log at the source page)
+						return '';
+				}
 				break;
 
 			case 'block':
@@ -485,7 +485,7 @@ class LogFormatter {
 						$duration = $contLang->translateBlockExpiry(
 							$rawDuration,
 							null,
-							(int)wfTimestamp( TS_UNIX, $entry->getTimestamp() )
+							(int)wfTimestamp( TS::UNIX, $entry->getTimestamp() )
 						);
 						$flags = BlockLogFormatter::formatBlockFlags( $rawFlags, $contLang );
 						$text = wfMessage( 'blocklogentry' )
@@ -499,7 +499,7 @@ class LogFormatter {
 						$duration = $contLang->translateBlockExpiry(
 							$parameters['5::duration'],
 							null,
-							(int)wfTimestamp( TS_UNIX, $entry->getTimestamp() )
+							(int)wfTimestamp( TS::UNIX, $entry->getTimestamp() )
 						);
 						$flags = BlockLogFormatter::formatBlockFlags( $parameters['6::flags'],
 							$contLang );
@@ -600,6 +600,7 @@ class LogFormatter {
 	 * The array indexes start from number 3.
 	 * @stable to override
 	 * @return array
+	 * @return-taint tainted
 	 */
 	protected function extractParameters() {
 		$entry = $this->entry;
@@ -613,7 +614,7 @@ class LogFormatter {
 
 		// Filter out parameters which are not in format #:foo
 		foreach ( $entry->getParameters() as $key => $value ) {
-			if ( strpos( $key, ':' ) === false ) {
+			if ( !str_contains( $key, ':' ) ) {
 				continue;
 			}
 			[ $index, $type, ] = explode( ':', $key, 3 );
@@ -654,10 +655,11 @@ class LogFormatter {
 	 *
 	 * @stable to override
 	 * @return array
+	 * @return-taint tainted
 	 * @see ManualLogEntry::setParameters() for how parameters are determined.
 	 */
 	protected function getMessageParameters() {
-		if ( isset( $this->parsedParameters ) ) {
+		if ( $this->parsedParameters !== null ) {
 			return $this->parsedParameters;
 		}
 
@@ -678,25 +680,26 @@ class LogFormatter {
 	 * Formats parameters values dependent to their type
 	 * @param string $type The type of the value.
 	 *   Valid are currently:
-	 *     * - (empty) or plain: The value is returned as-is
-	 *     * raw: The value will be added to the log message
-	 *            as raw parameter (e.g. no escaping)
-	 *            Use this only if there is no other working
-	 *            type like user-link or title-link
-	 *     * msg: The value is a message-key, the output is
-	 *            the message in user language
-	 *     * msg-content: The value is a message-key, the output
-	 *                    is the message in content language
-	 *     * user: The value is a user name, e.g. for GENDER
-	 *     * user-link: The value is a user name, returns a
-	 *                  link for the user
-	 *     * title: The value is a page title,
-	 *              returns name of page
-	 *     * title-link: The value is a page title,
-	 *                   returns link to this page
-	 *     * number: Format value as number
-	 *     * list: Format value as a comma-separated list
+	 *   * - (empty) or plain: The value is returned as-is
+	 *   * raw: The value will be added to the log message
+	 *          as raw parameter (e.g. no escaping)
+	 *          Use this only if there is no other working
+	 *          type like user-link or title-link
+	 *   * msg: The value is a message-key, the output is
+	 *          the message in user language
+	 *   * msg-content: The value is a message-key, the output
+	 *                  is the message in content language
+	 *   * user: The value is a user name, e.g. for GENDER
+	 *   * user-link: The value is a user name, returns a
+	 *                link for the user
+	 *   * title: The value is a page title,
+	 *            returns name of page
+	 *   * title-link: The value is a page title,
+	 *                 returns link to this page
+	 *   * number: Format value as number
+	 *   * list: Format value as a comma-separated list
 	 * @param mixed $value The parameter value that should be formatted
+	 * @param-taint $value tainted
 	 * @return mixed Formatted value
 	 * @since 1.21
 	 */
@@ -811,7 +814,7 @@ class LogFormatter {
 	public function getComment() {
 		if ( $this->canView( LogPage::DELETED_COMMENT ) ) {
 			$comment = $this->getCommentFormatter()
-				->formatBlock( $this->entry->getComment() );
+				->formatBlock( $this->entry->getComment(), null, false, $this->getCommentWikiId() );
 			// No hard coded spaces thanx
 			$element = ltrim( $comment );
 			if ( $this->entry->isDeleted( LogPage::DELETED_COMMENT ) ) {
@@ -822,6 +825,23 @@ class LogFormatter {
 		}
 
 		return $element;
+	}
+
+	/**
+	 * Returns the wiki ID to use for resolving links in the log comment.
+	 *
+	 * When a log entry has been replicated from a remote wiki (indicated by
+	 * an external performer), comment links should resolve against the source
+	 * wiki rather than the local wiki.
+	 *
+	 * Subclasses can override this to provide the source wiki ID.
+	 *
+	 * @stable to override
+	 * @since 1.47
+	 * @return string|false Wiki ID for link resolution, or false for local wiki
+	 */
+	protected function getCommentWikiId() {
+		return false;
 	}
 
 	/**
@@ -858,7 +878,9 @@ class LogFormatter {
 	/**
 	 * Shortcut for wfMessage which honors local context.
 	 * @param string $key
-	 * @param mixed ...$params
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param MessageParam|MessageSpecifier|string|int|float|list<MessageParam|MessageSpecifier|string|int|float> ...$params
+	 *   See Message::params()
 	 * @return Message
 	 */
 	protected function msg( $key, ...$params ) {
@@ -993,7 +1015,7 @@ class LogFormatter {
 				break;
 
 			case 'timestamp':
-				$value = wfTimestamp( TS_ISO_8601, $value );
+				$value = wfTimestamp( TS::ISO_8601, $value );
 				break;
 
 			case 'msg':
@@ -1036,3 +1058,6 @@ class LogFormatter {
 		return [ $name => $value ];
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( LogFormatter::class, 'LogFormatter' );

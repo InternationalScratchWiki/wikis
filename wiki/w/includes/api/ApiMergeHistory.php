@@ -2,29 +2,13 @@
 /**
  * Copyright © 2015 Geoffrey Mon <geofbot@gmail.com>
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
 use MediaWiki\Page\MergeHistoryFactory;
-use MediaWiki\Page\PageIdentity;
-use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
 use Wikimedia\ParamValidator\ParamValidator;
 
@@ -34,15 +18,12 @@ use Wikimedia\ParamValidator\ParamValidator;
  */
 class ApiMergeHistory extends ApiBase {
 
-	private MergeHistoryFactory $mergeHistoryFactory;
-
 	public function __construct(
 		ApiMain $mainModule,
 		string $moduleName,
-		MergeHistoryFactory $mergeHistoryFactory
+		private readonly MergeHistoryFactory $mergeHistoryFactory,
 	) {
 		parent::__construct( $mainModule, $moduleName );
-		$this->mergeHistoryFactory = $mergeHistoryFactory;
 	}
 
 	public function execute() {
@@ -64,6 +45,8 @@ class ApiMergeHistory extends ApiBase {
 			if ( !$fromTitle ) {
 				$this->dieWithError( [ 'apierror-nosuchpageid', $params['fromid'] ] );
 			}
+		} else {
+			self::dieDebug( __METHOD__, 'unknown from parameter' );
 		}
 
 		if ( isset( $params['to'] ) ) {
@@ -76,24 +59,24 @@ class ApiMergeHistory extends ApiBase {
 			if ( !$toTitle ) {
 				$this->dieWithError( [ 'apierror-nosuchpageid', $params['toid'] ] );
 			}
+		} else {
+			self::dieDebug( __METHOD__, 'unknown to parameter' );
 		}
 
-		$reason = $params['reason'];
-		$timestamp = $params['timestamp'];
-
-		// Merge!
-		// @phan-suppress-next-line PhanTypeMismatchArgumentNullable,PhanPossiblyUndeclaredVariable T240141
-		$status = $this->merge( $fromTitle, $toTitle, $timestamp, $reason );
+		$status = $this->mergeHistoryFactory->newMergeHistory(
+			$fromTitle,
+			$toTitle,
+			$params['timestamp'],
+			$params['starttimestamp']
+		)->merge( $this->getAuthority(), $params['reason'] );
 		if ( !$status->isOK() ) {
 			$this->dieStatus( $status );
 		}
 
 		$r = [
-			// @phan-suppress-next-line PhanPossiblyUndeclaredVariable T240141
 			'from' => $fromTitle->getPrefixedText(),
-			// @phan-suppress-next-line PhanPossiblyUndeclaredVariable T240141
 			'to' => $toTitle->getPrefixedText(),
-			'timestamp' => wfTimestamp( TS_ISO_8601, $params['timestamp'] ),
+			'timestamp' => $params['timestamp'],
 			'reason' => $params['reason']
 		];
 		$result = $this->getResult();
@@ -101,27 +84,17 @@ class ApiMergeHistory extends ApiBase {
 		$result->addValue( null, $this->getModuleName(), $r );
 	}
 
-	/**
-	 * @param PageIdentity $from
-	 * @param PageIdentity $to
-	 * @param string $timestamp
-	 * @param string $reason
-	 * @return Status
-	 */
-	protected function merge( PageIdentity $from, PageIdentity $to, $timestamp, $reason ) {
-		$mh = $this->mergeHistoryFactory->newMergeHistory( $from, $to, $timestamp );
-
-		return $mh->merge( $this->getAuthority(), $reason );
-	}
-
+	/** @inheritDoc */
 	public function mustBePosted() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isWriteMode() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'from' => null,
@@ -132,17 +105,19 @@ class ApiMergeHistory extends ApiBase {
 			'toid' => [
 				ParamValidator::PARAM_TYPE => 'integer'
 			],
-			'timestamp' => [
-				ParamValidator::PARAM_TYPE => 'timestamp'
-			],
+			// This can either be a timestamp or a timestamp-with-ID pair; don't reject the latter in validation
+			'timestamp' => null,
 			'reason' => '',
+			'starttimestamp' => null
 		];
 	}
 
+	/** @inheritDoc */
 	public function needsToken() {
 		return 'csrf';
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=mergehistory&from=Oldpage&to=Newpage&token=123ABC&' .
@@ -154,6 +129,7 @@ class ApiMergeHistory extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Mergehistory';
 	}

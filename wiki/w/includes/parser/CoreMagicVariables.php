@@ -2,34 +2,21 @@
 /**
  * Magic variable implementations provided by MediaWiki core
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Parser
  */
 
 namespace MediaWiki\Parser;
 
-use DateTime;
 use MediaWiki\Config\ServiceOptions;
+use MediaWiki\Language\Language;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Specials\SpecialVersion;
 use MediaWiki\Utils\MWTimestamp;
 use Psr\Log\LoggerInterface;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Expansions of core magic variables, used by the parser.
@@ -55,22 +42,14 @@ class CoreMagicVariables {
 		'numberingroup' => 3600,
 	];
 
-	/** Map of (time unit => relative datetime specifier) */
-	private const DEADLINE_DATE_SPEC_BY_UNIT = [
-		'Y' => 'first day of January next year midnight',
-		'M' => 'first day of next month midnight',
-		'D' => 'next day midnight',
-		// Note that this relative datetime specifier does not zero out
-		// minutes/seconds, but we will do so manually in
-		// ::applyUnitTimestampDeadline() when given the unit 'H'
-		'H' => 'next hour'
-	];
 	/** Seconds of clock skew fudge factor for time-interval deadline TTLs */
 	private const DEADLINE_TTL_CLOCK_FUDGE = 1;
+
 	/** Max seconds to "randomly" add to time-interval deadline TTLs to avoid stampedes */
 	private const DEADLINE_TTL_STAGGER_MAX = 15;
+
 	/** Minimum time-interval deadline TTL */
-	private const MIN_DEADLINE_TTL = 15;
+	private const MIN_DEADLINE_TTL = 30 * 60;
 
 	/**
 	 * Expand the magic variable given by $index.
@@ -81,6 +60,8 @@ class CoreMagicVariables {
 	 * @param ConvertibleTimestamp $ts Timestamp to use when expanding magic variable
 	 * @param ServiceOptions $svcOptions Service options for the parser
 	 * @param LoggerInterface $logger
+	 * @param PPFrame|false $frame The current parser frame, used to attribute
+	 *   cache-expiry changes to the page/template that triggered them.
 	 * @return string|null The expanded value, as wikitext, or null to
 	 *  indicate the given index wasn't a known magic variable.
 	 */
@@ -91,13 +72,17 @@ class CoreMagicVariables {
 		// Context passed over from the parser
 		ConvertibleTimestamp $ts,
 		ServiceOptions $svcOptions,
-		LoggerInterface $logger
+		LoggerInterface $logger,
+		$frame = false
 	): ?string {
 		$pageLang = $parser->getTargetLanguage();
 
+		$title = $frame ? $frame->getTitle() : $parser->getTitle();
+		$source = $title->getPrefixedDBkey() . " ($id)";
+
 		$cacheTTL = self::CACHE_TTL_BY_ID[$id] ?? -1;
 		if ( $cacheTTL > -1 ) {
-			$parser->getOutput()->updateCacheExpiry( $cacheTTL );
+			$parser->getOutput()->updateCacheExpiry( $cacheTTL, $source );
 		}
 
 		switch ( $id ) {
@@ -106,66 +91,66 @@ class CoreMagicVariables {
 			case '=':
 				return '=';
 			case 'currentmonth':
-				self::applyUnitTimestampDeadline( $parser, $ts, 'M' );
+				self::applyUnitTimestampDeadline( $parser, $ts, 'M', $source );
 
 				return $pageLang->formatNumNoSeparators( $ts->format( 'm' ) );
 			case 'currentmonth1':
-				self::applyUnitTimestampDeadline( $parser, $ts, 'M' );
+				self::applyUnitTimestampDeadline( $parser, $ts, 'M', $source );
 
 				return $pageLang->formatNumNoSeparators( $ts->format( 'n' ) );
 			case 'currentmonthname':
-				self::applyUnitTimestampDeadline( $parser, $ts, 'M' );
+				self::applyUnitTimestampDeadline( $parser, $ts, 'M', $source );
 
 				return $pageLang->getMonthName( (int)$ts->format( 'n' ) );
 			case 'currentmonthnamegen':
-				self::applyUnitTimestampDeadline( $parser, $ts, 'M' );
+				self::applyUnitTimestampDeadline( $parser, $ts, 'M', $source );
 
 				return $pageLang->getMonthNameGen( (int)$ts->format( 'n' ) );
 			case 'currentmonthabbrev':
-				self::applyUnitTimestampDeadline( $parser, $ts, 'M' );
+				self::applyUnitTimestampDeadline( $parser, $ts, 'M', $source );
 
 				return $pageLang->getMonthAbbreviation( (int)$ts->format( 'n' ) );
 			case 'currentday':
-				self::applyUnitTimestampDeadline( $parser, $ts, 'D' );
+				self::applyUnitTimestampDeadline( $parser, $ts, 'D', $source );
 
 				return $pageLang->formatNumNoSeparators( $ts->format( 'j' ) );
 			case 'currentday2':
-				self::applyUnitTimestampDeadline( $parser, $ts, 'D' );
+				self::applyUnitTimestampDeadline( $parser, $ts, 'D', $source );
 
 				return $pageLang->formatNumNoSeparators( $ts->format( 'd' ) );
 			case 'localmonth':
 				$localTs = self::makeTsLocal( $svcOptions, $ts );
-				self::applyUnitTimestampDeadline( $parser, $localTs, 'M' );
+				self::applyUnitTimestampDeadline( $parser, $localTs, 'M', $source );
 
 				return $pageLang->formatNumNoSeparators( $localTs->format( 'm' ) );
 			case 'localmonth1':
 				$localTs = self::makeTsLocal( $svcOptions, $ts );
-				self::applyUnitTimestampDeadline( $parser, $localTs, 'M' );
+				self::applyUnitTimestampDeadline( $parser, $localTs, 'M', $source );
 
 				return $pageLang->formatNumNoSeparators( $localTs->format( 'n' ) );
 			case 'localmonthname':
 				$localTs = self::makeTsLocal( $svcOptions, $ts );
-				self::applyUnitTimestampDeadline( $parser, $localTs, 'M' );
+				self::applyUnitTimestampDeadline( $parser, $localTs, 'M', $source );
 
 				return $pageLang->getMonthName( (int)$localTs->format( 'n' ) );
 			case 'localmonthnamegen':
 				$localTs = self::makeTsLocal( $svcOptions, $ts );
-				self::applyUnitTimestampDeadline( $parser, $localTs, 'M' );
+				self::applyUnitTimestampDeadline( $parser, $localTs, 'M', $source );
 
 				return $pageLang->getMonthNameGen( (int)$localTs->format( 'n' ) );
 			case 'localmonthabbrev':
 				$localTs = self::makeTsLocal( $svcOptions, $ts );
-				self::applyUnitTimestampDeadline( $parser, $localTs, 'M' );
+				self::applyUnitTimestampDeadline( $parser, $localTs, 'M', $source );
 
 				return $pageLang->getMonthAbbreviation( (int)$localTs->format( 'n' ) );
 			case 'localday':
 				$localTs = self::makeTsLocal( $svcOptions, $ts );
-				self::applyUnitTimestampDeadline( $parser, $localTs, 'D' );
+				self::applyUnitTimestampDeadline( $parser, $localTs, 'D', $source );
 
 				return $pageLang->formatNumNoSeparators( $localTs->format( 'j' ) );
 			case 'localday2':
 				$localTs = self::makeTsLocal( $svcOptions, $ts );
-				self::applyUnitTimestampDeadline( $parser, $localTs, 'D' );
+				self::applyUnitTimestampDeadline( $parser, $localTs, 'D', $source );
 
 				return $pageLang->formatNumNoSeparators( $localTs->format( 'd' ) );
 			case 'pagename':
@@ -212,36 +197,36 @@ class CoreMagicVariables {
 			case 'revisionsize':
 				return (string)$parser->getRevisionSize();
 			case 'currentdayname':
-				self::applyUnitTimestampDeadline( $parser, $ts, 'D' );
+				self::applyUnitTimestampDeadline( $parser, $ts, 'D', $source );
 
 				return $pageLang->getWeekdayName( (int)$ts->format( 'w' ) + 1 );
 			case 'currentyear':
-				self::applyUnitTimestampDeadline( $parser, $ts, 'Y' );
+				self::applyUnitTimestampDeadline( $parser, $ts, 'Y', $source );
 
 				return $pageLang->formatNumNoSeparators( $ts->format( 'Y' ) );
 			case 'currenttime':
-				return $pageLang->time( $ts->getTimestamp( TS_MW ), false, false );
+				return $pageLang->time( $ts->getTimestamp( TS::MW ), false, false );
 			case 'currenthour':
-				self::applyUnitTimestampDeadline( $parser, $ts, 'H' );
+				self::applyUnitTimestampDeadline( $parser, $ts, 'H', $source );
 
 				return $pageLang->formatNumNoSeparators( $ts->format( 'H' ) );
 			case 'currentweek':
-				self::applyUnitTimestampDeadline( $parser, $ts, 'D' );
+				self::applyUnitTimestampDeadline( $parser, $ts, 'D', $source );
 				// @bug T6594 PHP5 has it zero padded, PHP4 does not, cast to
 				// int to remove the padding
 				return $pageLang->formatNum( (int)$ts->format( 'W' ) );
 			case 'currentdow':
-				self::applyUnitTimestampDeadline( $parser, $ts, 'D' );
+				self::applyUnitTimestampDeadline( $parser, $ts, 'D', $source );
 
 				return $pageLang->formatNum( $ts->format( 'w' ) );
 			case 'localdayname':
 				$localTs = self::makeTsLocal( $svcOptions, $ts );
-				self::applyUnitTimestampDeadline( $parser, $localTs, 'D' );
+				self::applyUnitTimestampDeadline( $parser, $localTs, 'D', $source );
 
 				return $pageLang->getWeekdayName( (int)$localTs->format( 'w' ) + 1 );
 			case 'localyear':
 				$localTs = self::makeTsLocal( $svcOptions, $ts );
-				self::applyUnitTimestampDeadline( $parser, $localTs, 'Y' );
+				self::applyUnitTimestampDeadline( $parser, $localTs, 'Y', $source );
 
 				return $pageLang->formatNumNoSeparators( $localTs->format( 'Y' ) );
 			case 'localtime':
@@ -254,18 +239,18 @@ class CoreMagicVariables {
 				);
 			case 'localhour':
 				$localTs = self::makeTsLocal( $svcOptions, $ts );
-				self::applyUnitTimestampDeadline( $parser, $localTs, 'H' );
+				self::applyUnitTimestampDeadline( $parser, $localTs, 'H', $source );
 
 				return $pageLang->formatNumNoSeparators( $localTs->format( 'H' ) );
 			case 'localweek':
 				$localTs = self::makeTsLocal( $svcOptions, $ts );
-				self::applyUnitTimestampDeadline( $parser, $localTs, 'D' );
+				self::applyUnitTimestampDeadline( $parser, $localTs, 'D', $source );
 				// @bug T6594 PHP5 has it zero padded, PHP4 does not, cast to
 				// int to remove the padding
 				return $pageLang->formatNum( (int)$localTs->format( 'W' ) );
 			case 'localdow':
 				$localTs = self::makeTsLocal( $svcOptions, $ts );
-				self::applyUnitTimestampDeadline( $parser, $localTs, 'D' );
+				self::applyUnitTimestampDeadline( $parser, $localTs, 'D', $source );
 
 				return $pageLang->formatNum( $localTs->format( 'w' ) );
 			case 'numberofarticles':
@@ -278,7 +263,7 @@ class CoreMagicVariables {
 				# second argument is 'raw'; magic variables are "not raw"
 				return CoreParserFunctions::$id( $parser, null );
 			case 'currenttimestamp':
-				return $ts->getTimestamp( TS_MW );
+				return $ts->getTimestamp( TS::MW );
 			case 'localtimestamp':
 				$localTs = self::makeTsLocal( $svcOptions, $ts );
 
@@ -304,12 +289,15 @@ class CoreMagicVariables {
 			case 'pagelanguage':
 				return $pageLang->getCode();
 			case 'userlanguage':
-				if ( $svcOptions->get( MainConfigNames::ParserEnableUserLanguage ) ) {
+				if ( $parser->getOptions()->isMessage()
+					|| $svcOptions->get( MainConfigNames::ParserEnableUserLanguage )
+				) {
 					return $parser->getOptions()->getUserLang();
 				} else {
 					return $pageLang->getCode();
 				}
 			case 'bcp47':
+			case 'contentmodel':
 			case 'dir':
 			case 'language':
 				# magic variables are the same as empty/default first argument
@@ -337,32 +325,42 @@ class CoreMagicVariables {
 	 * Adjust the cache expiry to account for a dynamic timestamp displayed in output
 	 *
 	 * @param Parser $parser
-	 * @param ConvertibleTimestamp $ts Current timestamp with the display timezone
+	 * @param ?ConvertibleTimestamp $ts Current timestamp with the display timezone.
+	 *   If missing (null) the timestamp will be fetched from the ParserOptions.
 	 * @param string $unit The unit the timestamp is expressed in; one of ("Y", "M", "D", "H")
+	 * @param string|null $source Cache-expiry attribution label
 	 */
-	private static function applyUnitTimestampDeadline(
+	public static function applyUnitTimestampDeadline(
 		Parser $parser,
-		ConvertibleTimestamp $ts,
-		string $unit
-	) {
-		$tsUnix = (int)$ts->getTimestamp( TS_UNIX );
+		?ConvertibleTimestamp $ts,
+		string $unit,
+		?string $source = null
+	): void {
+		$date = $ts?->timestamp ?? $parser->getParseTime();
+		$ttl = Language::computeUnitTimestampDeadline( $date, $unit );
+		self::applyCacheExpiry( $parser, $ttl, $date->getTimestamp(), $source );
+	}
 
-		$date = new DateTime( "@$tsUnix" );
-		$date->setTimezone( $ts->getTimezone() );
-		$date->modify( self::DEADLINE_DATE_SPEC_BY_UNIT[$unit] );
-		if ( $unit === 'H' ) {
-			// Zero out the minutes/seconds
-			$date->setTime( intval( $date->format( 'H' ), 10 ), 0, 0 );
-		} else {
-			$date->setTime( 0, 0, 0 );
-		}
-		$deadlineUnix = (int)$date->format( 'U' );
-
-		$ttl = max( $deadlineUnix - $tsUnix, self::MIN_DEADLINE_TTL );
+	/**
+	 * Apply the given $ttl to the cache expiry of the parser output,
+	 * adjusting slightly to ensure a minimum TTL and avoid cache
+	 * stampede.
+	 * @param Parser $parser
+	 * @param int $ttl The desired time-to-live, in seconds
+	 * @param ?int $stagger An optional random value used to avoid stampede
+	 * @param string|null $source Cache-expiry attribution label
+	 */
+	public static function applyCacheExpiry(
+		Parser $parser,
+		int $ttl,
+		?int $stagger = null,
+		?string $source = null
+	): void {
+		$stagger ??= abs( $ttl ) ?: time();
+		$ttl = max( $ttl, self::MIN_DEADLINE_TTL );
 		$ttl += self::DEADLINE_TTL_CLOCK_FUDGE;
-		$ttl += ( $tsUnix % self::DEADLINE_TTL_STAGGER_MAX );
-
-		$parser->getOutput()->updateCacheExpiry( $ttl );
+		$ttl += ( $stagger % self::DEADLINE_TTL_STAGGER_MAX );
+		$parser->getOutput()->updateCacheExpiry( $ttl, $source );
 	}
 }
 

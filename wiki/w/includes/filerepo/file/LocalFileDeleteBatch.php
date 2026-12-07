@@ -1,28 +1,17 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-use MediaWiki\FileRepo\File\FileSelectQueryBuilder;
+namespace MediaWiki\FileRepo\File;
+
+use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Status\Status;
 use MediaWiki\User\UserIdentity;
+use StatusValue;
 use Wikimedia\ScopedCallback;
 
 /**
@@ -54,13 +43,13 @@ class LocalFileDeleteBatch {
 	private $user;
 
 	/**
-	 * @param File $file
+	 * @param LocalFile $file
 	 * @param UserIdentity $user
 	 * @param string $reason
 	 * @param bool $suppress
 	 */
 	public function __construct(
-		File $file,
+		LocalFile $file,
 		UserIdentity $user,
 		$reason = '',
 		$suppress = false
@@ -91,11 +80,23 @@ class LocalFileDeleteBatch {
 		$archiveNames = [];
 
 		$dbw = $this->file->repo->getPrimaryDB();
-		$result = $dbw->newSelectQueryBuilder()
-			->select( [ 'oi_archive_name' ] )
-			->from( 'oldimage' )
-			->where( [ 'oi_name' => $this->file->getName() ] )
-			->caller( __METHOD__ )->fetchResultSet();
+		$migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::FileSchemaMigrationStage
+		);
+		if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+			$result = $dbw->newSelectQueryBuilder()
+				->select( [ 'oi_archive_name' ] )
+				->from( 'oldimage' )
+				->where( [ 'oi_name' => $this->file->getName() ] )
+				->caller( __METHOD__ )->fetchResultSet();
+		} else {
+			$result = $dbw->newSelectQueryBuilder()
+				->select( [ 'oi_archive_name' => 'fr_archive_name' ] )
+				->from( 'filerevision' )
+				->join( 'file', null, 'fr_file = file_id' )
+				->where( [ 'file_name' => $this->file->getName(), 'file_deleted' => 0, 'file_latest != fr_id' ] )
+				->caller( __METHOD__ )->fetchResultSet();
+		}
 
 		foreach ( $result as $row ) {
 			$this->addOld( $row->oi_archive_name );
@@ -132,17 +133,37 @@ class LocalFileDeleteBatch {
 		if ( $deleteCurrent ) {
 			$hashes['.'] = $this->file->getSha1();
 		}
+		$migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::FileSchemaMigrationStage
+		);
 
 		if ( count( $oldRels ) ) {
 			$dbw = $this->file->repo->getPrimaryDB();
-			$res = $dbw->newSelectQueryBuilder()
-				->select( [ 'oi_archive_name', 'oi_sha1' ] )
-				->from( 'oldimage' )
-				->where( [
-					'oi_archive_name' => array_map( 'strval', array_keys( $oldRels ) ),
-					'oi_name' => $this->file->getName() // performance
-				] )
-				->caller( __METHOD__ )->fetchResultSet();
+			if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+				$res = $dbw->newSelectQueryBuilder()
+					->select( [ 'oi_archive_name', 'oi_sha1' ] )
+					->from( 'oldimage' )
+					->where( [
+						'oi_archive_name' => array_map( 'strval', array_keys( $oldRels ) ),
+						'oi_name' => $this->file->getName() // performance
+					] )
+					->caller( __METHOD__ )->fetchResultSet();
+			} else {
+				$res = $dbw->newSelectQueryBuilder()
+					->select( [
+						'oi_archive_name' => 'fr_archive_name',
+						'oi_sha1' => 'fr_sha1'
+					] )
+					->from( 'filerevision' )
+					->join( 'file', null, 'fr_file = file_id' )
+					->where( [
+						'fr_archive_name' => array_map( 'strval', array_keys( $oldRels ) ),
+						'file_name' => $this->file->getName(), // performance
+						'file_deleted' => 0,
+						'file_latest != fr_id',
+					] )
+					->caller( __METHOD__ )->fetchResultSet();
+			}
 
 			foreach ( $res as $row ) {
 				if ( $row->oi_archive_name === '' ) {
@@ -157,14 +178,27 @@ class LocalFileDeleteBatch {
 
 					if ( $props['fileExists'] ) {
 						// Upgrade the oldimage row
-						$dbw->newUpdateQueryBuilder()
-							->update( 'oldimage' )
-							->set( [ 'oi_sha1' => $props['sha1'] ] )
-							->where( [
-								'oi_name' => $this->file->getName(),
-								'oi_archive_name' => $row->oi_archive_name,
-							] )
-							->caller( __METHOD__ )->execute();
+
+						if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+							$dbw->newUpdateQueryBuilder()
+								->update( 'oldimage' )
+								->set( [ 'oi_sha1' => $props['sha1'] ] )
+								->where( [
+									'oi_name' => $this->file->getName(),
+									'oi_archive_name' => $row->oi_archive_name,
+								] )
+								->caller( __METHOD__ )->execute();
+						}
+						if ( $migrationStage & SCHEMA_COMPAT_WRITE_NEW ) {
+							$dbw->newUpdateQueryBuilder()
+								->update( 'filerevision' )
+								->set( [ 'fr_sha1' => $props['sha1'] ] )
+								->where( [
+									'fr_file' => $this->file->getFileIdFromName(),
+									'fr_archive_name' => $row->oi_archive_name,
+								] )
+								->caller( __METHOD__ )->execute();
+						}
 						$hashes[$row->oi_archive_name] = $props['sha1'];
 					} else {
 						$hashes[$row->oi_archive_name] = false;
@@ -213,41 +247,75 @@ class LocalFileDeleteBatch {
 		}
 
 		if ( $deleteCurrent ) {
-			$tables = [ 'image' ];
+			$migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+				MainConfigNames::FileSchemaMigrationStage
+			);
+			if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+				$tables = [ 'image' ];
+				$sourceFields = [
+					'name' => 'img_name',
+					'size' => 'img_size',
+					'width' => 'img_width',
+					'height' => 'img_height',
+					'metadata' => 'img_metadata',
+					'bits' => 'img_bits',
+					'media_type' => 'img_media_type',
+					'major_mime' => 'img_major_mime',
+					'minor_mime' => 'img_minor_mime',
+					'description_id' => 'img_description_id',
+					'timestamp' => 'img_timestamp',
+					'sha1' => 'img_sha1',
+					'actor' => 'img_actor',
+				];
+				$conds = [ 'img_name' => $this->file->getName() ];
+				$joins = [];
+			} else {
+				$tables = [ 'file', 'filerevision', 'filetypes' ];
+				$sourceFields = [
+					'name' => 'file_name',
+					'size' => 'fr_size',
+					'width' => 'fr_width',
+					'height' => 'fr_height',
+					'metadata' => 'fr_metadata',
+					'bits' => 'fr_bits',
+					'media_type' => 'ft_media_type',
+					'major_mime' => 'ft_major_mime',
+					'minor_mime' => 'ft_minor_mime',
+					'description_id' => 'fr_description_id',
+					'timestamp' => 'fr_timestamp',
+					'sha1' => 'fr_sha1',
+					'actor' => 'fr_actor',
+				];
+				$conds = [ 'file_name' => $this->file->getName(), 'file_deleted' => 0 ];
+				$joins = [
+					'filerevision' => [ 'JOIN', 'file_latest = fr_id' ],
+					'filetypes' => [ 'JOIN', 'file_type = ft_id' ],
+				];
+			}
+
 			$fields = [
 				'fa_storage_group' => $encGroup,
 				'fa_storage_key' => $dbw->conditional(
-					[ 'img_sha1' => '' ],
+					[ $sourceFields['sha1'] => '' ],
 					$dbw->addQuotes( '' ),
-					$dbw->buildConcat( [ "img_sha1", $encExt ] )
+					$dbw->buildConcat( [ $sourceFields['sha1'], $encExt ] )
 				),
 				'fa_deleted_user' => $encUserId,
 				'fa_deleted_timestamp' => $encTimestamp,
 				'fa_deleted' => $this->suppress ? $bitfield : 0,
-				'fa_name' => 'img_name',
 				'fa_archive_name' => 'NULL',
-				'fa_size' => 'img_size',
-				'fa_width' => 'img_width',
-				'fa_height' => 'img_height',
-				'fa_metadata' => 'img_metadata',
-				'fa_bits' => 'img_bits',
-				'fa_media_type' => 'img_media_type',
-				'fa_major_mime' => 'img_major_mime',
-				'fa_minor_mime' => 'img_minor_mime',
-				'fa_description_id' => 'img_description_id',
-				'fa_timestamp' => 'img_timestamp',
-				'fa_sha1' => 'img_sha1',
-				'fa_actor' => 'img_actor',
 			];
-			$joins = [];
+			foreach ( $sourceFields as $field => $sourceField ) {
+				$fields["fa_$field"] = $sourceField;
+			}
 
 			$fields += array_map(
-				[ $dbw, 'addQuotes' ],
+				$dbw->addQuotes( ... ),
 				$commentStore->insert( $dbw, 'fa_deleted_reason', $this->reason )
 			);
 
 			$dbw->insertSelect( 'filearchive', $tables, $fields,
-				[ 'img_name' => $this->file->getName() ], __METHOD__, [ 'IGNORE' ], [], $joins );
+				$conds, __METHOD__, [ 'IGNORE' ], [], $joins );
 		}
 
 		if ( count( $oldRels ) ) {
@@ -257,9 +325,9 @@ class LocalFileDeleteBatch {
 				->where( [ 'oi_name' => $this->file->getName() ] )
 				->andWhere( [ 'oi_archive_name' => array_map( 'strval', array_keys( $oldRels ) ) ] );
 			$res = $queryBuilder->caller( __METHOD__ )->fetchResultSet();
-			$rowsInsert = [];
 			if ( $res->numRows() ) {
 				$reason = $commentStore->createComment( $dbw, $this->reason );
+				$rowsInsert = [];
 				foreach ( $res as $row ) {
 					$comment = $commentStore->getComment( 'oi_description', $row );
 					$rowsInsert[] = [
@@ -288,35 +356,72 @@ class LocalFileDeleteBatch {
 					] + $commentStore->insert( $dbw, 'fa_deleted_reason', $reason )
 					+ $commentStore->insert( $dbw, 'fa_description', $comment );
 				}
+				$dbw->newInsertQueryBuilder()
+					->insertInto( 'filearchive' )
+					->ignore()
+					->rows( $rowsInsert )
+					->caller( __METHOD__ )->execute();
 			}
-
-			$dbw->newInsertQueryBuilder()
-				->insertInto( 'filearchive' )
-				->ignore()
-				->rows( $rowsInsert )
-				->caller( __METHOD__ )->execute();
 		}
 	}
 
 	private function doDBDeletes() {
 		$dbw = $this->file->repo->getPrimaryDB();
+		$migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::FileSchemaMigrationStage
+		);
+
 		[ $oldRels, $deleteCurrent ] = $this->getOldRels();
 
 		if ( count( $oldRels ) ) {
-			$dbw->newDeleteQueryBuilder()
-				->deleteFrom( 'oldimage' )
-				->where( [
-					'oi_name' => $this->file->getName(),
-					'oi_archive_name' => array_map( 'strval', array_keys( $oldRels ) )
-				] )
-				->caller( __METHOD__ )->execute();
+			if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+				$dbw->newDeleteQueryBuilder()
+					->deleteFrom( 'oldimage' )
+					->where( [
+						'oi_name' => $this->file->getName(),
+						'oi_archive_name' => array_map( 'strval', array_keys( $oldRels ) )
+					] )
+					->caller( __METHOD__ )->execute();
+			}
+			if ( ( $migrationStage & SCHEMA_COMPAT_WRITE_NEW ) && $this->file->getFileIdFromName() ) {
+				$delete = $dbw->newDeleteQueryBuilder()
+					->deleteFrom( 'filerevision' )
+					->where( [ 'fr_file' => $this->file->getFileIdFromName() ] );
+				if ( !$deleteCurrent ) {
+					// It's not full page deletion.
+					$delete->andWhere( [ 'fr_archive_name' => array_map( 'strval', array_keys( $oldRels ) ) ] );
+				}
+				$delete->caller( __METHOD__ )->execute();
+
+			}
 		}
 
 		if ( $deleteCurrent ) {
-			$dbw->newDeleteQueryBuilder()
-				->deleteFrom( 'image' )
-				->where( [ 'img_name' => $this->file->getName() ] )
-				->caller( __METHOD__ )->execute();
+			if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+				$dbw->newDeleteQueryBuilder()
+					->deleteFrom( 'image' )
+					->where( [ 'img_name' => $this->file->getName() ] )
+					->caller( __METHOD__ )->execute();
+			}
+			if ( ( $migrationStage & SCHEMA_COMPAT_WRITE_NEW ) && $this->file->getFileIdFromName() ) {
+				$dbw->newUpdateQueryBuilder()
+					->update( 'file' )
+					->set( [
+						'file_deleted' => $this->suppress ? 3 : 1,
+						'file_latest' => 0
+					] )
+					->where( [ 'file_id' => $this->file->getFileIdFromName() ] )
+					->caller( __METHOD__ )->execute();
+				if ( !count( $oldRels ) ) {
+					// Only the current version is uploaded and then deleted
+					// TODO: After migration is done and old code is removed,
+					// this should be refactored to become much simpler
+					$dbw->newDeleteQueryBuilder()
+						->deleteFrom( 'filerevision' )
+						->where( [ 'fr_file' => $this->file->getFileIdFromName() ] )
+						->caller( __METHOD__ )->execute();
+				}
+			}
 		}
 	}
 
@@ -420,3 +525,6 @@ class LocalFileDeleteBatch {
 		return Status::newGood( $newBatch );
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( LocalFileDeleteBatch::class, 'LocalFileDeleteBatch' );

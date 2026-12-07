@@ -2,19 +2,21 @@
 
 namespace MediaWiki\HTMLForm;
 
-use HtmlArmor;
 use InvalidArgumentException;
-use MediaWiki\Context\RequestContext;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\Field\HTMLCheckField;
 use MediaWiki\HTMLForm\Field\HTMLFormFieldCloner;
 use MediaWiki\Json\FormatJson;
+use MediaWiki\Language\MessageLocalizer;
 use MediaWiki\Linker\Linker;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\Message\Message;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\Status\Status;
+use RuntimeException;
 use StatusValue;
+use Wikimedia\HtmlArmor\HtmlArmor;
+use Wikimedia\Message\MessageParam;
 use Wikimedia\Message\MessageSpecifier;
 
 /**
@@ -23,13 +25,13 @@ use Wikimedia\Message\MessageSpecifier;
  *
  * @stable to extend
  */
-abstract class HTMLFormField {
+abstract class HTMLFormField implements MessageLocalizer {
 	/** @var array|array[] */
 	public $mParams;
 
-	/** @var callable(mixed,array,HTMLForm):(StatusValue|string|bool|Message) */
+	/** @var callable(mixed,array,HTMLForm):(StatusValue|string|bool|Message)|null */
 	protected $mValidationCallback;
-	/** @var callable(mixed,array,HTMLForm):(StatusValue|string|bool|Message) */
+	/** @var callable(mixed,array,HTMLForm):(StatusValue|string|bool|Message)|null */
 	protected $mFilterCallback;
 	/** @var string */
 	protected $mName;
@@ -41,8 +43,6 @@ abstract class HTMLFormField {
 	protected $mID;
 	/** @var string */
 	protected $mClass = '';
-	/** @var string */
-	protected $mVFormClass = '';
 	/** @var string|false */
 	protected $mHelpClass = false;
 	/** @var mixed */
@@ -70,7 +70,7 @@ abstract class HTMLFormField {
 	protected $mShowEmptyLabels = true;
 
 	/**
-	 * @var HTMLForm|null
+	 * @var HTMLForm
 	 */
 	public $mParent;
 
@@ -127,20 +127,16 @@ abstract class HTMLFormField {
 	/**
 	 * Get a translated interface message
 	 *
-	 * This is a wrapper around $this->mParent->msg() if $this->mParent is set
-	 * and wfMessage() otherwise.
-	 *
-	 * Parameters are the same as wfMessage().
+	 * This is a wrapper around $this->mParent->msg().
 	 *
 	 * @param string|string[]|MessageSpecifier $key
-	 * @param mixed ...$params
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param MessageParam|MessageSpecifier|string|int|float|list<MessageParam|MessageSpecifier|string|int|float> ...$params
+	 *   See Message::params()
 	 * @return Message
 	 */
 	public function msg( $key, ...$params ) {
-		if ( $this->mParent ) {
-			return $this->mParent->msg( $key, ...$params );
-		}
-		return wfMessage( $key, ...$params );
+		return $this->mParent->msg( $key, ...$params );
 	}
 
 	/**
@@ -279,6 +275,7 @@ abstract class HTMLFormField {
 
 			case '===':
 			case '!==':
+			case 'CONTAINS':
 				if ( count( $params ) !== 2 ) {
 					throw $makeException( "$op takes exactly two parameters" );
 				}
@@ -322,13 +319,16 @@ abstract class HTMLFormField {
 
 			case '===':
 			case '!==':
+			case 'CONTAINS':
 				[ $field, $value ] = $params;
-				$testValue = (string)$this->getNearestFieldValue( $alldata, $field, true, true );
+				$testValue = $this->getNearestFieldValue( $alldata, $field, true, true );
 				switch ( $op ) {
 					case '===':
-						return ( $value === $testValue );
+						return ( $value === (string)$testValue );
 					case '!==':
-						return ( $value !== $testValue );
+						return ( $value !== (string)$testValue );
+					case 'CONTAINS':
+						return in_array( $value, $testValue, true );
 				}
 		}
 	}
@@ -360,6 +360,7 @@ abstract class HTMLFormField {
 
 			case '===':
 			case '!==':
+			case 'CONTAINS':
 				[ $name, $value ] = $params;
 				$field = $this->getNearestField( $name, true );
 				return [ $op, $field->getName(), $value ];
@@ -374,8 +375,14 @@ abstract class HTMLFormField {
 	protected function parseCondStateForClient() {
 		$parsed = [];
 		foreach ( $this->mCondState as $type => $params ) {
-			$parsed[$type] = $this->parseCondState( $params );
+			// Omit 'hide-nojs' and 'disable-nojs' here, not needed.
+			if ( in_array( $type, [ 'hide', 'disable' ], true ) ) {
+				$parsed[$type] = $this->parseCondState( $params );
+			}
 		}
+		// Needed to distinguish fields that are initially disabled because of 'hide-if-nojs' or
+		// 'disable-if-nojs', from fields that are always disabled because of their parameters.
+		$parsed['alwaysDisabled'] = ( $this->mParams['disabled'] ?? false );
 		return $parsed;
 	}
 
@@ -393,6 +400,18 @@ abstract class HTMLFormField {
 	}
 
 	/**
+	 * Test whether this field is hidden in the generated HTML due to 'hide-if-nojs' rules.
+	 *
+	 * @since 1.45
+	 * @param array $alldata The data collected from the form
+	 * @return bool
+	 */
+	public function isHiddenNoJs( $alldata ) {
+		return isset( $this->mCondState['hide-nojs'] ) &&
+			$this->checkStateRecurse( $alldata, $this->mCondState['hide-nojs'] );
+	}
+
+	/**
 	 * Test whether this field is supposed to be disabled, based on the values of
 	 * the other form fields.
 	 *
@@ -405,6 +424,21 @@ abstract class HTMLFormField {
 			$this->isHidden( $alldata ) ||
 			( isset( $this->mCondState['disable'] )
 				&& $this->checkStateRecurse( $alldata, $this->mCondState['disable'] ) );
+	}
+
+	/**
+	 * Test whether this field is disabled in the generated HTML, either due to the 'disabled'
+	 * parameter, or due to 'hide-if-nojs' or 'disable-if-nojs' rules.
+	 *
+	 * @since 1.45
+	 * @param array $alldata The data collected from the form
+	 * @return bool
+	 */
+	public function isDisabledNoJs( $alldata ) {
+		return ( $this->mParams['disabled'] ?? false ) ||
+			$this->isHiddenNoJs( $alldata ) ||
+			( isset( $this->mCondState['disable-nojs'] )
+				&& $this->checkStateRecurse( $alldata, $this->mCondState['disable-nojs'] ) );
 	}
 
 	/**
@@ -446,14 +480,14 @@ abstract class HTMLFormField {
 			return $this->msg( 'htmlform-required' );
 		}
 
-		if ( !isset( $this->mValidationCallback ) ) {
+		if ( $this->mValidationCallback === null ) {
 			return true;
 		}
 
 		$p = ( $this->mValidationCallback )( $value, $alldata, $this->mParent );
 
 		if ( $p instanceof StatusValue ) {
-			$language = $this->mParent ? $this->mParent->getLanguage() : RequestContext::getMain()->getLanguage();
+			$language = $this->mParent->getLanguage();
 
 			return $p->isGood() ? true : Status::wrap( $p )->getHTML( false, false, $language );
 		}
@@ -470,7 +504,7 @@ abstract class HTMLFormField {
 	 * @return mixed
 	 */
 	public function filter( $value, $alldata ) {
-		if ( isset( $this->mFilterCallback ) ) {
+		if ( $this->mFilterCallback !== null ) {
 			$value = ( $this->mFilterCallback )( $value, $alldata, $this->mParent );
 		}
 
@@ -546,17 +580,10 @@ abstract class HTMLFormField {
 	public function __construct( $params ) {
 		$this->mParams = $params;
 
-		if ( isset( $params['parent'] ) && $params['parent'] instanceof HTMLForm ) {
-			$this->mParent = $params['parent'];
-		} else {
-			// Normally parent is added automatically by HTMLForm::factory.
-			// Several field types already assume unconditionally this is always set,
-			// so deprecate manually creating an HTMLFormField without a parent form set.
-			wfDeprecatedMsg(
-				__METHOD__ . ": Constructing an HTMLFormField without a 'parent' parameter",
-				"1.40"
-			);
+		if ( !( isset( $params['parent'] ) && $params['parent'] instanceof HTMLForm ) ) {
+			throw new RuntimeException( "Parent must be set." );
 		}
+		$this->mParent = $params['parent'];
 
 		# Generate the label from a message, if possible
 		if ( isset( $params['label-message'] ) ) {
@@ -614,13 +641,38 @@ abstract class HTMLFormField {
 		if ( isset( $params['hide-if'] ) && $params['hide-if'] ) {
 			$this->validateCondState( $params['hide-if'] );
 			$this->mCondState['hide'] = $params['hide-if'];
+		}
+		if ( isset( $params['hide-if-nojs'] ) && $params['hide-if-nojs'] ) {
+			$this->validateCondState( $params['hide-if-nojs'] );
+			$this->mCondState['hide-nojs'] = $params['hide-if-nojs'];
+			// Merge the rules here so that we don't have to handle two options everywhere else.
+			// This value is sent to the client-side JS, so that stays consistent as well.
+			$this->mCondState['hide'] = isset( $this->mCondState['hide'] ) ?
+				[ 'OR', $this->mCondState['hide'], $params['hide-if-nojs'] ] :
+				$params['hide-if-nojs'];
+		}
+		if ( isset( $this->mCondState['hide'] ) ) {
 			$this->mCondStateClass[] = 'mw-htmlform-hide-if';
 		}
+
 		if ( !( isset( $params['disabled'] ) && $params['disabled'] ) &&
 			isset( $params['disable-if'] ) && $params['disable-if']
 		) {
 			$this->validateCondState( $params['disable-if'] );
 			$this->mCondState['disable'] = $params['disable-if'];
+		}
+		if ( !( isset( $params['disabled'] ) && $params['disabled'] ) &&
+			isset( $params['disable-if-nojs'] ) && $params['disable-if-nojs']
+		) {
+			$this->validateCondState( $params['disable-if-nojs'] );
+			$this->mCondState['disable-nojs'] = $params['disable-if-nojs'];
+			// Merge the rules here so that we don't have to handle two options everywhere else.
+			// This value is sent to the client-side JS, so that stays consistent as well.
+			$this->mCondState['disable'] = isset( $this->mCondState['disable'] ) ?
+				[ 'OR', $this->mCondState['disable'], $params['disable-if-nojs'] ] :
+				$params['disable-if-nojs'];
+		}
+		if ( isset( $this->mCondState['disable'] ) ) {
 			$this->mCondStateClass[] = 'mw-htmlform-disable-if';
 		}
 	}
@@ -661,6 +713,11 @@ abstract class HTMLFormField {
 		if ( $this->mCondState ) {
 			$rowAttributes['data-cond-state'] = FormatJson::encode( $this->parseCondStateForClient() );
 			$rowClasses .= implode( ' ', $this->mCondStateClass );
+			if ( $this->isHiddenNoJs( $this->mParent->mFieldData ) ) {
+				$rowClasses .= ' mw-htmlform-hide-if-hidden-nojs';
+			} elseif ( $this->isHidden( $this->mParent->mFieldData ) ) {
+				$rowClasses .= ' mw-htmlform-hide-if-hidden';
+			}
 		}
 
 		if ( $verticalLabel ) {
@@ -721,12 +778,16 @@ abstract class HTMLFormField {
 		$wrapperAttributes = [ 'class' => [
 			"mw-htmlform-field-$fieldType",
 			$this->mClass,
-			$this->mVFormClass,
 			$errorClass,
 		] ];
 		if ( $this->mCondState ) {
 			$wrapperAttributes['data-cond-state'] = FormatJson::encode( $this->parseCondStateForClient() );
 			$wrapperAttributes['class'] = array_merge( $wrapperAttributes['class'], $this->mCondStateClass );
+			if ( $this->isHiddenNoJs( $this->mParent->mFieldData ) ) {
+				$wrapperAttributes['class'][] = 'mw-htmlform-hide-if-hidden-nojs';
+			} elseif ( $this->isHidden( $this->mParent->mFieldData ) ) {
+				$wrapperAttributes['class'][] = 'mw-htmlform-hide-if-hidden';
+			}
 		}
 		return Html::rawElement( 'div', $wrapperAttributes, $label . $field ) .
 			$helptext;
@@ -742,6 +803,11 @@ abstract class HTMLFormField {
 	 * @return \OOUI\FieldLayout
 	 */
 	public function getOOUI( $value ) {
+		if ( $this->getDescriptionMessages() !== [] ) {
+			throw new InvalidArgumentException(
+				"OOUIHTMLForm does not support the descriptions for fields. Please use Codex"
+			);
+		}
 		$inputField = $this->getInputOOUI( $value );
 
 		if ( !$inputField ) {
@@ -791,6 +857,11 @@ abstract class HTMLFormField {
 		}
 		if ( $this->mCondState ) {
 			$config['classes'] = array_merge( $config['classes'], $this->mCondStateClass );
+			if ( $this->isHiddenNoJs( $this->mParent->mFieldData ) ) {
+				$config['classes'][] = 'mw-htmlform-hide-if-hidden-nojs';
+			} elseif ( $this->isHidden( $this->mParent->mFieldData ) ) {
+				$config['classes'][] = 'mw-htmlform-hide-if-hidden';
+			}
 		}
 
 		// the element could specify, that the label doesn't need to be added
@@ -835,15 +906,28 @@ abstract class HTMLFormField {
 			if ( $isDisabled ) {
 				$labelClasses[] = 'cdx-label--disabled';
 			}
+			$descriptionHtml = $this->getDescriptionHtmlSpan(
+				$this->getDescriptionText(),
+				[ 'cdx-label__description' ]
+			);
+			$optionalHtml = '';
+			if ( $this->showOptionalFlag() ) {
+				$messageKey = $this->mParams['optional-message'] ?? 'htmlform-optional-flag';
+				$optionalHtml = Html::rawElement(
+					'span',
+					[ 'class' => 'cdx-label__label__optional-flag' ],
+					' ' . $this->getMessage( $messageKey )->parse(),
+				);
+			}
 			// <div class="cdx-label">
 			$labelDiv = Html::rawElement( 'div', [ 'class' => $labelClasses ],
 				// <label class="cdx-label__label" for="ID">
 				Html::rawElement( 'label', [ 'class' => 'cdx-label__label' ] + $labelFor,
 					// <span class="cdx-label__label__text">
 					Html::rawElement( 'span', [ 'class' => 'cdx-label__label__text' ],
-						$labelValue
-					)
-				)
+						$labelValue,
+					) . $optionalHtml,
+				) . $descriptionHtml,
 			);
 		}
 
@@ -887,11 +971,30 @@ abstract class HTMLFormField {
 		if ( $this->mCondState ) {
 			$fieldAttributes['data-cond-state'] = FormatJson::encode( $this->parseCondStateForClient() );
 			$fieldClasses = array_merge( $fieldClasses, $this->mCondStateClass );
+			if ( $this->isHiddenNoJs( $this->mParent->mFieldData ) ) {
+				$fieldClasses[] = 'mw-htmlform-hide-if-hidden-nojs';
+			} elseif ( $this->isHidden( $this->mParent->mFieldData ) ) {
+				$fieldClasses[] = 'mw-htmlform-hide-if-hidden';
+			}
 		}
 
 		return Html::rawElement( 'div', [ 'class' => $fieldClasses ] + $fieldAttributes,
 			$labelDiv . $control . $helptext . $validationMessage
 		);
+	}
+
+	private function showOptionalFlag(): bool {
+		$shouldShowOptionalFlag = $this->mParams['show-optional-flag'] ?? false;
+		if ( !$shouldShowOptionalFlag ) {
+			return false;
+		}
+
+		$isRequired = $this->mParams['required'] ?? false;
+		if ( $isRequired ) {
+			// field is both required AND set to show a label-suffix "(optional)". Something is wrong
+			throw new \InvalidArgumentException( 'A field cannot be both optional and required.' );
+		}
+		return true;
 	}
 
 	/**
@@ -968,21 +1071,6 @@ abstract class HTMLFormField {
 	}
 
 	/**
-	 * Get the complete field for the input, including help text,
-	 * labels, and whatever. Fall back from 'vform' to 'div' when not overridden.
-	 *
-	 * @stable to override
-	 * @since 1.25
-	 * @param string $value The value to set the input to.
-	 * @return string Complete HTML field.
-	 */
-	public function getVForm( $value ) {
-		// Ewwww
-		$this->mVFormClass = ' mw-ui-vform-field';
-		return $this->getDiv( $value );
-	}
-
-	/**
 	 * Get the complete field as an inline element.
 	 * @stable to override
 	 * @since 1.25
@@ -1052,6 +1140,14 @@ abstract class HTMLFormField {
 		return Html::rawElement( 'div', $wrapperAttributes, $helptext );
 	}
 
+	public function getDescriptionHtmlSpan( ?string $descriptionHtml, array $cssClasses = [] ): string {
+		if ( $descriptionHtml === null ) {
+			return '';
+		}
+
+		return Html::rawElement( 'span', [ 'class' => $cssClasses ], $descriptionHtml );
+	}
+
 	/**
 	 * Generate help text HTML formatted for raw output
 	 * @since 1.20
@@ -1088,6 +1184,45 @@ abstract class HTMLFormField {
 		$html = [];
 
 		foreach ( $this->getHelpMessages() as $msg ) {
+			if ( $msg instanceof HtmlArmor ) {
+				$html[] = HtmlArmor::getHtml( $msg );
+			} else {
+				$msg = $this->getMessage( $msg );
+				if ( $msg->exists() ) {
+					$html[] = $msg->parse();
+				}
+			}
+		}
+
+		return $html ? implode( $this->msg( 'word-separator' )->escaped(), $html ) : null;
+	}
+
+	private function getDescriptionMessages(): array {
+		if ( isset( $this->mParams['description-message'] ) ) {
+			return [ $this->mParams['description-message'] ];
+		}
+
+		if ( isset( $this->mParams['description-messages'] ) ) {
+			return $this->mParams['description-messages'];
+		}
+
+		if ( isset( $this->mParams['description-raw'] ) ) {
+			return [ new HtmlArmor( $this->mParams['description-raw'] ) ];
+		}
+
+		return [];
+	}
+
+	/**
+	 * Determine the help text to display
+	 * @stable to override
+	 * @since 1.47
+	 * @return string|null HTML
+	 */
+	public function getDescriptionText(): ?string {
+		$html = [];
+
+		foreach ( $this->getDescriptionMessages() as $msg ) {
 			if ( $msg instanceof HtmlArmor ) {
 				$html[] = HtmlArmor::getHtml( $msg );
 			} else {
@@ -1252,7 +1387,11 @@ abstract class HTMLFormField {
 
 		$ret = [];
 		foreach ( $list as $key ) {
-			if ( in_array( $key, $boolAttribs ) ) {
+			if ( $key === 'disabled' ) {
+				if ( $this->isDisabledNoJs( $this->mParent->mFieldData ) ) {
+					$ret[$key] = '';
+				}
+			} elseif ( in_array( $key, $boolAttribs ) ) {
 				if ( !empty( $this->mParams[$key] ) ) {
 					$ret[$key] = '';
 				}
@@ -1275,22 +1414,26 @@ abstract class HTMLFormField {
 	 */
 	private function lookupOptionsKeys( $options, $needsParse ) {
 		$ret = [];
+		/** @var array<string,string|int> $msgKeys */
+		$msgKeys = [];
+		$langCode = $this->mParent->getLanguageCode()->toBcp47Code();
 		foreach ( $options as $key => $value ) {
 			$msg = $this->msg( $key );
 			$msgAsText = $needsParse ? $msg->parse() : $msg->plain();
 			if ( array_key_exists( $msgAsText, $ret ) ) {
-				LoggerFactory::getInstance( 'error' )->error(
+				LoggerFactory::getInstance( 'translation-problem' )->error(
 					'The option that uses the message key {msg_key_one} has the same translation as ' .
-					'another option in {lang}. This means that {msg_key_one} will not be used as an option.',
+					'{msg_key_two} in {lang}. This means that {msg_key_one} will not be used as an option.',
 					[
 						'msg_key_one' => $key,
-						'lang' => $this->mParent ?
-							$this->mParent->getLanguageCode()->toBcp47Code() :
-							RequestContext::getMain()->getLanguageCode()->toBcp47Code(),
+						// @phan-suppress-next-line PhanTypeInvalidDimOffset False positive
+						'msg_key_two' => $msgKeys[$msgAsText],
+						'lang' => $langCode,
 					]
 				);
 				continue;
 			}
+			$msgKeys[$msgAsText] = $key;
 			$ret[$msgAsText] = is_array( $value )
 				? $this->lookupOptionsKeys( $value, $needsParse )
 				: strval( $value );
@@ -1307,7 +1450,7 @@ abstract class HTMLFormField {
 	 */
 	public static function forceToStringRecursive( $array ) {
 		if ( is_array( $array ) ) {
-			return array_map( [ __CLASS__, 'forceToStringRecursive' ], $array );
+			return array_map( self::forceToStringRecursive( ... ), $array );
 		} else {
 			return strval( $array );
 		}
@@ -1417,11 +1560,7 @@ abstract class HTMLFormField {
 	 */
 	protected function getMessage( $value ) {
 		$message = Message::newFromSpecifier( $value );
-
-		if ( $this->mParent ) {
-			$message->setContext( $this->mParent );
-		}
-
+		$message->setContext( $this->mParent );
 		return $message;
 	}
 
@@ -1446,6 +1585,38 @@ abstract class HTMLFormField {
 	public function needsJSForHtml5FormValidation() {
 		// This is probably more restrictive than it needs to be, but better safe than sorry
 		return (bool)$this->mCondState;
+	}
+
+	/**
+	 * The keys in the array returned by getOptions() can be either HTML or
+	 * plain text depending on $this->mOptionsLabelsNotFromMessage. Convert such
+	 * a key to HTML.
+	 *
+	 * FIXME: a dangerous and untidy convention.
+	 *
+	 * @param string $label
+	 * @param-taint $label escapes_html
+	 * @return string
+	 */
+	protected function escapeLabel( $label ) {
+		return $this->mOptionsLabelsNotFromMessage
+			? $label : htmlspecialchars( $label, ENT_NOQUOTES );
+	}
+
+	/**
+	 * The keys in the array returned by getOptions() can be either HTML or
+	 * plain text depending on $this->mOptionsLabelsNotFromMessage. Convert
+	 * such a key to either plain text or an HtmlSnippet as appropriate.
+	 *
+	 * FIXME: a dangerous and untidy convention.
+	 *
+	 * @param string $label
+	 * @param-taint $label escapes_html
+	 * @return string|\OOUI\HtmlSnippet
+	 */
+	protected function makeLabelSnippet( $label ) {
+		return $this->mOptionsLabelsNotFromMessage
+			? new \OOUI\HtmlSnippet( $label ) : $label;
 	}
 }
 

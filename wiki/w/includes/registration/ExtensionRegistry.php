@@ -6,13 +6,16 @@ use AutoLoader;
 use Composer\Semver\Semver;
 use InvalidArgumentException;
 use LogicException;
+use MediaWiki\DomainEvent\DomainEventSource;
+use MediaWiki\DomainEvent\DomainEventSubscriber;
+use MediaWiki\Exception\ShellDisabledError;
+use MediaWiki\ObjectCache\ObjectCacheFactory;
 use MediaWiki\Settings\SettingsBuilder;
 use MediaWiki\Shell\Shell;
-use MediaWiki\ShellDisabledError;
 use MediaWiki\WikiMap\WikiMap;
-use ObjectCacheFactory;
 use RuntimeException;
 use UnexpectedValueException;
+use Wikimedia\ArrayUtils\ArrayUtils;
 use Wikimedia\ObjectCache\BagOStuff;
 use Wikimedia\ScopedCallback;
 
@@ -30,7 +33,7 @@ use Wikimedia\ScopedCallback;
  * @ingroup ExtensionRegistry
  * @since 1.25
  */
-class ExtensionRegistry {
+class ExtensionRegistry implements DomainEventSubscriber {
 
 	/**
 	 * "requires" key that applies to MediaWiki core
@@ -73,7 +76,7 @@ class ExtensionRegistry {
 	 */
 	private const LAZY_LOADED_ATTRIBUTES = [
 		'TrackingCategories',
-		'QUnitTestModules',
+		'QUnitTestModule',
 		'SkinLessImportPaths',
 	];
 
@@ -157,9 +160,6 @@ class ExtensionRegistry {
 	 */
 	private $cache = null;
 
-	/**
-	 * @var ?SettingsBuilder
-	 */
 	private ?SettingsBuilder $settingsBuilder = null;
 
 	private static bool $accessDisabledForUnitTests = false;
@@ -235,6 +235,7 @@ class ExtensionRegistry {
 
 	/**
 	 * @param string $path Absolute path to the JSON file
+	 * @throws MissingExtensionException
 	 */
 	public function queue( $path ) {
 		global $wgExtensionInfoMTime;
@@ -256,22 +257,15 @@ class ExtensionRegistry {
 
 	private function getCache(): BagOStuff {
 		if ( !$this->cache ) {
-			// NOTE: Copy of ObjectCacheFactory::getDefaultKeyspace
-			//
-			// Can't call MediaWikiServices here, as we must not cause services
-			// to be instantiated before extensions have loaded.
-			global $wgCachePrefix;
-			$keyspace = ( is_string( $wgCachePrefix ) && $wgCachePrefix !== '' )
-				? $wgCachePrefix
-				: WikiMap::getCurrentWikiDbDomain()->getId();
-
-			return ObjectCacheFactory::makeLocalServerCache( $keyspace );
+			// NOTE: Can't call MediaWikiServices here, as we must not cause
+			// services to be instantiated before extensions have loaded.
+			return ObjectCacheFactory::makeLocalServerCache( WikiMap::getCurrentWikiDbDomain()->getId() );
 		}
 
 		return $this->cache;
 	}
 
-	private function makeCacheKey( BagOStuff $cache, $component, ...$extra ) {
+	private function makeCacheKey( BagOStuff $cache, string $component, string ...$extra ): string {
 		// Allow reusing cached ExtensionRegistry metadata between wikis (T274648)
 		return $cache->makeGlobalKey(
 			"registration-$component",
@@ -529,7 +523,7 @@ class ExtensionRegistry {
 						$GLOBALS[$key] = array_replace_recursive( $val, $GLOBALS[$key] );
 						break;
 					case 'array_plus_2d':
-						$GLOBALS[$key] = wfArrayPlus2d( $GLOBALS[$key], $val );
+						$GLOBALS[$key] = ArrayUtils::arrayPlus2d( $GLOBALS[$key], $val );
 						break;
 					case 'array_plus':
 						$GLOBALS[$key] += $val;
@@ -615,7 +609,7 @@ class ExtensionRegistry {
 	 *
 	 * @return array
 	 */
-	public function getAttribute( $name ) {
+	public function getAttribute( $name ): array {
 		if ( isset( $this->testAttributes[$name] ) ) {
 			return $this->testAttributes[$name];
 		}
@@ -625,6 +619,19 @@ class ExtensionRegistry {
 		}
 
 		return $this->attributes[$name] ?? [];
+	}
+
+	/**
+	 * Register any domain event subscribers defined by extensions.
+	 *
+	 * @internal
+	 */
+	public function registerListeners( DomainEventSource $eventSource ): void {
+		$subscribers = $this->getAttribute( 'DomainEventIngresses' );
+
+		foreach ( $subscribers as $subscriber ) {
+			$eventSource->registerSubscriber( $subscriber );
+		}
 	}
 
 	/**
@@ -674,10 +681,10 @@ class ExtensionRegistry {
 	 * @param string $name Name of attribute to override
 	 * @param array $value Value to set
 	 *
-	 * @return ScopedCallback to reset
 	 * @since 1.33
 	 */
-	public function setAttributeForTest( $name, array $value ) {
+	#[\NoDiscard]
+	public function setAttributeForTest( $name, array $value ): ScopedCallback {
 		// @codeCoverageIgnoreStart
 		if ( !defined( 'MW_PHPUNIT_TEST' ) ) {
 			throw new LogicException( __METHOD__ . ' can only be used in tests' );

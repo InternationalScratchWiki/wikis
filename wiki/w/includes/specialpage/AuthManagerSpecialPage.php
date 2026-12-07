@@ -2,23 +2,28 @@
 
 namespace MediaWiki\SpecialPage;
 
-use ErrorPageError;
 use InvalidArgumentException;
 use LogicException;
 use MediaWiki\Auth\AuthenticationRequest;
 use MediaWiki\Auth\AuthenticationResponse;
 use MediaWiki\Auth\AuthManager;
 use MediaWiki\Context\DerivativeContext;
+use MediaWiki\Deferred\DeferredUpdates;
+use MediaWiki\Exception\ErrorPageError;
 use MediaWiki\HTMLForm\Field\HTMLInfoField;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\Language\RawMessage;
 use MediaWiki\Logger\LoggerFactory;
+use MediaWiki\MainConfigNames;
 use MediaWiki\Message\Message;
+use MediaWiki\Profiler\Profiler;
 use MediaWiki\Request\DerivativeRequest;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\Session\Token;
+use MediaWiki\Specials\Helpers\LoginHelper;
 use MediaWiki\Status\Status;
-use MWCryptRand;
+use MediaWiki\User\UserIdentity;
+use MediaWiki\Utils\MWCryptRand;
 use StatusValue;
 use UnexpectedValueException;
 
@@ -61,6 +66,9 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 	/** @var WebRequest|null If set, will be used instead of the real request. Used for redirection. */
 	protected $savedRequest;
 
+	/** @var bool Set when we're pretending that we got a POST request during redirect flows. */
+	protected $isFakePostRequest = false;
+
 	/**
 	 * Change the form descriptor that determines how a field will look in the authentication form.
 	 * Called from fieldInfoToFormDescriptor().
@@ -86,6 +94,7 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 		return $this->getName();
 	}
 
+	/** @inheritDoc */
 	public function getRequest() {
 		return $this->savedRequest ?: $this->getContext()->getRequest();
 	}
@@ -102,6 +111,7 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 	 */
 	protected function setRequest( array $data, $wasPosted = null ) {
 		$request = $this->getContext()->getRequest();
+		$this->isFakePostRequest = $wasPosted === true && $request->wasPosted() === false;
 		$this->savedRequest = new DerivativeRequest(
 			$request,
 			$data + $request->getQueryValues(),
@@ -109,12 +119,7 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 		);
 	}
 
-	/**
-	 * @stable to override
-	 * @param string|null $subPage
-	 *
-	 * @return bool|void
-	 */
+	/** @inheritDoc */
 	protected function beforeExecute( $subPage ) {
 		$this->getOutput()->disallowUserJs();
 
@@ -149,18 +154,24 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 			// FIXME save POST values only from request
 			$authData = array_diff_key( $this->getRequest()->getValues(),
 				$preservedParams, [ 'title' => 1 ] );
+			$uniqueId = MWCryptRand::generateHex( 6 );
+			$preservedParams['authUniqueId'] = $uniqueId;
+			$key .= ':' . $uniqueId;
 			$authManager->setAuthenticationSessionData( $key, $authData );
 
 			$url = $this->getPageTitle()->getFullURL( $preservedParams, false, PROTO_HTTPS );
 			$this->getOutput()->redirect( $url );
 			return false;
-		}
-
-		$authData = $authManager->getAuthenticationSessionData( $key );
-		if ( $authData ) {
-			$authManager->removeAuthenticationSessionData( $key );
-			$this->isReturn = true;
-			$this->setRequest( $authData, true );
+		} elseif ( $this->getRequest()->getCheck( 'authUniqueId' ) ) {
+			$uniqueId = $this->getRequest()->getVal( 'authUniqueId' );
+			$key .= ':' . $uniqueId;
+			$authData = $authManager->getAuthenticationSessionData( $key );
+			if ( $authData ) {
+				$authManager->removeAuthenticationSessionData( $key );
+				$this->isReturn = true;
+				$this->setRequest( $authData, true );
+				$this->setPostTransactionProfilerExpectations( __METHOD__ );
+			}
 		}
 
 		return true;
@@ -198,12 +209,16 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 					$authManager->setAuthenticationSessionData( $key, $authData );
 				}
 
+				// Copied from RedirectSpecialPage::getRedirectQuery()
+				// Would using $this->getPreservedParams() be appropriate here?
+				$keepParams = [ 'uselang', 'useskin', 'useformat', 'variant', 'debug', 'safemode' ];
+
 				$title = SpecialPage::getTitleFor( 'Userlogin' );
 				$url = $title->getFullURL( [
 					'returnto' => $this->getFullTitle()->getPrefixedDBkey(),
 					'returntoquery' => wfArrayToCgi( $queryParams ),
 					'force' => $securityLevel,
-				], false, PROTO_HTTPS );
+				] + array_intersect_key( $queryParams, array_fill_keys( $keepParams, true ) ), false, PROTO_HTTPS );
 
 				$this->getOutput()->redirect( $url );
 				return false;
@@ -212,6 +227,8 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 			if ( $securityStatus !== AuthManager::SEC_OK ) {
 				throw new ErrorPageError( 'cannotauth-not-allowed-title', 'cannotauth-not-allowed' );
 			}
+
+			$this->getAuthManager()->securitySensitiveOperationDone( $securityLevel );
 		}
 
 		$uniqueId = $request->getVal( 'authUniqueId' );
@@ -221,10 +238,20 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 			if ( $authData ) {
 				$authManager->removeAuthenticationSessionData( $key );
 				$this->setRequest( $authData, true );
+				$this->setPostTransactionProfilerExpectations( __METHOD__ );
 			}
 		}
 
 		return true;
+	}
+
+	private function setPostTransactionProfilerExpectations( string $fname ) {
+		$trxLimits = $this->getConfig()->get( MainConfigNames::TrxProfilerLimits );
+		$trxProfiler = Profiler::instance()->getTransactionProfiler();
+		$trxProfiler->redefineExpectations( $trxLimits['POST'], $fname );
+		DeferredUpdates::addCallableUpdate( static function () use ( $trxProfiler, $trxLimits, $fname ) {
+			$trxProfiler->redefineExpectations( $trxLimits['PostSend-POST'], $fname );
+		} );
 	}
 
 	/**
@@ -254,6 +281,23 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 	 */
 	protected function getRequestBlacklist() {
 		return [];
+	}
+
+	/**
+	 * Get the list of AuthenticationRequests from the AuthManager.
+	 *
+	 * In this class this is just a wrapper around AuthManager::getAuthenticationRequests().
+	 * Subclasses can override this to add more logic or pass additional options.
+	 *
+	 * @since 1.47
+	 * @stable to override
+	 * @param string $action
+	 * @param ?UserIdentity $user
+	 * @return AuthenticationRequest[]
+	 */
+	protected function getAuthenticationRequests( $action, ?UserIdentity $user = null ) {
+		return $this->getAuthManager()->getAuthenticationRequests( $action,
+			$user );
 	}
 
 	/**
@@ -290,8 +334,7 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 			}
 		}
 
-		$allReqs = $this->getAuthManager()->getAuthenticationRequests(
-			$this->authAction, $this->getUser() );
+		$allReqs = $this->getAuthenticationRequests( $this->authAction, $this->getUser() );
 		$this->authRequests = array_filter( $allReqs, function ( $req ) {
 			return !in_array( get_class( $req ), $this->getRequestBlacklist(), true );
 		} );
@@ -344,7 +387,7 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 
 		// calling getAuthenticationRequests can be expensive, avoid if possible
 		$requests = ( $action === $this->authAction ) ? $this->authRequests
-			: $authManager->getAuthenticationRequests( $action );
+			: $this->getAuthenticationRequests( $action );
 		if ( !$requests ) {
 			// no provider supports this action in the current state
 			return false;
@@ -427,23 +470,24 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 	 * Attempts to do an authentication step with the submitted data.
 	 * Subclasses should probably call this from execute().
 	 * @return false|Status
-	 *    - false if there was no submit at all
-	 *    - a good Status wrapping an AuthenticationResponse if the form submit was successful.
-	 *      This does not necessarily mean that the authentication itself was successful; see the
-	 *      response for that.
-	 *    - a bad Status for form errors.
+	 *   - false if there was no submit at all
+	 *   - a good Status wrapping an AuthenticationResponse if the form submit was successful.
+	 *     This does not necessarily mean that the authentication itself was successful; see the
+	 *     response for that.
+	 *   - a bad Status for form errors.
 	 */
 	protected function trySubmit() {
 		$status = false;
 
 		$form = $this->getAuthForm( $this->authRequests, $this->authAction );
-		$form->setSubmitCallback( [ $this, 'handleFormSubmit' ] );
+		$form->setSubmitCallback( $this->handleFormSubmit( ... ) );
 
 		if ( $this->getRequest()->wasPosted() ) {
 			// handle tokens manually; $form->tryAuthorizedSubmit only works for logged-in users
 			$requestTokenValue = $this->getRequest()->getVal( $this->getTokenName() );
 			$sessionToken = $this->getToken();
-			if ( $sessionToken->wasNew() ) {
+			if ( $sessionToken->wasNew() && ( !$this->isFakePostRequest || $this->isReturn ) ) {
+				// TODO: This should use `$this->getRequest()->getSession()->getProvider()->whyNoSession()`.
 				return Status::newFatal( $this->messageKey( 'authform-newtoken' ) );
 			} elseif ( !$requestTokenValue ) {
 				return Status::newFatal( $this->messageKey( 'authform-notoken' ) );
@@ -541,6 +585,7 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 	 * @param array $options (since 1.43)
 	 *   - reset (bool, default false): Reset the authentication process, i.e. omit parameters
 	 *     which are related to continuing in-progress authentication.
+	 *   - params (array, since 1.47): Additional preserved parameters.
 	 *   - withToken (bool, default false): Include CSRF token
 	 *   Before 1.43, this was a boolean flag identical to the current 'withToken' option.
 	 *   That usage is deprecated.
@@ -556,34 +601,17 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 			'reset' => false,
 			'withToken' => false,
 		];
-		// Help Phan figure out that these fields are now definitely set - https://github.com/phan/phan/issues/4864
-		'@phan-var array{reset: bool, withToken: bool} $options';
-		$params = [];
-		$request = $this->getRequest();
 
-		$params += [
-			'uselang' => $request->getVal( 'uselang' ),
-			'variant' => $request->getVal( 'variant' ),
-			'returnto' => $request->getVal( 'returnto' ),
-			'returntoquery' => $request->getVal( 'returntoquery' ),
-			'returntoanchor' => $request->getVal( 'returntoanchor' ),
-		];
-
+		$params = $options['params'] ?? [];
 		if ( !$options['reset'] && $this->authAction !== $this->getDefaultAction( $this->subPage ) ) {
 			$params['authAction'] = $this->getContinueAction( $this->authAction );
 		}
-
 		if ( $options['withToken'] ) {
 			$params[$this->getTokenName()] = $this->getToken()->toString();
 		}
 
-		// Allow authentication extensions like CentralAuth to preserve their own
-		// query params during and after the authentication process.
-		$this->getHookRunner()->onAuthPreserveQueryParams(
-			$params, [ 'reset' => $options['reset'] ]
-		);
-
-		return array_filter( $params, fn ( $val ) => $val !== null );
+		$loginHelper = new LoginHelper( $this->getContext() );
+		return $loginHelper->getPreservedParams( [ 'reset' => $options['reset'], 'params' => $params ] );
 	}
 
 	/**
@@ -798,7 +826,6 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 	 * Sort the fields of a form descriptor by their 'weight' property. (Fields with higher weight
 	 * are shown closer to the bottom; weight defaults to 0. Negative weight is allowed.)
 	 * Keep order if weights are equal.
-	 * @param array &$formDescriptor
 	 */
 	protected static function sortFormDescriptorFields( array &$formDescriptor ) {
 		$i = 0;
@@ -905,5 +932,7 @@ abstract class AuthManagerSpecialPage extends SpecialPage {
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( AuthManagerSpecialPage::class, 'AuthManagerSpecialPage' );
+// @codeCoverageIgnoreEnd

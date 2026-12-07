@@ -1,10 +1,10 @@
 {
 	"@metadata": {
 		"authors": [
+			"Aca",
 			"BadDog",
 			"Vlad5250",
-			"Winston Sung",
-			"Aca"
+			"Winston Sung"
 		]
 	},
 	"preferences": "Postavke",
@@ -194,6 +194,8 @@
 	"rcfilters-watchlist-preference-label": "Interfejs bez JavaScripta",
 	"rcfilters-watchlist-preference-help": "Učitava [[{{#special:Watchlist}}|listu praćenja]] bez pretrage filtera i mogućnosti isticanja.",
 	"prefs-changeswatchlist": "Prikaz izmjena",
+	"tog-watchstar-expiry": "Standardni period praćenja stranica ručno dodanih na listu praćenja",
+	"tog-watch-expiry": "Standardni period praćenja",
 	"tog-watchlisthideminor": "Sakrivaj manje izmjene s liste praćenja",
 	"tog-watchlisthidebots": "Sakrivaj botovske izmjene s liste praćenja",
 	"tog-watchlisthideown": "Sakrivaj moje izmjene s liste praćenja",
@@ -221,6 +223,7 @@
 	"search-thumbnail-extra-namespaces-label": "Minijature u pretrazi na računarskom prikazu",
 	"search-thumbnail-extra-namespaces-message": "Prikazuje minijature pored rezultata pretrage u {{PLURAL:$2|imenskom prostoru|imenskim prostorima}} $1 na stranici {{#special:search}}.",
 	"prefs-advancedsearchoptions": "Napredne postavke",
+	"prefs-misc": "Razno",
 	"prefs-reset-intro": "Možete koristiti ovu stranicu da poništite Vaše postavke na ovom wikiju na pretpostavljene vrijednosti.\nOvo se ne može vratiti unazad.",
 	"prefs-reset-confirm": "Da, želim moje postavke vratiti na prvotne.",
 	"restoreprefs": "Vrati sve na podrazumijevano"

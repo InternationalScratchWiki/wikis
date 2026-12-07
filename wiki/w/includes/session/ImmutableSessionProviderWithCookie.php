@@ -1,30 +1,15 @@
 <?php
 /**
- * MediaWiki session provider base class
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Session
  */
 
 namespace MediaWiki\Session;
 
 use InvalidArgumentException;
+use MediaWiki\Json\JwtException;
 use MediaWiki\MainConfigNames;
+use MediaWiki\MediaWikiServices;
 use MediaWiki\Request\WebRequest;
 
 /**
@@ -46,6 +31,7 @@ abstract class ImmutableSessionProviderWithCookie extends SessionProvider {
 	protected $sessionCookieName = null;
 	/** @var mixed[] */
 	protected $sessionCookieOptions = [];
+	protected ?JwtSessionCookieHelper $jwtSessionCookieHelper = null;
 
 	/**
 	 * @stable to call
@@ -69,6 +55,24 @@ abstract class ImmutableSessionProviderWithCookie extends SessionProvider {
 			}
 			$this->sessionCookieOptions = $params['sessionCookieOptions'];
 		}
+	}
+
+	private function createJwtSessionCookieHelper(): JwtSessionCookieHelper {
+		$services = MediaWikiServices::getInstance();
+
+		return new JwtSessionCookieHelper(
+			$services->getUrlUtils(),
+			$this->getConfig(),
+			$services->getJwtCodec(),
+			$this->manager,
+			get_class( $this ),
+			$services->getCentralIdLookup(),
+			$services->getUserFactory(),
+		);
+	}
+
+	protected function postInitSetup() {
+		$this->jwtSessionCookieHelper = $this->createJwtSessionCookieHelper();
 	}
 
 	/**
@@ -138,6 +142,14 @@ abstract class ImmutableSessionProviderWithCookie extends SessionProvider {
 		}
 
 		$response->setCookie( $this->sessionCookieName, $session->getId(), null, $options );
+		if ( $this->useJwtCookie() ) {
+			$this->jwtSessionCookieHelper->setJwtCookie(
+				$session->getUser(),
+				$request,
+				$this->getJwtCookieOptions(),
+				$this->getJwtClaimOverrides( $this->jwtSessionCookieHelper->getJwtCookieSessionExpiration() )
+			);
+		}
 	}
 
 	/**
@@ -157,6 +169,11 @@ abstract class ImmutableSessionProviderWithCookie extends SessionProvider {
 		}
 
 		$response->clearCookie( $this->sessionCookieName, $this->sessionCookieOptions );
+
+		$response = $request->response();
+		if ( $this->useJwtCookie() ) {
+			$response->clearCookie( $this->jwtSessionCookieHelper::JWT_COOKIE_NAME, $this->getJwtCookieOptions() );
+		}
 	}
 
 	/**
@@ -164,16 +181,76 @@ abstract class ImmutableSessionProviderWithCookie extends SessionProvider {
 	 * @stable to override
 	 */
 	public function getVaryCookies() {
-		if ( $this->sessionCookieName === null ) {
-			return [];
-		}
+		$cookies = [];
 
 		$prefix = $this->sessionCookieOptions['prefix'] ??
 			$this->getConfig()->get( MainConfigNames::CookiePrefix );
-		return [ $prefix . $this->sessionCookieName ];
+		if ( $this->useJwtCookie() ) {
+			$cookies[] = $this->getJwtCookieOptions()['prefix'] . $this->jwtSessionCookieHelper::JWT_COOKIE_NAME;
+		}
+
+		if ( $this->sessionCookieName !== null ) {
+			$cookies[] = $prefix . $this->sessionCookieName;
+		}
+
+		return $cookies;
 	}
 
+	/** @inheritDoc */
 	public function whyNoSession() {
 		return wfMessage( 'sessionprovider-nocookies' );
+	}
+
+	/**
+	 * Helper method to make it easy for subclasses to alter JWT cookie options (as multiple wikis
+	 * are expected to share the same cookie for some providers).
+	 */
+	protected function getJwtCookieOptions(): array {
+		return [ 'prefix' => '' ] + $this->sessionCookieOptions;
+	}
+
+	/**
+	 * @see JwtSessionCookieHelper::getJwtClaimOverrides()
+	 *
+	 * @param int $expirationDuration Session lifetime in seconds.
+	 * @return array
+	 */
+	protected function getJwtClaimOverrides( int $expirationDuration ): array {
+		return array_merge( [
+			'iss' => $this->jwtSessionCookieHelper->getJwtIssuer(),
+		], $this->jwtSessionCookieHelper->getJwtClaimOverrides( $expirationDuration ) );
+	}
+
+	/**
+	 * Override this method to return true if you want the provider
+	 * to use a JWT cookie. If you override this method, you'll need
+	 * to verify the JWT cookie by calling verifyJwtCookie() at the
+	 * end of the provideSessionInfo() and explicitly handle any thrown
+	 * exception(s).
+	 *
+	 * @see verifyJwtCookie
+	 * @see SessionProvider::provideSessionInfo()
+	 * @return bool
+	 */
+	protected function useJwtCookie(): bool {
+		return false;
+	}
+
+	/**
+	 * When the JWT nears expiry, we'll refresh and re-persist it to
+	 * update the token.
+	 *
+	 * @throws JwtException Throws an error if the JWT issuer doesn't match
+	 * or if the JWT token has expired.
+	 */
+	protected function verifyJwtCookie(
+		WebRequest $request,
+		SessionInfo &$sessionInfo,
+		array $jwtCookieOptions,
+		array $jwtClaimOverrides
+	): void {
+		$this->jwtSessionCookieHelper->verifyJwtCookie(
+			$request, $sessionInfo, $jwtCookieOptions, $jwtClaimOverrides
+		);
 	}
 }

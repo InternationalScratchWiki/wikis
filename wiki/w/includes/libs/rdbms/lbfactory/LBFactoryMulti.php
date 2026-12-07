@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms;
@@ -27,44 +13,64 @@ use UnexpectedValueException;
  * LoadBalancer manager for sites with several "main" database clusters
  *
  * Each database cluster consists of a "primary" server and any number of replica servers,
- * all of which converge, as soon as possible, to contain the same schemas and records. If
+ * all of which converge, as soon as possible, to contain the same tables and rows. If
  * a replication topology has multiple primaries, then the "primary" is merely the preferred
- * co-primary for the current context (e.g. datacenter).
+ * co-primary in the current local datacenter.
  *
- * For single-primary topologies, the schemas and records of the primary define the "dataset".
+ * For single-primary topologies, the tables and rows of the primary define the "dataset".
  * For multiple-primary topologies, the "dataset" is the convergent result of applying/merging
- * all committed events (regardless of the co-primary they originated on); it possible that no
- * co-primary has yet converged upon this state at any given time (especially when there are
+ * all committed transactions (regardless of which co-primary they originate on); it possible that
+ * no co-primary has yet converged upon this state at any given time (especially when there are
  * frequent writes and co-primaries are geographically distant).
  *
- * A "main" cluster contain a "main" dataset, which consists of data that is compact, highly
- * relational (e.g. read by JOIN queries), and essential to one or more sites. The "external"
- * clusters each store an "external" dataset, which consists of data that is non-relational
- * (e.g. key/value pairs), self-contained (e.g. JOIN queries and transactions thereof never
- * involve a main dataset), or too bulky to reside in a main dataset (e.g. text blobs).
+ * There are two kinds of database clusters:
+ *
+ * - "main" sections, which hold the "core" databases for one or more web sites and are generally
+ *   compact and highly relational (e.g. reads may join with other tables).
+ *
+ *   Section names are purely for internal runtime state and should only be referred to in
+ *   site configuration, not in source code or datasets. Connect via LBFactory::getReplicaDatabase
+ *   or LoadBalancer::getConnection, which takes a database name. This is automatically resolved
+ *   to a "main" section via the `sectionsByDB` option. Open connections are shared within a given
+ *   section even across different database names, because they share same physical database cluster.
+ *
+ * - "external" clusters, which typically hold data that is non-relational (e.g. key/value pairs),
+ *   self-contained (e.g. read queries don't join tables, and transactions don't write to a "main"
+ *   section at the same time), or too bulky to reside in a "main" section (e.g. large binary blobs).
+ *
+ *   Depending on the use case, an external cluster name may be considered long-term stable and
+ *   referenced inside a primary dataset. External clusters are defined via the `externalLoads`
+ *   option and may be referenced in the `virtualDomainsMapping` option ($wgVirtualDomainsMapping
+ *   in MediaWiki).
+ *
+ *   If MediaWiki is configured with the $wgExternalStores "DB option, then $wgDefaultExternalStore
+ *   and the immutable rows stored in the `content` or `text` table (via SqlBlobStore and
+ *   ExternalStoreDB) refer to external clusters by name.
+ *   See also <https://www.mediawiki.org/wiki/Manual:External_storage>.
  *
  * The class allows for large site farms to split up their data in the following ways:
- *   - Vertically shard compact site-specific data by site (e.g. page/comment metadata)
- *   - Vertically shard compact global data by module (e.g. account/notification data)
- *   - Horizontally shard any bulk data by blob key (e.g. page/comment content blobs)
+ *
+ * - Vertically shard compact site-specific data by web site (e.g. page metadata)
+ * - Vertically shard compact global data by module (e.g. account data)
+ * - Horizontally shard any bulk data by blob key (e.g. page content blobs)
  *
  * @ingroup Database
  */
 class LBFactoryMulti extends LBFactory {
-	/** @var array<string,LoadBalancer> Map of (main section => tracked LoadBalancer) */
+	/** @var array<string,ILoadBalancerForOwner> Map of (main section => tracked LoadBalancer) */
 	private $mainLBs = [];
-	/** @var array<string,LoadBalancer> Map of (external cluster => tracked LoadBalancer) */
+	/** @var array<string,ILoadBalancerForOwner> Map of (external cluster => tracked LoadBalancer) */
 	private $externalLBs = [];
 
 	/** @var string[] Map of (server name => IP address) */
 	private $hostsByServerName;
 	/** @var string[] Map of (database name => main section) */
 	private $sectionsByDB;
-	/** @var int[][][] Map of (main section => group => server name => load ratio) */
-	private $groupLoadsBySection;
+	/** @var int[][] Map of (main section => server name => load ratio) */
+	private $sectionLoads;
 	/** @var int[][] Map of (external cluster => server name => load ratio) */
 	private $externalLoadsByCluster;
-	/** @var array Server config map ("host", "serverName", "load", and "groupLoads" ignored) */
+	/** @var array Server config map ("host", "serverName", and "load" ignored) */
 	private $serverTemplate;
 	/** @var array Server config map overriding "serverTemplate" for all external servers */
 	private $externalTemplateOverrides;
@@ -107,12 +113,9 @@ class LBFactoryMulti extends LBFactory {
 	 *      "DEFAULT". [optional]
 	 *   - sectionLoads: map of (main section => server name => load ratio); the first host
 	 *      listed in each section is the primary DB server for that section. [optional]
-	 *   - groupLoadsBySection: map of (main section => group => server name => group load ratio).
-	 *      Any ILoadBalancer::GROUP_GENERIC group will be ignored. [optional]
 	 *   - externalLoads: map of (cluster => server name => load ratio) map. [optional]
 	 *   - serverTemplate: server config map for Database::factory().
-	 *      Note that "host", "serverName" and "load" entries will be overridden by
-	 *      "groupLoadsBySection" and "hostsByName". [optional]
+	 *      Note that "host", "serverName" and "load" entries will be overridden by "hostsByName". [optional]
 	 *   - externalTemplateOverrides: server config map overrides for external stores;
 	 *      respects the override precedence described above. [optional]
 	 *   - templateOverridesBySection: map of (main section => server config map overrides);
@@ -136,12 +139,10 @@ class LBFactoryMulti extends LBFactory {
 		parent::__construct( $conf );
 
 		$this->hostsByServerName = $conf['hostsByName'] ?? [];
-		$this->sectionsByDB = $conf['sectionsByDB'];
-		$this->sectionsByDB += [ self::CLUSTER_MAIN_DEFAULT => self::CLUSTER_MAIN_DEFAULT ];
-		$this->groupLoadsBySection = $conf['groupLoadsBySection'] ?? [];
-		foreach ( ( $conf['sectionLoads'] ?? [] ) as $section => $loadsByServerName ) {
-			$this->groupLoadsBySection[$section][ILoadBalancer::GROUP_GENERIC] = $loadsByServerName;
-		}
+		$this->sectionsByDB = ( $conf['sectionsByDB'] ?? [] ) + [
+			self::CLUSTER_MAIN_DEFAULT => self::CLUSTER_MAIN_DEFAULT
+		];
+		$this->sectionLoads = $conf['sectionLoads'] ?? [];
 		$this->externalLoadsByCluster = $conf['externalLoads'] ?? [];
 		$this->serverTemplate = $conf['serverTemplate'] ?? [];
 		$this->externalTemplateOverrides = $conf['externalTemplateOverrides'] ?? [];
@@ -160,7 +161,7 @@ class LBFactoryMulti extends LBFactory {
 		}
 
 		foreach ( $this->externalLoadsByCluster as $cluster => $_ ) {
-			if ( isset( $this->groupLoadsBySection[$cluster] ) ) {
+			if ( isset( $this->sectionLoads[$cluster] ) ) {
 				throw new LogicException(
 					"External cluster '$cluster' has the same name as a main section/cluster"
 				);
@@ -168,12 +169,13 @@ class LBFactoryMulti extends LBFactory {
 		}
 	}
 
+	/** @inheritDoc */
 	public function newMainLB( $domain = false ): ILoadBalancerForOwner {
 		$domainInstance = $this->resolveDomainInstance( $domain );
 		$database = $domainInstance->getDatabase();
 		$section = $this->getSectionFromDatabase( $database );
 
-		if ( !isset( $this->groupLoadsBySection[$section][ILoadBalancer::GROUP_GENERIC] ) ) {
+		if ( !isset( $this->sectionLoads[$section] ) ) {
 			throw new UnexpectedValueException( "Section '$section' has no hosts defined." );
 		}
 
@@ -183,7 +185,7 @@ class LBFactoryMulti extends LBFactory {
 				$this->serverTemplate,
 				$this->templateOverridesBySection[$section] ?? []
 			),
-			$this->groupLoadsBySection[$section],
+			$this->sectionLoads[$section],
 			// Use the LB-specific read-only reason if everything isn't already read-only
 			is_string( $this->readOnlyReason )
 				? $this->readOnlyReason
@@ -218,6 +220,7 @@ class LBFactoryMulti extends LBFactory {
 		return $cachedDomain;
 	}
 
+	/** @inheritDoc */
 	public function getMainLB( $domain = false ): ILoadBalancer {
 		$domainInstance = $this->resolveDomainInstance( $domain );
 		$section = $this->getSectionFromDatabase( $domainInstance->getDatabase() );
@@ -229,6 +232,7 @@ class LBFactoryMulti extends LBFactory {
 		return $this->mainLBs[$section];
 	}
 
+	/** @inheritDoc */
 	public function newExternalLB( $cluster ): ILoadBalancerForOwner {
 		if ( !isset( $this->externalLoadsByCluster[$cluster] ) ) {
 			throw new InvalidArgumentException( "Unknown cluster '$cluster'" );
@@ -240,11 +244,12 @@ class LBFactoryMulti extends LBFactory {
 				$this->externalTemplateOverrides,
 				$this->templateOverridesByCluster[$cluster] ?? []
 			),
-			[ ILoadBalancer::GROUP_GENERIC => $this->externalLoadsByCluster[$cluster] ],
+			$this->externalLoadsByCluster[$cluster],
 			$this->readOnlyReason
 		);
 	}
 
+	/** @inheritDoc */
 	public function getExternalLB( $cluster ): ILoadBalancer {
 		if ( !isset( $this->externalLBs[$cluster] ) ) {
 			$this->externalLBs[$cluster] = $this->newExternalLB(
@@ -275,6 +280,7 @@ class LBFactoryMulti extends LBFactory {
 		return $lbs;
 	}
 
+	/** @inheritDoc */
 	protected function getLBsForOwner() {
 		foreach ( $this->mainLBs as $lb ) {
 			yield $lb;
@@ -289,20 +295,20 @@ class LBFactoryMulti extends LBFactory {
 	 *
 	 * @param string $clusterName
 	 * @param array $serverTemplate
-	 * @param array $groupLoads
+	 * @param array $loads
 	 * @param string|false $readOnlyReason
 	 * @return LoadBalancer
 	 */
 	private function newLoadBalancer(
 		string $clusterName,
 		array $serverTemplate,
-		array $groupLoads,
+		array $loads,
 		$readOnlyReason
 	) {
 		$lb = new LoadBalancer( array_merge(
 			$this->baseLoadBalancerParams(),
 			[
-				'servers' => $this->makeServerConfigArrays( $serverTemplate, $groupLoads ),
+				'servers' => $this->makeServerConfigArrays( $serverTemplate, $loads ),
 				'loadMonitor' => $this->loadMonitorConfig,
 				'readOnlyReason' => $readOnlyReason,
 				'clusterName' => $clusterName
@@ -317,27 +323,13 @@ class LBFactoryMulti extends LBFactory {
 	 * Make a server array as expected by LoadBalancer::__construct()
 	 *
 	 * @param array $serverTemplate Server config map
-	 * @param int[][] $groupLoads Map of (group => server name => load)
+	 * @param int[] $loads Map of (server name => load)
 	 * @return array[] List of server config maps
 	 */
-	private function makeServerConfigArrays( array $serverTemplate, array $groupLoads ) {
-		// The primary DB server is the first host explicitly listed in the generic load group
-		if ( !$groupLoads[ILoadBalancer::GROUP_GENERIC] ) {
-			throw new UnexpectedValueException( "Empty generic load array; no primary DB defined." );
-		}
-		$groupLoadsByServerName = [];
-		foreach ( $groupLoads as $group => $loadByServerName ) {
-			foreach ( $loadByServerName as $serverName => $load ) {
-				$groupLoadsByServerName[$serverName][$group] = $load;
-			}
-		}
-
+	private function makeServerConfigArrays( array $serverTemplate, array $loads ) {
 		// Get the ordered map of (server name => load); the primary DB server is first
-		$genericLoads = $groupLoads[ILoadBalancer::GROUP_GENERIC];
-		// Implicitly append any hosts that only appear in custom load groups
-		$genericLoads += array_fill_keys( array_keys( $groupLoadsByServerName ), 0 );
 		$servers = [];
-		foreach ( $genericLoads as $serverName => $load ) {
+		foreach ( $loads as $serverName => $load ) {
 			$servers[] = array_merge(
 				$serverTemplate,
 				$servers ? [] : $this->masterTemplateOverrides,
@@ -346,7 +338,6 @@ class LBFactoryMulti extends LBFactory {
 					'host' => $this->hostsByServerName[$serverName] ?? $serverName,
 					'serverName' => $serverName,
 					'load' => $load,
-					'groupLoads' => $groupLoadsByServerName[$serverName] ?? []
 				]
 			);
 		}
@@ -373,20 +364,21 @@ class LBFactoryMulti extends LBFactory {
 
 		foreach ( $this->mainLBs as $lb ) {
 			// Approximate what LBFactoryMulti::__construct does (T346365)
-			$groupLoads = $conf['groupLoadsBySection'][$lb->getClusterName()] ?? [];
-			$groupLoads[ILoadBalancer::GROUP_GENERIC] = $conf['sectionLoads'][$lb->getClusterName()];
 			$config = [
-				'servers' => $this->makeServerConfigArrays( $conf['serverTemplate'] ?? [], $groupLoads )
+				'servers' => $this->makeServerConfigArrays(
+					$conf['serverTemplate'] ?? [],
+					$conf['sectionLoads'][$lb->getClusterName()]
+				)
 			];
 			$lb->reconfigure( $config );
 
 		}
 		foreach ( $this->externalLBs as $lb ) {
-			$groupLoads = [
-				ILoadBalancer::GROUP_GENERIC => $conf['externalLoads'][$lb->getClusterName()]
-			];
 			$config = [
-				'servers' => $this->makeServerConfigArrays( $conf['serverTemplate'] ?? [], $groupLoads )
+				'servers' => $this->makeServerConfigArrays(
+					$conf['serverTemplate'] ?? [],
+					$conf['externalLoads'][$lb->getClusterName()]
+				)
 			];
 			$lb->reconfigure( $config );
 		}

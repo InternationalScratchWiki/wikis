@@ -20,9 +20,8 @@ function SafeStorage( store ) {
 
 	// Purge expired items once per page session
 	if ( !window.QUnit ) {
-		const storage = this;
 		setTimeout( () => {
-			storage.clearExpired();
+			this.clearExpired();
 		}, 2000 );
 	}
 }
@@ -53,7 +52,7 @@ SafeStorage.prototype.get = function ( key ) {
  * @return {boolean} The value was set
  */
 SafeStorage.prototype.set = function ( key, value, expiry ) {
-	if ( key.slice( 0, EXPIRY_PREFIX.length ) === EXPIRY_PREFIX ) {
+	if ( key.startsWith( EXPIRY_PREFIX ) ) {
 		throw new Error( 'Key can\'t have a prefix of ' + EXPIRY_PREFIX );
 	}
 	// Compare to `false` instead of checking falsiness to tolerate subclasses and mocks in
@@ -160,13 +159,12 @@ const MIN_WORK_TIME = 3;
  * @return {jQuery.Promise} Resolves when items have been expired
  */
 SafeStorage.prototype.clearExpired = function () {
-	const storage = this;
 	return this.getExpiryKeys().then( ( keys ) => $.Deferred( ( d ) => {
-		mw.requestIdleCallback( function iterate( deadline ) {
+		const iterate = ( deadline ) => {
 			while ( keys[ 0 ] !== undefined && deadline.timeRemaining() > MIN_WORK_TIME ) {
 				const key = keys.shift();
-				if ( storage.isExpired( key ) ) {
-					storage.remove( key );
+				if ( this.isExpired( key ) ) {
+					this.remove( key );
 				}
 			}
 			if ( keys[ 0 ] !== undefined ) {
@@ -175,7 +173,8 @@ SafeStorage.prototype.clearExpired = function () {
 			} else {
 				return d.resolve();
 			}
-		} );
+		};
+		mw.requestIdleCallback( iterate );
 	} ) );
 };
 
@@ -210,7 +209,7 @@ SafeStorage.prototype.getExpiryKeys = function () {
 				try {
 					key = store.key( i );
 				} catch ( e ) {}
-				if ( key !== null && key.slice( 0, prefixLength ) === EXPIRY_PREFIX ) {
+				if ( key !== null && key.startsWith( EXPIRY_PREFIX ) ) {
 					keys.push( key.slice( prefixLength ) );
 				}
 			}

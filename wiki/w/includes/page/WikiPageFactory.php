@@ -7,11 +7,8 @@ use MediaWiki\Page\Hook\WikiPageFactoryHook;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleFactory;
 use stdClass;
-use WikiCategoryPage;
-use WikiFilePage;
 use Wikimedia\Rdbms\DBAccessObjectUtils;
 use Wikimedia\Rdbms\IConnectionProvider;
-use WikiPage;
 
 /**
  * Service for creating WikiPage objects.
@@ -36,45 +33,38 @@ class WikiPageFactory {
 	/**
 	 * Create a WikiPage object from a title.
 	 *
-	 * @param PageIdentity $pageIdentity
+	 * @param PageReference $pageReference
 	 * @return WikiPage
 	 */
-	public function newFromTitle( PageIdentity $pageIdentity ): WikiPage {
-		if ( $pageIdentity instanceof WikiPage ) {
-			return $pageIdentity;
+	public function newFromTitle( PageReference $pageReference ): WikiPage {
+		if ( $pageReference instanceof WikiPage ) {
+			return $pageReference;
 		}
 
-		if ( !$pageIdentity->canExist() ) {
+		if ( $pageReference instanceof PageIdentity && !$pageReference->canExist() ) {
 			// BC with the Title class
 			throw new PageAssertionException(
 				'The given PageIdentity {pageIdentity} does not represent a proper page',
-				[ 'pageIdentity' => $pageIdentity ]
+				[ 'pageIdentity' => $pageReference ]
 			);
 		}
 
-		$ns = $pageIdentity->getNamespace();
+		$ns = $pageReference->getNamespace();
 
 		// TODO: remove the need for casting to Title. We'll have to create a new hook to
 		//       replace the WikiPageFactory hook.
-		$title = Title::newFromPageIdentity( $pageIdentity );
+		$title = Title::newFromPageReference( $pageReference );
 
 		$page = null;
 		if ( !$this->wikiPageFactoryHookRunner->onWikiPageFactory( $title, $page ) ) {
 			return $page;
 		}
 
-		switch ( $ns ) {
-			case NS_FILE:
-				$page = new WikiFilePage( $title );
-				break;
-			case NS_CATEGORY:
-				$page = new WikiCategoryPage( $title );
-				break;
-			default:
-				$page = new WikiPage( $title );
-		}
-
-		return $page;
+		return match ( $ns ) {
+			NS_FILE => new WikiFilePage( $title ),
+			NS_CATEGORY => new WikiCategoryPage( $title ),
+			default => new WikiPage( $title )
+		};
 	}
 
 	/**
@@ -92,9 +82,9 @@ class WikiPageFactory {
 	 *
 	 * @param stdClass $row Database row containing at least fields returned by getQueryInfo().
 	 * @param string|int $from Source of $data:
-	 *        - "fromdb" or IDBAccessObject::READ_NORMAL: from a replica DB
-	 *        - "fromdbmaster" or IDBAccessObject::READ_LATEST: from the primary DB
-	 *        - "forupdate" or IDBAccessObject::READ_LOCKING: from the primary DB using SELECT FOR UPDATE
+	 *   - "fromdb" or IDBAccessObject::READ_NORMAL: from a replica DB
+	 *   - "fromdbmaster" or IDBAccessObject::READ_LATEST: from the primary DB
+	 *   - "forupdate" or IDBAccessObject::READ_LOCKING: from the primary DB using SELECT FOR UPDATE
 	 *
 	 * @return WikiPage
 	 */

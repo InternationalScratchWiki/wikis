@@ -12,9 +12,12 @@ namespace Wikimedia\Parsoid\Wt2Html\TT;
 use stdClass;
 use Wikimedia\Assert\Assert;
 use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\DomSourceRange;
 use Wikimedia\Parsoid\Core\InternalException;
+use Wikimedia\Parsoid\Core\LinkTarget;
 use Wikimedia\Parsoid\Core\Sanitizer;
+use Wikimedia\Parsoid\Core\SourceRange;
 use Wikimedia\Parsoid\Language\Language;
 use Wikimedia\Parsoid\NodeData\DataMw;
 use Wikimedia\Parsoid\NodeData\DataMwAttrib;
@@ -25,11 +28,9 @@ use Wikimedia\Parsoid\Tokens\EndTagTk;
 use Wikimedia\Parsoid\Tokens\EOFTk;
 use Wikimedia\Parsoid\Tokens\KV;
 use Wikimedia\Parsoid\Tokens\SelfclosingTagTk;
-use Wikimedia\Parsoid\Tokens\SourceRange;
 use Wikimedia\Parsoid\Tokens\TagTk;
 use Wikimedia\Parsoid\Tokens\Token;
-use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
+use Wikimedia\Parsoid\Tokens\XMLTagTk;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
 use Wikimedia\Parsoid\Utils\PipelineUtils;
@@ -38,32 +39,37 @@ use Wikimedia\Parsoid\Utils\TitleException;
 use Wikimedia\Parsoid\Utils\TokenUtils;
 use Wikimedia\Parsoid\Utils\Utils;
 use Wikimedia\Parsoid\Wikitext\Consts;
-use Wikimedia\Parsoid\Wt2Html\PegTokenizer;
-use Wikimedia\Parsoid\Wt2Html\TokenTransformManager;
+use Wikimedia\Parsoid\Wt2Html\PipelineContentCache;
+use Wikimedia\Parsoid\Wt2Html\TokenHandlerPipeline;
 
-class WikiLinkHandler extends TokenHandler {
+class WikiLinkHandler extends XMLTagBasedHandler {
+	private static bool $cachingEnabled = true;
+
 	/**
-	 * @var PegTokenizer
+	 * @return ?array{prefix: string, title: string}
 	 */
-	private $urlParser;
-
-	/** @inheritDoc */
-	public function __construct( TokenTransformManager $manager, array $options ) {
-		parent::__construct( $manager, $options );
-
-		// Create a new peg parser for image options.
-		if ( !$this->urlParser ) {
-			// Actually the regular tokenizer, but we'll call it with the
-			// url rule only.
-			$this->urlParser = new PegTokenizer( $this->env );
-		}
-	}
-
 	private static function hrefParts( string $str ): ?array {
 		if ( preg_match( '/^([^:]+):(.*)$/D', $str, $matches ) ) {
 			return [ 'prefix' => $matches[1], 'title' => $matches[2] ];
 		} else {
 			return null;
+		}
+	}
+
+	private ?PipelineContentCache $wikilinkCache = null;
+
+	/** @inheritDoc */
+	public function __construct( TokenHandlerPipeline $manager, array $options ) {
+		parent::__construct( $manager, $options );
+
+		// Cache only on seeing the same source the fourth time.
+		// This minimizes cache bloat & token cloning penalties
+		// and reserving benefits for links seen at least 5 times.
+		if ( self::$cachingEnabled ) {
+			$this->wikilinkCache = $this->manager->getEnv()->getCache(
+				"wikilink",
+				[ "repeatThreshold" => 3, "cloneValue" => true ]
+			);
 		}
 	}
 
@@ -100,12 +106,15 @@ class WikiLinkHandler extends TokenHandler {
 			'fromColonEscapedText' => null
 		];
 
-		if ( ( ltrim( $info->href )[0] ?? '' ) === ':' ) {
+		// Capture the title to resolve before handling colon escape
+		$title = Utils::decodeURIComponent( $info->href );
+
+		if ( str_starts_with( ltrim( $info->href ), ':' ) ) {
 			$info->fromColonEscapedText = true;
 			// Remove the colon escape
 			$info->href = substr( ltrim( $info->href ), 1 );
 		}
-		if ( ( $info->href[0] ?? '' ) === ':' ) {
+		if ( str_starts_with( $info->href, ':' ) ) {
 			if ( $env->linting( 'multi-colon-escape' ) ) {
 				$lint = [
 					'dsr' => DomSourceRange::fromTsr( $token->dataParsoid->tsr ),
@@ -120,8 +129,8 @@ class WikiLinkHandler extends TokenHandler {
 						'./'
 					);
 					$lint['templateInfo'] = [ 'name' => $name ];
-					// TODO(arlolra): Pass tsr info to the frame
-					$lint['dsr'] = new DomSourceRange( 0, 0, null, null );
+					// TODO(arlolra): Pass tsr info to the frame (T405759)
+					$lint['dsr'] = new DomSourceRange( 0, 0, null, null, source: null );
 				}
 				$env->recordLint( 'multi-colon-escape', $lint );
 			}
@@ -129,7 +138,6 @@ class WikiLinkHandler extends TokenHandler {
 			throw new InternalException( 'Multiple colons prefixing href.' );
 		}
 
-		$title = $env->resolveTitle( Utils::decodeURIComponent( $info->href ) );
 		$hrefBits = self::hrefParts( $info->href );
 		if ( $hrefBits ) {
 			$nsPrefix = $hrefBits['prefix'];
@@ -168,7 +176,7 @@ class WikiLinkHandler extends TokenHandler {
 					// An interwiki link.
 					$info->interwiki = $interwikiInfo;
 					// Remove the colon escape after an interwiki prefix
-					if ( ( ltrim( $info->href )[0] ?? '' ) === ':' ) {
+					if ( str_starts_with( ltrim( $info->href ), ':' ) ) {
 						$info->href = substr( ltrim( $info->href ), 1 );
 					}
 				} else {
@@ -189,10 +197,10 @@ class WikiLinkHandler extends TokenHandler {
 	 * Handle mw:redirect tokens
 	 *
 	 * @param Token $token
-	 * @return TokenHandlerResult
+	 * @return array<string|Token>
 	 * @throws InternalException
 	 */
-	private function onRedirect( Token $token ): TokenHandlerResult {
+	private function onRedirect( Token $token ): array {
 		// Avoid duplicating the link-processing code by invoking the
 		// standard onWikiLink handler on the embedded link, intercepting
 		// the generated tokens using the callback mechanism, reading
@@ -200,9 +208,9 @@ class WikiLinkHandler extends TokenHandler {
 		// <link rel="mw:PageProp/redirect"> token from it.
 
 		$rlink = new SelfclosingTagTk( 'link',
-			Utils::clone( $token->attribs ),
-			$token->dataParsoid->clone(),
-			$token->dataMw ? $token->dataMw->clone() : null );
+			Utils::cloneArray( $token->attribs ?? [] ),
+			clone $token->dataParsoid,
+			$token->dataMw ? clone $token->dataMw : null );
 		$wikiLinkTk = $rlink->dataParsoid->linkTk;
 		$rlink->setAttribute( 'rel', 'mw:PageProp/redirect' );
 
@@ -212,7 +220,7 @@ class WikiLinkHandler extends TokenHandler {
 
 		// Transfer href attribute back to wikiLinkTk, since it may have been
 		// template-expanded in the pipeline prior to this point.
-		$wikiLinkTk->attribs = Utils::clone( $token->attribs );
+		$wikiLinkTk->attribs = Utils::cloneArray( $token->attribs ?? [] );
 
 		// Set "redirect" attribute on the wikilink token to indicate that
 		// image and category links should be handled as plain links.
@@ -221,13 +229,13 @@ class WikiLinkHandler extends TokenHandler {
 		// Render the wikilink (including interwiki links, etc) then collect
 		// the resulting href and transfer it to rlink.
 		$r = $this->onWikiLink( $wikiLinkTk );
-		$firstToken = ( $r->tokens[0] ?? null );
-		$isValid = $firstToken instanceof Token &&
+		$firstToken = ( $r[0] ?? null );
+		$isValid = $firstToken instanceof XMLTagTk &&
 			in_array( $firstToken->getName(), [ 'a', 'link' ], true );
 		if ( $isValid ) {
-			$da = $r->tokens[0]->dataParsoid;
+			$da = $r[0]->dataParsoid;
 			$rlink->addNormalizedAttribute( 'href', $da->a['href'], $da->sa['href'] );
-			return new TokenHandlerResult( [ $rlink ] );
+			return [ $rlink ];
 		} else {
 			// Bail!  Emit tokens as if they were parsed as a list item:
 			// #REDIRECT....
@@ -236,7 +244,7 @@ class WikiLinkHandler extends TokenHandler {
 			preg_match( '/^([^#]*)(#)/', $src, $srcMatch );
 			$ntokens = strlen( $srcMatch[1] ) ? [ $srcMatch[1] ] : [];
 			$hashPos = $tsr->start + strlen( $srcMatch[1] );
-			$tsr0 = new SourceRange( $hashPos, $hashPos + 1 );
+			$tsr0 = new SourceRange( $hashPos, $hashPos + 1, $tsr->source );
 			$dp = new DataParsoid;
 			$dp->tsr = $tsr0;
 			$li = new TagTk(
@@ -245,38 +253,44 @@ class WikiLinkHandler extends TokenHandler {
 				$dp );
 			$ntokens[] = $li;
 			$ntokens[] = substr( $src, strlen( $srcMatch[0] ) );
-			PHPUtils::pushArray( $ntokens, $r->tokens );
-			return new TokenHandlerResult( $ntokens );
+			PHPUtils::pushArray( $ntokens, $r );
+			return $ntokens;
 		}
 	}
 
-	public static function bailTokens( TokenTransformManager $manager, Token $token ): array {
+	/**
+	 * @return array<string|Token>
+	 */
+	public static function bailTokens( TokenHandlerPipeline $manager, Token $token ): array {
 		$frame = $manager->getFrame();
 		$tsr = $token->dataParsoid->tsr;
-		$frameSrc = $frame->getSrcText();
+		$frameSrc = $frame->getSource();
 		$linkSrc = $tsr->substr( $frameSrc );
 		$src = substr( $linkSrc, 1 );
 		if ( $src === '' ) {
 			$manager->getEnv()->log(
 				'error', 'Unable to determine link source.',
-				"frame: $frameSrc", 'tsr: ', $tsr,
+				"frame: ", $frameSrc->getSrcText(),
+				'tsr: ', $tsr,
 				"link: $linkSrc"
 			);
 			return [ $linkSrc ];  // Forget about trying to tokenize this
 		}
 		$startOffset = $tsr->start + 1;
-		$toks = PipeLineUtils::processContentInPipeline(
+		$toks = PipelineUtils::processContentInPipeline(
 			$manager->getEnv(), $frame, $src, [
+				// FIXME: Set toplevel when bailing
+				// 'toplevel' => $atTopLevel ?? false,
 				'sol' => false,
 				'pipelineType' => 'wikitext-to-expanded-tokens',
-				'srcOffsets' => new SourceRange( $startOffset, $startOffset + strlen( $src ) ),
+				'srcOffsets' => new SourceRange( $startOffset, $startOffset + strlen( $src ), $tsr->source ),
 				'pipelineOpts' => [
 					'expandTemplates' => $manager->getOptions()['expandTemplates'],
 					'inTemplate' => $manager->getOptions()['inTemplate'],
 				],
 			]
 		);
-		TokenUtils::stripEOFTkfromTokens( $toks );
+		TokenUtils::stripEOFTkFromTokens( $toks );
 		return array_merge( [ '[' ], $toks );
 	}
 
@@ -284,18 +298,41 @@ class WikiLinkHandler extends TokenHandler {
 	 * Handle a mw:WikiLink token.
 	 *
 	 * @param Token $token
-	 * @return TokenHandlerResult
+	 * @return array<string|Token>
 	 * @throws InternalException
 	 */
-	private function onWikiLink( Token $token ): TokenHandlerResult {
+	private function onWikiLink( Token $token ): array {
 		$env = $this->env;
+		$tsr = $token->dataParsoid->tsr ?? null;
+		$tsrSource = $tsr->source ?? null;
+		$tsrStart = $tsr->start ?? null;
+
+		// Check if we have cached output for this wikilink source.
+		// Given wikilink-syntax source, token output is deterministic
+		// and so we can benefit from caching.
+		$src = $token->dataParsoid->src ?? '';
+		$isCacheable = ( $this->wikilinkCache && $tsrStart !== null && strlen( $src ) > 0 );
+		if ( $isCacheable ) {
+			$cachedOutput = $this->wikilinkCache->lookup( $src );
+			if ( $cachedOutput !== null ) {
+				$toks = $cachedOutput['value']['tokens'];
+				TokenUtils::shiftTokenTSR(
+					$toks,
+					$tsrStart - $cachedOutput['value']['start'],
+					$tsrSource === $cachedOutput['source'] ? null : $tsrSource
+				);
+				TokenUtils::dedupeAboutIds( $env, $toks );
+				return $toks;
+			}
+		}
+
 		$hrefKV = $token->getAttributeKV( 'href' );
 		$hrefTokenStr = TokenUtils::tokensToString( $hrefKV->v );
 
 		// Don't allow internal links to pages containing PROTO:
 		// See Parser::handleInternalLinks2()
 		if ( $env->getSiteConfig()->hasValidProtocol( $hrefTokenStr ) ) {
-			return new TokenHandlerResult( self::bailTokens( $this->manager, $token ) );
+			return self::bailTokens( $this->manager, $token );
 		}
 
 		// Xmlish tags in title position are invalid.  Not according to the
@@ -304,17 +341,18 @@ class WikiLinkHandler extends TokenHandler {
 		if ( is_array( $hrefKV->v ) ) {
 			// Use the expanded attr instead of trying to unpackDOMFragments
 			// since the fragment will have been released when expanding to DOM
-			$expandedVal = $token->fetchExpandedAttrValue( 'href' );
-			$expandedDom = DOMUtils::parseHTML( $expandedVal ?? '' );
+			$expandedDom = $token->fetchExpandedAttrValue( 'href' )
+				?? $env->getTopLevelDoc()->createDocumentFragment();
 			foreach ( DOMCompat::querySelectorAll( $expandedDom, '[typeof]' ) as $el ) {
 				if ( DOMUtils::matchTypeOf( $el, '#^mw:(Nowiki|Extension|DOMFragment/sealed)#' ) !== null ) {
-					return new TokenHandlerResult( self::bailTokens( $this->manager, $token ) );
+					return self::bailTokens( $this->manager, $token );
 				}
 			}
 		}
 
 		// First check if the expanded href contains a pipe.
-		if ( str_contains( $hrefTokenStr, '|' ) ) {
+		// But, pipes are valid in fragment position.
+		if ( preg_match( "/^[^#]*\|/", $hrefTokenStr ) ) {
 			// It does. This 'href' was templated and also returned other
 			// parameters separated by a pipe. We don't have any sensible way to
 			// handle such a construct currently, so prevent people from editing
@@ -322,20 +360,25 @@ class WikiLinkHandler extends TokenHandler {
 			// TODO: add useful debugging info for editors ('if you would like to
 			// make this content editable, then fix template X..')
 			// TODO: also check other parameters for pipes!
-			return new TokenHandlerResult( self::bailTokens( $this->manager, $token ) );
+			// NOTE: We'd need to clear firstPipeSrc if this case gets supported
+			return self::bailTokens( $this->manager, $token );
 		}
 
-		$target = null;
 		try {
 			$target = $this->getWikiLinkTargetInfo( $token, $hrefTokenStr, $hrefKV->vsrc );
-		} catch ( TitleException | InternalException $e ) {
+		} catch ( TitleException | InternalException ) {
 			// Invalid title
-			return new TokenHandlerResult( self::bailTokens( $this->manager, $token ) );
+			return self::bailTokens( $this->manager, $token );
 		}
 
 		// Ok, it looks like we have a sensible href. Figure out which handler to use.
 		$isRedirect = (bool)$token->getAttributeV( 'redirect' );
-		return $this->wikiLinkHandler( $token, $target, $isRedirect );
+		$toks = $this->wikiLinkHandler( $token, $target, $isRedirect );
+		if ( $isCacheable ) {
+			$this->wikilinkCache->cache( $src, [ 'start' => $tsrStart, 'tokens' => $toks ], $tsrSource );
+		}
+
+		return $toks;
 	}
 
 	/**
@@ -346,12 +389,12 @@ class WikiLinkHandler extends TokenHandler {
 	 * @param Token $token
 	 * @param stdClass $target
 	 * @param bool $isRedirect
-	 * @return TokenHandlerResult
+	 * @return array<string|Token>
 	 * @throws InternalException
 	 */
 	private function wikiLinkHandler(
 		Token $token, stdClass $target, bool $isRedirect
-	): TokenHandlerResult {
+	): array {
 		$title = $target->title ?? null;
 		if ( $title ) {
 			if ( $isRedirect ) {
@@ -410,11 +453,12 @@ class WikiLinkHandler extends TokenHandler {
 	 *   if one is provided (rdfaType)
 	 * - Collates about, typeof, and linkAttrs into a new attr. array
 	 *
-	 * @param array $attrs
+	 * @param list<KV> $attrs
 	 * @param bool $getLinkText
 	 * @param ?string $rdfaType
-	 * @param ?array $linkAttrs
-	 * @return array
+	 * @param ?list<KV> $linkAttrs
+	 *
+	 * @return array{attribs: list<KV>, contentKVs: list<KV>, hasRdfaType: bool}
 	 */
 	public static function buildLinkAttrs(
 		array $attrs, bool $getLinkText, ?string $rdfaType,
@@ -471,7 +515,7 @@ class WikiLinkHandler extends TokenHandler {
 	 * @param Token $token
 	 * @param stdClass $target
 	 * @param bool $buildDOMFragment
-	 * @return array
+	 * @return array<string|Token>
 	 * @throws InternalException
 	 */
 	private function addLinkAttributesAndGetContent(
@@ -486,8 +530,8 @@ class WikiLinkHandler extends TokenHandler {
 
 		// Set attribs and dataParsoid
 		$newTk->attribs = $newAttrData['attribs'];
-		$newTk->dataParsoid = $dataParsoid->clone();
-		$newTk->dataMw = $dataMw !== null ? $dataMw->clone() : null;
+		$newTk->dataParsoid = clone $dataParsoid;
+		$newTk->dataMw = $dataMw !== null ? clone $dataMw : null;
 		unset( $newTk->dataParsoid->src ); // clear src string since we can serialize this
 
 		// Note: Link tails are handled on the DOM in handleLinkNeighbours, so no
@@ -551,6 +595,19 @@ class WikiLinkHandler extends TokenHandler {
 						continue;
 					}
 
+					// Categories also use wikilink syntax so we bail to match
+					// legacy output.  However, this isn't an a-in-a scenario
+					// so maybe should be permitted in the future.
+					if (
+						$t instanceof SelfclosingTagTk && $t->getName() === 'link' &&
+						preg_match(
+							'#^mw:PageProp/Category$#D',
+							$t->getAttributeV( 'rel' ) ?? ''
+						)
+					) {
+						throw new InternalException( 'Category-in-link' );
+					}
+
 					if ( $t instanceof EndTagTk && $t->getName() === 'a' ) {
 						continue; // suppress </a>
 					}
@@ -566,8 +623,11 @@ class WikiLinkHandler extends TokenHandler {
 				// content = [part 0, .. part l-1]
 				// offsets = [start(part-0), end(part l-1)]
 				$offsets = isset( $dataParsoid->tsr ) ?
-					new SourceRange( $content[0]->srcOffsets->value->start,
-						$content[$l - 1]->srcOffsets->value->end ) : null;
+					new SourceRange(
+						$content[0]->srcOffsets->value->start,
+						$content[$l - 1]->srcOffsets->value->end,
+						$dataParsoid->tsr->source ) :
+					null;
 				$content = [ PipelineUtils::getDOMFragmentToken( $out, $offsets,
 					[ 'inlineContext' => true, 'token' => $token ] ) ];
 			} else {
@@ -578,9 +638,12 @@ class WikiLinkHandler extends TokenHandler {
 			$morecontent = Utils::decodeURIComponent( $target->href );
 
 			// Try to match labeling in core
-			if ( $env->getSiteConfig()->namespaceHasSubpages(
-				$env->getContextTitle()->getNamespace()
-			) ) {
+			if (
+				!$target->fromColonEscapedText &&
+				$env->getSiteConfig()->namespaceHasSubpages(
+					$env->getContextTitle()->getNamespace()
+				)
+			) {
 				// subpage links with a trailing slash get the trailing slashes stripped.
 				// See https://gerrit.wikimedia.org/r/173431
 				if ( preg_match( '#^((\.\./)+|/)(?!\.\./)(.*?[^/])/+$#D', $morecontent, $match ) ) {
@@ -588,7 +651,9 @@ class WikiLinkHandler extends TokenHandler {
 				} elseif ( str_starts_with( $morecontent, '../' ) ) {
 					// Subpages on interwiki / language links aren't valid,
 					// so $target->title should always be present here
-					$morecontent = $target->title->getPrefixedText();
+					$hash = strpos( $morecontent, '#' );
+					$suffix = ( $hash !== false ) ? substr( $morecontent, $hash ) : '';
+					$morecontent = $target->title->getPrefixedText() . $suffix;
 				}
 			}
 
@@ -612,14 +677,14 @@ class WikiLinkHandler extends TokenHandler {
 	 *
 	 * @param Token $token
 	 * @param stdClass $target
-	 * @return TokenHandlerResult
+	 * @return array<string|Token>
 	 */
-	private function renderWikiLink( Token $token, stdClass $target ): TokenHandlerResult {
+	private function renderWikiLink( Token $token, stdClass $target ): array {
 		$newTk = new TagTk( 'a' );
 		try {
 			$content = $this->addLinkAttributesAndGetContent( $newTk, $token, $target, true );
-		} catch ( InternalException $e ) {
-			return new TokenHandlerResult( self::bailTokens( $this->manager, $token ) );
+		} catch ( InternalException ) {
+			return self::bailTokens( $this->manager, $token );
 		}
 
 		$newTk->addNormalizedAttribute( 'href', $this->env->makeLink( $target->title ),
@@ -627,7 +692,7 @@ class WikiLinkHandler extends TokenHandler {
 
 		$newTk->setAttribute( 'title', $target->title->getPrefixedText() );
 
-		return new TokenHandlerResult( array_merge( [ $newTk ], $content, [ new EndTagTk( 'a' ) ] ) );
+		return array_merge( [ $newTk ], $content, [ new EndTagTk( 'a' ) ] );
 	}
 
 	/**
@@ -636,14 +701,14 @@ class WikiLinkHandler extends TokenHandler {
 	 *
 	 * @param Token $token
 	 * @param stdClass $target
-	 * @return TokenHandlerResult
+	 * @return array<string|Token>
 	 */
-	private function renderCategory( Token $token, stdClass $target ): TokenHandlerResult {
+	private function renderCategory( Token $token, stdClass $target ): array {
 		$newTk = new SelfclosingTagTk( 'link' );
 		try {
 			$content = $this->addLinkAttributesAndGetContent( $newTk, $token, $target );
-		} catch ( InternalException $e ) {
-			return new TokenHandlerResult( self::bailTokens( $this->manager, $token ) );
+		} catch ( InternalException ) {
+			return self::bailTokens( $this->manager, $token );
 		}
 		$env = $this->env;
 
@@ -689,7 +754,7 @@ class WikiLinkHandler extends TokenHandler {
 			$newTk->dataMw = $dataMw;
 		}
 		$this->env->getMetadata()->addCategory( $target->title, $categorySort );
-		return new TokenHandlerResult( [ $newTk ] );
+		return [ $newTk ];
 	}
 
 	/**
@@ -698,9 +763,9 @@ class WikiLinkHandler extends TokenHandler {
 	 *
 	 * @param Token $token
 	 * @param stdClass $target
-	 * @return TokenHandlerResult
+	 * @return array<string|Token>
 	 */
-	private function renderLanguageLink( Token $token, stdClass $target ): TokenHandlerResult {
+	private function renderLanguageLink( Token $token, stdClass $target ): array {
 		// The prefix is listed in the interwiki map
 
 		// TODO: If $target->language['deprecated'] is set and
@@ -724,8 +789,8 @@ class WikiLinkHandler extends TokenHandler {
 		$newTk = new SelfclosingTagTk( 'link', [], $token->dataParsoid );
 		try {
 			$this->addLinkAttributesAndGetContent( $newTk, $token, $target );
-		} catch ( InternalException $e ) {
-			return new TokenHandlerResult( self::bailTokens( $this->manager, $token ) );
+		} catch ( InternalException ) {
+			return self::bailTokens( $this->manager, $token );
 		}
 
 		// add title attribute giving the presentation name of the
@@ -759,7 +824,7 @@ class WikiLinkHandler extends TokenHandler {
 		// Add language link(s) to metadata
 		$this->env->getMetadata()->addLanguageLink( $target->language['title'] );
 
-		return new TokenHandlerResult( [ $newTk ] );
+		return [ $newTk ];
 	}
 
 	/**
@@ -767,17 +832,17 @@ class WikiLinkHandler extends TokenHandler {
 	 *
 	 * @param Token $token
 	 * @param stdClass $target
-	 * @return TokenHandlerResult
+	 * @return array<string|Token>
 	 */
-	private function renderInterwikiLink( Token $token, stdClass $target ): TokenHandlerResult {
+	private function renderInterwikiLink( Token $token, stdClass $target ): array {
 		// The prefix is listed in the interwiki map
 
 		$tokens = [];
 		$newTk = new TagTk( 'a', [], $token->dataParsoid );
 		try {
 			$content = $this->addLinkAttributesAndGetContent( $newTk, $token, $target, true );
-		} catch ( InternalException $e ) {
-			return new TokenHandlerResult( self::bailTokens( $this->manager, $token ) );
+		} catch ( InternalException ) {
+			return self::bailTokens( $this->manager, $token );
 		}
 
 		// We set an absolute link to the article in the other wiki/language
@@ -793,10 +858,8 @@ class WikiLinkHandler extends TokenHandler {
 		}
 		$newTk->addNormalizedAttribute( 'href', $absHref, $target->hrefSrc );
 
-		// Change the rel to be mw:ExtLink
 		$newTk->getAttributeKV( 'rel' )->v = 'mw:WikiLink/Interwiki';
-		// Remember that this was using wikitext syntax though
-		$newTk->dataParsoid->isIW = true;
+
 		// Add title unless it's just a fragment (and trim off fragment)
 		// (The normalization here is similar to what Title#getPrefixedDBKey() does.)
 		if ( $target->href === '' || $target->href[0] !== '#' ) {
@@ -809,10 +872,10 @@ class WikiLinkHandler extends TokenHandler {
 
 		PHPUtils::pushArray( $tokens, $content );
 		$tokens[] = new EndTagTk( 'a' );
-		return new TokenHandlerResult( $tokens );
+		return $tokens;
 	}
 
-	private static $horizontalAligns = [
+	private const HORIZONTAL_ALIGNS = [
 		// PHP parser wraps in <div class="floatnone">
 		'left',
 		// PHP parser wraps in <div class="center"><div class="floatnone">
@@ -822,17 +885,19 @@ class WikiLinkHandler extends TokenHandler {
 		// PHP parser wraps in <div class="floatright">
 		'none',
 	];
-	private static $verticalAligns = [ 'baseline', 'sub', 'super', 'top', 'text-top', 'middle',
-		'bottom', 'text-bottom' ];
+	private const VERTICAL_ALIGNS = [ 'baseline', 'sub', 'super', 'top', 'text_top', 'middle',
+		'bottom', 'text_bottom' ];
 
 	/**
 	 * Get the style and class lists for an image's wrapper element.
 	 *
 	 * @param array $opts The option hash from renderFile.
-	 * @return array with boolean isInline Whether the image is inline after handling options.
-	 *               or classes The list of classes for the wrapper.
+	 *
+	 * @return array{classes: list<string>, isInline: bool}
+	 *  - isInline: Whether the image is inline after handling options
+	 *  - classes: The list of classes for the wrapper.
 	 */
-	private static function getWrapperInfo( array $opts ) {
+	private static function getWrapperInfo( array $opts ): array {
 		$format = self::getFormat( $opts );
 		$isInline = !in_array( $format, [ 'thumbnail', 'manualthumb', 'framed' ], true );
 		$classes = [];
@@ -853,14 +918,14 @@ class WikiLinkHandler extends TokenHandler {
 		}
 
 		$halign = $opts['halign']['v'] ?? null;
-		if ( in_array( $halign, self::$horizontalAligns, true ) ) {
+		if ( in_array( $halign, self::HORIZONTAL_ALIGNS, true ) ) {
 			$isInline = false;
 			$classes[] = "mw-halign-$halign";
 		}
 
 		if ( $isInline ) {
 			$valignOpt = $opts['valign']['v'] ?? null;
-			if ( in_array( $valignOpt, self::$verticalAligns, true ) ) {
+			if ( in_array( $valignOpt, self::VERTICAL_ALIGNS, true ) ) {
 				$classes[] = str_replace( '_', '-', "mw-valign-$valignOpt" );
 			}
 		}
@@ -873,11 +938,11 @@ class WikiLinkHandler extends TokenHandler {
 	 *
 	 * @param string $optStr
 	 * @param Env $env
-	 * @return array|null
-	 * 	 ck Canonical key for the image option.
-	 *   v Value of the option.
-	 *   ak Aliased key for the image option - includes `"$1"` for placeholder.
-	 *   s Whether it's a simple option or one with a value.
+	 * @return ?array{ck: string, v: string, ak: string, s: bool}
+	 * - ck: Canonical key for the image option.
+	 * - v: Value of the option.
+	 * - ak: Aliased key for the image option; includes `"$1"` for placeholder.
+	 * - s: Whether it's a simple option or one with a value.
 	 */
 	private static function getOptionInfo( string $optStr, Env $env ): ?array {
 		$oText = trim( $optStr );
@@ -893,7 +958,7 @@ class WikiLinkHandler extends TokenHandler {
 		// 'imgOption' is the key we'd put in opts; it names the 'group'
 		// for the option, and doesn't have an img_ prefix.
 		$imgOption = Consts::$Media['SimpleOptions'][$canonicalOption] ?? null;
-		if ( !empty( $imgOption ) ) {
+		if ( $imgOption !== null ) {
 			return [
 				'ck' => $imgOption,
 				'v' => $shortCanonicalOption,
@@ -963,13 +1028,10 @@ class WikiLinkHandler extends TokenHandler {
 	 * @param array $tstream
 	 * @param string $prefix Anything that came before this part of the recursive call stack.
 	 * @param Env $env
-	 * @return string|string[]|null
+	 * @return ?string
 	 */
-	private static function stringifyOptionTokens( array $tstream, string $prefix, Env $env ) {
+	private static function stringifyOptionTokens( array $tstream, string $prefix, Env $env ): ?string {
 		// Seems like this should be a more general "stripTags"-like function?
-		$tokenType = null;
-		$tkHref = null;
-		$nextResult = null;
 		$skipToEndOf = null;
 		$optInfo = null;
 		$resultStr = '';
@@ -994,7 +1056,10 @@ class WikiLinkHandler extends TokenHandler {
 				}
 
 				$resultStr .= $nextResult;
-			} elseif ( !( $currentToken instanceof EndTagTk ) ) {
+			} elseif (
+				( $currentToken instanceof XMLTagTk ) &&
+				!( $currentToken instanceof EndTagTk )
+			) {
 				// This is actually a token
 				if ( TokenUtils::hasDOMFragmentType( $currentToken ) ) {
 					if ( self::isWikitextOpt( $env, $optInfo, $prefix, $resultStr ) ) {
@@ -1009,15 +1074,12 @@ class WikiLinkHandler extends TokenHandler {
 								// become mw:maybeContent that gets expanded
 								// below where $hasExpandableOpt is set.
 								'unpackDOMFragments' => true,
-								// FIXME: Sneaking in `env` to avoid changing the signature
-								'env' => $env
 							]
 						);
 						// Entity encode pipes since we wouldn't have split on
 						// them from fragments and we're about to attempt to
 						// when this function returns.
-						// This is similar to getting the shadow "href" below.
-						$resultStr .= preg_replace( '/\|/', '&vert;', $str, 1 );
+						$resultStr .= str_replace( '|', '&vert;', $str );
 						$optInfo = null; // might change the nature of opt
 						continue;
 					} else {
@@ -1051,9 +1113,6 @@ class WikiLinkHandler extends TokenHandler {
 
 					if ( self::isWikitextOpt( $env, $optInfo, $prefix, $resultStr ) ) {
 						$tokenType = $currentToken->getAttributeV( 'rel' );
-						// Using the shadow since entities (think pipes) would
-						// have already been decoded.
-						$tkHref = $currentToken->getAttributeShadowInfo( 'href' )['value'];
 						$isLink = $optInfo && $optInfo['ck'] === 'link';
 						// Reset the optInfo since we're changing the nature of it
 						$optInfo = null;
@@ -1062,8 +1121,15 @@ class WikiLinkHandler extends TokenHandler {
 							$tokenType === 'mw:ExtLink' &&
 							( $currentToken->dataParsoid->stx ?? '' ) === 'url'
 						) {
-							// Add the URL
-							$resultStr .= $tkHref;
+							// Add the URL and entity encode any pipes
+							// If the pipes are from entity decoding in the href,
+							// we don't want to split media options on them
+							// If the pipes are from template expansion, legacy
+							// would have considered them delineating a media option
+							// but let's not support that combination with the url
+							$resultStr .= str_replace(
+								'|', '&vert;', $currentToken->getAttributeV( 'href' )
+							);
 							// Tell our loop to skip to the end of this tag
 							$skipToEndOf = 'a';
 						} elseif ( $tokenType === 'mw:WikiLink/Interwiki' ) {
@@ -1107,7 +1173,7 @@ class WikiLinkHandler extends TokenHandler {
 		return $opts['format']['v'] ?? null;
 	}
 
-	private $used;
+	private array $used = [];
 
 	/**
 	 * This is the set of file options that apply to the container, rather
@@ -1127,8 +1193,8 @@ class WikiLinkHandler extends TokenHandler {
 					'lang', 'width', 'class', 'upright',
 					'border', 'frameless', 'framed', 'thumbnail',
 				],
-				self::$horizontalAligns,
-				self::$verticalAligns
+				self::HORIZONTAL_ALIGNS,
+				self::VERTICAL_ALIGNS
 			)
 		);
 		return $this->used;
@@ -1151,17 +1217,16 @@ class WikiLinkHandler extends TokenHandler {
 	 *
 	 * @param Token $token
 	 * @param stdClass $target
-	 * @return TokenHandlerResult
+	 * @return array<string|Token>
 	 */
-	private function renderFile( Token $token, stdClass $target ): TokenHandlerResult {
+	private function renderFile( Token $token, stdClass $target ): array {
 		$manager = $this->manager;
 		$env = $this->env;
 
 		// FIXME: Re-enable use of media cache and figure out how that fits
 		// into this new processing model. See T98995
-		// const cachedMedia = env.mediaCache[token.dataParsoid.src];
 
-		$dataParsoid = $token->dataParsoid->clone();
+		$dataParsoid = clone $token->dataParsoid;
 		$dataParsoid->optList = [];
 
 		// Account for the possibility of an expanded target
@@ -1240,7 +1305,7 @@ class WikiLinkHandler extends TokenHandler {
 				}
 			}
 
-			$recordCaption = static function () use ( $oContent, $oText, $dataParsoid, &$opts ) {
+			$recordCaption = static function () use ( $oContent, $oText, $dataParsoid, &$opts ): void {
 				$optsCaption = [
 					'v' => $oContent->v,
 					'src' => $oContent->vsrc ?? $oText,
@@ -1366,7 +1431,6 @@ class WikiLinkHandler extends TokenHandler {
 
 			// Collect source wikitext for image options for possible template expansion.
 			$maybeOpt = !isset( self::getUsed()[$opt['ck']] );
-			$expOpt = null;
 			// Links more often than not show up as arrays here because they're
 			// tokenized as `autourl`.  To avoid unnecessarily considering them
 			// expanded, we'll use a more restrictive test, at the cost of
@@ -1430,6 +1494,7 @@ class WikiLinkHandler extends TokenHandler {
 
 		// Handle image default sizes and upright option after extracting all
 		// options
+		$uprightFactor = null;
 		if ( $format === 'framed' || $format === 'manualthumb' ) {
 			// width and height is ignored for framed and manualthumb images
 			// https://phabricator.wikimedia.org/T64258
@@ -1445,10 +1510,11 @@ class WikiLinkHandler extends TokenHandler {
 				$defaultWidth = $env->getSiteConfig()->widthOption();
 				if ( isset( $opts['upright'] ) ) {
 					if ( $opts['upright']['v'] === 'upright' ) {  // Simple option
-						$defaultWidth *= 0.75;
+						$uprightFactor = 0.75;
 					} else {
-						$defaultWidth *= $opts['upright']['v'];
+						$uprightFactor = (float)$opts['upright']['v'];
 					}
+					$defaultWidth *= $uprightFactor;
 					// round to nearest 10 pixels
 					$defaultWidth = 10 * round( $defaultWidth / 10 );
 				}
@@ -1456,21 +1522,14 @@ class WikiLinkHandler extends TokenHandler {
 			}
 		}
 
-		$rdfaType = 'mw:File';
-
 		// If the format is something we *recognize*, add the subtype
-		switch ( $format ) {
-			case 'manualthumb':  // FIXME(T305759): Does it deserve its own type?
-			case 'thumbnail':
-				$rdfaType .= '/Thumb';
-				break;
-			case 'framed':
-				$rdfaType .= '/Frame';
-				break;
-			case 'frameless':
-				$rdfaType .= '/Frameless';
-				break;
-		}
+		$rdfaType = 'mw:File' . match ( $format ) {
+			'manualthumb', // FIXME(T305759): Does it deserve its own type?
+			'thumbnail' => '/Thumb',
+			'framed' => '/Frame',
+			'frameless' => '/Frameless',
+			default => ''
+		};
 
 		// Tell VE that it shouldn't try to edit this
 		if ( !empty( $dataParsoid->uneditable ) ) {
@@ -1504,6 +1563,12 @@ class WikiLinkHandler extends TokenHandler {
 			$container->addSpaceSeparatedAttribute( 'typeof', 'mw:ExpandedAttrs' );
 		}
 
+		if ( !$this->env->bumpWt2HtmlResourceUse( 'image' ) ) {
+			$container->dataParsoid->getTemp()->setFlag( TempData::MEDIA_OVER_LIMIT );
+		}
+
+		// Start off as broken media since we don't know if the file exists.
+		// In the AddMediaInfo pass, we'll replace the node after calling getFileInfo
 		$span = new TagTk( 'span', [ new KV( 'class', 'mw-file-element mw-broken-media' ) ] );
 
 		// "resource" and "lang" are allowed attributes on spans
@@ -1520,9 +1585,14 @@ class WikiLinkHandler extends TokenHandler {
 		if ( !empty( $size['height'] ) ) {
 			$span->addAttribute( 'data-height', (string)$size['height'] );
 		}
+		if ( $uprightFactor !== null ) {
+			$span->addAttribute( 'data-upright', (string)$uprightFactor );
+		}
 
 		$anchor = new TagTk( 'a' );
-		$anchor->setAttribute( 'href', $this->specialFilePath( $target->title ) );
+		$anchor->setAttribute( 'href', $this->getUploadUrl( $target->title ) );
+		$anchor->setAttribute( 'class', 'new' );
+		$anchor->setAttribute( 'title', $target->title->getPrefixedText() );
 
 		$tokens = [
 			$container,
@@ -1558,9 +1628,7 @@ class WikiLinkHandler extends TokenHandler {
 
 				// Use parsed DOM given in `captionDOM`
 				// FIXME: Does this belong in `dataMw.attribs`?
-				$dataMw->caption = ContentUtils::ppToXML(
-					$captionDOM, [ 'innerXML' => true ]
-				);
+				$dataMw->caption = $captionDOM;
 			}
 		} else {
 			// We always add a figcaption for blocks
@@ -1587,38 +1655,39 @@ class WikiLinkHandler extends TokenHandler {
 		}
 
 		$tokens[] = $containerClose;
-		return new TokenHandlerResult( $tokens );
+		return $tokens;
 	}
 
-	private function specialFilePath( Title $title ): string {
-		$filePath = Sanitizer::sanitizeTitleURI( $title->getDBkey(), false );
-		return "./Special:FilePath/{$filePath}";
+	/**
+	 * Get a URL pointing to Special:Upload or a customized upload URL, depending on the site config.
+	 */
+	private function getUploadUrl( LinkTarget $title ): string {
+		return $this->env->getSiteConfig()->getUploadUrl( $title );
 	}
 
 	/**
 	 * @param Token $token
 	 * @param stdClass $target
 	 * @param list<DataMwError> $errs
-	 * @param ?array{url?:string} $info
-	 * @return TokenHandlerResult
+	 * @param ?array{url?:string,canonicaltitle?:LinkTarget} $info
+	 * @return array<string|Token>
 	 */
-	private function linkToMedia( Token $token, stdClass $target, array $errs, ?array $info ): TokenHandlerResult {
+	private function linkToMedia( Token $token, stdClass $target, array $errs, ?array $info ): array {
 		// Only pass in the url, since media links should not link to the thumburl
-		$imgHref = $info['url'] ?? $this->specialFilePath( $target->title );  // Copied from getPath
-		$imgHrefFileName = preg_replace( '#.*/#', '', $imgHref, 1 );
+		$imgHref = $info['url'] ?? $this->getUploadUrl( $target->title );  // Copied from getPath
 
 		$link = new TagTk( 'a' );
 
 		try {
 			$content = $this->addLinkAttributesAndGetContent( $link, $token, $target );
-		} catch ( InternalException $e ) {
-			return new TokenHandlerResult( self::bailTokens( $this->manager, $token ) );
+		} catch ( InternalException ) {
+			return self::bailTokens( $this->manager, $token );
 		}
 
 		// Change the rel to be mw:MediaLink
 		$link->getAttributeKV( 'rel' )->v = 'mw:MediaLink';
 
-		$link->setAttribute( 'href', $imgHref );
+		$link->addNormalizedAttribute( 'href', $imgHref, $target->hrefSrc );
 
 		// html2wt will use the resource rather than try to parse the href.
 		$link->addNormalizedAttribute(
@@ -1627,8 +1696,10 @@ class WikiLinkHandler extends TokenHandler {
 			$target->hrefSrc
 		);
 
-		// Normalize title according to how PHP parser does it currently
-		$link->setAttribute( 'title', str_replace( '_', ' ', $imgHrefFileName ) );
+		$link->setAttribute(
+			'title', isset( $info['canonicaltitle'] ) ?
+				$info['canonicaltitle']->getText() : $target->title->getText()
+		);
 
 		if ( count( $errs ) > 0 ) {
 			// Set RDFa type to mw:Error so VE and other clients
@@ -1647,20 +1718,15 @@ class WikiLinkHandler extends TokenHandler {
 			$link->dataMw = $dataMw;
 		}
 
-		$tokens = array_merge( [ $link ], $content, [ new EndTagTk( 'a' ) ] );
-
-		return new TokenHandlerResult( $tokens );
+		return array_merge( [ $link ], $content, [ new EndTagTk( 'a' ) ] );
 	}
 
-	// FIXME: The media request here is only used to determine if this is a
-	// redlink and deserves to be handling in the redlink post-processing pass.
-
 	/**
-	 * @param Token $token
-	 * @param stdClass $target
-	 * @return TokenHandlerResult
+	 * FIXME: The media request here is only used to determine if this is a
+	 * redlink and deserves to be handling in the redlink post-processing pass.
+	 * @return array<string|Token>
 	 */
-	private function renderMedia( Token $token, stdClass $target ): TokenHandlerResult {
+	private function renderMedia( Token $token, stdClass $target ): array {
 		$env = $this->env;
 		$title = $target->title;
 		$errs = [];
@@ -1673,18 +1739,22 @@ class WikiLinkHandler extends TokenHandler {
 		} elseif ( isset( $info['thumberror'] ) ) {
 			$errs[] = new DataMwError( 'apierror-unknownerror', [], $info['thumberror'] );
 		}
+		// The legacy parser records a media link in the imagelinks table.
+		// It also records a missing file.
+		$env->getMetadata()->addImage(
+			$title,
+			$info['timestamp'] ?? null,
+			$info['sha1'] ?? null
+		);
 		return $this->linkToMedia( $token, $target, $errs, $info );
 	}
 
 	/** @inheritDoc */
-	public function onTag( Token $token ): ?TokenHandlerResult {
-		switch ( $token->getName() ) {
-			case 'wikilink':
-				return $this->onWikiLink( $token );
-			case 'mw:redirect':
-				return $this->onRedirect( $token );
-			default:
-				return null;
-		}
+	public function onTag( XMLTagTk $token ): ?array {
+		return match ( $token->getName() ) {
+			'wikilink' => $this->onWikiLink( $token ),
+			'mw:redirect' => $this->onRedirect( $token ),
+			default => null
+		};
 	}
 }

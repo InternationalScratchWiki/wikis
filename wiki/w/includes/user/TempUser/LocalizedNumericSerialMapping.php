@@ -3,7 +3,7 @@
 namespace MediaWiki\User\TempUser;
 
 use MediaWiki\Language\Language;
-use MediaWiki\Languages\LanguageFactory;
+use MediaWiki\Language\LanguageFactory;
 
 /**
  * Serial mapping which uses a Language object to format serial numbers.
@@ -11,14 +11,17 @@ use MediaWiki\Languages\LanguageFactory;
  * @since 1.39
  */
 class LocalizedNumericSerialMapping implements SerialMapping {
-	private Language $language;
+	private readonly Language $language;
 
 	/**
 	 * @param array $config
 	 *   - language: The language code
 	 * @param LanguageFactory $languageFactory
 	 */
-	public function __construct( $config, LanguageFactory $languageFactory ) {
+	public function __construct(
+		array $config,
+		LanguageFactory $languageFactory,
+	) {
 		$this->language = $languageFactory->getLanguage( $config['language'] ?? 'en' );
 	}
 

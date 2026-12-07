@@ -2,31 +2,17 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
+use MediaWiki\ChangeTags\ChangeTagsStore;
 use MediaWiki\CommentFormatter\CommentFormatter;
 use MediaWiki\Content\IContentHandlerFactory;
 use MediaWiki\Content\Renderer\ContentRenderer;
 use MediaWiki\Content\Transform\ContentTransformer;
-use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\ParamValidator\TypeDef\UserDef;
 use MediaWiki\Parser\ParserFactory;
@@ -53,26 +39,22 @@ use Wikimedia\ParamValidator\ParamValidator;
  */
 class ApiQueryRevisions extends ApiQueryRevisionsBase {
 
-	private RevisionStore $revisionStore;
-	private NameTableStore $changeTagDefStore;
-	private ActorMigration $actorMigration;
-	private TitleFormatter $titleFormatter;
-
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
-		RevisionStore $revisionStore,
+		private readonly RevisionStore $revisionStore,
 		IContentHandlerFactory $contentHandlerFactory,
 		ParserFactory $parserFactory,
 		SlotRoleRegistry $slotRoleRegistry,
-		NameTableStore $changeTagDefStore,
-		ActorMigration $actorMigration,
+		private readonly NameTableStore $changeTagDefStore,
+		private readonly ChangeTagsStore $changeTagsStore,
+		private readonly ActorMigration $actorMigration,
 		ContentRenderer $contentRenderer,
 		ContentTransformer $contentTransformer,
 		CommentFormatter $commentFormatter,
 		TempUserCreator $tempUserCreator,
 		UserFactory $userFactory,
-		TitleFormatter $titleFormatter
+		private readonly TitleFormatter $titleFormatter,
 	) {
 		parent::__construct(
 			$query,
@@ -88,10 +70,6 @@ class ApiQueryRevisions extends ApiQueryRevisionsBase {
 			$tempUserCreator,
 			$userFactory
 		);
-		$this->revisionStore = $revisionStore;
-		$this->changeTagDefStore = $changeTagDefStore;
-		$this->actorMigration = $actorMigration;
-		$this->titleFormatter = $titleFormatter;
 	}
 
 	protected function run( ?ApiPageSet $resultPageSet = null ) {
@@ -175,19 +153,22 @@ class ApiQueryRevisions extends ApiQueryRevisionsBase {
 
 		if ( $this->fld_tags ) {
 			$this->addFields( [
-				'ts_tags' => MediaWikiServices::getInstance()->getChangeTagsStore()
-					->makeTagSummarySubquery( 'revision' )
+				'ts_tags' => $this->changeTagsStore->makeTagSummarySubquery( 'revision', $this->getAuthority() )
 			] );
 		}
 
 		if ( $params['tag'] !== null ) {
+			if ( !$this->changeTagsStore->canViewTag( $params['tag'], $this->getAuthority() ) ) {
+				$this->addWhere( '1=0' );
+			}
+
 			$this->addTables( 'change_tag' );
 			$this->addJoinConds(
 				[ 'change_tag' => [ 'JOIN', [ 'rev_id=ct_rev_id' ] ] ]
 			);
 			try {
 				$this->addWhereFld( 'ct_tag_id', $this->changeTagDefStore->getId( $params['tag'] ) );
-			} catch ( NameTableAccessException $exception ) {
+			} catch ( NameTableAccessException ) {
 				// Return nothing.
 				$this->addWhere( '1=0' );
 			}
@@ -269,21 +250,17 @@ class ApiQueryRevisions extends ApiQueryRevisionsBase {
 						$params['end'] = $row->ts;
 					}
 				}
-				// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 				if ( $params['startid'] !== null && $params['start'] === null ) {
 					$p = $this->encodeParamName( 'startid' );
 					$this->dieWithError( [ 'apierror-revisions-badid', $p ], "badid_$p" );
 				}
-				// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 				if ( $params['endid'] !== null && $params['end'] === null ) {
 					$p = $this->encodeParamName( 'endid' );
 					$this->dieWithError( [ 'apierror-revisions-badid', $p ], "badid_$p" );
 				}
 
-				// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 				if ( $params['start'] !== null ) {
 					$op = ( $params['dir'] === 'newer' ? '>=' : '<=' );
-					// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 					$ts = $db->timestampOrNull( $params['start'] );
 					if ( $params['startid'] !== null ) {
 						$this->addWhere( $db->buildComparison( $op, [
@@ -294,10 +271,8 @@ class ApiQueryRevisions extends ApiQueryRevisionsBase {
 						$this->addWhere( $db->buildComparison( $op, [ $tsField => $ts ] ) );
 					}
 				}
-				// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 				if ( $params['end'] !== null ) {
 					$op = ( $params['dir'] === 'newer' ? '<=' : '>=' ); // Yes, opposite of the above
-					// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 					$ts = $db->timestampOrNull( $params['end'] );
 					if ( $params['endid'] !== null ) {
 						$this->addWhere( $db->buildComparison( $op, [
@@ -450,6 +425,7 @@ class ApiQueryRevisions extends ApiQueryRevisionsBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		$ret = parent::getAllowedParams() + [
 			'startid' => [
@@ -504,6 +480,7 @@ class ApiQueryRevisions extends ApiQueryRevisionsBase {
 		return $ret;
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		$title = Title::newMainPage()->getPrefixedText();
 		$mp = rawurlencode( $title );
@@ -530,6 +507,7 @@ class ApiQueryRevisions extends ApiQueryRevisionsBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Revisions';
 	}

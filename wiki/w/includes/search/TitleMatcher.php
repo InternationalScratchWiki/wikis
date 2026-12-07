@@ -1,100 +1,41 @@
 <?php
 namespace MediaWiki\Search;
 
-use ISearchResultSet;
-use MediaWiki\Config\ServiceOptions;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Language\ILanguageConverter;
 use MediaWiki\Language\Language;
-use MediaWiki\Languages\LanguageConverterFactory;
-use MediaWiki\MainConfigNames;
+use MediaWiki\Language\LanguageConverterFactory;
 use MediaWiki\Page\WikiPageFactory;
-use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleFactory;
-use MediaWiki\User\UserNameUtils;
-use RepoGroup;
-use SearchNearMatchResultSet;
+use UtfNormal\Validator;
 
 /**
  * Service implementation of near match title search.
  */
 class TitleMatcher {
-	/**
-	 * @internal For use by ServiceWiring.
-	 */
-	public const CONSTRUCTOR_OPTIONS = [
-		MainConfigNames::EnableSearchContributorsByIP,
-	];
 
-	/**
-	 * @var ServiceOptions
-	 */
-	private $options;
-
-	/**
-	 * Current language
-	 * @var Language
-	 */
-	private $language;
-
-	/**
-	 * Current language converter
-	 * @var ILanguageConverter
-	 */
-	private $languageConverter;
-
-	/**
-	 * @var HookRunner
-	 */
-	private $hookRunner;
-
-	/**
-	 * @var WikiPageFactory
-	 */
-	private $wikiPageFactory;
-
-	/**
-	 * @var UserNameUtils
-	 */
-	private $userNameUtils;
-
-	/**
-	 * @var RepoGroup
-	 */
-	private $repoGroup;
-
+	private Language $language;
+	private ILanguageConverter $languageConverter;
+	private HookRunner $hookRunner;
+	private WikiPageFactory $wikiPageFactory;
+	private RepoGroup $repoGroup;
 	private TitleFactory $titleFactory;
 
-	/**
-	 * @param ServiceOptions $options
-	 * @param Language $contentLanguage
-	 * @param LanguageConverterFactory $languageConverterFactory
-	 * @param HookContainer $hookContainer
-	 * @param WikiPageFactory $wikiPageFactory
-	 * @param UserNameUtils $userNameUtils
-	 * @param RepoGroup $repoGroup
-	 * @param TitleFactory $titleFactory
-	 */
 	public function __construct(
-		ServiceOptions $options,
 		Language $contentLanguage,
 		LanguageConverterFactory $languageConverterFactory,
 		HookContainer $hookContainer,
 		WikiPageFactory $wikiPageFactory,
-		UserNameUtils $userNameUtils,
 		RepoGroup $repoGroup,
 		TitleFactory $titleFactory
 	) {
-		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
-		$this->options = $options;
-
 		$this->language = $contentLanguage;
 		$this->languageConverter = $languageConverterFactory->getLanguageConverter( $contentLanguage );
 		$this->hookRunner = new HookRunner( $hookContainer );
 		$this->wikiPageFactory = $wikiPageFactory;
-		$this->userNameUtils = $userNameUtils;
 		$this->repoGroup = $repoGroup;
 		$this->titleFactory = $titleFactory;
 	}
@@ -104,7 +45,7 @@ class TitleMatcher {
 	 * return the title. If no match, returns NULL.
 	 *
 	 * @param string $searchterm
-	 * @return Title
+	 * @return Title|null
 	 */
 	public function getNearMatch( $searchterm ) {
 		$title = $this->getNearMatchInternal( $searchterm );
@@ -179,16 +120,34 @@ class TitleMatcher {
 				return $title;
 			}
 
-			# Now try all lower case (i.e. first letter capitalized)
+			# Now try all lower case (=> first letter capitalized on some wikis)
 			$title = $this->titleFactory->newFromText( $this->language->lc( $term ) );
 			if ( $title && $title->exists() ) {
 				return $title;
+			}
+
+			# Now try normalized lowercase (if it's different)
+			$normTerm = Validator::toNFKC( $term );
+			$normDiff = $normTerm !== $term;
+			if ( $normDiff ) {
+				$title = $this->titleFactory->newFromText( $this->language->lc( $normTerm ) );
+				if ( $title && $title->exists() ) {
+					return $title;
+				}
 			}
 
 			# Now try capitalized string
 			$title = $this->titleFactory->newFromText( $this->language->ucwords( $term ) );
 			if ( $title && $title->exists() ) {
 				return $title;
+			}
+
+			# Now try normalized capitalized (if it's different)
+			if ( $normDiff ) {
+				$title = $this->titleFactory->newFromText( $this->language->ucwords( $normTerm ) );
+				if ( $title && $title->exists() ) {
+					return $title;
+				}
 			}
 
 			# Now try all upper case
@@ -212,14 +171,6 @@ class TitleMatcher {
 		}
 
 		$title = $this->titleFactory->newFromTextThrow( $searchterm );
-
-		# Entering an IP address goes to the contributions page
-		if ( $this->options->get( MainConfigNames::EnableSearchContributorsByIP ) ) {
-			if ( ( $title->getNamespace() === NS_USER && $this->userNameUtils->isIP( $title->getText() ) )
-				|| $this->userNameUtils->isIP( trim( $searchterm ) ) ) {
-				return SpecialPage::getTitleFor( 'Contributions', $title->getDBkey() );
-			}
-		}
 
 		# Entering a user goes to the user page whether it's there or not
 		if ( $title->getNamespace() === NS_USER ) {

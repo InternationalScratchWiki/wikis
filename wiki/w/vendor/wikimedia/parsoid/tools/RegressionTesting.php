@@ -1,11 +1,11 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Tools;
 
 use Error;
 use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMUtils;
-use Wikimedia\Parsoid\Utils\ScriptUtils;
 
 require_once __DIR__ . '/Maintenance.php';
 
@@ -13,10 +13,10 @@ require_once __DIR__ . '/Maintenance.php';
 class RegressionTesting extends \Wikimedia\Parsoid\Tools\Maintenance {
 	use \Wikimedia\Parsoid\Tools\ExtendedOptsProcessor;
 
-	private $titlesPath = '/tmp/titles';
+	private string $titlesPath = '/tmp/titles';
 
 	public function __construct() {
-		parent::__construct( false /* Doesn't actually require parsoid */ );
+		parent::__construct();
 		$this->addDescription(
 			"Validate round-trip testing results.\n" .
 			"Typical usage:\n" .
@@ -37,13 +37,33 @@ class RegressionTesting extends \Wikimedia\Parsoid\Tools\Maintenance {
 		);
 		$this->addOption(
 			"uid",
-			"The bastion username you use to login to parsoidtest1001/testreduce1002",
+			"The bastion username you use to login to the remote hosts",
 			false, true, 'u'
+		);
+		$this->addOptionWithDefault(
+			"testreduce-server",
+			"Hostname of the testreduce server",
+			'ctt-rt-testing-01.wikitextexp.eqiad1.wikimedia.cloud'
+		);
+		$this->addOptionWithDefault(
+			"parsoidtest-server",
+			"Hostname of the parsoidtest server",
+			'mw-experimental.eqiad.wmnet'
+		);
+		$this->addOptionWithDefault(
+			"proxyURL",
+			"Proxy URL (including port) passed to runRtTests.js",
+			''
 		);
 		$this->addOption(
 			"contentVersion",
 			"The outputContentVersion to use, if different from the default",
 			false, true
+		);
+		$this->addOptionWithDefault(
+			"headers",
+			"Extra HTTP headers to pass to runRtTests.js as a JSON string, e.g. '{\"X-Foo\":\"bar\"}'",
+			'{\"X-Wikimedia-Debug\":\"k8s-mw-parsoid-eqiad\"}', true
 		);
 		$this->addOption(
 			"titles",
@@ -56,17 +76,10 @@ class RegressionTesting extends \Wikimedia\Parsoid\Tools\Maintenance {
 			'http://localhost:8003/regressions/between/<good>/<bad>'
 		);
 		$this->addOptionWithDefault(
-			"nSem",
-			"Number of semantic errors to check, -1 means 'all of them'",
-			-1 /* default */, 'n' );
-		$this->addOptionWithDefault(
-			"nSyn",
-			"Number of syntactic errors to check, -1 means 'all of them'",
-			25 /* default */, 'm' );
-		$this->addOptionWithDefault(
-			"updateTestreduce",
-			"Should testreduce1002 also be updated? (default true)",
-			true );
+			"parsoidURL",
+			"rest.php endpoint of a running Parsoid instance.",
+			"https://DOMAIN/w/rest.php" );
+
 		$this->setAllowUnregisteredOptions( true );
 	}
 
@@ -131,8 +144,7 @@ class RegressionTesting extends \Wikimedia\Parsoid\Tools\Maintenance {
 	 */
 	private function hostname( ?string $host = null ): string {
 		if ( $host === null ) {
-			// default hostname
-			$host = 'testreduce1002.eqiad.wmnet';
+			$host = $this->getOption( 'testreduce-server' );
 		}
 		if ( $this->hasOption( 'uid' ) ) {
 			$host = $this->getOption( 'uid' ) . "@$host";
@@ -150,6 +162,18 @@ class RegressionTesting extends \Wikimedia\Parsoid\Tools\Maintenance {
 			return [];
 		}
 		return [ '--outputContentVersion', $this->getOption( 'contentVersion' ) ];
+	}
+
+	/**
+	 * Return the command-line argument fragment to use if extra HTTP headers
+	 * were passed as a command-line option.
+	 * @return string[]
+	 */
+	private function headers(): array {
+		if ( !$this->getOption( 'headers' ) ) {
+			return [];
+		}
+		return [ '--headers', $this->getOption( 'headers' ) ];
 	}
 
 	/**
@@ -174,35 +198,30 @@ class RegressionTesting extends \Wikimedia\Parsoid\Tools\Maintenance {
 	 */
 	public function runTest( $commit ): void {
 		$cdDir = self::cmd( 'cd /srv/parsoid-testing' );
-		$restartPHP = self::cmd( 'sudo systemctl restart php7.4-fpm.service' );
 		$resultPath = "/tmp/results.$commit.json";
+		$proxyURL = [];
+		if ( $this->getOption( 'proxyURL' ) ) {
+			$proxyURL = '--proxyURL ' . $this->getOption( 'proxyURL' );
+		}
+		$parsoidURL = [];
+		if ( $this->getOption( 'parsoidURL' ) ) {
+			$parsoidURL = '--parsoidURL ' . $this->getOption( 'parsoidURL' );
+		}
 		$testScript = self::cmd(
 			$cdDir, '&&',
 			'node tools/runRtTests.js',
-			'--proxyURL http://parsoidtest1001.eqiad.wmnet:80',
-			'--parsoidURL http://DOMAIN/w/rest.php',
+			$proxyURL,
+			$parsoidURL,
 			$this->outputContentVersion(),
+			$this->headers(),
 			[ '-f', $this->titlesPath ],
 			[ '-o', $resultPath ]
 		);
 
-		$this->dashes( "Checking out $commit on parsoidtest1001" );
+		$this->dashes( "Checking out $commit on parsoid host" );
 		$this->ssh( self::cmd(
-			$cdDir, '&&',
-			"git fetch", '&&',
-			'git checkout', [ $commit ], '&&',
-			$restartPHP
-		), 'parsoidtest1001.eqiad.wmnet' );
-		if ( ScriptUtils::booleanOption( $this->getOption( 'updateTestreduce' ) ) ) {
-			# Check out on testreduce1002 as well to ensure HTML version changes
-			# don't trip up our test script and we don't have to mess with passing in
-			# the --contentVersion option in most scenarios
-			$this->dashes( "Checking out $commit on testreduce1002" );
-			$this->ssh( self::cmd(
-				$cdDir, '&&',
-				"git fetch", '&&',
-				'git checkout', [ $commit ] ), 'testreduce1002.eqiad.wmnet' );
-		}
+			'umask 0002 &&', $cdDir, '&& git fetch && git checkout', [ $commit ]
+		), $this->getOption( 'parsoidtest-server' ) );
 
 		$this->dashes( "Running tests" );
 		$this->ssh( self::cmd(
@@ -391,6 +410,7 @@ class RegressionTesting extends \Wikimedia\Parsoid\Tools\Maintenance {
 	private function updateSemanticErrorTitles( string $baseUrl, array &$titles ): void {
 		$url = $baseUrl;
 		$page = 0;
+		$overrideTooMany = false;
 		do {
 			$done = true;
 			$dom = DOMUtils::parseHTML( $this->makeCurlRequest( $url ) );
@@ -400,19 +420,38 @@ class RegressionTesting extends \Wikimedia\Parsoid\Tools\Maintenance {
 			}
 			// Fetch more if necessary
 			if ( !DOMCompat::querySelectorAll( $dom, 'tr[status=skip]' ) ) {
+				echo( '.' ); // visual feedback about pages being fetched.
 				$done = false;
 				$page++;
 				$url = $baseUrl . "/$page";
-				if ( $page > 2 ) {
-					throw new \RuntimeException( "Too many regressions? Fetched $page pages of $baseUrl. Aborting." );
+				if ( $page > 2 && !$overrideTooMany ) {
+					echo( "\n" );
+					$a = readline( "Too many regressions? Fetched $page pages of $baseUrl. " .
+									"Expected to see these many? Press y/Y to continue. Will abort otherwise. " );
+					if ( strtolower( $a ) === 'y' ) {
+						$overrideTooMany = true;
+					} else {
+						// Exit!
+						exit();
+					}
 				}
 			}
 		} while ( !$done );
+		if ( $page > 0 ) {
+			echo( "\n" );
+		}
+		echo( "Processed " . ( $page + 1 ) . " pages. Total titles to test: " . count( $titles ) . "\n" );
 	}
 
 	/** @inheritDoc */
 	public function execute() {
 		$this->maybeHelp();
+
+		$this->dashes( "Deploying mw-parsoid" );
+		$this->sh( self::cmd( '../bin/deploy-mw-parsoid.sh',
+			$this->hasOption( 'uid' ) ? [ '-u', $this->getOption( 'uid' ) ] : []
+		) );
+
 		$titles = [];
 
 		if ( $this->hasOption( 'url' ) ) {
@@ -426,8 +465,11 @@ class RegressionTesting extends \Wikimedia\Parsoid\Tools\Maintenance {
 			$rtSelserUrl = preg_replace( "#regressions/between/.*/(.*)$#", "rtselsererrors/$1", $baseUrl );
 			$titles = [];
 
+			echo( "-- Looking for wt2wt regressions --\n" );
 			$this->updateSemanticErrorTitles( $baseUrl, $titles );
+			echo( "-- Looking for selser regressions --\n" );
 			$this->updateSemanticErrorTitles( $rtSelserUrl, $titles );
+			echo( "\n" );
 			$localTitlesPath = "/tmp/titles";
 			file_put_contents( $localTitlesPath, implode( "\n", $titles ) );
 		} elseif ( $this->hasOption( 'titles' ) ) {

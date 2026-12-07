@@ -2,21 +2,7 @@
 /**
  * Copyright © 2007 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -34,7 +20,9 @@ use MediaWiki\User\UserGroupManager;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\Utils\MWTimestamp;
 use MediaWiki\Watchlist\WatchedItemStore;
+use MediaWiki\Watchlist\WatchlistLabelStore;
 use Wikimedia\ParamValidator\ParamValidator;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Query module to get information about the currently logged-in user
@@ -53,27 +41,17 @@ class ApiQueryUserInfo extends ApiQueryBase {
 	/** @var array */
 	private $prop = [];
 
-	private TalkPageNotificationManager $talkPageNotificationManager;
-	private WatchedItemStore $watchedItemStore;
-	private UserEditTracker $userEditTracker;
-	private UserOptionsLookup $userOptionsLookup;
-	private UserGroupManager $userGroupManager;
-
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
-		TalkPageNotificationManager $talkPageNotificationManager,
-		WatchedItemStore $watchedItemStore,
-		UserEditTracker $userEditTracker,
-		UserOptionsLookup $userOptionsLookup,
-		UserGroupManager $userGroupManager
+		private readonly TalkPageNotificationManager $talkPageNotificationManager,
+		private readonly WatchedItemStore $watchedItemStore,
+		private readonly UserEditTracker $userEditTracker,
+		private readonly UserOptionsLookup $userOptionsLookup,
+		private readonly UserGroupManager $userGroupManager,
+		private readonly WatchlistLabelStore $watchlistLabelStore,
 	) {
 		parent::__construct( $query, $moduleName, 'ui' );
-		$this->talkPageNotificationManager = $talkPageNotificationManager;
-		$this->watchedItemStore = $watchedItemStore;
-		$this->userEditTracker = $userEditTracker;
-		$this->userOptionsLookup = $userOptionsLookup;
-		$this->userGroupManager = $userGroupManager;
 	}
 
 	public function execute() {
@@ -133,7 +111,7 @@ class ApiQueryUserInfo extends ApiQueryBase {
 		return $ret;
 	}
 
-	protected function getCurrentUserInfo() {
+	protected function getCurrentUserInfo(): array {
 		$user = $this->getUser();
 		$vals = [];
 		$vals['id'] = $user->getId();
@@ -227,14 +205,14 @@ class ApiQueryUserInfo extends ApiQueryBase {
 			$vals['email'] = $user->getEmail();
 			$auth = $user->getEmailAuthenticationTimestamp();
 			if ( $auth !== null ) {
-				$vals['emailauthenticated'] = wfTimestamp( TS_ISO_8601, $auth );
+				$vals['emailauthenticated'] = wfTimestamp( TS::ISO_8601, $auth );
 			}
 		}
 
 		if ( isset( $this->prop['registrationdate'] ) ) {
 			$regDate = $user->getRegistration();
 			if ( $regDate !== false ) {
-				$vals['registrationdate'] = wfTimestampOrNull( TS_ISO_8601, $regDate );
+				$vals['registrationdate'] = wfTimestampOrNull( TS::ISO_8601, $regDate );
 			}
 		}
 
@@ -261,6 +239,20 @@ class ApiQueryUserInfo extends ApiQueryBase {
 			} else {
 				$vals['unreadcount'] = $unreadNotifications;
 			}
+		}
+
+		// T409375
+		if ( isset( $this->prop['watchlistlabels'] ) &&
+			$this->getConfig()->get( MainConfigNames::EnableWatchlistLabels )
+		) {
+			$labels = $this->watchlistLabelStore->loadAllForUser( $user );
+			$wl = array_map( static fn ( $label ) => [
+				'id' => $label->getId(),
+				'name' => $label->getName(),
+			], $labels );
+			ApiResult::setArrayType( $wl, 'array' );
+			ApiResult::setIndexedTagName( $wl, 'label' );
+			$vals['watchlistlabels'] = $wl;
 		}
 
 		if ( isset( $this->prop['centralids'] ) ) {
@@ -296,9 +288,8 @@ class ApiQueryUserInfo extends ApiQueryBase {
 	 * @return array
 	 */
 	protected function getRateLimits( bool $applyNoRateLimit ) {
-		$retval = [
-			ApiResult::META_TYPE => 'assoc',
-		];
+		$retval = [];
+		ApiResult::setArrayType( $retval, 'assoc' );
 
 		$user = $this->getUser();
 		if ( $applyNoRateLimit && !$user->isPingLimitable() ) {
@@ -342,9 +333,10 @@ class ApiQueryUserInfo extends ApiQueryBase {
 		if ( $timestamp === false ) {
 			return null;
 		}
-		return MWTimestamp::convert( TS_ISO_8601, $timestamp );
+		return MWTimestamp::convert( TS::ISO_8601, $timestamp );
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'prop' => [
@@ -367,6 +359,7 @@ class ApiQueryUserInfo extends ApiQueryBase {
 					'acceptlang',
 					'registrationdate',
 					'unreadcount',
+					'watchlistlabels',
 					'centralids',
 					'latestcontrib',
 					'cancreateaccount',
@@ -383,6 +376,7 @@ class ApiQueryUserInfo extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&meta=userinfo'
@@ -392,6 +386,7 @@ class ApiQueryUserInfo extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Userinfo';
 	}

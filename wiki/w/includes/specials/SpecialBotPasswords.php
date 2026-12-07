@@ -1,32 +1,19 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use ErrorPageError;
 use MediaWiki\Auth\AuthManager;
+use MediaWiki\Exception\ErrorPageError;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\Field\HTMLRestrictionsField;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Message\Message;
 use MediaWiki\Password\InvalidPassword;
 use MediaWiki\Password\PasswordError;
 use MediaWiki\Password\PasswordFactory;
@@ -58,33 +45,23 @@ class SpecialBotPasswords extends FormSpecialPage {
 	/** @var string|null New password set, for communication between onSubmit() and onSuccess() */
 	private $password = null;
 
-	private LoggerInterface $logger;
-	private PasswordFactory $passwordFactory;
-	private CentralIdLookup $centralIdLookup;
-	private GrantsInfo $grantsInfo;
-	private GrantsLocalization $grantsLocalization;
+	private readonly LoggerInterface $logger;
 
-	/**
-	 * @param PasswordFactory $passwordFactory
-	 * @param AuthManager $authManager
-	 * @param CentralIdLookup $centralIdLookup
-	 * @param GrantsInfo $grantsInfo
-	 * @param GrantsLocalization $grantsLocalization
-	 */
 	public function __construct(
-		PasswordFactory $passwordFactory,
+		private readonly PasswordFactory $passwordFactory,
 		AuthManager $authManager,
-		CentralIdLookup $centralIdLookup,
-		GrantsInfo $grantsInfo,
-		GrantsLocalization $grantsLocalization
+		private readonly CentralIdLookup $centralIdLookup,
+		private readonly GrantsInfo $grantsInfo,
+		private readonly GrantsLocalization $grantsLocalization,
 	) {
-		parent::__construct( 'BotPasswords', 'editmyprivateinfo' );
+		parent::__construct( 'BotPasswords' );
 		$this->logger = LoggerFactory::getInstance( 'authentication' );
-		$this->passwordFactory = $passwordFactory;
-		$this->centralIdLookup = $centralIdLookup;
 		$this->setAuthManager( $authManager );
-		$this->grantsInfo = $grantsInfo;
-		$this->grantsLocalization = $grantsLocalization;
+	}
+
+	/** @inheritDoc */
+	public function getRestriction(): string {
+		return 'editmyprivateinfo';
 	}
 
 	/**
@@ -94,6 +71,7 @@ class SpecialBotPasswords extends FormSpecialPage {
 		return $this->getConfig()->get( MainConfigNames::EnableBotPasswords );
 	}
 
+	/** @inheritDoc */
 	protected function getLoginSecurityLevel() {
 		return $this->getName();
 	}
@@ -122,6 +100,7 @@ class SpecialBotPasswords extends FormSpecialPage {
 		parent::execute( $par );
 	}
 
+	/** @inheritDoc */
 	protected function checkExecutePermissions( User $user ) {
 		parent::checkExecutePermissions( $user );
 
@@ -135,6 +114,7 @@ class SpecialBotPasswords extends FormSpecialPage {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function getFormFields() {
 		$fields = [];
 
@@ -184,9 +164,7 @@ class SpecialBotPasswords extends FormSpecialPage {
 					$showGrants
 				),
 				'default' => array_map(
-					static function ( $g ) {
-						return "grant-$g";
-					},
+					static fn ( $g ) => "grant-$g",
 					$this->botPassword->getGrants()
 				),
 				'tooltips-html' => array_combine(
@@ -201,9 +179,7 @@ class SpecialBotPasswords extends FormSpecialPage {
 					)
 				),
 				'force-options-on' => array_map(
-					static function ( $g ) {
-						return "grant-$g";
-					},
+					static fn ( $g ) => "grant-$g",
 					$this->grantsInfo->getHiddenGrants()
 				),
 			];
@@ -213,9 +189,20 @@ class SpecialBotPasswords extends FormSpecialPage {
 				'required' => true,
 				'default' => $this->botPassword->getRestrictions(),
 			];
-
 		} else {
 			$linkRenderer = $this->getLinkRenderer();
+
+			$fields[] = [
+				'section' => 'existing',
+				'type' => 'info',
+				'raw' => true,
+				'default' => $this->msg( 'botpasswords-reset-instructions' )
+					->plaintextParams(
+						$this->msg( 'botpasswords-label-resetpassword' )->text(),
+						$this->msg( 'botpasswords-label-update' )->text()
+					)
+					->parse(),
+			];
 
 			$dbr = BotPassword::getReplicaDatabase();
 			$res = $dbr->newSelectQueryBuilder()
@@ -228,7 +215,7 @@ class SpecialBotPasswords extends FormSpecialPage {
 					$password = $this->passwordFactory->newFromCiphertext( $row->bp_password );
 					$passwordInvalid = $password instanceof InvalidPassword;
 					unset( $password );
-				} catch ( PasswordError $ex ) {
+				} catch ( PasswordError ) {
 					$passwordInvalid = true;
 				}
 
@@ -312,6 +299,7 @@ class SpecialBotPasswords extends FormSpecialPage {
 		}
 	}
 
+	/** @inheritDoc */
 	public function onSubmit( array $data ) {
 		$op = $this->getRequest()->getVal( 'op', '' );
 
@@ -321,6 +309,20 @@ class SpecialBotPasswords extends FormSpecialPage {
 				return false;
 
 			case 'create':
+				// Check if user has reached the maximum number of bot passwords
+				$limit = $this->getConfig()->get( MainConfigNames::BotPasswordsLimit );
+				$dbr = BotPassword::getReplicaDatabase();
+				$count = $dbr->newSelectQueryBuilder()
+					->select( 'COUNT(*)' )
+					->from( 'bot_passwords' )
+					->where( [ 'bp_user' => $this->userId ] )
+					->caller( __METHOD__ )
+					->fetchField();
+
+				if ( $count >= $limit ) {
+					return Status::newFatal( 'botpasswords-too-many', Message::numParam( $limit ) );
+				}
+
 				$this->operation = 'insert';
 				return $this->save( $data );
 
@@ -354,7 +356,7 @@ class SpecialBotPasswords extends FormSpecialPage {
 		return false;
 	}
 
-	private function save( array $data ) {
+	private function save( array $data ): Status {
 		$bp = BotPassword::newUnsaved( [
 			'centralId' => $this->userId,
 			'appId' => $this->par,
@@ -373,7 +375,7 @@ class SpecialBotPasswords extends FormSpecialPage {
 		}
 
 		if ( $this->operation === 'insert' || !empty( $data['resetPassword'] ) ) {
-			$this->password = BotPassword::generatePassword( $this->getConfig() );
+			$this->password = BotPassword::generatePassword();
 			$password = $this->passwordFactory->newFromPlaintext( $this->password );
 		} else {
 			$password = null;
@@ -437,14 +439,26 @@ class SpecialBotPasswords extends FormSpecialPage {
 		$out->addReturnTo( $this->getPageTitle() );
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'login';
 	}
 
+	/** @inheritDoc */
 	protected function getDisplayFormat() {
 		return 'ooui';
 	}
+
+	/**
+	 * @codeCoverageIgnore Merely declarative
+	 * @inheritDoc
+	 */
+	public function doesWrites() {
+		return true;
+	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialBotPasswords::class, 'SpecialBotPasswords' );
+// @codeCoverageIgnoreEnd

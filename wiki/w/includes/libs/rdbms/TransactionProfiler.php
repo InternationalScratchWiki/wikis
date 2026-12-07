@@ -1,24 +1,11 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms;
 
+use InvalidArgumentException;
 use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -45,6 +32,8 @@ class TransactionProfiler implements LoggerAwareInterface {
 	private $expect;
 	/** @var array<string,int> Map of (event name => current hits) */
 	private $hits;
+	/** @var array<string,array<string,int>> Map of (event name => fName => current hits) */
+	private $hitsFName;
 	/** @var array<string,int> Map of (event name => violation counter) */
 	private $violations;
 	/** @var array<string,int> Map of (event name => silence counter) */
@@ -58,7 +47,7 @@ class TransactionProfiler implements LoggerAwareInterface {
 
 	/**
 	 * @var array[][] Map of (trx ID => list of (query name, start time, end time))
-	 * @phan-var array<string,array<int,array{0:string,1:float,2:float}>>
+	 * @phan-var array<string,array<int,array{0:string|GeneralizedSQL,1:float,2:float}>>
 	 */
 	private $dbTrxMethodTimes;
 
@@ -77,6 +66,7 @@ class TransactionProfiler implements LoggerAwareInterface {
 	private const EVENT_NAMES = [
 		'writes',
 		'queries',
+		'queriesPerCaller',
 		'conns',
 		'masterConns',
 		'maxAffected',
@@ -115,7 +105,7 @@ class TransactionProfiler implements LoggerAwareInterface {
 		$this->statsFactory = StatsFactory::newNull();
 	}
 
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
 	}
 
@@ -148,9 +138,9 @@ class TransactionProfiler implements LoggerAwareInterface {
 	 * warnings about getting any primary/replica connections at all.
 	 *
 	 * @param string $type Class EXPECTATION_* constant [default: TransactionProfiler::EXPECTATION_ANY]
-	 * @return ScopedCallback
 	 */
-	public function silenceForScope( string $type = self::EXPECTATION_ANY ) {
+	#[\NoDiscard]
+	public function silenceForScope( string $type = self::EXPECTATION_ANY ): ScopedCallback {
 		if ( $type === self::EXPECTATION_REPLICAS_ONLY ) {
 			$events = [];
 			foreach ( [ 'writes', 'masterConns' ] as $event ) {
@@ -171,6 +161,32 @@ class TransactionProfiler implements LoggerAwareInterface {
 				--$this->silenced[$event];
 			}
 		} );
+	}
+
+	/**
+	 * Check whether an event currently has its expectations silenced.
+	 *
+	 * This method lets PHPUnit tests observe whether {@link self::silenceForScope}
+	 * was called by the subject under test, and that it is still in-scope.
+	 *
+	 * This returns true if {@link self::silenceForScope} was called,
+	 * the returned {@link ScopedCallback} has not gone out of scope, and
+	 * the expectation was zero (for {@link self::EXPECTATION_REPLICAS_ONLY}.
+	 *
+	 * @internal For use in PHPUnit tests
+	 * @param string $event Event name, as defined in {@see self::EVENT_NAMES}
+	 * @return bool Whether the given event is currently ignoring expectations.
+	 * @throws InvalidArgumentException If the event name is not one in {@see self::EVENT_NAMES}
+	 */
+	public function isSilenced( string $event ): bool {
+		if ( !defined( 'MW_PHPUNIT_TEST' ) ) {
+			throw new RuntimeException( 'May only be called in tests' );
+		}
+		if ( !isset( $this->silenced[$event] ) ) {
+			throw new InvalidArgumentException( "Unrecognised event name '$event' provided." );
+		}
+
+		return $this->silenced[$event] > 0;
 	}
 
 	/**
@@ -243,6 +259,29 @@ class TransactionProfiler implements LoggerAwareInterface {
 	}
 
 	/**
+	 * Get the expectation associated with a specific event name.
+	 *
+	 * This will return the value of the expectation even if the event is silenced.
+	 *
+	 * Use this to check if a specific event is allowed before performing it, such as checking
+	 * if the request will allow writes before performing them and instead deferring the writes
+	 * to outside the request.
+	 *
+	 * @since 1.44
+	 * @param string $event Event name. Valid event names are defined in {@see self::EVENT_NAMES}
+	 * @return float|int Maximum event count, event value, or total event value
+	 *    depending on the type of event.
+	 * @throws InvalidArgumentException If the provided event name is not one in {@see self::EVENT_NAMES}
+	 */
+	public function getExpectation( string $event ) {
+		if ( !isset( $this->expect[$event] ) ) {
+			throw new InvalidArgumentException( "Unrecognised event name '$event' provided." );
+		}
+
+		return $this->expect[$event][self::FLD_LIMIT];
+	}
+
+	/**
 	 * Mark a DB as having been connected to with a new handle
 	 *
 	 * Note that there can be multiple connections to a single DB.
@@ -303,12 +342,13 @@ class TransactionProfiler implements LoggerAwareInterface {
 	 *
 	 * This assumes that all queries are synchronous (non-overlapping)
 	 *
-	 * @param string|GeneralizedSql|Query $query Function name or generalized SQL
+	 * @param string|GeneralizedSql $query Function name or generalized SQL
 	 * @param float $sTime Starting UNIX wall time
 	 * @param bool $isWrite Whether this is a write query
 	 * @param int|null $rowCount Number of affected/read rows
 	 * @param string $trxId Transaction id
 	 * @param string|null $serverName db host name like db1234
+	 * @param string|null $fname Name of the calling function
 	 */
 	public function recordQueryCompletion(
 		$query,
@@ -316,7 +356,8 @@ class TransactionProfiler implements LoggerAwareInterface {
 		bool $isWrite,
 		?int $rowCount,
 		string $trxId,
-		?string $serverName = null
+		?string $serverName = null,
+		?string $fname = null,
 	) {
 		$eTime = $this->getCurrentTime();
 		$elapsed = ( $eTime - $sTime );
@@ -333,6 +374,15 @@ class TransactionProfiler implements LoggerAwareInterface {
 		}
 		if ( $isWrite && $this->pingAndCheckThreshold( 'writes' ) ) {
 			$this->reportExpectationViolated( 'writes', $query, $this->hits['writes'], $trxId, $serverName );
+		}
+		if ( $fname !== null && $this->pingAndCheckThresholdFname( 'queriesPerCaller', $fname ) ) {
+			$this->reportExpectationViolated(
+				'queriesPerCaller',
+				$query,
+				$this->hitsFName['queriesPerCaller'][$fname] . ' by ' . $fname,
+				$trxId,
+				$serverName,
+			);
 		}
 		// Report slow queries...
 		if ( !$isWrite && $this->isAboveThreshold( $elapsed, 'readQueryTime' ) ) {
@@ -458,6 +508,7 @@ class TransactionProfiler implements LoggerAwareInterface {
 		);
 
 		$this->hits = array_fill_keys( self::COUNTER_EVENT_NAMES, 0 );
+		$this->hitsFName = [];
 		$this->violations = array_fill_keys( self::EVENT_NAMES, 0 );
 	}
 
@@ -489,10 +540,28 @@ class TransactionProfiler implements LoggerAwareInterface {
 		return ( $newValue > $limit );
 	}
 
+	private function pingAndCheckThresholdFname( string $event, string $fname ): bool {
+		if ( $this->silenced[$event] > 0 || str_starts_with( $fname, 'Wikimedia\\Rdbms\\' ) ) {
+			return false;
+		}
+		$limit = $this->expect[$event][self::FLD_LIMIT];
+		if ( $limit === INF ) {
+			// expectation disabled, skip collecting function names
+			return false;
+		}
+		if ( !isset( $this->hitsFName[$event][$fname] ) ) {
+			$this->hitsFName[$event][$fname] = 0;
+		}
+
+		$newValue = ++$this->hitsFName[$event][$fname];
+
+		return $newValue > $limit;
+	}
+
 	/**
 	 * @param string $event
-	 * @param string|GeneralizedSql|Query $query
-	 * @param float|int $actual
+	 * @param string|GeneralizedSql $query
+	 * @param float|int|string $actual
 	 * @param string|null $trxId Transaction id
 	 * @param string|null $serverName db host name like db1234
 	 */
@@ -509,7 +578,6 @@ class TransactionProfiler implements LoggerAwareInterface {
 			$this->statsFactory->getCounter( 'rdbms_trxprofiler_warnings_total' )
 				->setLabel( 'event', $event )
 				->setLabel( 'method', $this->method )
-				->copyToStatsdAt( "rdbms_trxprofiler_warnings.$event.{$this->method}" )
 				->increment();
 		}
 
@@ -541,24 +609,18 @@ class TransactionProfiler implements LoggerAwareInterface {
 	}
 
 	/**
-	 * @param GeneralizedSql|string|Query $query
+	 * @param GeneralizedSql|string $query
 	 * @return string
 	 */
 	private function getGeneralizedSql( $query ) {
-		if ( $query instanceof Query ) {
-			return $query->getCleanedSql();
-		}
 		return $query instanceof GeneralizedSql ? $query->stringify() : $query;
 	}
 
 	/**
-	 * @param GeneralizedSql|string|Query $query
+	 * @param GeneralizedSql|string $query
 	 * @return string
 	 */
 	private function getRawSql( $query ) {
-		if ( $query instanceof Query ) {
-			return $query->getSQL();
-		}
 		return $query instanceof GeneralizedSql ? $query->getRawSql() : $query;
 	}
 

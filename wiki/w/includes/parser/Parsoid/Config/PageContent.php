@@ -1,27 +1,18 @@
 <?php
+declare( strict_types = 1 );
 /**
  * Copyright (C) 2011-2022 Wikimedia Foundation and others.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ * @license GPL-2.0-or-later
  */
 
 namespace MediaWiki\Parser\Parsoid\Config;
 
 use InvalidArgumentException;
+use MediaWiki\Content\Content;
 use MediaWiki\Revision\RevisionRecord;
 use Wikimedia\Parsoid\Config\PageContent as IPageContent;
+use Wikimedia\Parsoid\Core\LinkTarget as ParsoidLinkTarget;
 
 /**
  * PageContent implementation for MediaWiki
@@ -29,13 +20,17 @@ use Wikimedia\Parsoid\Config\PageContent as IPageContent;
  * @since 1.39
  */
 class PageContent extends IPageContent {
-	private RevisionRecord $rev;
+	public function __construct( private readonly RevisionRecord $rev ) {
+	}
 
-	/**
-	 * @param RevisionRecord $rev
-	 */
-	public function __construct( RevisionRecord $rev ) {
-		$this->rev = $rev;
+	/** @inheritDoc */
+	public function getLinkTarget(): ParsoidLinkTarget {
+		return $this->rev->getPageAsLinkTarget();
+	}
+
+	/** @inheritDoc */
+	public function getRevisionId(): ?int {
+		return $this->rev->getId();
 	}
 
 	/** @inheritDoc */
@@ -61,20 +56,24 @@ class PageContent extends IPageContent {
 
 	/** @inheritDoc */
 	public function getModel( string $role ): string {
-		$this->checkRole( $role );
-		return $this->rev->getContent( $role )->getModel();
+		return $this->getContentInternal( $role )->getModel();
 	}
 
 	/** @inheritDoc */
 	public function getFormat( string $role ): string {
-		$this->checkRole( $role );
-		return $this->rev->getContent( $role )->getDefaultFormat();
+		return $this->getContentInternal( $role )->getDefaultFormat();
 	}
 
 	/** @inheritDoc */
 	public function getContent( string $role ): string {
+		return $this->getContentInternal( $role )->serialize();
+	}
+
+	private function getContentInternal( string $role ): Content {
 		$this->checkRole( $role );
-		return $this->rev->getContentOrThrow( $role )->serialize();
+		return $this->rev->getContentOrThrow(
+			$role, RevisionRecord::RAW
+		);
 	}
 
 }

@@ -2,26 +2,14 @@
 /**
  * Contains a class for formatting log legacy entries
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author Niklas Laxström
  * @license GPL-2.0-or-later
  * @since 1.19
  */
+
+namespace MediaWiki\Logging;
 
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
@@ -66,6 +54,7 @@ class LegacyLogFormatter extends LogFormatter {
 		$this->hookRunner = new HookRunner( $hookContainer );
 	}
 
+	/** @inheritDoc */
 	public function getComment() {
 		$this->comment ??= parent::getComment();
 
@@ -103,6 +92,7 @@ class LegacyLogFormatter extends LogFormatter {
 		return $action;
 	}
 
+	/** @inheritDoc */
 	public function getActionLinks() {
 		if ( $this->revert !== null ) {
 			return $this->revert;
@@ -136,3 +126,6 @@ class LegacyLogFormatter extends LogFormatter {
 		return $this->revert;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( LegacyLogFormatter::class, 'LegacyLogFormatter' );

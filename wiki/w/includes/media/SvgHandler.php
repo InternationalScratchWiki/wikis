@@ -2,31 +2,21 @@
 /**
  * Handler for SVG images.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
 
+namespace MediaWiki\Media;
+
+use Imagick;
 use MediaWiki\Context\IContextSource;
+use MediaWiki\FileRepo\File\File;
 use MediaWiki\Language\LanguageCode;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Shell\Shell;
-use Wikimedia\AtEase\AtEase;
+use UnexpectedValueException;
 use Wikimedia\ScopedCallback;
 
 /**
@@ -50,6 +40,7 @@ class SvgHandler extends ImageHandler {
 		'title' => 'ObjectName',
 	];
 
+	/** @inheritDoc */
 	public function isEnabled() {
 		$config = MediaWikiServices::getInstance()->getMainConfig();
 		$svgConverters = $config->get( MainConfigNames::SVGConverters );
@@ -66,29 +57,39 @@ class SvgHandler extends ImageHandler {
 		return true;
 	}
 
-	public function allowRenderingByUserAgent( $file ) {
+	public function allowRenderingByUserAgent( File $file ): bool {
 		$svgNativeRendering = MediaWikiServices::getInstance()
 			->getMainConfig()->get( MainConfigNames::SVGNativeRendering );
-		if ( $svgNativeRendering === true ) {
-			// Don't do any transform for any SVG.
-			return true;
-		}
-		if ( $svgNativeRendering !== 'partial' ) {
+		if ( $svgNativeRendering === false ) {
 			// SVG images are always rasterized to PNG
 			return false;
 		}
+
+		// Files bigger than the limit have to be rendered as PNG, as big files might be a tax on the user agent
 		$maxSVGFilesize = MediaWikiServices::getInstance()
 			->getMainConfig()->get( MainConfigNames::SVGNativeRenderingSizeLimit );
-		// Browsers don't really support SVG translations, so always render them to PNG
-		// Files bigger than the limit are also rendered as PNG, as big files might be a tax on the user agent
-		return count( $this->getAvailableLanguages( $file ) ) <= 1
-			&& $file->getSize() <= $maxSVGFilesize;
+		if ( $maxSVGFilesize && $file->getSize() >= $maxSVGFilesize ) {
+			return false;
+		}
+
+		if ( $svgNativeRendering === true ) {
+			return true;
+		}
+
+		// 'partial' mode: only allow if considered safe
+		// Browsers don't really support SVG translations, so always render those to PNG
+		if ( $svgNativeRendering === 'partial' ) {
+			return count( $this->getAvailableLanguages( $file ) ) <= 1;
+		}
+		return false;
 	}
 
+	/** @inheritDoc */
 	public function mustRender( $file ) {
 		return !$this->allowRenderingByUserAgent( $file );
 	}
 
+	/** @inheritDoc */
 	public function isVectorized( $file ) {
 		return true;
 	}
@@ -152,12 +153,13 @@ class SvgHandler extends ImageHandler {
 		if ( $userPreferredLanguage === 'und' ) {
 			return 'und';
 		}
+		sort( $svgLanguages );
 		foreach ( $svgLanguages as $svgLang ) {
 			if ( strcasecmp( $svgLang, $userPreferredLanguage ) === 0 ) {
 				return $svgLang;
 			}
 			$trimmedSvgLang = $svgLang;
-			while ( strpos( $trimmedSvgLang, '-' ) !== false ) {
+			while ( str_contains( $trimmedSvgLang, '-' ) ) {
 				$trimmedSvgLang = substr( $trimmedSvgLang, 0, strrpos( $trimmedSvgLang, '-' ) );
 				if ( strcasecmp( $trimmedSvgLang, $userPreferredLanguage ) === 0 ) {
 					return $svgLang;
@@ -268,8 +270,7 @@ class SvgHandler extends ImageHandler {
 		$lang = $this->getLanguageFromParams( $params );
 
 		if ( $this->allowRenderingByUserAgent( $image ) ) {
-			// No transformation required for native rendering
-			return new ThumbnailImage( $image, $image->getURL(), false, $params );
+			return $this->getClientScalingThumbnailImage( $image, $params );
 		}
 
 		if ( $flags & self::TRANSFORM_LATER ) {
@@ -319,10 +320,10 @@ class SvgHandler extends ImageHandler {
 		$ok = @symlink( $srcPath, $lnPath );
 		/** @noinspection PhpUnusedLocalVariableInspection */
 		$cleaner = new ScopedCallback( static function () use ( $tmpDir, $lnPath ) {
-			AtEase::suppressWarnings();
-			unlink( $lnPath );
-			rmdir( $tmpDir );
-			AtEase::restoreWarnings();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			@unlink( $lnPath );
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			@rmdir( $tmpDir );
 		} );
 		if ( !$ok ) {
 			// Fallback because symlink often fails on Windows
@@ -361,15 +362,18 @@ class SvgHandler extends ImageHandler {
 		$svgConverters = $mainConfig->get( MainConfigNames::SVGConverters );
 		$svgConverter = $mainConfig->get( MainConfigNames::SVGConverter );
 		$svgConverterPath = $mainConfig->get( MainConfigNames::SVGConverterPath );
-		$err = false;
-		$retval = '';
+		$err = '';
+		$retval = null;
+		$cmd = '';
 		if ( isset( $svgConverters[$svgConverter] ) ) {
+			// Handling largely for imagick PHP extension support (T16706) - ::rasterizeImagickExt()
 			if ( is_array( $svgConverters[$svgConverter] ) ) {
 				// This is a PHP callable
 				$func = $svgConverters[$svgConverter][0];
 				if ( !is_callable( $func ) ) {
 					throw new UnexpectedValueException( "$func is not callable" );
 				}
+				// Returns string on error else void
 				$err = $func( $srcPath,
 					$dstPath,
 					$width,
@@ -377,30 +381,29 @@ class SvgHandler extends ImageHandler {
 					$lang,
 					...array_slice( $svgConverters[$svgConverter], 1 )
 				);
-				$retval = (bool)$err;
+				$retval = is_string( $err ) ? 1 : 0;
+				$err = is_string( $err ) ? $err : '';
+				$cmd = 'PHP Callback: ' . (string)$func;
 			} else {
 				// External command
 				$cmd = strtr( $svgConverters[$svgConverter], [
 					'$path/' => $svgConverterPath ? Shell::escape( "$svgConverterPath/" ) : '',
 					'$width' => (int)$width,
 					'$height' => (int)$height,
+					'$lang' => Shell::escape( $lang ),
 					'$input' => Shell::escape( $srcPath ),
 					'$output' => Shell::escape( $dstPath ),
 				] );
 
-				$env = [];
-				if ( $lang !== false ) {
-					$env['LANG'] = $lang;
-				}
-
 				wfDebug( __METHOD__ . ": $cmd" );
-				$err = wfShellExecWithStderr( $cmd, $retval, $env );
+				$err = Shell::command()->unsafeCommand( $cmd )->execute();
+				$retval = $err->getExitCode();
+				$err = $err->getStderr();
+				$err = $err === null ? '' : $err;
 			}
 		}
-		$removed = $this->removeBadFile( $dstPath, $retval );
-		if ( $retval != 0 || $removed ) {
-			// @phan-suppress-next-next-line PhanPossiblyUndeclaredVariable cmd is set when used
-			// @phan-suppress-next-line PhanTypeMismatchArgumentNullable cmd is set when used
+		$removed = $this->removeBadFile( $dstPath, (int)$retval );
+		if ( ( $retval != 0 || $removed ) && $retval !== null ) {
 			$this->logErrorForExternalProcess( $retval, $err, $cmd );
 			return new MediaTransformError( 'thumbnail_error', $width, $height, $err );
 		}
@@ -408,6 +411,13 @@ class SvgHandler extends ImageHandler {
 		return true;
 	}
 
+	/**
+	 * @param string $srcPath
+	 * @param string $dstPath
+	 * @param int $width
+	 * @param int $height
+	 * @return string|void
+	 */
 	public static function rasterizeImagickExt( $srcPath, $dstPath, $width, $height ) {
 		$im = new Imagick( $srcPath );
 		$im->setBackgroundColor( 'transparent' );
@@ -423,6 +433,21 @@ class SvgHandler extends ImageHandler {
 		}
 	}
 
+	/**
+	 * Get a ThumbnailImage that represents an image that will be scaled
+	 * client side
+	 *
+	 * @stable to override
+	 * @param File $image File associated with this thumbnail
+	 * @param array $params Media handler parameters
+	 * @return ThumbnailImage
+	 */
+	protected function getClientScalingThumbnailImage( $image, $params ) {
+		$url = $image->modifyClientThumbUrl( $image->getUrl(), $params );
+		return new ThumbnailImage( $image, $url, null, $params );
+	}
+
+	/** @inheritDoc */
 	public function getThumbType( $ext, $mime, $params = null ) {
 		return [ 'png', 'image/png' ];
 	}
@@ -439,7 +464,8 @@ class SvgHandler extends ImageHandler {
 	public function getLongDesc( $file ) {
 		$metadata = $this->validateMetadata( $file->getMetadataArray() );
 		if ( isset( $metadata['error'] ) ) {
-			return wfMessage( 'svg-long-error', $metadata['error']['message'] )->text();
+			return wfMessage( 'svg-long-error', $metadata['error']['message'] )
+				->inLanguage( $this->getLanguage() )->escaped();
 		}
 
 		if ( $this->isAnimatedImage( $file ) ) {
@@ -448,7 +474,11 @@ class SvgHandler extends ImageHandler {
 			$msg = wfMessage( 'svg-long-desc' );
 		}
 
-		return $msg->numParams( $file->getWidth(), $file->getHeight() )->sizeParams( $file->getSize() )->parse();
+		return $msg
+			->numParams( $file->getWidth(), $file->getHeight() )
+			->sizeParams( $file->getSize() )
+			->inLanguage( $this->getLanguage() )
+			->parse();
 	}
 
 	/**
@@ -478,6 +508,10 @@ class SvgHandler extends ImageHandler {
 		];
 	}
 
+	/**
+	 * @param array $unser
+	 * @return array|null
+	 */
 	protected function validateMetadata( $unser ) {
 		if ( isset( $unser['version'] ) && $unser['version'] === self::SVG_METADATA_VERSION ) {
 			return $unser;
@@ -486,10 +520,12 @@ class SvgHandler extends ImageHandler {
 		return null;
 	}
 
+	/** @inheritDoc */
 	public function getMetadataType( $image ) {
 		return 'parsed-svg';
 	}
 
+	/** @inheritDoc */
 	public function isFileMetadataValid( $image ) {
 		$meta = $this->validateMetadata( $image->getMetadataArray() );
 		if ( !$meta ) {
@@ -503,6 +539,7 @@ class SvgHandler extends ImageHandler {
 		return self::METADATA_GOOD;
 	}
 
+	/** @inheritDoc */
 	protected function visibleMetadataFields() {
 		return [ 'objectname', 'imagedescription' ];
 	}
@@ -510,7 +547,7 @@ class SvgHandler extends ImageHandler {
 	/**
 	 * @param File $file
 	 * @param IContextSource|false $context
-	 * @return array[]|false
+	 * @return array<string,array[]>|false
 	 */
 	public function formatMetadata( $file, $context = false ) {
 		$result = [
@@ -559,11 +596,11 @@ class SvgHandler extends ImageHandler {
 	public function validateParam( $name, $value ) {
 		if ( in_array( $name, [ 'width', 'height' ] ) ) {
 			// Reject negative heights, widths
-			return ( $value > 0 );
+			return (int)$value > 0;
 		}
 		if ( $name === 'lang' ) {
 			// Validate $code
-			if ( $value === ''
+			if ( !is_string( $value ) || $value === ''
 				|| !LanguageCode::isWellFormedLanguageTag( $value )
 			) {
 				return false;
@@ -598,6 +635,7 @@ class SvgHandler extends ImageHandler {
 		return "$lang{$params['width']}px";
 	}
 
+	/** @inheritDoc */
 	public function parseParamString( $str ) {
 		$m = false;
 		// Language codes are supposed to be lowercase
@@ -613,6 +651,7 @@ class SvgHandler extends ImageHandler {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function getParamMap() {
 		return [ 'img_lang' => 'lang', 'img_width' => 'width' ];
 	}
@@ -630,6 +669,7 @@ class SvgHandler extends ImageHandler {
 		return $scriptParams;
 	}
 
+	/** @inheritDoc */
 	public function getCommonMetaArray( File $file ) {
 		$metadata = $this->validateMetadata( $file->getMetadataArray() );
 		if ( !$metadata || isset( $metadata['error'] ) ) {
@@ -652,3 +692,6 @@ class SvgHandler extends ImageHandler {
 		return $stdMetadata;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( SvgHandler::class, 'SvgHandler' );

@@ -1,37 +1,23 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
 use MediaWiki\Context\IContextSource;
+use MediaWiki\Exception\PermissionsError;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Preferences\PreferencesFactory;
 use MediaWiki\SpecialPage\SpecialPage;
+use MediaWiki\Specials\Forms\PreferencesFormOOUI;
 use MediaWiki\User\Options\UserOptionsManager;
 use MediaWiki\User\User;
 use OOUI\FieldLayout;
 use OOUI\SearchInputWidget;
-use PermissionsError;
-use PreferencesFormOOUI;
 
 /**
  * A special page that allows users to change their preferences
@@ -40,13 +26,9 @@ use PreferencesFormOOUI;
  */
 class SpecialPreferences extends SpecialPage {
 
-	private PreferencesFactory $preferencesFactory;
-	private UserOptionsManager $userOptionsManager;
+	private readonly PreferencesFactory $preferencesFactory;
+	private readonly UserOptionsManager $userOptionsManager;
 
-	/**
-	 * @param PreferencesFactory|null $preferencesFactory
-	 * @param UserOptionsManager|null $userOptionsManager
-	 */
 	public function __construct(
 		?PreferencesFactory $preferencesFactory = null,
 		?UserOptionsManager $userOptionsManager = null
@@ -58,13 +40,14 @@ class SpecialPreferences extends SpecialPage {
 		$this->userOptionsManager = $userOptionsManager ?? $services->getUserOptionsManager();
 	}
 
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$this->setHeaders();
-		$this->outputHeader();
 		$out = $this->getOutput();
 		$out->disallowUserJs(); # Prevent hijacked user scripts from sniffing passwords etc.
 
@@ -87,7 +70,10 @@ class SpecialPreferences extends SpecialPage {
 		if ( $session->get( 'specialPreferencesSaveSuccess' ) ) {
 			// Remove session data for the success message
 			$session->remove( 'specialPreferencesSaveSuccess' );
-			$out->addModuleStyles( 'mediawiki.notification.convertmessagebox.styles' );
+			$out->addModuleStyles( [
+				'mediawiki.codex.messagebox.styles',
+				'mediawiki.notification.convertmessagebox.styles'
+			] );
 
 			$out->addHTML(
 				Html::successBox(
@@ -101,11 +87,12 @@ class SpecialPreferences extends SpecialPage {
 			);
 		}
 
+		$this->outputHeader();
 		$this->addHelpLink( 'Help:Preferences' );
 
 		// Load the user from the primary DB to reduce CAS errors on double post (T95839)
 		if ( $this->getRequest()->wasPosted() ) {
-			$user = $this->getUser()->getInstanceForUpdate() ?: $this->getUser();
+			$user = $this->getUser()->getInstanceFromPrimary() ?? $this->getUser();
 		} else {
 			$user = $this->getUser();
 		}
@@ -122,7 +109,7 @@ class SpecialPreferences extends SpecialPage {
 		}
 		$out->addJsConfigVars( 'wgPreferencesTabs', $prefTabs );
 
-		$out->addHTML( new FieldLayout(
+		$out->addHTML( ( new FieldLayout(
 			new SearchInputWidget( [
 				'placeholder' => $this->msg( 'searchprefs' )->text(),
 			] ),
@@ -132,7 +119,7 @@ class SpecialPreferences extends SpecialPage {
 				'invisibleLabel' => true,
 				'infusable' => true,
 			]
-		) );
+		) )->toString() );
 		$htmlForm->show();
 	}
 
@@ -166,20 +153,24 @@ class SpecialPreferences extends SpecialPage {
 			->setTitle( $this->getPageTitle( 'reset' ) ) // Reset subpage
 			->setSubmitTextMsg( 'restoreprefs' )
 			->setSubmitDestructive()
-			->setSubmitCallback( [ $this, 'submitReset' ] )
+			->setSubmitCallback( $this->submitReset( ... ) )
 			->showCancel()
 			->setCancelTarget( $this->getPageTitle() )
 			->show();
 	}
 
+	/**
+	 * @param array $formData
+	 * @return bool
+	 */
 	public function submitReset( $formData ) {
 		if ( !$this->getAuthority()->isAllowed( 'editmyoptions' ) ) {
 			throw new PermissionsError( 'editmyoptions' );
 		}
 
-		$user = $this->getUser()->getInstanceForUpdate();
+		$user = $this->getUser();
 		$this->userOptionsManager->resetAllOptions( $user );
-		$user->saveSettings();
+		$this->userOptionsManager->saveOptions( $user );
 
 		// Set session data for the success message
 		$this->getRequest()->getSession()->set( 'specialPreferencesSaveSuccess', 1 );
@@ -190,13 +181,16 @@ class SpecialPreferences extends SpecialPage {
 		return true;
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'login';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialPreferences::class, 'SpecialPreferences' );
+// @codeCoverageIgnoreEnd

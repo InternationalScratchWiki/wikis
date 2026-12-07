@@ -2,11 +2,11 @@
 
 namespace MediaWiki\Deferred\LinksUpdate;
 
-use MediaWiki\DAO\WikiAwareEntity;
+use MediaWiki\JobQueue\Utils\PurgeJobUtils;
 use MediaWiki\Page\PageReferenceValue;
 use MediaWiki\Parser\ParserOutput;
+use MediaWiki\Parser\ParserOutputLinkTypes;
 use MediaWiki\Title\Title;
-use PurgeJobUtils;
 
 /**
  * imagelinks
@@ -27,21 +27,37 @@ class ImageLinksTable extends TitleLinksTable {
 	private $existingLinks;
 
 	public function setParserOutput( ParserOutput $parserOutput ) {
-		$this->newLinks = $parserOutput->getImages();
+		// Convert the format of the local links
+		$this->newLinks = [];
+		foreach (
+			$parserOutput->getLinkList( ParserOutputLinkTypes::MEDIA )
+			as [ 'link' => $link ]
+		) {
+			$this->newLinks[$link->getDBkey()] = 1;
+		}
 	}
 
+	/** @inheritDoc */
 	protected function getTableName() {
 		return 'imagelinks';
 	}
 
+	/** @inheritDoc */
 	protected function getFromField() {
 		return 'il_from';
 	}
 
-	protected function getExistingFields() {
-		return [ 'il_to' ];
+	/** @inheritDoc */
+	protected function getTargetIdField() {
+		return 'il_target_id';
 	}
 
+	/** @inheritDoc */
+	protected function getExistingFields() {
+		return [ 'lt_title' ];
+	}
+
+	/** @inheritDoc */
 	protected function getNewLinkIDs() {
 		foreach ( $this->newLinks as $link => $unused ) {
 			yield (string)$link;
@@ -57,49 +73,66 @@ class ImageLinksTable extends TitleLinksTable {
 		if ( $this->existingLinks === null ) {
 			$this->existingLinks = [];
 			foreach ( $this->fetchExistingRows() as $row ) {
-				$this->existingLinks[$row->il_to] = true;
+				$this->existingLinks[$row->lt_title] = true;
 			}
 		}
 		return $this->existingLinks;
 	}
 
+	/** @inheritDoc */
 	protected function getExistingLinkIDs() {
 		foreach ( $this->getExistingLinks() as $link => $unused ) {
 			yield (string)$link;
 		}
 	}
 
+	/** @inheritDoc */
 	protected function isExisting( $linkId ) {
 		return \array_key_exists( $linkId, $this->getExistingLinks() );
 	}
 
+	/** @inheritDoc */
 	protected function isInNewSet( $linkId ) {
 		return \array_key_exists( $linkId, $this->newLinks );
 	}
 
+	/** @inheritDoc */
 	protected function needForcedLinkRefresh() {
 		return $this->isCrossNamespaceMove();
 	}
 
+	/** @inheritDoc */
 	protected function insertLink( $linkId ) {
 		$this->insertRow( [
 			'il_from_namespace' => $this->getSourcePage()->getNamespace(),
-			'il_to' => $linkId
+			'il_target_id' => $this->linkTargetLookup->acquireLinkTargetId(
+				$this->makeTitle( $linkId ),
+				$this->getDB()
+			),
 		] );
 	}
 
+	/** @inheritDoc */
 	protected function deleteLink( $linkId ) {
-		$this->deleteRow( [ 'il_to' => $linkId ] );
+		$this->deleteRow( [
+			'il_target_id' => $this->linkTargetLookup->acquireLinkTargetId(
+				$this->makeTitle( $linkId ),
+				$this->getDB()
+			)
+		] );
 	}
 
+	/** @inheritDoc */
 	protected function makePageReferenceValue( $linkId ): PageReferenceValue {
-		return new PageReferenceValue( NS_FILE, $linkId, WikiAwareEntity::LOCAL );
+		return PageReferenceValue::localReference( NS_FILE, $linkId );
 	}
 
+	/** @inheritDoc */
 	protected function makeTitle( $linkId ): Title {
 		return Title::makeTitle( NS_FILE, $linkId );
 	}
 
+	/** @inheritDoc */
 	protected function deduplicateLinkIds( $linkIds ) {
 		if ( !is_array( $linkIds ) ) {
 			$linkIds = iterator_to_array( $linkIds );
@@ -127,5 +160,10 @@ class ImageLinksTable extends TitleLinksTable {
 		PurgeJobUtils::invalidatePages(
 			$this->getDB(), NS_FILE,
 			array_merge( $insertedLinks, $deletedLinks ) );
+	}
+
+	/** @inheritDoc */
+	protected function virtualDomain() {
+		return self::VIRTUAL_DOMAIN;
 	}
 }

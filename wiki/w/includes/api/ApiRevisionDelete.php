@@ -2,32 +2,18 @@
 /**
  * Copyright © 2013 Wikimedia Foundation and contributors
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @since 1.23
  */
 
 namespace MediaWiki\Api;
 
-use ChangeTags;
+use MediaWiki\ChangeTags\ChangeTags;
 use MediaWiki\Revision\RevisionRecord;
+use MediaWiki\RevisionDelete\RevisionDeleter;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
-use RevisionDeleter;
 use Wikimedia\ParamValidator\ParamValidator;
 
 /**
@@ -132,7 +118,7 @@ class ApiRevisionDelete extends ApiBase {
 		}
 
 		$list->reloadFromPrimary();
-		for ( $item = $list->reset(); $list->current(); $item = $list->next() ) {
+		foreach ( $list as $item ) {
 			$data['items'][$item->getId()] += $item->getApiData( $this->getResult() );
 		}
 
@@ -141,7 +127,7 @@ class ApiRevisionDelete extends ApiBase {
 		$result->addValue( null, $this->getModuleName(), $data );
 	}
 
-	private function extractStatusInfo( Status $status ) {
+	private function extractStatusInfo( Status $status ): array {
 		$ret = [
 			'status' => $status->isOK() ? 'Success' : 'Fail',
 		];
@@ -158,14 +144,17 @@ class ApiRevisionDelete extends ApiBase {
 		return $ret;
 	}
 
+	/** @inheritDoc */
 	public function mustBePosted() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isWriteMode() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'type' => [
@@ -199,10 +188,12 @@ class ApiRevisionDelete extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function needsToken() {
 		return 'csrf';
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		$title = Title::newMainPage()->getPrefixedText();
 		$mp = rawurlencode( $title );
@@ -217,6 +208,7 @@ class ApiRevisionDelete extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Revisiondelete';
 	}

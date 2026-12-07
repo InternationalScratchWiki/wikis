@@ -2,29 +2,16 @@
 /**
  * Functions related to the output of file content.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace Wikimedia\FileBackend;
 
-use HttpStatus;
-use Wikimedia\AtEase\AtEase;
+use Wikimedia\Http\HttpHeader;
+use Wikimedia\Http\HttpStatus;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Functions related to the output of file content
@@ -76,14 +63,9 @@ class HTTPFileStreamer {
 	 */
 	public function __construct( $path, array $params = [] ) {
 		$this->path = $path;
-
-		$this->obResetFunc = $params['obResetFunc'] ??
-			[ __CLASS__, 'resetOutputBuffers' ];
-
-		$this->streamMimeFunc = $params['streamMimeFunc'] ??
-			[ __CLASS__, 'contentTypeFromPath' ];
-
-		$this->headerFunc = $params['headerFunc'] ?? 'header';
+		$this->obResetFunc = $params['obResetFunc'] ?? self::resetOutputBuffers( ... );
+		$this->streamMimeFunc = $params['streamMimeFunc'] ?? self::contentTypeFromPath( ... );
+		$this->headerFunc = $params['headerFunc'] ?? HttpHeader::send( ... );
 	}
 
 	/**
@@ -103,7 +85,7 @@ class HTTPFileStreamer {
 		$headless = ( $flags & self::STREAM_HEADLESS );
 
 		// Don't stream it out as text/html if there was a PHP error
-		if ( $headers && headers_sent() ) {
+		if ( $headers && HttpHeader::headersSent() ) {
 			echo "Headers already sent, terminating.\n";
 			return false;
 		}
@@ -112,11 +94,10 @@ class HTTPFileStreamer {
 			? static function ( $header ) {
 				// no-op
 			}
-			: [ $this, 'header' ];
+			: $this->header( ... );
 
-		AtEase::suppressWarnings();
-		$info = stat( $this->path );
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$info = @stat( $this->path );
 
 		if ( !is_array( $info ) ) {
 			if ( $sendErrors ) {
@@ -127,13 +108,13 @@ class HTTPFileStreamer {
 
 		// Send Last-Modified HTTP header for client-side caching
 		$mtimeCT = new ConvertibleTimestamp( $info['mtime'] );
-		$headerFunc( 'Last-Modified: ' . $mtimeCT->getTimestamp( TS_RFC2822 ) );
+		$headerFunc( 'Last-Modified: ' . $mtimeCT->getTimestamp( TS::RFC2822 ) );
 
 		if ( ( $flags & self::STREAM_ALLOW_OB ) == 0 ) {
-			call_user_func( $this->obResetFunc );
+			( $this->obResetFunc )();
 		}
 
-		$type = call_user_func( $this->streamMimeFunc, $this->path );
+		$type = ( $this->streamMimeFunc )( $this->path );
 		if ( $type && $type != 'unknown/unknown' ) {
 			$headerFunc( "Content-type: $type" );
 		} else {
@@ -147,8 +128,11 @@ class HTTPFileStreamer {
 		// Don't send if client has up to date cache
 		if ( isset( $optHeaders['if-modified-since'] ) ) {
 			$modsince = preg_replace( '/;.*$/', '', $optHeaders['if-modified-since'] );
-			if ( $mtimeCT->getTimestamp( TS_UNIX ) <= strtotime( $modsince ) ) {
-				ini_set( 'zlib.output_compression', 0 );
+			if ( $mtimeCT->getTimestamp( TS::UNIX ) <= strtotime( $modsince ) ) {
+				if ( !defined( 'MW_PHPUNIT_TEST' ) ) {
+					// PHPUnit begins output, so avoid "headers already sent" warnings in tests.
+					ini_set( 'zlib.output_compression', 0 );
+				}
 				$headerFunc( 304 );
 				return true; // ok
 			}
@@ -215,8 +199,8 @@ class HTTPFileStreamer {
 	public static function send404Message( $fname, $flags = 0 ) {
 		if ( ( $flags & self::STREAM_HEADLESS ) == 0 ) {
 			HttpStatus::header( 404 );
-			header( 'Cache-Control: no-cache' );
-			header( 'Content-Type: text/html; charset=utf-8' );
+			HttpHeader::send( 'Cache-Control: no-cache' );
+			HttpHeader::send( 'Content-Type: text/html; charset=utf-8' );
 		}
 		$encFile = htmlspecialchars( $fname );
 		$encScript = htmlspecialchars( $_SERVER['SCRIPT_NAME'] );
@@ -277,28 +261,22 @@ class HTTPFileStreamer {
 	 * Determine the file type of a file based on the path
 	 *
 	 * @param string $filename Storage path or file system path
-	 * @return null|string
 	 */
-	protected static function contentTypeFromPath( $filename ) {
-		$ext = strrchr( $filename, '.' );
-		$ext = $ext ? strtolower( substr( $ext, 1 ) ) : '';
-
-		switch ( $ext ) {
-			case 'gif':
-				return 'image/gif';
-			case 'png':
-				return 'image/png';
-			case 'jpg':
-			case 'jpeg':
-				return 'image/jpeg';
-			// T366422: Support webp here as well for consistency
-			case 'webp':
-				return 'image/webp';
-		}
-
-		return 'unknown/unknown';
+	protected static function contentTypeFromPath( string $filename ): string {
+		$ext = strtolower( pathinfo( $filename, PATHINFO_EXTENSION ) );
+		return match ( $ext ) {
+			'gif' => 'image/gif',
+			'png' => 'image/png',
+			'jpg',
+			'jpeg' => 'image/jpeg',
+			'webp' => 'image/webp',
+			default => 'unknown/unknown',
+		};
 	}
 
+	/**
+	 * @param string|int $header
+	 */
 	private function header( $header ) {
 		if ( is_int( $header ) ) {
 			$header = HttpStatus::getHeader( $header );

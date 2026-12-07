@@ -2,21 +2,7 @@
 /**
  * Copyright © 2014 Wikimedia Foundation and contributors
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -24,6 +10,7 @@ namespace MediaWiki\Api;
 
 use MediaWiki\Context\DerivativeContext;
 use MediaWiki\Context\IContextSource;
+use MediaWiki\Debug\MWDebug;
 use MediaWiki\Html\Html;
 use MediaWiki\Html\HtmlHelper;
 use MediaWiki\Json\FormatJson;
@@ -31,16 +18,15 @@ use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
 use MediaWiki\Output\OutputPage;
-use MediaWiki\Parser\Parser;
-use MediaWiki\Parser\ParserOutput;
-use MediaWiki\Parser\ParserOutputFlags;
+use MediaWiki\Parser\Sanitizer;
 use MediaWiki\ResourceLoader as RL;
+use MediaWiki\Skin\SkinFactory;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Specials\SpecialVersion;
 use MediaWiki\Title\Title;
 use MediaWiki\Utils\ExtensionInfo;
-use SkinFactory;
 use Wikimedia\ParamValidator\ParamValidator;
+use Wikimedia\Parsoid\Core\SectionMetadata;
 use Wikimedia\Parsoid\Core\TOCData;
 use Wikimedia\RemexHtml\Serializer\SerializerNode;
 
@@ -51,15 +37,13 @@ use Wikimedia\RemexHtml\Serializer\SerializerNode;
  * @ingroup API
  */
 class ApiHelp extends ApiBase {
-	private SkinFactory $skinFactory;
 
 	public function __construct(
 		ApiMain $main,
 		string $action,
-		SkinFactory $skinFactory
+		private readonly SkinFactory $skinFactory,
 	) {
 		parent::__construct( $main, $action );
-		$this->skinFactory = $skinFactory;
 	}
 
 	public function execute() {
@@ -81,6 +65,12 @@ class ApiHelp extends ApiBase {
 		$out->disallowUserJs();
 		$out->reduceAllowedModules( RL\Module::TYPE_SCRIPTS, RL\Module::ORIGIN_NONE );
 		$context->setOutput( $out );
+
+		// If no parameters were passed (not even action=help), display the TOC.
+		// It's a special case for the landing page because it's much nicer with a TOC.
+		if ( !$context->getRequest()->getValues() ) {
+			$params['toc'] = true;
+		}
 
 		self::getHelp( $context, $modules, $params );
 
@@ -136,7 +126,7 @@ class ApiHelp extends ApiBase {
 	 *  - submodules: (bool) Include help for submodules of the current module
 	 *  - recursivesubmodules: (bool) Include help for submodules recursively
 	 *  - helptitle: (string) Title to link for additional modules' help. Should contain $1.
-	 *  - toc: (bool) Include a table of contents
+	 *  - toc: (bool) Include a table of contents (always included on landing page)
 	 *
 	 * @param IContextSource $context
 	 * @param ApiBase[]|ApiBase $modules
@@ -182,6 +172,12 @@ class ApiHelp extends ApiBase {
 
 		$options['recursivesubmodules'] = !empty( $options['recursivesubmodules'] );
 		$options['submodules'] = $options['recursivesubmodules'] || !empty( $options['submodules'] );
+		$haveModules = [];
+		$html = self::getHelpInternal( $context, $modules, $options, $haveModules );
+
+		if ( !empty( $options['toc'] ) && $haveModules ) {
+			$out->addTOCPlaceholder( new TOCData( ...array_values( $haveModules ) ) );
+		}
 
 		// Prepend lead
 		if ( empty( $options['nolead'] ) ) {
@@ -191,15 +187,6 @@ class ApiHelp extends ApiBase {
 			}
 		}
 
-		$haveModules = [];
-		$html = self::getHelpInternal( $context, $modules, $options, $haveModules );
-		if ( !empty( $options['toc'] ) && $haveModules ) {
-			$pout = new ParserOutput;
-			$pout->setTOCData( TOCData::fromLegacy( array_values( $haveModules ) ) );
-			$pout->setOutputFlag( ParserOutputFlags::SHOW_TOC );
-			$pout->setText( Parser::TOC_PLACEHOLDER );
-			$out->addParserOutput( $pout );
-		}
 		$out->addHTML( $html );
 
 		$helptitle = $options['helptitle'] ?? null;
@@ -340,15 +327,15 @@ class ApiHelp extends ApiBase {
 
 				$headerAttr['id'] = $anchor;
 
-				// T326687: Maybe transition to using a SectionMetadata object?
-				$haveModules[$anchor] = [
-					'toclevel' => count( $tocnumber ),
-					'level' => $level,
-					'anchor' => $anchor,
-					'line' => $headerContent,
-					'number' => implode( '.', $tocnumber ),
-					'index' => '',
-				];
+				$haveModules[$anchor] = new SectionMetadata(
+					tocLevel: count( $tocnumber ),
+					hLevel: $level,
+					line: $headerContent,
+					number: implode( '.', $tocnumber ),
+					index: (string)( 1 + count( $haveModules ) ),
+					anchor: $anchor,
+					linkAnchor: Sanitizer::escapeIdForLink( $anchor ),
+				);
 				if ( empty( $options['noheader'] ) ) {
 					$help['header'] .= Html::rawElement(
 						'h' . min( 6, $level ),
@@ -426,13 +413,14 @@ class ApiHelp extends ApiBase {
 					)
 				);
 
-				$link = SpecialPage::getTitleFor( 'Version', 'License/' . $sourceInfo['name'] );
+				$linkText = SpecialPage::getTitleFor( 'Version', 'License/' . $sourceInfo['name'] )
+					->getPrefixedText();
 				if ( isset( $sourceInfo['license-name'] ) ) {
-					$msg = $context->msg( 'api-help-license', $link,
+					$msg = $context->msg( 'api-help-license', $linkText,
 						Html::element( 'span', [ 'dir' => 'ltr', 'lang' => 'en' ], $sourceInfo['license-name'] )
 					);
 				} elseif ( ExtensionInfo::getLicenseFileNames( dirname( $sourceInfo['path'] ) ) ) {
-					$msg = $context->msg( 'api-help-license-noname', $link );
+					$msg = $context->msg( 'api-help-license-noname', $linkText );
 				} else {
 					$msg = $context->msg( 'api-help-license-unknown' );
 				}
@@ -662,7 +650,6 @@ class ApiHelp extends ApiBase {
 				'noheader' => false,
 			] + $options;
 
-			// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 			if ( $options['submodules'] && $module->getModuleManager() ) {
 				$manager = $module->getModuleManager();
 				$submodules = [];
@@ -681,10 +668,29 @@ class ApiHelp extends ApiBase {
 				);
 			}
 
-			$module->modifyHelp( $help, $suboptions, $haveModules );
+			if (
+				$module instanceof ApiMain ||
+				MWDebug::detectDeprecatedOverride( $module, ApiBase::class, 'modifyHelp', '1.47' )
+			) {
+				$module->modifyHelp( $help, $suboptions, $haveModules );
+			}
 
-			$module->getHookRunner()->onAPIHelpModifyOutput( $module, $help,
-				$suboptions, $haveModules );
+			if ( $module->getHookContainer()->isRegistered( 'APIHelpModifyOutput' ) ) {
+				// Hook is also deprecated since 1.47
+				if ( !empty( $suboptions['toc'] ) ) {
+					$haveModules = array_map(
+						static fn ( $s )=>$s->toLegacy(), $haveModules
+					);
+				}
+				$module->getHookRunner()->onAPIHelpModifyOutput(
+					$module, $help, $suboptions, $haveModules
+				);
+				if ( !empty( $suboptions['toc'] ) ) {
+					$haveModules = array_map(
+						static fn ( $s )=>SectionMetadata::fromLegacy( $s ), $haveModules
+					);
+				}
+			}
 
 			$out .= implode( "\n", $help );
 		}
@@ -692,14 +698,17 @@ class ApiHelp extends ApiBase {
 		return $out;
 	}
 
+	/** @inheritDoc */
 	public function shouldCheckMaxlag() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function isReadMode() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function getCustomPrinter() {
 		$params = $this->extractRequestParams();
 		if ( $params['wrap'] ) {
@@ -711,6 +720,7 @@ class ApiHelp extends ApiBase {
 		return new ApiFormatRaw( $main, $errorPrinter );
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'modules' => [
@@ -724,13 +734,14 @@ class ApiHelp extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=help'
 				=> 'apihelp-help-example-main',
 			'action=help&modules=query&submodules=1'
 				=> 'apihelp-help-example-submodules',
-			'action=help&recursivesubmodules=1'
+			'action=help&recursivesubmodules=1&toc'
 				=> 'apihelp-help-example-recursive',
 			'action=help&modules=help'
 				=> 'apihelp-help-example-help',
@@ -739,6 +750,7 @@ class ApiHelp extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return [
 			'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Main_page',

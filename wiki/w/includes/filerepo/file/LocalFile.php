@@ -1,50 +1,56 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-use MediaWiki\CommentStore\CommentStoreComment;
+namespace MediaWiki\FileRepo\File;
+
+use InvalidArgumentException;
 use MediaWiki\Content\ContentHandler;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\Deferred\AutoCommitUpdate;
 use MediaWiki\Deferred\DeferredUpdates;
 use MediaWiki\Deferred\LinksUpdate\LinksUpdate;
 use MediaWiki\Deferred\SiteStatsUpdate;
-use MediaWiki\FileRepo\File\FileSelectQueryBuilder;
+use MediaWiki\FileRepo\FileBackendDBRepoWrapper;
+use MediaWiki\FileRepo\FileRepo;
+use MediaWiki\FileRepo\LocalRepo;
+use MediaWiki\JobQueue\Jobs\HTMLCacheUpdateJob;
+use MediaWiki\JobQueue\Jobs\ThumbnailRenderJob;
 use MediaWiki\Language\Language;
 use MediaWiki\Logger\LoggerFactory;
+use MediaWiki\Logging\LogEntryBase;
+use MediaWiki\Logging\ManualLogEntry;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Media\MediaHandler;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\Article;
+use MediaWiki\Page\WikiFilePage;
 use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Permissions\Authority;
+use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Status\Status;
+use MediaWiki\Storage\PageUpdater;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityValue;
+use MediaWiki\Utils\MWFileProps;
+use MediaWiki\WikiMap\WikiMap;
+use RuntimeException;
+use stdClass;
+use UnexpectedValueException;
 use Wikimedia\FileBackend\FileBackend;
 use Wikimedia\FileBackend\FileBackendError;
 use Wikimedia\FileBackend\FSFile\FSFile;
+use Wikimedia\LockManager\LockManager;
 use Wikimedia\Rdbms\Blob;
-use Wikimedia\Rdbms\Database;
 use Wikimedia\Rdbms\IDBAccessObject;
 use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\IResultWrapper;
 use Wikimedia\Rdbms\SelectQueryBuilder;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Local file in the wiki's own database.
@@ -65,7 +71,7 @@ use Wikimedia\Rdbms\SelectQueryBuilder;
  * The convenience services $services->getRepoGroup()->getLocalRepo()->newFile()
  * and $services->getRepoGroup()->findFile() should be sufficient in most cases.
  *
- * @TODO: DI - Instead of using MediaWikiServices::getInstance(), a service should
+ * @todo DI - Instead of using MediaWikiServices::getInstance(), a service should
  * ideally accept a RepoGroup in its constructor and then, use $this->repoGroup->findFile()
  * and $this->repoGroup->getLocalRepo()->newFile().
  *
@@ -94,6 +100,12 @@ class LocalFile extends File {
 
 	/** @var bool Does the file exist on disk? (loadFromXxx) */
 	protected $fileExists;
+
+	/** @var int Id of the file */
+	private $fileId;
+
+	/** @var int Id of the file type */
+	private $fileTypeId;
 
 	/** @var int Image width */
 	protected $width;
@@ -147,6 +159,12 @@ class LocalFile extends File {
 	/** @var int Bitfield akin to rev_deleted */
 	protected $deleted;
 
+	/** @var int id in file table, null on read old */
+	protected $file_id;
+
+	/** @var int id in filerevision table, null on read old */
+	protected $filerevision_id;
+
 	/** @var string */
 	protected $repoClass = LocalRepo::class;
 
@@ -168,14 +186,14 @@ class LocalFile extends File {
 	/** @var UserIdentity|null Uploader */
 	private $user;
 
-	/** @var string Description of current revision of the file */
+	/** @var string Description of latest revision of the file */
 	private $description;
 
-	/** @var string TS_MW timestamp of the last change of the file description */
+	/** @var string TS::MW timestamp of the last change of the file description */
 	private $descriptionTouched;
 
 	/** @var bool Whether the row was upgraded on load */
-	private $upgraded;
+	private $upgraded = false;
 
 	/** @var bool Whether the row was scheduled to upgrade on load */
 	private $upgrading;
@@ -191,6 +209,9 @@ class LocalFile extends File {
 
 	/** @var MetadataStorageHelper */
 	private $metadataStorageHelper;
+
+	/** @var int */
+	private $migrationStage = SCHEMA_COMPAT_OLD;
 
 	// @note: higher than IDBAccessObject constants
 	private const LOAD_ALL = 16; // integer; load all the lazy fields too (like metadata)
@@ -208,10 +229,8 @@ class LocalFile extends File {
 	 * @param Title $title
 	 * @param LocalRepo $repo
 	 * @param null $unused
-	 *
-	 * @return static
 	 */
-	public static function newFromTitle( $title, $repo, $unused = null ) {
+	public static function newFromTitle( $title, $repo, $unused = null ): static {
 		return new static( $title, $repo );
 	}
 
@@ -223,10 +242,8 @@ class LocalFile extends File {
 	 *
 	 * @param stdClass $row
 	 * @param LocalRepo $repo
-	 *
-	 * @return static
 	 */
-	public static function newFromRow( $row, $repo ) {
+	public static function newFromRow( $row, $repo ): static {
 		$title = Title::makeTitle( NS_FILE, $row->img_name );
 		$file = new static( $title, $repo );
 		$file->loadFromRow( $row );
@@ -245,7 +262,7 @@ class LocalFile extends File {
 	 * @param string|false $timestamp MW_timestamp (optional)
 	 * @return static|false
 	 */
-	public static function newFromKey( $sha1, $repo, $timestamp = false ) {
+	public static function newFromKey( $sha1, $repo, $timestamp = false ): static|false {
 		$dbr = $repo->getReplicaDB();
 		$queryBuilder = FileSelectQueryBuilder::newForFile( $dbr );
 
@@ -284,6 +301,7 @@ class LocalFile extends File {
 	 * @phan-return array{tables:string[],fields:string[],joins:array}
 	 */
 	public static function getQueryInfo( array $options = [] ) {
+		wfDeprecated( __METHOD__, '1.41' );
 		$dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
 		$queryInfo = FileSelectQueryBuilder::newForFile( $dbr, $options )->getQueryInfo();
 		// needs remapping...
@@ -304,6 +322,9 @@ class LocalFile extends File {
 	public function __construct( $title, $repo ) {
 		parent::__construct( $title, $repo );
 		$this->metadataStorageHelper = new MetadataStorageHelper( $repo );
+		$this->migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::FileSchemaMigrationStage
+		);
 
 		$this->assertRepoDefined();
 		$this->assertTitleDefined();
@@ -344,9 +365,7 @@ class LocalFile extends File {
 		$cachedValues = $cache->getWithSetCallback(
 			$key,
 			$cache::TTL_WEEK,
-			function ( $oldValue, &$ttl, array &$setOpts ) use ( $cache ) {
-				$setOpts += Database::getCacheSetOptions( $this->repo->getReplicaDB() );
-
+			function ( $oldValue, &$ttl ) use ( $cache ) {
 				$this->loadFromDB( IDBAccessObject::READ_NORMAL );
 
 				$fields = $this->getCacheFields( '' );
@@ -386,9 +405,7 @@ class LocalFile extends File {
 					}
 				}
 
-				if ( $this->fileExists ) {
-					$ttl = $cache->adaptiveTTL( (int)wfTimestamp( TS_UNIX, $this->timestamp ), $ttl );
-				} else {
+				if ( !$this->fileExists ) {
 					$ttl = $cache::TTL_DAY;
 				}
 
@@ -413,6 +430,14 @@ class LocalFile extends File {
 	 * Purge the file object/metadata cache
 	 */
 	public function invalidateCache() {
+		// RepoGroup::findFile() has a process cache of file existence and non-existence. Drop
+		// the entry for this file, or a later caller can get a stale result. For example, a
+		// parse of the description page before the upload caches that the file is missing.
+		$title = $this->getTitle();
+		if ( $title ) {
+			MediaWikiServices::getInstance()->getRepoGroup()->clearCache( $title );
+		}
+
 		$key = $this->getCacheKey();
 		if ( !$key ) {
 			return;
@@ -545,15 +570,15 @@ class LocalFile extends File {
 	private function loadExtraFieldsWithTimestamp( IReadableDatabase $dbr, $fname ) {
 		$fieldMap = false;
 
-		$queryBuilder = FileSelectQueryBuilder::newForFile( $dbr, [ 'omit-nonlazy' ] );
+		$queryBuilder = FileSelectQueryBuilder::newForFile( $dbr );
 		$queryBuilder->where( [ 'img_name' => $this->getName() ] )
 			->andWhere( [ 'img_timestamp' => $dbr->timestamp( $this->getTimestamp() ) ] );
 		$row = $queryBuilder->caller( $fname )->fetchRow();
 		if ( $row ) {
 			$fieldMap = $this->unprefixRow( $row, 'img_' );
 		} else {
-			# File may have been uploaded over in the meantime; check the old versions
-			$queryBuilder = FileSelectQueryBuilder::newForOldFile( $dbr, [ 'omit-nonlazy' ] );
+			// File may have been uploaded over in the meantime; check the old versions
+			$queryBuilder = FileSelectQueryBuilder::newForOldFile( $dbr );
 			$row = $queryBuilder->where( [ 'oi_name' => $this->getName() ] )
 				->andWhere( [ 'oi_timestamp' => $dbr->timestamp( $this->getTimestamp() ) ] )
 				->caller( __METHOD__ )->fetchRow();
@@ -575,7 +600,7 @@ class LocalFile extends File {
 		$prefixLength = strlen( $prefix );
 
 		// Double check prefix once
-		if ( substr( array_key_first( $array ), 0, $prefixLength ) !== $prefix ) {
+		if ( !str_starts_with( array_key_first( $array ), $prefix ) ) {
 			throw new InvalidArgumentException( __METHOD__ . ': incorrect $prefix parameter' );
 		}
 
@@ -620,7 +645,7 @@ class LocalFile extends File {
 			$unprefixed['actor'] ?? null
 		);
 
-		$this->timestamp = wfTimestamp( TS_MW, $unprefixed['timestamp'] );
+		$this->timestamp = wfTimestamp( TS::MW, $unprefixed['timestamp'] );
 
 		$this->loadMetadataFromDbFieldValue(
 			$this->repo->getReplicaDB(), $unprefixed['metadata'] );
@@ -657,7 +682,7 @@ class LocalFile extends File {
 				'name', 'media_type', 'description_text', 'description_data',
 				'description_cid', 'user', 'user_text', 'actor', 'timestamp',
 				'metadata', 'major_mime', 'minor_mime', 'sha1', 'size', 'width',
-				'height', 'bits'
+				'height', 'bits', 'file_id', 'filerevision_id'
 			]
 		);
 		if ( $extraFields ) {
@@ -742,7 +767,7 @@ class LocalFile extends File {
 					} else {
 						$this->reserializeMetadata();
 					}
-				} catch ( LocalFileLockError $e ) {
+				} catch ( LocalFileLockError ) {
 					// let the other process handle it (or do it next time)
 				}
 			} );
@@ -757,15 +782,124 @@ class LocalFile extends File {
 	}
 
 	/**
+	 * This is mostly for the migration period.
+	 *
+	 * Since 1.44
+	 * @return int|false
+	 */
+	public function getFileIdFromName() {
+		if ( !$this->fileId ) {
+			$dbw = $this->repo->getPrimaryDB();
+			$id = $dbw->newSelectQueryBuilder()
+				->select( 'file_id' )
+				->from( 'file' )
+				->where( [
+					'file_name' => $this->getName(),
+					'file_deleted' => 0
+				] )
+				->caller( __METHOD__ )
+				->fetchField();
+			$this->fileId = $id;
+		}
+
+		return $this->fileId;
+	}
+
+	/**
+	 * This is mostly for the migration period.
+	 *
+	 * @internal
+	 * @return int
+	 */
+	public function acquireFileIdFromName() {
+		$dbw = $this->repo->getPrimaryDB();
+		$id = $this->getFileIdFromName();
+		if ( $id ) {
+			return $id;
+		}
+		$id = $dbw->newSelectQueryBuilder()
+			->select( 'file_id' )
+			->from( 'file' )
+			->where( [
+				'file_name' => $this->getName(),
+			] )
+			->caller( __METHOD__ )
+			->fetchField();
+		if ( !$id ) {
+			$dbw->newInsertQueryBuilder()
+				->insertInto( 'file' )
+				->row( [
+					'file_name' => $this->getName(),
+					// The value will be updated later
+					'file_latest' => 0,
+					'file_deleted' => 0,
+					'file_type' => $this->getFileTypeId(),
+				] )
+				->caller( __METHOD__ )->execute();
+			$insertId = $dbw->insertId();
+			if ( !$insertId ) {
+				throw new RuntimeException( 'File entry could not be inserted' );
+			}
+			return $insertId;
+		} else {
+			// Undelete
+			$dbw->newUpdateQueryBuilder()
+				->update( 'file' )
+				->set( [ 'file_deleted' => 0 ] )
+				->where( [ 'file_id' => $id ] )
+				->caller( __METHOD__ )->execute();
+			return $id;
+		}
+	}
+
+	protected function getFileTypeId(): int {
+		if ( $this->fileTypeId ) {
+			return $this->fileTypeId;
+		}
+		[ $major, $minor ] = self::splitMime( $this->mime );
+		$dbw = $this->repo->getPrimaryDB();
+		$id = $dbw->newSelectQueryBuilder()
+			->select( 'ft_id' )
+			->from( 'filetypes' )
+			->where( [
+				'ft_media_type' => $this->getMediaType(),
+				'ft_major_mime' => $major,
+				'ft_minor_mime' => $minor,
+			] )
+			->caller( __METHOD__ )
+			->fetchField();
+		if ( $id ) {
+			$this->fileTypeId = $id;
+			return $id;
+		}
+		$dbw->newInsertQueryBuilder()
+			->insertInto( 'filetypes' )
+			->row( [
+				'ft_media_type' => $this->getMediaType(),
+				'ft_major_mime' => $major,
+				'ft_minor_mime' => $minor,
+			] )
+			->caller( __METHOD__ )->execute();
+
+		$id = $dbw->insertId();
+		if ( !$id ) {
+			throw new RuntimeException( 'File entry could not be inserted' );
+		}
+
+		$this->fileTypeId = $id;
+		return $id;
+	}
+
+	/**
 	 * Fix assorted version-related problems with the image row by reloading it from the file
 	 * @stable to override
 	 */
 	public function upgradeRow() {
 		$dbw = $this->repo->getPrimaryDB();
 
-		// Make a DB query condition that will fail to match the image row if the
-		// image was reuploaded while the upgrade was in process.
-		$freshnessCondition = [ 'img_timestamp' => $dbw->timestamp( $this->getTimestamp() ) ];
+		// Store the timestamp to use in the freshness condition. This will fail to match
+		// the image row if the image was reuploaded while the upgrade was in process.
+		$freshnessTimestamp = $dbw->timestamp( $this->getTimestamp() );
 
 		$this->loadFromFile();
 
@@ -780,22 +914,49 @@ class LocalFile extends File {
 
 		wfDebug( __METHOD__ . ': upgrading ' . $this->getName() . " to the current schema" );
 
-		$dbw->newUpdateQueryBuilder()
-			->update( 'image' )
-			->set( [
-				'img_size' => $this->size,
-				'img_width' => $this->width,
-				'img_height' => $this->height,
-				'img_bits' => $this->bits,
-				'img_media_type' => $this->media_type,
-				'img_major_mime' => $major,
-				'img_minor_mime' => $minor,
-				'img_metadata' => $this->getMetadataForDb( $dbw ),
-				'img_sha1' => $this->sha1,
-			] )
-			->where( [ 'img_name' => $this->getName() ] )
-			->andWhere( $freshnessCondition )
-			->caller( __METHOD__ )->execute();
+		$metadata = $this->getMetadataForDb( $dbw );
+		if ( $this->migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+			$dbw->newUpdateQueryBuilder()
+				->update( 'image' )
+				->set( [
+					'img_size' => $this->size,
+					'img_width' => $this->width,
+					'img_height' => $this->height,
+					'img_bits' => $this->bits,
+					'img_media_type' => $this->media_type,
+					'img_major_mime' => $major,
+					'img_minor_mime' => $minor,
+					'img_metadata' => $metadata,
+					'img_sha1' => $this->sha1,
+				] )
+				->where( [ 'img_name' => $this->getName() ] )
+				->andWhere( [ 'img_timestamp' => $freshnessTimestamp ] )
+				->caller( __METHOD__ )->execute();
+		}
+
+		if ( $this->migrationStage & SCHEMA_COMPAT_WRITE_NEW ) {
+			$fileId = $this->acquireFileIdFromName();
+			// Clear the cached file type ID so it will be recalculated with the new MIME type
+			$this->fileTypeId = 0;
+			$dbw->newUpdateQueryBuilder()
+				->update( 'file' )
+				->set( [ 'file_type' => $this->getFileTypeId() ] )
+				->where( [ 'file_id' => $fileId ] )
+				->caller( __METHOD__ )->execute();
+			$dbw->newUpdateQueryBuilder()
+				->update( 'filerevision' )
+				->set( [
+					'fr_size' => $this->size,
+					'fr_width' => $this->width,
+					'fr_height' => $this->height,
+					'fr_bits' => $this->bits,
+					'fr_metadata' => $metadata,
+					'fr_sha1' => $this->sha1,
+				] )
+				->where( [ 'fr_file' => $fileId ] )
+				->andWhere( [ 'fr_timestamp' => $freshnessTimestamp ] )
+				->caller( __METHOD__ )->execute();
+		}
 
 		$this->invalidateCache();
 
@@ -811,14 +972,25 @@ class LocalFile extends File {
 			return;
 		}
 		$dbw = $this->repo->getPrimaryDB();
-		$dbw->newUpdateQueryBuilder()
-			->update( 'image' )
-			->set( [ 'img_metadata' => $this->getMetadataForDb( $dbw ) ] )
-			->where( [
-				'img_name' => $this->name,
-				'img_timestamp' => $dbw->timestamp( $this->timestamp ),
-			] )
-			->caller( __METHOD__ )->execute();
+		$metadata = $this->getMetadataForDb( $dbw );
+		if ( $this->migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+			$dbw->newUpdateQueryBuilder()
+				->update( 'image' )
+				->set( [ 'img_metadata' => $metadata ] )
+				->where( [
+					'img_name' => $this->name,
+					'img_timestamp' => $dbw->timestamp( $this->timestamp ),
+				] )
+				->caller( __METHOD__ )->execute();
+		}
+		if ( $this->migrationStage & SCHEMA_COMPAT_WRITE_NEW ) {
+			$dbw->newUpdateQueryBuilder()
+				->update( 'filerevision' )
+				->set( [ 'fr_metadata' => $metadata ] )
+				->where( [ 'fr_file' => $this->acquireFileIdFromName() ] )
+				->andWhere( [ 'fr_timestamp' => $dbw->timestamp( $this->getTimestamp() ) ] )
+				->caller( __METHOD__ )->execute();
+		}
 		$this->upgraded = true;
 	}
 
@@ -831,9 +1003,10 @@ class LocalFile extends File {
 	 * If major_mime/minor_mime are given, $this->mime will also be set.
 	 *
 	 * @stable to override
+	 * @unstable to call
 	 * @param array $info
 	 */
-	protected function setProps( $info ) {
+	public function setProps( $info ) {
 		$this->dataLoaded = true;
 		$fields = $this->getCacheFields( '' );
 		$fields[] = 'fileExists';
@@ -888,7 +1061,7 @@ class LocalFile extends File {
 	/** splitMime inherited */
 	/** getName inherited */
 	/** getTitle inherited */
-	/** getURL inherited */
+	/** getUrl inherited */
 	/** getViewURL inherited */
 	/** getPath inherited */
 	/** isVisible inherited */
@@ -976,35 +1149,13 @@ class LocalFile extends File {
 	}
 
 	/**
-	 * Get short description URL for a file based on the page ID.
-	 * @stable to override
-	 *
-	 * @return string|null
-	 * @since 1.27
-	 */
-	public function getDescriptionShortUrl() {
-		if ( !$this->title ) {
-			return null; // Avoid hard failure when the file does not exist. T221812
-		}
-
-		$pageId = $this->title->getArticleID();
-
-		if ( $pageId ) {
-			$url = $this->repo->makeUrl( [ 'curid' => $pageId ] );
-			if ( $url !== false ) {
-				return $url;
-			}
-		}
-		return null;
-	}
-
-	/**
 	 * Get handler-specific metadata as a serialized string
 	 *
-	 * @deprecated since 1.37 use getMetadataArray() or getMetadataItem()
+	 * @deprecated since 1.37 use getMetadataArray() or getMetadataItems()
 	 * @return string
 	 */
 	public function getMetadata() {
+		wfDeprecated( __METHOD__, '1.37' ); // since 1.47
 		$data = $this->getMetadataArray();
 		if ( !$data ) {
 			return '';
@@ -1039,11 +1190,17 @@ class LocalFile extends File {
 		$this->load( self::LOAD_ALL );
 		$result = [];
 		$addresses = [];
+		$logger = LoggerFactory::getInstance( 'LocalFile' );
 		foreach ( $itemNames as $itemName ) {
 			if ( array_key_exists( $itemName, $this->metadataArray ) ) {
 				$result[$itemName] = $this->metadataArray[$itemName];
 			} elseif ( isset( $this->unloadedMetadataBlobs[$itemName] ) ) {
 				$addresses[$itemName] = $this->unloadedMetadataBlobs[$itemName];
+			} else {
+				$logger->debug(
+					"Metadata item {item} not present in {file}",
+					[ 'item' => $itemName, 'file' => $this->getName() ]
+				);
 			}
 		}
 
@@ -1055,6 +1212,11 @@ class LocalFile extends File {
 				if ( $value !== null ) {
 					$result[$itemName] = $value;
 					$this->metadataArray[$itemName] = $value;
+				} else {
+					$logger->warning(
+						"Could not retrieve metadata item {item} stored at {address} for {file}",
+						[ 'item' => $itemName, 'address' => $address, 'file' => $this->getName() ]
+					);
 				}
 			}
 		}
@@ -1178,7 +1340,7 @@ class LocalFile extends File {
 			}
 		} else {
 			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
-			$data = @unserialize( $metadataString );
+			$data = @unserialize( $metadataString, [ 'allowed_classes' => false ] );
 			if ( !is_array( $data ) ) {
 				// Legacy error encoding
 				$data = [ '_error' => $metadataString ];
@@ -1288,19 +1450,50 @@ class LocalFile extends File {
 					$files[] = $file;
 				}
 			}
-		} catch ( FileBackendError $e ) {
+		} catch ( FileBackendError ) {
 		} // suppress (T56674)
 
 		return $files;
 	}
 
 	/**
+	 * Return base URL to the original file without any provenance
+	 *
+	 * NOTE: This exists solely for use by LocalFile::purgeCache and must not be stored
+	 * anywhere or returned in any API or HTML response. Use File::getUrl() instead.
+	 *
+	 * This was deemed the least bad workaround for T425216, until there is consistent URL
+	 * normalization between GET and PURGE requests for CDN caching.
+	 *
+	 * 1. Moving the stable interface from File::getUrl to File::getUrlRaw is a breaking change.
+	 * 2. Moving appendRequestProvenance() out of File::getUrl to all callers (except
+	 *    LocalFile::purgeCache) is a footgun that would perpetually create bugs.
+	 * 3. If LocalFile::getUrl had its own implementation, then abstracting a local
+	 *    LocalFile::getUrlRaw helper from it would work well, but LocalFile doesn't have/need
+	 *    its own getUrl implementation. We could duplicate File::getUrl as LocalFile::getUrlRaw
+	 *    and beg to keep them in sync.
+	 * 4. Providing this helper in the parent as private File::getUrlRaw doesn't work because
+	 *    LocalFile::purgeCache is in a subclass and so we'd need it protected with @internal.
+	 *    This is not too bad, but makes the File class harder to understand.
+	 *
+	 * The below is basically number 3, but named with a limited purpose.
+	 *
+	 * @return string
+	 */
+	private function getUrlForPurge() {
+		// NOTE: Keep in sync with File::getUrl
+		$this->assertRepoDefined();
+		$ext = $this->getExtension();
+		return $this->repo->getZoneUrl( 'public', $ext ) . '/' . $this->getUrlRel();
+	}
+
+	/**
 	 * Delete all previously generated thumbnails, refresh metadata in memcached and purge the CDN.
+	 *
+	 * @note This used to purge old thumbnails as well, but doesn't anymore.
+	 *
 	 * @stable to override
-	 *
 	 * @param array $options An array potentially with the key forThumbRefresh.
-	 *
-	 * @note This used to purge old thumbnails by default as well, but doesn't anymore.
 	 */
 	public function purgeCache( $options = [] ) {
 		// Refresh metadata in memcached, but don't touch thumbnails or CDN
@@ -1311,9 +1504,9 @@ class LocalFile extends File {
 		$this->purgeThumbnails( $options );
 
 		// Purge CDN cache for this file
-		$hcu = MediaWikiServices::getInstance()->getHtmlCacheUpdater();
+		$hcu = MediaWikiServices::getInstance()->getHTMLCacheUpdater();
 		$hcu->purgeUrls(
-			$this->getUrl(),
+			$this->getUrlForPurge(),
 			!empty( $options['forThumbRefresh'] )
 				? $hcu::PURGE_PRESEND // just a manual purge
 				: $hcu::PURGE_INTENT_TXROUND_REFLECTED
@@ -1342,7 +1535,7 @@ class LocalFile extends File {
 		$this->getHookRunner()->onLocalFilePurgeThumbnails( $this, $archiveName, $urls );
 
 		// Purge the CDN
-		$hcu = MediaWikiServices::getInstance()->getHtmlCacheUpdater();
+		$hcu = MediaWikiServices::getInstance()->getHTMLCacheUpdater();
 		$hcu->purgeUrls( $urls, $hcu::PURGE_PRESEND );
 	}
 
@@ -1377,7 +1570,7 @@ class LocalFile extends File {
 		$this->getHookRunner()->onLocalFilePurgeThumbnails( $this, false, $urls );
 
 		// Purge the CDN
-		$hcu = MediaWikiServices::getInstance()->getHtmlCacheUpdater();
+		$hcu = MediaWikiServices::getInstance()->getHTMLCacheUpdater();
 		$hcu->purgeUrls(
 			$urls,
 			!empty( $options['forThumbRefresh'] )
@@ -1481,11 +1674,11 @@ class LocalFile extends File {
 		}
 
 		$dbr = $this->repo->getReplicaDB();
-		$oldFileQuery = OldLocalFile::getQueryInfo();
+		$oldFileQuery = FileSelectQueryBuilder::newForOldFile( $dbr )->getQueryInfo();
 
 		$tables = $oldFileQuery['tables'];
 		$fields = $oldFileQuery['fields'];
-		$join_conds = $oldFileQuery['joins'];
+		$join_conds = $oldFileQuery['join_conds'];
 		$conds = $opts = [];
 		$eq = $inc ? '=' : '';
 		$conds[] = $dbr->expr( 'oi_name', '=', $this->title->getDBkey() );
@@ -1614,7 +1807,7 @@ class LocalFile extends File {
 	 * @param Authority|null $uploader object or null to use the context authority
 	 * @param string[] $tags Change tags to add to the log entry and page revision.
 	 *   (This doesn't check $uploader's permissions.)
-	 * @param bool $createNullRevision Set to false to avoid creation of a null revision on file
+	 * @param bool $createDummyRevision Set to false to avoid creation of a dummy revision on file
 	 *   upload, see T193621
 	 * @param bool $revert If this file upload is a revert
 	 * @return Status On success, the value member contains the
@@ -1622,7 +1815,7 @@ class LocalFile extends File {
 	 */
 	public function upload( $src, $comment, $pageText, $flags = 0, $props = false,
 		$timestamp = false, ?Authority $uploader = null, $tags = [],
-		$createNullRevision = true, $revert = false
+		$createDummyRevision = true, $revert = false
 	) {
 		if ( $this->getRepo()->getReadOnlyReason() !== false ) {
 			return $this->readOnlyFatalStatus();
@@ -1652,7 +1845,7 @@ class LocalFile extends File {
 				// property using serialize(). Normally the metadata property
 				// comes from MWFileProps, in which case it won't be a string.
 				// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
-				$metadata = @unserialize( $props['metadata'] );
+				$metadata = @unserialize( $props['metadata'], [ 'allowed_classes' => false ] );
 			} else {
 				$metadata = $props['metadata'];
 			}
@@ -1686,7 +1879,7 @@ class LocalFile extends File {
 				$props,
 				$timestamp,
 				$tags,
-				$createNullRevision,
+				$createDummyRevision,
 				$revert
 			);
 			if ( !$uploadStatus->isOK() ) {
@@ -1713,7 +1906,7 @@ class LocalFile extends File {
 	 * @param array|false $props
 	 * @param string|false $timestamp Can be in any format accepted by ConvertibleTimestamp
 	 * @param string[] $tags
-	 * @param bool $createNullRevision Set to false to avoid creation of a null revision on file
+	 * @param bool $createDummyRevision Set to false to avoid creation of a dummy revision on file
 	 *   upload, see T193621
 	 * @param bool $revert If this file upload is a revert
 	 * @return Status
@@ -1726,7 +1919,7 @@ class LocalFile extends File {
 		$props = false,
 		$timestamp = false,
 		$tags = [],
-		bool $createNullRevision = true,
+		bool $createDummyRevision = true,
 		bool $revert = false
 	): Status {
 		$dbw = $this->repo->getPrimaryDB();
@@ -1742,7 +1935,7 @@ class LocalFile extends File {
 
 		$props = $props ?: $this->repo->getFileProps( $this->getVirtualUrl() );
 		$props['description'] = $comment;
-		$props['timestamp'] = wfTimestamp( TS_MW, $timestamp ); // DB -> TS_MW
+		$props['timestamp'] = wfTimestamp( TS::MW, $timestamp ); // DB -> TS::MW
 		$this->setProps( $props );
 
 		# Fail now if the file isn't there
@@ -1759,42 +1952,64 @@ class LocalFile extends File {
 
 		$actorNormalizaton = MediaWikiServices::getInstance()->getActorNormalization();
 
+		// T391473: File uploads can involve moving a lot of bytes around. Sometimes in
+		// that time the DB connection can timeout. Normally this is automatically
+		// reconnected, but reconnection does not work inside atomic sections.
+		// Ping the DB to ensure it is still there prior to entering the atomic
+		// section. TODO: Refactor upload jobs to be smarter about implicit transactions.
+		$dbw->ping();
 		$dbw->startAtomic( __METHOD__ );
 
 		$actorId = $actorNormalizaton->acquireActorId( $performer->getUser(), $dbw );
 		$this->user = $performer->getUser();
-
-		# Test to see if the row exists using INSERT IGNORE
-		# This avoids race conditions by locking the row until the commit, and also
-		# doesn't deadlock. SELECT FOR UPDATE causes a deadlock for every race condition.
 		$commentStore = MediaWikiServices::getInstance()->getCommentStore();
-		$commentFields = $commentStore->insert( $dbw, 'img_description', $comment );
-		$actorFields = [ 'img_actor' => $actorId ];
-		$dbw->newInsertQueryBuilder()
-			->insertInto( 'image' )
-			->ignore()
-			->row( [
-				'img_name' => $this->getName(),
-				'img_size' => $this->size,
-				'img_width' => intval( $this->width ),
-				'img_height' => intval( $this->height ),
-				'img_bits' => $this->bits,
-				'img_media_type' => $this->media_type,
-				'img_major_mime' => $this->major_mime,
-				'img_minor_mime' => $this->minor_mime,
-				'img_timestamp' => $dbw->timestamp( $timestamp ),
-				'img_metadata' => $this->getMetadataForDb( $dbw ),
-				'img_sha1' => $this->sha1
-			] + $commentFields + $actorFields )
-			->caller( __METHOD__ )->execute();
-		$reupload = ( $dbw->affectedRows() == 0 );
+
+		if ( $this->migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+			// Test to see if the row exists using INSERT IGNORE
+			// This avoids race conditions by locking the row until the commit, and also
+			// doesn't deadlock. SELECT FOR UPDATE causes a deadlock for every race condition.
+			$commentFields = $commentStore->insert( $dbw, 'img_description', $comment );
+			$actorFields = [ 'img_actor' => $actorId ];
+			$dbw->newInsertQueryBuilder()
+				->insertInto( 'image' )
+				->ignore()
+				->row( [
+						'img_name' => $this->getName(),
+						'img_size' => $this->size,
+						'img_width' => intval( $this->width ),
+						'img_height' => intval( $this->height ),
+						'img_bits' => $this->bits,
+						'img_media_type' => $this->media_type,
+						'img_major_mime' => $this->major_mime,
+						'img_minor_mime' => $this->minor_mime,
+						'img_timestamp' => $dbw->timestamp( $timestamp ),
+						'img_metadata' => $this->getMetadataForDb( $dbw ),
+						'img_sha1' => $this->sha1
+					] + $commentFields + $actorFields )
+				->caller( __METHOD__ )->execute();
+			$reupload = ( $dbw->affectedRows() == 0 );
+		} else {
+			$reupload = $this->getFileIdFromName();
+		}
 
 		if ( $reupload ) {
-			$row = $dbw->newSelectQueryBuilder()
-				->select( [ 'img_timestamp', 'img_sha1' ] )
-				->from( 'image' )
-				->where( [ 'img_name' => $this->getName() ] )
-				->caller( __METHOD__ )->fetchRow();
+			if ( $this->migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+				$row = $dbw->newSelectQueryBuilder()
+					->select( [ 'img_timestamp', 'img_sha1' ] )
+					->from( 'image' )
+					->where( [ 'img_name' => $this->getName() ] )
+					->caller( __METHOD__ )->fetchRow();
+			} else {
+				$row = $dbw->newSelectQueryBuilder()
+					->select( [
+						'img_timestamp' => 'fr_timestamp',
+						'img_sha1' => 'fr_sha1',
+					] )
+					->from( 'file' )
+					->join( 'filerevision', null, 'file_latest = fr_id' )
+					->where( [ 'file_id' => $this->getFileIdFromName() ] )
+					->caller( __METHOD__ )->fetchRow();
+			}
 
 			if ( $row && $row->img_sha1 === $this->sha1 ) {
 				$dbw->endAtomic( __METHOD__ );
@@ -1802,64 +2017,109 @@ class LocalFile extends File {
 				$title = Title::newFromText( $this->getName(), NS_FILE );
 				return Status::newFatal( 'fileexists-no-change', $title->getPrefixedText() );
 			}
-
 			if ( $allowTimeKludge ) {
 				# Use LOCK IN SHARE MODE to ignore any transaction snapshotting
-				$lUnixtime = $row ? (int)wfTimestamp( TS_UNIX, $row->img_timestamp ) : false;
+				$lUnixtime = $row ? (int)wfTimestamp( TS::UNIX, $row->img_timestamp ) : false;
 				# Avoid a timestamp that is not newer than the last version
 				# TODO: the image/oldimage tables should be like page/revision with an ID field
-				if ( $lUnixtime && (int)wfTimestamp( TS_UNIX, $timestamp ) <= $lUnixtime ) {
+				if ( $lUnixtime && (int)wfTimestamp( TS::UNIX, $timestamp ) <= $lUnixtime ) {
 					sleep( 1 ); // fast enough re-uploads would go far in the future otherwise
 					$timestamp = $dbw->timestamp( $lUnixtime + 1 );
-					$this->timestamp = wfTimestamp( TS_MW, $timestamp ); // DB -> TS_MW
+					$this->timestamp = wfTimestamp( TS::MW, $timestamp ); // DB -> TS::MW
 				}
 			}
-
-			$tables = [ 'image' ];
-			$fields = [
-				'oi_name' => 'img_name',
-				'oi_archive_name' => $dbw->addQuotes( $oldver ),
-				'oi_size' => 'img_size',
-				'oi_width' => 'img_width',
-				'oi_height' => 'img_height',
-				'oi_bits' => 'img_bits',
-				'oi_description_id' => 'img_description_id',
-				'oi_timestamp' => 'img_timestamp',
-				'oi_metadata' => 'img_metadata',
-				'oi_media_type' => 'img_media_type',
-				'oi_major_mime' => 'img_major_mime',
-				'oi_minor_mime' => 'img_minor_mime',
-				'oi_sha1' => 'img_sha1',
-				'oi_actor' => 'img_actor',
-			];
-			$joins = [];
-
-			# (T36993) Note: $oldver can be empty here, if the previous
-			# version of the file was broken. Allow registration of the new
-			# version to continue anyway, because that's better than having
-			# an image that's not fixable by user operations.
-			# Collision, this is an update of a file
-			# Insert previous contents into oldimage
-			$dbw->insertSelect( 'oldimage', $tables, $fields,
-				[ 'img_name' => $this->getName() ], __METHOD__, [], [], $joins );
-
-			# Update the current image row
-			$dbw->newUpdateQueryBuilder()
-				->update( 'image' )
-				->set( [
-					'img_size' => $this->size,
-					'img_width' => intval( $this->width ),
-					'img_height' => intval( $this->height ),
-					'img_bits' => $this->bits,
-					'img_media_type' => $this->media_type,
-					'img_major_mime' => $this->major_mime,
-					'img_minor_mime' => $this->minor_mime,
-					'img_timestamp' => $dbw->timestamp( $timestamp ),
-					'img_metadata' => $this->getMetadataForDb( $dbw ),
-					'img_sha1' => $this->sha1
-				] + $commentFields + $actorFields )
-				->where( [ 'img_name' => $this->getName() ] )
+		}
+		$latestFileRevId = null;
+		if ( $this->migrationStage & SCHEMA_COMPAT_WRITE_NEW ) {
+			if ( $reupload ) {
+				$latestFileRevId = $dbw->newSelectQueryBuilder()
+					->select( 'fr_id' )
+					->from( 'filerevision' )
+					->where( [ 'fr_file' => $this->acquireFileIdFromName() ] )
+					->orderBy( 'fr_timestamp', 'DESC' )
+					->caller( __METHOD__ )
+					->fetchField();
+			}
+			$commentFieldsNew = $commentStore->insert( $dbw, 'fr_description', $comment );
+			$dbw->newInsertQueryBuilder()
+				->insertInto( 'filerevision' )
+				->row( [
+						'fr_file' => $this->acquireFileIdFromName(),
+						'fr_size' => $this->size,
+						'fr_width' => intval( $this->width ),
+						'fr_height' => intval( $this->height ),
+						'fr_bits' => $this->bits,
+						'fr_actor' => $actorId,
+						'fr_deleted' => 0,
+						'fr_timestamp' => $dbw->timestamp( $timestamp ),
+						'fr_metadata' => $this->getMetadataForDb( $dbw ),
+						'fr_sha1' => $this->sha1
+					] + $commentFieldsNew )
 				->caller( __METHOD__ )->execute();
+			$dbw->newUpdateQueryBuilder()
+				->update( 'file' )
+				->set( [ 'file_latest' => $dbw->insertId() ] )
+				->where( [ 'file_id' => $this->getFileIdFromName() ] )
+				->caller( __METHOD__ )->execute();
+		}
+
+		if ( $reupload ) {
+			if ( ( $this->migrationStage & SCHEMA_COMPAT_WRITE_NEW ) && $latestFileRevId && $oldver ) {
+				$dbw->newUpdateQueryBuilder()
+					->update( 'filerevision' )
+					->set( [ 'fr_archive_name' => $oldver ] )
+					->where( [ 'fr_id' => $latestFileRevId ] )
+					->caller( __METHOD__ )->execute();
+			}
+
+			if ( $this->migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+				$tables = [ 'image' ];
+				$fields = [
+					'oi_name' => 'img_name',
+					'oi_archive_name' => $dbw->addQuotes( $oldver ),
+					'oi_size' => 'img_size',
+					'oi_width' => 'img_width',
+					'oi_height' => 'img_height',
+					'oi_bits' => 'img_bits',
+					'oi_description_id' => 'img_description_id',
+					'oi_timestamp' => 'img_timestamp',
+					'oi_metadata' => 'img_metadata',
+					'oi_media_type' => 'img_media_type',
+					'oi_major_mime' => 'img_major_mime',
+					'oi_minor_mime' => 'img_minor_mime',
+					'oi_sha1' => 'img_sha1',
+					'oi_actor' => 'img_actor',
+				];
+				$joins = [];
+				// (T36993) Note: $oldver can be empty here, if the previous
+				// version of the file was broken. Allow registration of the new
+				// version to continue anyway, because that's better than having
+				// an image that's not fixable by user operations.
+				// Collision, this is an update of a file
+				// Insert previous contents into oldimage
+				$dbw->insertSelect( 'oldimage', $tables, $fields,
+					[ 'img_name' => $this->getName() ], __METHOD__, [], [], $joins );
+
+				// Update the current image row
+				$commentFields = $commentStore->insert( $dbw, 'img_description', $comment );
+				$actorFields = [ 'img_actor' => $actorId ];
+				$dbw->newUpdateQueryBuilder()
+					->update( 'image' )
+					->set( [
+							'img_size' => $this->size,
+							'img_width' => intval( $this->width ),
+							'img_height' => intval( $this->height ),
+							'img_bits' => $this->bits,
+							'img_media_type' => $this->media_type,
+							'img_major_mime' => $this->major_mime,
+							'img_minor_mime' => $this->minor_mime,
+							'img_timestamp' => $dbw->timestamp( $timestamp ),
+							'img_metadata' => $this->getMetadataForDb( $dbw ),
+							'img_sha1' => $this->sha1
+						] + $commentFields + $actorFields )
+					->where( [ 'img_name' => $this->getName() ] )
+					->caller( __METHOD__ )->execute();
+			}
 		}
 
 		$descTitle = $this->getTitle();
@@ -1902,37 +2162,19 @@ class LocalFile extends File {
 		$logId = $logEntry->insert();
 
 		if ( $descTitle->exists() ) {
-			if ( $createNullRevision ) {
+			if ( $createDummyRevision ) {
 				$services = MediaWikiServices::getInstance();
-				$revStore = $services->getRevisionStore();
 				// Use own context to get the action text in content language
 				$formatter = $services->getLogFormatterFactory()->newFromEntry( $logEntry );
 				$formatter->setContext( RequestContext::newExtraneousContext( $descTitle ) );
 				$editSummary = $formatter->getPlainActionText();
-				$summary = CommentStoreComment::newUnsavedComment( $editSummary );
-				$nullRevRecord = $revStore->newNullRevision(
-					$dbw,
-					$descTitle,
-					$summary,
-					false,
-					$performer->getUser()
-				);
 
-				if ( $nullRevRecord ) {
-					$inserted = $revStore->insertRevisionOn( $nullRevRecord, $dbw );
+				$dummyRevRecord = $wikiPage->newPageUpdater( $performer->getUser() )
+					->setCause( PageUpdater::CAUSE_UPLOAD )
+					->saveDummyRevision( $editSummary, EDIT_SILENT );
 
-					$this->getHookRunner()->onRevisionFromEditComplete(
-						$wikiPage,
-						$inserted,
-						$inserted->getParentId(),
-						$performer->getUser(),
-						$tags
-					);
-
-					$wikiPage->updateRevisionOn( $dbw, $inserted );
-					// Associate null revision id
-					$logEntry->setAssociatedRevId( $inserted->getId() );
-				}
+				// Associate dummy revision id
+				$logEntry->setAssociatedRevId( $dummyRevRecord->getId() );
 			}
 
 			$newPageContent = null;
@@ -1965,14 +2207,11 @@ class LocalFile extends File {
 					# New file page; create the description page.
 					# There's already a log entry, so don't make a second RC entry
 					# CDN and file cache for the description page are purged by doUserEditContent.
-					$status = $wikiPage->doUserEditContent(
-						$newPageContent,
-						$performer,
-						$comment,
-						EDIT_NEW | EDIT_SUPPRESS_RC
-					);
+					$revRecord = $wikiPage->newPageUpdater( $performer->getUser() )
+						->setCause( PageUpdater::CAUSE_UPLOAD )
+						->setContent( SlotRecord::MAIN, $newPageContent )
+						->saveRevision( $comment, EDIT_NEW | EDIT_SUPPRESS_RC );
 
-					$revRecord = $status->getNewRevision();
 					if ( $revRecord ) {
 						// Associate new page revision id
 						$logEntry->setAssociatedRevId( $revRecord->getId() );
@@ -1985,7 +2224,7 @@ class LocalFile extends File {
 					# Existing file page: invalidate description page cache
 					$title = $wikiPage->getTitle();
 					$title->invalidateCache();
-					$hcu = MediaWikiServices::getInstance()->getHtmlCacheUpdater();
+					$hcu = MediaWikiServices::getInstance()->getHTMLCacheUpdater();
 					$hcu->purgeTitleUrls( $title, $hcu::PURGE_INTENT_TXROUND_REFLECTED );
 					# Allow the new file version to be patrolled from the page footer
 					Article::purgePatrolFooterCache( $descId );
@@ -2030,11 +2269,12 @@ class LocalFile extends File {
 				$this->getHookRunner()->onFileUpload( $this, $reupload, !$newPageContent );
 
 				if ( $reupload ) {
+					# TODO: Can we reuse LocalFile::purgeCache here?
 					# Delete old thumbnails
 					$this->purgeThumbnails();
 					# Remove the old file from the CDN cache
-					$hcu = MediaWikiServices::getInstance()->getHtmlCacheUpdater();
-					$hcu->purgeUrls( $this->getUrl(), $hcu::PURGE_INTENT_TXROUND_REFLECTED );
+					$hcu = MediaWikiServices::getInstance()->getHTMLCacheUpdater();
+					$hcu->purgeUrls( $this->getUrlForPurge(), $hcu::PURGE_INTENT_TXROUND_REFLECTED );
 				} else {
 					# Update backlink pages pointing to this title if created
 					$blcFactory = MediaWikiServices::getInstance()->getBacklinkCacheFactory();
@@ -2130,7 +2370,7 @@ class LocalFile extends File {
 			$archiveRel = $dstRel;
 			$archiveName = basename( $archiveRel );
 		} else {
-			$archiveName = wfTimestamp( TS_MW ) . '!' . $this->getName();
+			$archiveName = ConvertibleTimestamp::now( TS::MW ) . '!' . $this->getName();
 			$archiveRel = $this->getArchiveRel( $archiveName );
 		}
 
@@ -2285,7 +2525,7 @@ class LocalFile extends File {
 			$purgeUrls[] = $this->getArchiveUrl( $archiveName );
 		}
 
-		$hcu = MediaWikiServices::getInstance()->getHtmlCacheUpdater();
+		$hcu = MediaWikiServices::getInstance()->getHTMLCacheUpdater();
 		$hcu->purgeUrls( $purgeUrls, $hcu::PURGE_INTENT_TXROUND_REFLECTED );
 
 		return $status;
@@ -2324,7 +2564,7 @@ class LocalFile extends File {
 		}
 
 		$url = $this->getArchiveUrl( $archiveName );
-		$hcu = MediaWikiServices::getInstance()->getHtmlCacheUpdater();
+		$hcu = MediaWikiServices::getInstance()->getHTMLCacheUpdater();
 		$hcu->purgeUrls( $url, $hcu::PURGE_INTENT_TXROUND_REFLECTED );
 
 		return $status;
@@ -2381,15 +2621,41 @@ class LocalFile extends File {
 	}
 
 	/**
+	 * Get short description URL for a file based on the page ID.
+	 * @stable to override
+	 *
+	 * @return string|null
+	 * @since 1.27
+	 */
+	public function getDescriptionShortUrl() {
+		if ( !$this->title ) {
+			return null; // Avoid hard failure when the file does not exist. T221812
+		}
+
+		$pageId = $this->title->getArticleID();
+		if ( !$pageId ) {
+			return null;
+		}
+
+		// T428296: This is intentionally unlocalised to produce a consistent and short URL
+		$url = WikiMap::getForeignURL( WikiMap::getCurrentWikiId(), "Special:Redirect/page/$pageId" );
+		if ( $url === false ) {
+			return null;
+		}
+
+		return $url;
+	}
+
+	/**
 	 * Get the HTML text of the description page
 	 * This is not used by ImagePage for local files, since (among other things)
 	 * it skips the parser cache.
 	 * @stable to override
 	 *
-	 * @param Language|null $lang What language to get description in (Optional)
+	 * @param Language $lang What language to get description in.
 	 * @return string|false
 	 */
-	public function getDescriptionText( ?Language $lang = null ) {
+	public function getDescriptionText( Language $lang ) {
 		if ( !$this->title ) {
 			return false; // Avoid hard failure when the file does not exist. T221812
 		}
@@ -2400,15 +2666,10 @@ class LocalFile extends File {
 			return false;
 		}
 
-		if ( $lang ) {
-			$parserOptions = ParserOptions::newFromUserAndLang(
-				RequestContext::getMain()->getUser(),
-				$lang
-			);
-		} else {
-			$parserOptions = ParserOptions::newFromContext( RequestContext::getMain() );
-		}
-
+		$parserOptions = ParserOptions::newFromUserAndLang(
+			RequestContext::getMain()->getUser(),
+			$lang
+		);
 		$parseStatus = $services->getParserOutputAccess()
 			->getParserOutput( $page, $parserOptions );
 
@@ -2416,7 +2677,8 @@ class LocalFile extends File {
 			// Rendering failed.
 			return false;
 		}
-		return $parseStatus->getValue()->getText();
+		// TODO T371004 move runOutputPipeline out of $parserOutput
+		return $parseStatus->getValue()->runOutputPipeline( $parserOptions, [] )->getContentHolderText();
 	}
 
 	/**
@@ -2456,7 +2718,7 @@ class LocalFile extends File {
 
 	/**
 	 * @stable to override
-	 * @return string|false TS_MW timestamp, a string with 14 digits
+	 * @return string|false TS::MW timestamp, a string with 14 digits
 	 */
 	public function getTimestamp() {
 		$this->load();
@@ -2483,7 +2745,7 @@ class LocalFile extends File {
 				->where( [ 'page_namespace' => $this->title->getNamespace() ] )
 				->andWhere( [ 'page_title' => $this->title->getDBkey() ] )
 				->caller( __METHOD__ )->fetchField();
-			$this->descriptionTouched = $touched ? wfTimestamp( TS_MW, $touched ) : false;
+			$this->descriptionTouched = $touched ? wfTimestamp( TS::MW, $touched ) : false;
 		}
 
 		return $this->descriptionTouched;
@@ -2510,17 +2772,41 @@ class LocalFile extends File {
 	}
 
 	/**
-	 * Acquire an exclusive lock on the file, indicating an intention to write
-	 * to the file backend.
+	 * Acquire an exclusive lock on the file, indicating an intention to perform writes to
+	 * the registry database and/or file backend as part of an operation affecting this file.
+	 *
+	 * This lock represents all uploaded versions of the file by name. Since archived files
+	 * use hash-based paths, additional locking is required when removing them, necessitating
+	 * the use of {@link LocalRepo::cleanupDeletedBatch()}.
 	 *
 	 * @param float|int $timeout The timeout in seconds
 	 * @return Status
 	 * @since 1.28
 	 */
 	public function acquireFileLock( $timeout = 0 ) {
-		return Status::wrap( $this->getRepo()->getBackend()->lockFiles(
+		$status = Status::wrap( $this->getRepo()->getBackend()->lockFiles(
 			[ $this->getPath() ], LockManager::LOCK_EX, $timeout
 		) );
+
+		if ( !$status->isOK() ) {
+			$logger = LoggerFactory::getInstance( 'LocalFile' );
+			if ( $status->hasMessage( 'lockmanager-fail-conflict' ) ) {
+				$errorKey = 'lockmanager-fail-conflict';
+			} else {
+				$messages = $status->getMessages( 'error' );
+				$errorKey = $messages ? $messages[0]->getKey() : 'unknown';
+			}
+			$logger->warning(
+				"Failed to lock '{file}'",
+				[
+					'file' => $this->name,
+					'error_key' => $errorKey,
+					'exception' => new RuntimeException()
+				]
+			);
+		}
+
+		return $status;
 	}
 
 	/**
@@ -2530,9 +2816,25 @@ class LocalFile extends File {
 	 * @since 1.28
 	 */
 	public function releaseFileLock() {
-		return Status::wrap( $this->getRepo()->getBackend()->unlockFiles(
+		$status = Status::wrap( $this->getRepo()->getBackend()->unlockFiles(
 			[ $this->getPath() ], LockManager::LOCK_EX
 		) );
+
+		if ( !$status->isOK() ) {
+			$logger = LoggerFactory::getInstance( 'LocalFile' );
+			$messages = $status->getMessages( 'error' );
+			$errorKey = $messages ? $messages[0]->getKey() : 'unknown';
+			$logger->error(
+				"Failed to unlock '{file}'",
+				[
+					'file' => $this->name,
+					'error_key' => $errorKey,
+					'exception' => new RuntimeException()
+				]
+			);
+		}
+
+		return $status;
 	}
 
 	/**
@@ -2541,11 +2843,12 @@ class LocalFile extends File {
 	 *
 	 * This method should not be used outside of LocalFile/LocalFile*Batch
 	 *
-	 * @deprecated since 1.38 Use acquireFileLock()
+	 * @deprecated since 1.38 Use acquireFileLock(); hard-deprecated in 1.47
 	 * @throws LocalFileLockError Throws an error if the lock was not acquired
 	 * @return bool Whether the file lock owns/spawned the DB transaction
 	 */
 	public function lock() {
+		wfDeprecated( __METHOD__, '1.38' );
 		if ( !$this->locked ) {
 			$logger = LoggerFactory::getInstance( 'LocalFile' );
 
@@ -2590,10 +2893,12 @@ class LocalFile extends File {
 	 * The commit and lock release will happen when no atomic sections are active, which
 	 * may happen immediately or at some point after calling this
 	 *
-	 * @deprecated since 1.38 Use releaseFileLock()
+	 * @deprecated since 1.38 Use releaseFileLock(); hard-deprecated in 1.47
 	 */
 	public function unlock() {
+		wfDeprecated( __METHOD__, '1.47' );
 		if ( $this->locked ) {
+			wfDeprecated( __METHOD__, '1.38' );
 			--$this->locked;
 			if ( !$this->locked ) {
 				$dbw = $this->repo->getPrimaryDB();
@@ -2615,6 +2920,11 @@ class LocalFile extends File {
 	 * Clean up any dangling locks
 	 */
 	public function __destruct() {
-		$this->unlock();
+		if ( $this->locked ) {
+			$this->unlock();
+		}
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( LocalFile::class, 'LocalFile' );

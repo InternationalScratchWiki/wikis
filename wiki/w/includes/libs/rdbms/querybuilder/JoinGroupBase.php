@@ -22,9 +22,9 @@ abstract class JoinGroupBase {
 	/**
 	 * Add a single table or a single parenthesized group.
 	 *
-	 * @param string|JoinGroup|SelectQueryBuilder $table The unqualified name of a table,
+	 * @param string|JoinGroup|Subquery|SelectQueryBuilder $table The unqualified name of a table,
 	 *   a table name of the form "information_schema.<unquoted identifier>", a JoinGroup
-	 *   containing multiple tables, or a SelectQueryBuilder representing a subquery.
+	 *   containing multiple tables, a Subquery instance, or a SelectQueryBuilder representing a subquery.
 	 * @param-taint $table exec_sql
 	 * @param string|null $alias The table alias, or null for no alias
 	 * @param-taint $alias exec_sql
@@ -62,9 +62,12 @@ abstract class JoinGroupBase {
 	 * @param string|JoinGroup|SelectQueryBuilder $table The unqualified name of a table,
 	 *   a table name of the form "information_schema.<unquoted identifier>", a JoinGroup
 	 *   containing multiple tables, or a SelectQueryBuilder representing a subquery.
+	 * @param-taint $table exec_sql
 	 * @param string|null $alias The alias name, or null to automatically
 	 *   generate an alias which will be unique to this builder
+	 * @param-taint $alias exec_sql
 	 * @param string|array $conds The conditions for the ON clause
+	 * @param-taint $conds exec_sql_numkey
 	 * @return $this
 	 */
 	public function leftJoin( $table, $alias = null, $conds = [] ) {
@@ -78,9 +81,12 @@ abstract class JoinGroupBase {
 	 * @param string|JoinGroup|SelectQueryBuilder $table The unqualified name of a table,
 	 *   a table name of the form "information_schema.<unquoted identifier>", a JoinGroup
 	 *   containing multiple tables, or a SelectQueryBuilder representing a subquery.
+	 * @param-taint $table exec_sql
 	 * @param string|null $alias The alias name, or null to automatically
 	 *   generate an alias which will be unique to this builder
+	 * @param-taint $alias exec_sql
 	 * @param string|array $conds The conditions for the ON clause
+	 * @param-taint $conds exec_sql_numkey
 	 * @return $this
 	 */
 	public function join( $table, $alias = null, $conds = [] ) {
@@ -94,9 +100,12 @@ abstract class JoinGroupBase {
 	 * @param string|JoinGroup|SelectQueryBuilder $table The unqualified name of a table,
 	 *   a table name of the form "information_schema.<unquoted identifier>", a JoinGroup
 	 *   containing multiple tables, or a SelectQueryBuilder representing a subquery.
+	 * @param-taint $table exec_sql
 	 * @param string|null $alias The alias name, or null to automatically
 	 *   generate an alias which will be unique to this builder
+	 * @param-taint $alias exec_sql
 	 * @param string|array $conds The conditions for the ON clause
+	 * @param-taint $conds exec_sql_numkey
 	 * @return $this
 	 */
 	public function straightJoin( $table, $alias = null, $conds = [] ) {
@@ -148,5 +157,8 @@ abstract class JoinGroupBase {
 		$this->lastAlias = $alias;
 	}
 
+	/**
+	 * @return string
+	 */
 	abstract protected function getAutoAlias();
 }

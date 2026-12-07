@@ -3,38 +3,29 @@
  * Copyright © 2003,2005 Brooke Vibber <bvibber@wikimedia.org>
  * https://www.mediawiki.org/
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
 use Exception;
-use ImportReporter;
-use ImportStreamSource;
+use MediaWiki\EditPage\DataStashTrait;
+use MediaWiki\Exception\PermissionsError;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
+use MediaWiki\Import\ImportStreamSource;
+use MediaWiki\Import\WikiImporterFactory;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Permissions\PermissionManager;
 use MediaWiki\Permissions\PermissionStatus;
 use MediaWiki\SpecialPage\SpecialPage;
+use MediaWiki\Specials\Helpers\ImportReporter;
 use MediaWiki\Status\Status;
-use PermissionsError;
+use MediaWiki\Title\Title;
 use UnexpectedValueException;
-use WikiImporterFactory;
+use Wikimedia\Rdbms\DBError;
+use Wikimedia\RequestTimeout\TimeoutException;
 
 /**
  * MediaWiki page data importer
@@ -42,24 +33,37 @@ use WikiImporterFactory;
  * @ingroup SpecialPage
  */
 class SpecialImport extends SpecialPage {
+	use DataStashTrait;
+
 	/** @var array */
 	private $importSources;
 
-	private WikiImporterFactory $wikiImporterFactory;
-
-	/**
-	 * @param WikiImporterFactory $wikiImporterFactory
-	 */
 	public function __construct(
-		WikiImporterFactory $wikiImporterFactory
+		private readonly WikiImporterFactory $wikiImporterFactory,
+		private readonly PermissionManager $permissionManager,
 	) {
-		parent::__construct( 'Import', 'import' );
-
-		$this->wikiImporterFactory = $wikiImporterFactory;
+		parent::__construct( 'Import' );
 	}
 
+	/** @inheritDoc */
+	public function getRestriction(): string {
+		return 'import';
+	}
+
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
+	}
+
+	/** DataStashTrait abstracts / helpers */
+	protected function getTitle(): Title {
+		return $this->getPageTitle();
+	}
+
+	protected function handleRetrievedData( array $data ): void {
+		foreach ( $data as $k => $v ) {
+			$this->getRequest()->setVal( $k, $v );
+		}
 	}
 
 	/**
@@ -87,28 +91,44 @@ class SpecialImport extends SpecialPage {
 		// Only show an error here if the user can't import using either method.
 		// If they can use at least one of the methods, allow access, and checks elsewhere
 		// will ensure that we only show the form(s) they can use.
+		$out = $this->getOutput();
 		if ( !$statusImport->isGood() && !$statusImportUpload->isGood() ) {
 			// Show separate messages for each check. There isn't a good way to merge them into a single
 			// message if the checks failed for different reasons.
-
-			$this->getOutput()->prepareErrorPage();
-			$this->getOutput()->setPageTitleMsg( $this->msg( 'permissionserrors' ) );
-			$this->getOutput()->addWikiTextAsInterface( Html::errorBox(
-				$this->getOutput()->formatPermissionStatus( $statusImport, 'import' )
-			) );
-			$this->getOutput()->addWikiTextAsInterface( Html::errorBox(
-				$this->getOutput()->formatPermissionStatus( $statusImportUpload, 'importupload' )
-			) );
+			$out->prepareErrorPage();
+			$out->setPageTitleMsg( $this->msg( 'permissionserrors' ) );
+			$out->addWikiTextAsInterface(
+				$out->formatPermissionStatus( $statusImport, 'import' )
+			);
+			$out->addWikiTextAsInterface(
+				$out->formatPermissionStatus( $statusImportUpload, 'importupload' )
+			);
 			return;
 		}
 
-		$this->getOutput()->addModules( 'mediawiki.misc-authed-ooui' );
-		$this->getOutput()->addModuleStyles( 'mediawiki.special.import.styles.ooui' );
+		$out->addModules( 'mediawiki.misc-authed-ooui' );
+		$out->addModuleStyles( 'mediawiki.special.import.styles.ooui' );
 
 		$this->checkReadOnly();
 
 		$request = $this->getRequest();
-		if ( $request->wasPosted() && $request->getRawVal( 'action' ) == 'submit' ) {
+		$this->setStashKey( 'import:' . $this->getUser()->getName() );
+		$returningFromReauth = $this->retrieveStashedData();
+
+		if ( $returningFromReauth
+			&& $request->getVal( 'source' ) === 'upload'
+			&& !$request->getUpload( 'xmlimport' )->exists()
+		) {
+			$this->getOutput()->addHTML( Html::warningBox(
+				$this->msg( 'import-upload-reauth-reupload' )->parse()
+			) );
+			$this->showForm();
+			return;
+		}
+
+		if ( ( $request->wasPosted() && $request->getRawVal( 'action' ) === 'submit' )
+			|| $returningFromReauth
+		) {
 			$this->doImport();
 		}
 		$this->showForm();
@@ -129,6 +149,9 @@ class SpecialImport extends SpecialPage {
 			: $request->getIntOrNull( 'pagelink-depth' );
 
 		$rootpage = '';
+		$frompage = '';
+		$history = false;
+		$includeTemplates = false;
 		$mapping = $request->getVal( 'mapping' );
 		$namespace = $this->getConfig()->get( MainConfigNames::ImportTargetNamespace );
 		if ( $mapping === 'namespace' ) {
@@ -228,12 +251,52 @@ class SpecialImport extends SpecialPage {
 			// @phan-suppress-next-line PhanTypeMismatchArgumentNullable False positive
 			$importer->setUsernamePrefix( $fullInterwikiPrefix, $assignKnownUsers );
 
+			// T432713#12228661 - temporarily add noratelimit for imports
+			$scopedNoRateLimit = $this->permissionManager->addTemporaryUserRights( $user, 'noratelimit' );
+
+			// detect if reauth is needed
+			$importer->setAuthorizeOnly( true );
+			$importer->doImport();
+
+			if ( $importer->getReauthOperation() !== null ) {
+				$queryParams = $this->stashDataOnPost();
+				$status = PermissionStatus::newEmpty();
+				// @phan-suppress-next-line PhanTypeMismatchArgumentNullable False positive
+				$status->setReauthOperation( $importer->getReauthOperation() );
+				$this->doReauthRedirect( $status, $queryParams );
+				return;
+			}
+
+			// Re-open the source; the pre-pass consumed the stream
+			$source = $isUpload
+				? ImportStreamSource::newFromUpload( 'xmlimport' )
+				: ImportStreamSource::newFromInterwiki(
+					// @phan-suppress-next-line PhanTypeMismatchArgumentNullable False positive
+					$fullInterwikiPrefix,
+					$frompage,
+					$history,
+					$includeTemplates,
+					$pageLinkDepth
+				);
+			if ( !$source->isGood() ) {
+				return;
+			}
+			$importer = $this->wikiImporterFactory->getWikiImporter( $source->value, $this->getAuthority() );
+
+			if ( $namespace !== null ) {
+				$importer->setTargetNamespace( $namespace );
+			} elseif ( $rootpage !== null ) {
+				$importer->setTargetRootPage( $rootpage );
+			}
+			// @phan-suppress-next-line PhanTypeMismatchArgumentNullable False positive
+			$importer->setUsernamePrefix( $fullInterwikiPrefix, $assignKnownUsers );
+			$importer->setAuthorizeOnly( false );
+
 			$out->addWikiMsg( "importstart" );
 
 			$reporter = new ImportReporter(
 				$importer,
 				$isUpload,
-				// @phan-suppress-next-line PhanTypeMismatchArgumentNullable False positive
 				$fullInterwikiPrefix,
 				$logcomment,
 				$this->getContext()
@@ -243,10 +306,14 @@ class SpecialImport extends SpecialPage {
 			$reporter->open();
 			try {
 				$importer->doImport();
+			} catch ( DBError | TimeoutException $e ) {
+				// Re-throw exceptions which are not safe to catch (T383933).
+				throw $e;
 			} catch ( Exception $e ) {
 				$exception = $e;
+			} finally {
+				$result = $reporter->close();
 			}
-			$result = $reporter->close();
 
 			if ( $exception ) {
 				# No source or XML parse error
@@ -266,13 +333,13 @@ class SpecialImport extends SpecialPage {
 				);
 			} else {
 				# Success!
+				$this->destroyStashedData();
 				$out->addWikiMsg( 'importsuccess' );
 			}
-			$out->addHTML( '<hr />' );
 		}
 	}
 
-	private function getMappingFormPart( $sourceName ) {
+	private function getMappingFormPart( string $sourceName ): array {
 		$defaultNamespace = $this->getConfig()->get( MainConfigNames::ImportTargetNamespace );
 		return [
 			'mapping' => [
@@ -401,7 +468,7 @@ class SpecialImport extends SpecialPage {
 				foreach ( $this->importSources as $key => $value ) {
 					if ( is_array( $value ) ) {
 						foreach ( $value as $subproject ) {
-							$subprojects[ $subproject ] = $key . '::' . $subproject;
+							$subprojects[ $key . ':' . $subproject ] = $key . '::' . $subproject;
 						}
 					}
 				}
@@ -475,10 +542,13 @@ class SpecialImport extends SpecialPage {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'pagetools';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialImport::class, 'SpecialImport' );
+// @codeCoverageIgnoreEnd

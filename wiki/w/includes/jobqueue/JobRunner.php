@@ -1,34 +1,32 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-use Liuggio\StatsdClient\Factory\StatsdDataFactoryInterface;
-use MediaWiki\Cache\LinkCache;
+namespace MediaWiki\JobQueue;
+
+use LogicException;
 use MediaWiki\Config\ServiceOptions;
 use MediaWiki\Deferred\DeferredUpdates;
+use MediaWiki\Exception\MWExceptionHandler;
 use MediaWiki\Http\Telemetry;
+use MediaWiki\JobQueue\Exceptions\JobQueueError;
+use MediaWiki\JobQueue\Jobs\DuplicateJob;
+use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Page\LinkCache;
+use MediaWiki\Page\PageProps;
 use Psr\Log\LoggerInterface;
+use Throwable;
 use Wikimedia\Rdbms\DBConnectionError;
 use Wikimedia\Rdbms\DBReadOnlyError;
 use Wikimedia\Rdbms\ILBFactory;
 use Wikimedia\Rdbms\ReadOnlyMode;
+use Wikimedia\ScopedCallback;
+use Wikimedia\Stats\StatsFactory;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Job queue runner utility methods.
@@ -63,8 +61,10 @@ class JobRunner {
 	/** @var LinkCache */
 	private $linkCache;
 
-	/** @var StatsdDataFactoryInterface */
-	private $stats;
+	private PageProps $pageProps;
+
+	/** @var StatsFactory */
+	private $statsFactory;
 
 	/** @var callable|null Debug output handler */
 	private $debug;
@@ -97,7 +97,8 @@ class JobRunner {
 	 * @param JobQueueGroup $jobQueueGroup The JobQueueGroup for this wiki
 	 * @param ReadOnlyMode $readOnlyMode
 	 * @param LinkCache $linkCache
-	 * @param StatsdDataFactoryInterface $statsdDataFactory
+	 * @param PageProps $pageProps
+	 * @param StatsFactory $statsFactory
 	 * @param LoggerInterface $logger
 	 */
 	public function __construct(
@@ -106,7 +107,8 @@ class JobRunner {
 		JobQueueGroup $jobQueueGroup,
 		ReadOnlyMode $readOnlyMode,
 		LinkCache $linkCache,
-		StatsdDataFactoryInterface $statsdDataFactory,
+		PageProps $pageProps,
+		StatsFactory $statsFactory,
 		LoggerInterface $logger
 	) {
 		$serviceOptions->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
@@ -115,7 +117,8 @@ class JobRunner {
 		$this->jobQueueGroup = $jobQueueGroup;
 		$this->readOnlyMode = $readOnlyMode;
 		$this->linkCache = $linkCache;
-		$this->stats = $statsdDataFactory;
+		$this->pageProps = $pageProps;
+		$this->statsFactory = $statsFactory;
 		$this->logger = $logger;
 	}
 
@@ -127,20 +130,21 @@ class JobRunner {
 	 *   - status : ok/failed
 	 *   - error  : any error message string
 	 *   - time   : the job run time in ms
+	 *
 	 * The response map also has:
 	 *   - backoffs : the (job/queue type => seconds) map of backoff times
 	 *   - elapsed  : the total time spent running tasks in ms
 	 *   - reached  : the reason the script finished, one of (none-ready, job-limit, time-limit,
-	 *  memory-limit, exception)
+	 *     memory-limit, exception)
 	 *
 	 * This method outputs status information only if a debug handler was set.
 	 * Any exceptions are caught and logged, but are not reported as output.
 	 *
 	 * @param array $options Map of parameters:
-	 *    - type     : specified job/queue type (or false for the default types)
-	 *    - maxJobs  : maximum number of jobs to run
-	 *    - maxTime  : maximum time in seconds before stopping
-	 *    - throttle : whether to respect job backoff configuration
+	 *   - type     : specified job/queue type (or false for the default types)
+	 *   - maxJobs  : maximum number of jobs to run
+	 *   - maxTime  : maximum time in seconds before stopping
+	 *   - throttle : whether to respect job backoff configuration
 	 * @return array Summary response that can easily be JSON serialized
 	 * @throws JobQueueError
 	 */
@@ -188,7 +192,7 @@ class JobRunner {
 		$backoffDeltas = []; // map of (type => seconds)
 		$wait = 'wait'; // block to read backoffs the first time
 
-		$loopStartTime = microtime( true );
+		$loopStartTime = ConvertibleTimestamp::hrtime();
 		$jobsPopped = 0;
 		$timeMsTotal = 0;
 		$lastSyncTime = 1; // initialize "last sync check timestamp" to "ages ago"
@@ -247,7 +251,7 @@ class JobRunner {
 				if ( $maxJobs && $jobsPopped >= $maxJobs ) {
 					$response['reached'] = 'job-limit';
 					break;
-				} elseif ( $maxTime && ( microtime( true ) - $loopStartTime ) > $maxTime ) {
+				} elseif ( $maxTime && ( ConvertibleTimestamp::hrtime() - $loopStartTime ) / 1e9 > $maxTime ) {
 					$response['reached'] = 'time-limit';
 					break;
 				}
@@ -351,11 +355,15 @@ class JobRunner {
 		// Clear out title cache data from prior snapshots
 		// (e.g. from before JobRunner was invoked in this process)
 		$this->linkCache->clear();
+		$this->pageProps->clear();
 
 		// Run the job...
 		$caught = [];
 		$rssStart = $this->getMaxRssKb();
+		// A timestamp, compared below against the job's ready and root timestamps
 		$jobStartTime = microtime( true );
+		// A timer, used only to measure how long the job takes
+		$jobTimerStart = ConvertibleTimestamp::hrtime();
 		try {
 			$fnameTrxOwner = get_class( $job ) . '::run'; // give run() outer scope
 			// Flush any pending changes left over from an implicit transaction round
@@ -365,8 +373,14 @@ class JobRunner {
 				$this->lbFactory->beginPrimaryChanges( $fnameTrxOwner ); // new explicit round
 			}
 			// Clear any stale REPEATABLE-READ snapshots from replica DB connections
+
+			$scope = LoggerFactory::getContext()->addScoped( [
+				'context.job_type' => $jType,
+			] );
 			$status = $job->run();
 			$error = $job->getLastError();
+			ScopedCallback::consume( $scope );
+
 			// Commit all pending changes from this job
 			$this->lbFactory->commitPrimaryChanges(
 				$fnameTrxOwner,
@@ -389,27 +403,35 @@ class JobRunner {
 			MWExceptionHandler::logException( $e );
 		}
 
-		$timeMs = intval( ( microtime( true ) - $jobStartTime ) * 1000 );
+		$timeMs = intval( ( ConvertibleTimestamp::hrtime() - $jobTimerStart ) / 1e6 );
 		$rssEnd = $this->getMaxRssKb();
 
 		// Record how long jobs wait before getting popped
 		$readyTs = $job->getReadyTimestamp();
 		if ( $readyTs ) {
 			$pickupDelay = max( 0, $jobStartTime - $readyTs );
-			$this->stats->timing( 'jobqueue.pickup_delay.all', 1000 * $pickupDelay );
-			$this->stats->timing( "jobqueue.pickup_delay.$jType", 1000 * $pickupDelay );
+			$this->statsFactory->getTiming( 'jobqueue_pickup_delay_seconds' )
+				->setLabel( 'jobtype', $jType )
+				->observe( 1000 * $pickupDelay );
 		}
 		// Record root job age for jobs being run
 		$rootTimestamp = $job->getRootJobParams()['rootJobTimestamp'];
 		if ( $rootTimestamp ) {
-			$age = max( 0, $jobStartTime - (int)wfTimestamp( TS_UNIX, $rootTimestamp ) );
-			$this->stats->timing( "jobqueue.pickup_root_age.$jType", 1000 * $age );
+			$age = max( 0, $jobStartTime - (int)wfTimestamp( TS::UNIX, $rootTimestamp ) );
+
+			$this->statsFactory->getTiming( "jobqueue_pickup_root_age_seconds" )
+				->setLabel( 'jobtype', $jType )
+				->observe( 1000 * $age );
 		}
 		// Track the execution time for jobs
-		$this->stats->timing( "jobqueue.run.$jType", $timeMs );
+		$this->statsFactory->getTiming( 'jobqueue_runtime_seconds' )
+			->setLabel( 'jobtype', $jType )
+			->observe( $timeMs );
 		// Track RSS increases for jobs (in case of memory leaks)
 		if ( $rssStart && $rssEnd ) {
-			$this->stats->updateCount( "jobqueue.rss_delta.$jType", $rssEnd - $rssStart );
+			$this->statsFactory->getCounter( 'jobqueue_rss_delta_total' )
+				->setLabel( 'rss_delta', $jType )
+				->incrementBy( max( $rssEnd - $rssStart, 0 ) );
 		}
 
 		if ( $status === false ) {
@@ -609,7 +631,10 @@ class JobRunner {
 	 */
 	private function debugCallback( $msg ) {
 		if ( $this->debug ) {
-			call_user_func_array( $this->debug, [ wfTimestamp( TS_DB ) . " $msg\n" ] );
+			( $this->debug )( ConvertibleTimestamp::now( TS::DB ) . " $msg\n" );
 		}
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( JobRunner::class, 'JobRunner' );

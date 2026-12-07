@@ -1,34 +1,22 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use MediaWiki\Cache\LinkBatchFactory;
 use MediaWiki\Html\Html;
+use MediaWiki\MainConfigNames;
+use MediaWiki\MediaWikiServices;
 use MediaWiki\Output\OutputPage;
+use MediaWiki\Page\LinkBatchFactory;
+use MediaWiki\Parser\Sanitizer;
+use MediaWiki\Skin\Skin;
 use MediaWiki\SpecialPage\QueryPage;
 use MediaWiki\SpecialPage\SpecialPage;
-use Skin;
 use Wikimedia\Mime\MimeAnalyzer;
 use Wikimedia\Rdbms\IConnectionProvider;
-use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\IResultWrapper;
 
@@ -60,15 +48,10 @@ class SpecialMediaStatistics extends QueryPage {
 	 */
 	protected $totalSize = 0;
 
-	private MimeAnalyzer $mimeAnalyzer;
+	private readonly int $migrationStage;
 
-	/**
-	 * @param MimeAnalyzer $mimeAnalyzer
-	 * @param IConnectionProvider $dbProvider
-	 * @param LinkBatchFactory $linkBatchFactory
-	 */
 	public function __construct(
-		MimeAnalyzer $mimeAnalyzer,
+		private readonly MimeAnalyzer $mimeAnalyzer,
 		IConnectionProvider $dbProvider,
 		LinkBatchFactory $linkBatchFactory
 	) {
@@ -77,11 +60,14 @@ class SpecialMediaStatistics extends QueryPage {
 		// so just show all of them.
 		$this->limit = self::MAX_LIMIT;
 		$this->shownavigation = false;
-		$this->mimeAnalyzer = $mimeAnalyzer;
 		$this->setDatabaseProvider( $dbProvider );
 		$this->setLinkBatchFactory( $linkBatchFactory );
+		$this->migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::FileSchemaMigrationStage
+		);
 	}
 
+	/** @inheritDoc */
 	public function isExpensive() {
 		return true;
 	}
@@ -102,32 +88,68 @@ class SpecialMediaStatistics extends QueryPage {
 	 */
 	public function getQueryInfo() {
 		$dbr = $this->getDatabaseProvider()->getReplicaDatabase();
-		$fakeTitle = $dbr->buildConcat( [
-			'img_media_type',
-			$dbr->addQuotes( ';' ),
-			'img_major_mime',
-			$dbr->addQuotes( '/' ),
-			'img_minor_mime',
-			$dbr->addQuotes( ';' ),
-			$dbr->buildStringCast( 'COUNT(*)' ),
-			$dbr->addQuotes( ';' ),
-			$dbr->buildStringCast( 'SUM( img_size )' )
-		] );
-		return [
-			'tables' => [ 'image' ],
-			'fields' => [
-				'title' => $fakeTitle,
-				'namespace' => NS_MEDIA, /* needs to be something */
-				'value' => '1'
-			],
-			'options' => [
-				'GROUP BY' => [
-					'img_media_type',
-					'img_major_mime',
-					'img_minor_mime',
+		if ( $this->migrationStage & SCHEMA_COMPAT_READ_OLD ) {
+			$fakeTitle = $dbr->buildConcat( [
+				'img_media_type',
+				$dbr->addQuotes( ';' ),
+				'img_major_mime',
+				$dbr->addQuotes( '/' ),
+				'img_minor_mime',
+				$dbr->addQuotes( ';' ),
+				$dbr->buildStringCast( 'COUNT(*)' ),
+				$dbr->addQuotes( ';' ),
+				$dbr->buildStringCast( 'SUM( img_size )' )
+			] );
+			return [
+				'tables' => [ 'image' ],
+				'fields' => [
+					'title' => $fakeTitle,
+					'namespace' => NS_MEDIA, /* needs to be something */
+					'value' => '1'
+				],
+				'options' => [
+					'GROUP BY' => [
+						'img_media_type',
+						'img_major_mime',
+						'img_minor_mime',
+					]
 				]
-			]
-		];
+			];
+		} else {
+			$fakeTitle = $dbr->buildConcat( [
+				'ft_media_type',
+				$dbr->addQuotes( ';' ),
+				'ft_major_mime',
+				$dbr->addQuotes( '/' ),
+				'ft_minor_mime',
+				$dbr->addQuotes( ';' ),
+				$dbr->buildStringCast( 'COUNT(*)' ),
+				$dbr->addQuotes( ';' ),
+				$dbr->buildStringCast( 'SUM( fr_size )' )
+			] );
+			return [
+				'tables' => [ 'file', 'filetypes', 'filerevision' ],
+				'fields' => [
+					'title' => $fakeTitle,
+					'namespace' => NS_MEDIA, /* needs to be something */
+					'value' => '1'
+				],
+				'conds' => [
+					'file_deleted' => 0
+				],
+				'options' => [
+					'GROUP BY' => [
+						'ft_media_type',
+						'ft_major_mime',
+						'ft_minor_mime'
+					]
+				],
+				'join_conds' => [
+					'filetypes' => [ 'JOIN', 'file_type = ft_id' ],
+					'filerevision' => [ 'JOIN', 'file_latest = fr_id' ]
+				]
+			];
+		}
 	}
 
 	/**
@@ -138,7 +160,11 @@ class SpecialMediaStatistics extends QueryPage {
 	 * @return array Fields to sort by
 	 */
 	protected function getOrderFields() {
-		return [ 'img_media_type', 'count(*)', 'img_major_mime', 'img_minor_mime' ];
+		if ( $this->migrationStage & SCHEMA_COMPAT_READ_OLD ) {
+			return [ 'img_media_type', 'count(*)', 'img_major_mime', 'img_minor_mime' ];
+		} else {
+			return [ 'ft_media_type', 'count(*)', 'ft_major_mime', 'ft_minor_mime' ];
+		}
 	}
 
 	/**
@@ -344,17 +370,22 @@ class SpecialMediaStatistics extends QueryPage {
 		$this->getOutput()->addHTML(
 			Html::element(
 				'h2',
-				[ 'class' => [
-					'mw-mediastats-mediatype',
-					'mw-mediastats-mediatype-' . strtolower( $mediaType )
-				] ],
+				[
+					'id' => Sanitizer::escapeIdForAttribute(
+						'mw-mediastats-mediatype-' . strtolower( $mediaType )
+					),
+					'class' => [
+						'mw-mediastats-mediatype',
+						'mw-mediastats-mediatype-' . strtolower( $mediaType )
+					]
+				],
 				// for grep
 				// mediastatistics-header-unknown, mediastatistics-header-bitmap,
 				// mediastatistics-header-drawing, mediastatistics-header-audio,
 				// mediastatistics-header-video, mediastatistics-header-multimedia,
 				// mediastatistics-header-office, mediastatistics-header-text,
 				// mediastatistics-header-executable, mediastatistics-header-archive,
-				// mediastatistics-header-3d,
+				// mediastatistics-header-3d, mediastatistics-header-total,
 				$this->msg( 'mediastatistics-header-' . strtolower( $mediaType ) )->text()
 			)
 		);
@@ -389,7 +420,7 @@ class SpecialMediaStatistics extends QueryPage {
 	/**
 	 * Initialize total values so we can figure out percentages later.
 	 *
-	 * @param IDatabase $dbr
+	 * @param IReadableDatabase $dbr
 	 * @param IResultWrapper $res
 	 */
 	public function preprocessResults( $dbr, $res ) {
@@ -404,8 +435,10 @@ class SpecialMediaStatistics extends QueryPage {
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialMediaStatistics::class, 'SpecialMediaStatistics' );
+// @codeCoverageIgnoreEnd

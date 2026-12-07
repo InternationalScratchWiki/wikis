@@ -2,29 +2,14 @@
 /**
  * Copyright © 2007 Iker Labarga "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use Article;
-use ChangeTags;
-use MediaWiki\Content\ContentHandler;
+use MediaWiki\ChangeTags\ChangeTags;
+use MediaWiki\Content\ContentSerializationException;
 use MediaWiki\Content\IContentHandlerFactory;
 use MediaWiki\Content\TextContent;
 use MediaWiki\Context\RequestContext;
@@ -32,12 +17,14 @@ use MediaWiki\EditPage\EditPage;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
+use MediaWiki\Page\Article;
 use MediaWiki\Page\RedirectLookup;
 use MediaWiki\Page\WikiPageFactory;
 use MediaWiki\Request\DerivativeRequest;
 use MediaWiki\Revision\RevisionLookup;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\SlotRecord;
+use MediaWiki\ShadowPage\ShadowPageLoader;
 use MediaWiki\Title\Title;
 use MediaWiki\User\Options\UserOptionsLookup;
 use MediaWiki\User\TempUser\TempUserCreator;
@@ -45,9 +32,9 @@ use MediaWiki\User\User;
 use MediaWiki\User\UserFactory;
 use MediaWiki\Watchlist\WatchedItemStoreInterface;
 use MediaWiki\Watchlist\WatchlistManager;
-use MWContentSerializationException;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * A module that allows for editing and creating pages.
@@ -71,17 +58,17 @@ class ApiEditPage extends ApiBase {
 
 	private IContentHandlerFactory $contentHandlerFactory;
 	private RevisionLookup $revisionLookup;
-	private WatchedItemStoreInterface $watchedItemStore;
 	private WikiPageFactory $wikiPageFactory;
 	private RedirectLookup $redirectLookup;
 	private TempUserCreator $tempUserCreator;
 	private UserFactory $userFactory;
+	private ShadowPageLoader $shadowPageLoader;
 
 	/**
 	 * Sends a cookie so anons get talk message notifications, mirroring SubmitAction (T295910)
 	 */
 	private function persistGlobalSession() {
-		\MediaWiki\Session\SessionManager::getGlobalSession()->persist();
+		$this->getRequest()->getSession()->persist();
 	}
 
 	public function __construct(
@@ -95,11 +82,12 @@ class ApiEditPage extends ApiBase {
 		?UserOptionsLookup $userOptionsLookup = null,
 		?RedirectLookup $redirectLookup = null,
 		?TempUserCreator $tempUserCreator = null,
-		?UserFactory $userFactory = null
+		?UserFactory $userFactory = null,
+		?ShadowPageLoader $shadowPageLoader = null,
 	) {
 		parent::__construct( $mainModule, $moduleName );
 
-		// This class is extended and therefor fallback to global state - T264213
+		// This class is extended and therefore fallback to global state - T264213
 		$services = MediaWikiServices::getInstance();
 		$this->contentHandlerFactory = $contentHandlerFactory ?? $services->getContentHandlerFactory();
 		$this->revisionLookup = $revisionLookup ?? $services->getRevisionLookup();
@@ -115,6 +103,7 @@ class ApiEditPage extends ApiBase {
 		$this->redirectLookup = $redirectLookup ?? $services->getRedirectLookup();
 		$this->tempUserCreator = $tempUserCreator ?? $services->getTempUserCreator();
 		$this->userFactory = $userFactory ?? $services->getUserFactory();
+		$this->shadowPageLoader = $shadowPageLoader ?? $services->getShadowPageLoader();
 	}
 
 	/**
@@ -223,28 +212,14 @@ class ApiEditPage extends ApiBase {
 
 		$toMD5 = $params['text'];
 		if ( $params['appendtext'] !== null || $params['prependtext'] !== null ) {
-			$content = $pageObj->getContent();
-
-			if ( !$content ) {
-				if ( $titleObj->getNamespace() === NS_MEDIAWIKI ) {
-					# If this is a MediaWiki:x message, then load the messages
-					# and return the message value for x.
-					$text = $titleObj->getDefaultMessageText();
-					if ( $text === false ) {
-						$text = '';
-					}
-
-					try {
-						$content = ContentHandler::makeContent( $text, $titleObj );
-					} catch ( MWContentSerializationException $ex ) {
-						$this->dieWithException( $ex, [
-							'wrap' => ApiMessage::create( 'apierror-contentserializationexception', 'parseerror' )
-						] );
-					}
-				} else {
-					# Otherwise, make a new empty content.
-					$content = $contentHandler->makeEmptyContent();
-				}
+			try {
+				$content = $pageObj->getContent()
+					?? $this->shadowPageLoader->get( $titleObj )?->getPreloadContent()
+					?? $contentHandler->makeEmptyContent();
+			} catch ( ContentSerializationException $ex ) {
+				$this->dieWithException( $ex, [
+					'wrap' => ApiMessage::create( 'apierror-contentserializationexception', 'parseerror' )
+				] );
 			}
 
 			// @todo Add support for appending/prepending to the Content interface
@@ -367,19 +342,17 @@ class ApiEditPage extends ApiBase {
 		// EditPage wants to parse its stuff from a WebRequest
 		// That interface kind of sucks, but it's workable
 		$requestArray = [
-			// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 			'wpTextbox1' => $params['text'],
 			'format' => $contentFormat,
 			'model' => $contentModel,
 			'wpEditToken' => $params['token'],
 			'wpIgnoreBlankSummary' => true,
 			'wpIgnoreBlankArticle' => true,
-			'wpIgnoreSelfRedirect' => true,
+			'wpIgnoreProblematicRedirects' => true,
 			'bot' => $params['bot'],
 			'wpUnicodeCheck' => EditPage::UNICODE_CHECK,
 		];
 
-		// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 		if ( $params['summary'] !== null ) {
 			$requestArray['wpSummary'] = $params['summary'];
 		}
@@ -454,7 +427,11 @@ class ApiEditPage extends ApiBase {
 
 		if ( $watch ) {
 			$requestArray['wpWatchthis'] = true;
-			$watchlistExpiry = $this->getExpiryFromParams( $params );
+			$prefName = 'watchdefault-expiry';
+			if ( !$pageObj->exists() ) {
+				$prefName = 'watchcreations-expiry';
+			}
+			$watchlistExpiry = $this->getExpiryFromParams( $params, $titleObj, $user, $prefName );
 
 			if ( $watchlistExpiry ) {
 				$requestArray['wpWatchlistExpiry'] = $watchlistExpiry;
@@ -480,7 +457,7 @@ class ApiEditPage extends ApiBase {
 
 		$req = new DerivativeRequest( $this->getRequest(), $requestArray, true );
 
-		// Some functions depend on $wgTitle == $ep->mTitle
+		// Some functions depend on $wgTitle == $ep->getTitle()
 		// TODO: Make them not or check if they still do
 		$wgTitle = $titleObj;
 
@@ -496,7 +473,7 @@ class ApiEditPage extends ApiBase {
 
 		$ep->setApiEditOverride( true );
 		$ep->setContextTitle( $titleObj );
-		$ep->importFormData( $req );
+		$ep->importFormData();
 		$tempUserCreateStatus = $ep->maybeActivateTempUserCreate( true );
 		if ( !$tempUserCreateStatus->isOK() ) {
 			$this->dieWithError( 'apierror-tempuseracquirefailed', 'tempuseracquirefailed' );
@@ -536,7 +513,7 @@ class ApiEditPage extends ApiBase {
 		$status = $ep->attemptSave( $result );
 		$statusValue = is_int( $status->value ) ? $status->value : 0;
 		$wgRequest = $oldRequest;
-		// phpcs:enable MediaWiki.Usage.ExtendClassUsage.FunctionVarUsage
+		// phpcs:enable
 
 		$r = [];
 		switch ( $statusValue ) {
@@ -584,7 +561,7 @@ class ApiEditPage extends ApiBase {
 				} else {
 					$r['oldrevid'] = (int)$oldRevId;
 					$r['newrevid'] = (int)$newRevId;
-					$r['newtimestamp'] = wfTimestamp( TS_ISO_8601,
+					$r['newtimestamp'] = wfTimestamp( TS::ISO_8601,
 						$pageObj->getTimestamp() );
 				}
 
@@ -639,52 +616,47 @@ class ApiEditPage extends ApiBase {
 						case EditPage::AS_IMAGE_REDIRECT_LOGGED:
 							$status->fatal( 'apierror-noimageredirect' );
 							break;
-						case EditPage::AS_CONTENT_TOO_BIG:
-						case EditPage::AS_MAX_ARTICLE_SIZE_EXCEEDED:
-							$status->fatal( 'apierror-contenttoobig',
-								$this->getConfig()->get( MainConfigNames::MaxArticleSize ) );
-							break;
 						case EditPage::AS_READ_ONLY_PAGE_ANON:
 							$status->fatal( 'apierror-noedit-anon' );
 							break;
 						case EditPage::AS_NO_CHANGE_CONTENT_MODEL:
 							$status->fatal( 'apierror-cantchangecontentmodel' );
 							break;
-						case EditPage::AS_ARTICLE_WAS_DELETED:
-							$status->fatal( 'apierror-pagedeleted' );
-							break;
-						case EditPage::AS_CONFLICT_DETECTED:
-							$status->fatal( 'edit-conflict' );
-							break;
 
 						// Currently shouldn't be needed, but here in case
 						// hooks use them without setting appropriate
 						// errors on the status.
 						// @codeCoverageIgnoreStart
+						case EditPage::AS_CONFLICT_DETECTED:
+							wfDeprecatedMsg( 'Status code AS_CONFLICT_DETECTED without a message', '1.47' );
+							$status->fatal( 'edit-conflict' );
+							break;
 						case EditPage::AS_SPAM_ERROR:
-							// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset
-							$status->fatal( 'apierror-spamdetected', $result['spam'] );
+							wfDeprecatedMsg( 'Status code AS_SPAM_ERROR without a message', '1.47' );
+							$status->fatal( 'apierror-spamdetected', $result['spam'] ?? '' );
 							break;
 						case EditPage::AS_READ_ONLY_PAGE_LOGGED:
+							wfDeprecatedMsg( 'Status code AS_READ_ONLY_PAGE_LOGGED without a message', '1.47' );
 							$status->fatal( 'apierror-noedit' );
 							break;
-						case EditPage::AS_RATE_LIMITED:
-							$status->fatal( 'apierror-ratelimited' );
-							break;
 						case EditPage::AS_NO_CREATE_PERMISSION:
+							wfDeprecatedMsg( 'Status code AS_NO_CREATE_PERMISSION without a message', '1.47' );
 							$status->fatal( 'nocreate-loggedin' );
 							break;
 						case EditPage::AS_BLANK_ARTICLE:
+							wfDeprecatedMsg( 'Status code AS_BLANK_ARTICLE without a message', '1.47' );
 							$status->fatal( 'apierror-emptypage' );
 							break;
 						case EditPage::AS_TEXTBOX_EMPTY:
+							wfDeprecatedMsg( 'Status code AS_TEXTBOX_EMPTY without a message', '1.47' );
 							$status->fatal( 'apierror-emptynewsection' );
 							break;
 						case EditPage::AS_SUMMARY_NEEDED:
+							wfDeprecatedMsg( 'Status code AS_SUMMARY_NEEDED without a message', '1.47' );
 							$status->fatal( 'apierror-summaryrequired' );
 							break;
 						default:
-							wfWarn( __METHOD__ . ": Unknown EditPage code $statusValue with no message" );
+							wfDeprecatedMsg( "Status code $statusValue without a message", '1.47' );
 							$status->fatal( 'apierror-unknownerror-editpage', $statusValue );
 							break;
 						// @codeCoverageIgnoreEnd
@@ -695,14 +667,17 @@ class ApiEditPage extends ApiBase {
 		$apiResult->addValue( null, $this->getModuleName(), $r );
 	}
 
+	/** @inheritDoc */
 	public function mustBePosted() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isWriteMode() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		$params = [
 			'title' => [
@@ -791,10 +766,12 @@ class ApiEditPage extends ApiBase {
 		return $params;
 	}
 
+	/** @inheritDoc */
 	public function needsToken() {
 		return 'csrf';
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=edit&title=Test&summary=test%20summary&' .
@@ -809,6 +786,7 @@ class ApiEditPage extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Edit';
 	}

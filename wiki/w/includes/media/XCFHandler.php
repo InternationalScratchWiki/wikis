@@ -7,26 +7,16 @@
  * Specification in Gnome repository:
  *   http://svn.gnome.org/viewvc/gimp/trunk/devel-docs/xcf.txt?view=markup
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
 
-use MediaWiki\Libs\UnpackFailedException;
+namespace MediaWiki\Media;
+
+use MediaWiki\FileRepo\File\File;
+use Wikimedia\StringUtils\StringUtils;
+use Wikimedia\UnpackFailedException;
 
 /**
  * Handler for the Gimp's native file format; getimagesize() doesn't
@@ -102,7 +92,7 @@ class XCFHandler extends BitmapHandler {
 					"/Nbase_type", # /
 				$binaryHeader
 			);
-		} catch ( UnpackFailedException $_ ) {
+		} catch ( UnpackFailedException ) {
 			return null;
 		}
 
@@ -120,6 +110,7 @@ class XCFHandler extends BitmapHandler {
 		return $header;
 	}
 
+	/** @inheritDoc */
 	public function getSizeAndMetadata( $state, $filename ) {
 		$header = self::getXCFMetaData( $filename );
 		$metadata = [];
@@ -155,11 +146,12 @@ class XCFHandler extends BitmapHandler {
 	/**
 	 * Should we refresh the metadata
 	 *
-	 * @param File $file The file object for the file in question
+	 * @param File $image The file object for the file in question
+	 *
 	 * @return bool|int One of the self::METADATA_(BAD|GOOD|COMPATIBLE) constants
 	 */
-	public function isFileMetadataValid( $file ) {
-		if ( !$file->getMetadataArray() ) {
+	public function isFileMetadataValid( $image ) {
+		if ( !$image->getMetadataArray() ) {
 			// Old metadata when we just put an empty string in there
 			return self::METADATA_BAD;
 		}
@@ -167,6 +159,7 @@ class XCFHandler extends BitmapHandler {
 		return self::METADATA_GOOD;
 	}
 
+	/** @inheritDoc */
 	protected function hasGDSupport() {
 		return false;
 	}
@@ -187,3 +180,6 @@ class XCFHandler extends BitmapHandler {
 		return parent::canRender( $file );
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( XCFHandler::class, 'XCFHandler' );

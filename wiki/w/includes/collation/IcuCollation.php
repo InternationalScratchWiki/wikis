@@ -1,59 +1,48 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Collation;
+
+use Collator;
+use IntlChar;
+use InvalidArgumentException;
+use Locale;
 use MediaWiki\Language\Language;
-use MediaWiki\Languages\LanguageFactory;
+use MediaWiki\Language\LanguageFactory;
 use MediaWiki\MediaWikiServices;
+use RuntimeException;
+use Wikimedia\ArrayUtils\ArrayUtils;
 
 /**
  * @since 1.16.3
  */
 class IcuCollation extends Collation {
-	private const FIRST_LETTER_VERSION = 4;
+	private const FIRST_LETTER_VERSION = 6;
 
-	/** @var Collator */
-	private $primaryCollator;
+	protected Collator $primaryCollator;
+	protected Collator $mainCollator;
 
-	/** @var Collator */
-	private $mainCollator;
+	protected string $langCode;
+	protected string $locale;
+	protected string $localeGroup;
 
-	/** @var string */
-	private $locale;
+	protected Language $digitTransformLanguage;
 
-	/** @var Language */
-	protected $digitTransformLanguage;
-
-	/** @var bool */
-	private $useNumericCollation = false;
-
-	/** @var array */
-	private $firstLetterData;
+	private ?array $firstLetterData = null;
 
 	/**
 	 * Unified CJK blocks.
 	 *
-	 * The same definition of a CJK block must be used for both Collation and
-	 * generateCollationData.php. These blocks are omitted from the first
-	 * letter data, as an optimisation measure and because the default UCA table
-	 * is pretty useless for sorting Chinese text anyway. Japanese and Korean
-	 * blocks are not included here, because they are smaller and more useful.
+	 * This definition should not be left behind the Unicode version used for
+	 * the php-intl extension, especially when generating the first letter data.
+	 *
+	 * These blocks are omitted from the first letter data, as an optimisation
+	 * measure and because the default UCA table is pretty useless for sorting
+	 * Chinese text anyway. Japanese and Korean blocks are not included here,
+	 * because they are smaller and more useful.
 	 */
 	private const CJK_BLOCKS = [
 		[ 0x2E80, 0x2EFF ], // CJK Radicals Supplement
@@ -67,10 +56,19 @@ class IcuCollation extends Collation {
 		[ 0x4E00, 0x9FFF ], // CJK Unified Ideographs
 		[ 0xF900, 0xFAFF ], // CJK Compatibility Ideographs
 		[ 0xFE30, 0xFE4F ], // CJK Compatibility Forms
+		[ 0x1F200, 0x1F2FF ], // Enclosed Ideographic Supplement
 		[ 0x20000, 0x2A6DF ], // CJK Unified Ideographs Extension B
 		[ 0x2A700, 0x2B73F ], // CJK Unified Ideographs Extension C
 		[ 0x2B740, 0x2B81F ], // CJK Unified Ideographs Extension D
+		[ 0x2B820, 0x2CEAF ], // CJK Unified Ideographs Extension E (added in Unicode 8.0)
+		[ 0x2CEB0, 0x2EBEF ], // CJK Unified Ideographs Extension F (added in Unicode 10.0)
+		[ 0x2EBF0, 0x2EE5F ], // CJK Unified Ideographs Extension I (added in Unicode 15.1)
 		[ 0x2F800, 0x2FA1F ], // CJK Compatibility Ideographs Supplement
+		[ 0x30000, 0x3134F ], // CJK Unified Ideographs Extension G (added in Unicode 13.0)
+		[ 0x31350, 0x323AF ], // CJK Unified Ideographs Extension H (added in Unicode 15.0)
+
+		// With the same weight as their decomposition characters listed above
+		[ 0x3192, 0x319F ], // Kanbun (excluding U+3190 and U+3191, which have no decomposition)
 	];
 
 	/**
@@ -161,8 +159,12 @@ class IcuCollation extends Collation {
 		'ig' => [ "Ch", "Gb", "Gh", "Gw", "Ị", "Kp", "Kw", "Ṅ", "Nw", "Ny", "Ọ", "Sh", "Ụ" ],
 		'is' => [ "Á", "Ð", "É", "Í", "Ó", "Ú", "Ý", "Þ", "Æ", "Ö", "Å" ],
 		'it' => [],
+		'jab' => [
+			"A̱", "Dz", "E̱", "Gb", "Gh", "Hw", "Hyw", "I̱", "Kh", "Kp", "Ng", "Ny",
+			"Sh", "Th", "Thn", "Ts", "Yw", "Zh"
+		],
 		'ka' => [],
-		'kk' => [ "Ү", "І" ],
+		'kk' => [ "Ё", "Ү", "І" ],
 		'kl' => [ "Æ", "Ø", "Å" ],
 		'km' => [
 			"រ", "ឫ", "ឬ", "ល", "ឭ", "ឮ", "\u{17BB}\u{17C6}",
@@ -211,7 +213,7 @@ class IcuCollation extends Collation {
 		'si' => [ "\u{0D82}", "\u{0D83}", "\u{0DA4}" ],
 		'sk' => [ "Ä", "Č", "Ch", "Ô", "Š", "Ž" ],
 		'sl' => [ "Č", "Š", "Ž" ],
-		'smn' => [ "Á", "Č", "Đ", "Ŋ", "Š", "Ŧ", "Ž", "Æ", "Ø", "Å", "Ä", "Ö" ],
+		'smn' => [ "Â", "Á", "Č", "Đ", "Ŋ", "Š", "Ŧ", "Ž", "Æ", "Ø", "Å", "Ä", "Ö" ],
 		'sq' => [ "Ç", "Dh", "Ë", "Gj", "Ll", "Nj", "Rr", "Sh", "Th", "Xh", "Zh" ],
 		'sr' => [],
 		'sr-Latn' => [ "Č", "Ć", "Dž", "Đ", "Lj", "Nj", "Š", "Ž" ],
@@ -241,6 +243,67 @@ class IcuCollation extends Collation {
 		],
 		'yo' => [ "Ẹ", "Gb", "Ọ", "Ṣ" ],
 		'zu' => [],
+
+		// Kangxi Radicals, listed here instead of included in the
+		// first letter data, to avoid messing up other collations.
+		'zh@collation=unihan' => [
+			'⼀', '⼁', '⼂', '⼃', '⼄', '⼅', '⼆', '⼇', '⼈', '⼉',
+			'⼊', '⼋', '⼌', '⼍', '⼎', '⼏', '⼐', '⼑', '⼒', '⼓',
+			'⼔', '⼕', '⼖', '⼗', '⼘', '⼙', '⼚', '⼛', '⼜', '⼝',
+			'⼞', '⼟', '⼠', '⼡', '⼢', '⼣', '⼤', '⼥', '⼦', '⼧',
+			'⼨', '⼩', '⼪', '⼫', '⼬', '⼭', '⼮', '⼯', '⼰', '⼱',
+			'⼲', '⼳', '⼴', '⼵', '⼶', '⼷', '⼸', '⼹', '⼺', '⼻',
+			'⼼', '⼽', '⼾', '⼿', '⽀', '⽁', '⽂', '⽃', '⽄', '⽅',
+			'⽆', '⽇', '⽈', '⽉', '⽊', '⽋', '⽌', '⽍', '⽎', '⽏',
+			'⽐', '⽑', '⽒', '⽓', '⽔', '⽕', '⽖', '⽗', '⽘', '⽙',
+			'⽚', '⽛', '⽜', '⽝', '⽞', '⽟', '⽠', '⽡', '⽢', '⽣',
+			'⽤', '⽥', '⽦', '⽧', '⽨', '⽩', '⽪', '⽫', '⽬', '⽭',
+			'⽮', '⽯', '⽰', '⽱', '⽲', '⽳', '⽴', '⽵', '⽶', '⽷',
+			'⽸', '⽹', '⽺', '⽻', '⽼', '⽽', '⽾', '⽿', '⾀', '⾁',
+			'⾂', '⾃', '⾄', '⾅', '⾆', '⾇', '⾈', '⾉', '⾊', '⾋',
+			'⾌', '⾍', '⾎', '⾏', '⾐', '⾑', '⾒', '⾓', '⾔', '⾕',
+			'⾖', '⾗', '⾘', '⾙', '⾚', '⾛', '⾜', '⾝', '⾞', '⾟',
+			'⾠', '⾡', '⾢', '⾣', '⾤', '⾥', '⾦', '⾧', '⾨', '⾩',
+			'⾪', '⾫', '⾬', '⾭', '⾮', '⾯', '⾰', '⾱', '⾲', '⾳',
+			'⾴', '⾵', '⾶', '⾷', '⾸', '⾹', '⾺', '⾻', '⾼', '⾽',
+			'⾾', '⾿', '⿀', '⿁', '⿂', '⿃', '⿄', '⿅', '⿆', '⿇',
+			'⿈', '⿉', '⿊', '⿋', '⿌', '⿍', '⿎', '⿏', '⿐', '⿑',
+			'⿒', '⿓', '⿔', '⿕',
+		],
+		// Compiled from https://raw.githubusercontent.com/unicode-org/icu/main/icu4c/source/data/coll/zh.txt
+		'zh@collation=pinyin' => [
+			"\u{FDD0}A", "\u{FDD0}B", "\u{FDD0}C", "\u{FDD0}D", "\u{FDD0}E",
+			"\u{FDD0}F", "\u{FDD0}G", "\u{FDD0}H", "\u{FDD0}J", "\u{FDD0}K",
+			"\u{FDD0}L", "\u{FDD0}M", "\u{FDD0}N", "\u{FDD0}O", "\u{FDD0}P",
+			"\u{FDD0}Q", "\u{FDD0}R", "\u{FDD0}S", "\u{FDD0}T", "\u{FDD0}W",
+			"\u{FDD0}X", "\u{FDD0}Y", "\u{FDD0}Z",
+		],
+		'zh@collation=zhuyin' => [
+			"\u{FDD0}ㄅ", "\u{FDD0}ㄆ", "\u{FDD0}ㄇ", "\u{FDD0}ㄈ", "\u{FDD0}ㄪ",
+			"\u{FDD0}ㄉ", "\u{FDD0}ㄊ", "\u{FDD0}ㄋ", "\u{FDD0}ㄌ", "\u{FDD0}ㄍ",
+			"\u{FDD0}ㄎ", "\u{FDD0}ㄏ", "\u{FDD0}ㄐ", "\u{FDD0}ㄑ", "\u{FDD0}ㄒ",
+			"\u{FDD0}ㄬ", "\u{FDD0}ㄓ", "\u{FDD0}ㄔ", "\u{FDD0}ㄕ", "\u{FDD0}ㄖ",
+			"\u{FDD0}ㄗ", "\u{FDD0}ㄘ", "\u{FDD0}ㄙ", "\u{FDD0}ㄚ", "\u{FDD0}ㄛ",
+			"\u{FDD0}ㄜ", "\u{FDD0}ㄞ", "\u{FDD0}ㄟ", "\u{FDD0}ㄠ", "\u{FDD0}ㄡ",
+			"\u{FDD0}ㄢ", "\u{FDD0}ㄣ", "\u{FDD0}ㄤ", "\u{FDD0}ㄥ", "\u{FDD0}ㄦ",
+			"\u{FDD0}ㄧ", "\u{FDD0}ㄨ", "\u{FDD0}ㄩ",
+		],
+		'zh@collation=stroke' => [
+			"\u{FDD0}\u{2801}", "\u{FDD0}\u{2802}", "\u{FDD0}\u{2803}",
+			"\u{FDD0}\u{2804}", "\u{FDD0}\u{2805}", "\u{FDD0}\u{2806}",
+			"\u{FDD0}\u{2807}", "\u{FDD0}\u{2808}", "\u{FDD0}\u{2809}",
+			"\u{FDD0}\u{280A}", "\u{FDD0}\u{280B}", "\u{FDD0}\u{280C}",
+			"\u{FDD0}\u{280D}", "\u{FDD0}\u{280E}", "\u{FDD0}\u{280F}",
+			"\u{FDD0}\u{2810}", "\u{FDD0}\u{2811}", "\u{FDD0}\u{2812}",
+			"\u{FDD0}\u{2813}", "\u{FDD0}\u{2814}", "\u{FDD0}\u{2815}",
+			"\u{FDD0}\u{2816}", "\u{FDD0}\u{2817}", "\u{FDD0}\u{2818}",
+			"\u{FDD0}\u{2819}", "\u{FDD0}\u{281A}", "\u{FDD0}\u{281B}",
+			"\u{FDD0}\u{281C}", "\u{FDD0}\u{281D}", "\u{FDD0}\u{281E}",
+			"\u{FDD0}\u{281F}", "\u{FDD0}\u{2820}", "\u{FDD0}\u{2821}",
+			// Not every possible stroke count is used in Chinese characters
+			"\u{FDD0}\u{2823}", "\u{FDD0}\u{2824}", "\u{FDD0}\u{2827}",
+			"\u{FDD0}\u{2830}",
+		]
 	];
 
 	/**
@@ -252,10 +315,6 @@ class IcuCollation extends Collation {
 		$locale
 	) {
 		$this->locale = $locale;
-		// Drop everything after the '@' in locale's name
-		$localeParts = explode( '@', $locale );
-		$this->digitTransformLanguage = $languageFactory->getLanguage( $locale === 'root' ? 'en' : $localeParts[0] );
-
 		$mainCollator = Collator::create( $locale );
 		if ( !$mainCollator ) {
 			throw new InvalidArgumentException( "Invalid ICU locale specified for collation: $locale" );
@@ -266,30 +325,36 @@ class IcuCollation extends Collation {
 		$this->primaryCollator = Collator::create( $locale );
 		$this->primaryCollator->setStrength( Collator::PRIMARY );
 
-		// If the special suffix for numeric collation is present, turn on numeric collation.
-		if ( str_ends_with( $locale, '-u-kn' ) ) {
-			$this->useNumericCollation = true;
-			// Strip off the special suffix so it doesn't trip up fetchFirstLetterData().
-			$this->locale = substr( $this->locale, 0, -5 );
-			$this->mainCollator->setAttribute( Collator::NUMERIC_COLLATION, Collator::ON );
-			$this->primaryCollator->setAttribute( Collator::NUMERIC_COLLATION, Collator::ON );
+		// Make the internal collation key without an extra suffix or parameters for fetchFirstLetterData()
+		$baseLocale = preg_split( '/-u-|@/', $locale, 2 )[ 0 ];
+		$keywords = Locale::getKeywords( $locale ) ?? [];
+		if ( isset( $keywords['collation'] ) ) {
+			$this->localeGroup = $baseLocale . '@collation=' . $keywords['collation'];
+		} else {
+			$this->localeGroup = $baseLocale;
 		}
+
+		$this->langCode = $baseLocale === 'root' ? 'en' : $baseLocale;
+		$this->digitTransformLanguage = $languageFactory->getLanguage( $this->langCode );
 	}
 
+	/** @inheritDoc */
 	public function getSortKey( $string ) {
 		return $this->mainCollator->getSortKey( $string );
 	}
 
-	public function getFirstLetter( $string ) {
-		$string = strval( $string );
+	protected function getRawSortLetter( string $string ): string {
 		if ( $string === '' ) {
 			return '';
 		}
 
 		$firstChar = mb_substr( $string, 0, 1, 'UTF-8' );
 
-		// If the first character is a CJK character, just return that character.
-		if ( ord( $firstChar[0] ) > 0x7f && self::isCjk( mb_ord( $firstChar ) ) ) {
+		// Show CJK characters as-is, for non-Chinese collations and punctuations
+		if (
+			ord( $firstChar[0] ) > 0x7f && self::isCjk( mb_ord( $firstChar ) ) &&
+			( $this->langCode !== 'zh' || IntlChar::ispunct( $firstChar ) )
+		) {
 			return $firstChar;
 		}
 
@@ -312,9 +377,26 @@ class IcuCollation extends Collation {
 			return '';
 		}
 
-		$sortLetter = $letters[$min];
+		return $letters[$min];
+	}
 
-		if ( $this->useNumericCollation ) {
+	/** @inheritDoc */
+	public function getFirstLetter( $string ) {
+		$sortLetter = $this->getRawSortLetter( strval( $string ) );
+		if ( $sortLetter === '' ) {
+			return '';
+		}
+
+		if ( str_starts_with( $sortLetter, "\u{FDD0}" ) ) {
+			$sortLetter = substr( $sortLetter, strlen( "\u{FDD0}" ) );
+
+			if ( $this->localeGroup === 'zh@collation=stroke' ) {
+				$strokeCount = mb_ord( $sortLetter ) - 0x2800;
+				$sortLetter = wfMessage( 'category-header-strokes' )->numParams( $strokeCount )->text();
+			}
+		}
+
+		if ( $this->mainCollator->getAttribute( Collator::NUMERIC_COLLATION ) === Collator::ON ) {
 			// If the sort letter is a number, return '0–9' (or localized equivalent).
 			// ASCII value of 0 is 48. ASCII value of 9 is 57.
 			// Note that this also applies to non-Arabic numerals since they are
@@ -326,7 +408,7 @@ class IcuCollation extends Collation {
 		return $sortLetter;
 	}
 
-	private function getPrimarySortKey( $string ) {
+	protected function getPrimarySortKey( string $string ): string {
 		return $this->primaryCollator->getSortKey( $string );
 	}
 
@@ -341,14 +423,15 @@ class IcuCollation extends Collation {
 			$cacheKey = $cache->makeKey(
 				'first-letters',
 				static::class,
+				// Use the original locale since Collator behaviours can be controlled by parameters
 				$this->locale,
 				$this->digitTransformLanguage->getCode(),
 				INTL_ICU_VERSION,
 				self::FIRST_LETTER_VERSION
 			);
-			$this->firstLetterData = $cache->getWithSetCallback( $cacheKey, $cache::TTL_WEEK, function () {
-				return $this->fetchFirstLetterData();
-			} );
+			$this->firstLetterData = $cache->getWithSetCallback( $cacheKey, $cache::TTL_WEEK,
+				$this->fetchFirstLetterData( ... )
+			);
 		}
 		return $this->firstLetterData;
 	}
@@ -358,13 +441,13 @@ class IcuCollation extends Collation {
 	 */
 	private function fetchFirstLetterData() {
 		// Generate data from serialized data file
-		if ( isset( self::TAILORING_FIRST_LETTERS[$this->locale] ) ) {
-			$letters = require __DIR__ . "/data/first-letters-root.php";
+		if ( isset( self::TAILORING_FIRST_LETTERS[$this->localeGroup] ) ) {
+			$letters = require dirname( __DIR__, 2 ) . "/languages/data/first-letters-root.php";
 			// Append additional characters
-			$letters = array_merge( $letters, self::TAILORING_FIRST_LETTERS[$this->locale] );
+			$letters = array_merge( $letters, self::TAILORING_FIRST_LETTERS[$this->localeGroup] );
 			// Remove unnecessary ones, if any
-			if ( isset( self::TAILORING_FIRST_LETTERS['-' . $this->locale] ) ) {
-				$letters = array_diff( $letters, self::TAILORING_FIRST_LETTERS['-' . $this->locale] );
+			if ( isset( self::TAILORING_FIRST_LETTERS['-' . $this->localeGroup] ) ) {
+				$letters = array_diff( $letters, self::TAILORING_FIRST_LETTERS['-' . $this->localeGroup] );
 			}
 			// Apply digit transforms
 			$digits = [ '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' ];
@@ -372,11 +455,11 @@ class IcuCollation extends Collation {
 			foreach ( $digits as $digit ) {
 				$letters[] = $this->digitTransformLanguage->formatNumNoSeparators( $digit );
 			}
-		} elseif ( $this->locale === 'root' ) {
-			$letters = require __DIR__ . "/data/first-letters-root.php";
+		} elseif ( $this->localeGroup === 'root' ) {
+			$letters = require dirname( __DIR__, 2 ) . "/languages/data/first-letters-root.php";
 		} else {
 			throw new RuntimeException( "MediaWiki does not support ICU locale " .
-				"\"{$this->locale}\"" );
+				"\"{$this->localeGroup}\"" );
 		}
 
 		/* Sort the letters.
@@ -487,3 +570,6 @@ class IcuCollation extends Collation {
 		return false;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( IcuCollation::class, 'IcuCollation' );

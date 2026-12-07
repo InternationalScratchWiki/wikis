@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\ObjectCache;
@@ -42,17 +28,12 @@ class APCUBagOStuff extends MediumSpecificBagOStuff {
 	private const KEY_SUFFIX = ':5';
 
 	/** @var int Max attempts for implicit CAS operations */
-	private static $CAS_MAX_ATTEMPTS = 100;
+	private const CAS_MAX_ATTEMPTS = 100;
 
 	public function __construct( array $params = [] ) {
 		// No use in segmenting values
 		$params['segmentationSize'] = INF;
 		parent::__construct( $params );
-		// Versions of apcu < 5.1.19 use apc.use_request_time=1 by default, causing new keys
-		// to be assigned timestamps based on the start of the PHP request/script. The longer
-		// the request has been running, the more likely that newly stored keys will instantly
-		// be seen as expired by other requests. Disable apc.use_request_time.
-		ini_set( 'apc.use_request_time', '0' );
 
 		if ( PHP_SAPI === 'cli' ) {
 			$this->attrMap[self::ATTR_DURABILITY] = ini_get( 'apc.enable_cli' )
@@ -63,6 +44,7 @@ class APCUBagOStuff extends MediumSpecificBagOStuff {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function doGet( $key, $flags = 0, &$casToken = null ) {
 		$getToken = ( $casToken === self::PASS_BY_REF );
 		$casToken = null;
@@ -77,12 +59,14 @@ class APCUBagOStuff extends MediumSpecificBagOStuff {
 		return $value;
 	}
 
+	/** @inheritDoc */
 	protected function doSet( $key, $value, $exptime = 0, $flags = 0 ) {
 		$ttl = $this->getExpirationAsTTL( $exptime );
 
 		return apcu_store( $key . self::KEY_SUFFIX, $value, $ttl );
 	}
 
+	/** @inheritDoc */
 	protected function doAdd( $key, $value, $exptime = 0, $flags = 0 ) {
 		if ( apcu_exists( $key . self::KEY_SUFFIX ) ) {
 			// Avoid global write locks for high contention keys
@@ -94,33 +78,36 @@ class APCUBagOStuff extends MediumSpecificBagOStuff {
 		return apcu_add( $key . self::KEY_SUFFIX, $value, $ttl );
 	}
 
+	/** @inheritDoc */
 	protected function doDelete( $key, $flags = 0 ) {
 		apcu_delete( $key . self::KEY_SUFFIX );
 
 		return true;
 	}
 
+	/** @inheritDoc */
 	protected function doIncrWithInit( $key, $exptime, $step, $init, $flags ) {
 		// Use apcu 5.1.12 $ttl argument if apcu_inc() will initialize to $init:
 		// https://www.php.net/manual/en/function.apcu-inc.php
+		$keyWithSuffix = $key . self::KEY_SUFFIX;
 		if ( $step === $init ) {
 			/** @noinspection PhpMethodParametersCountMismatchInspection */
 			$ttl = $this->getExpirationAsTTL( $exptime );
-			$result = apcu_inc( $key . self::KEY_SUFFIX, $step, $success, $ttl );
+			$result = apcu_inc( $keyWithSuffix, $step, $success, $ttl );
 		} else {
 			$result = false;
-			for ( $i = 0; $i < self::$CAS_MAX_ATTEMPTS; ++$i ) {
-				$oldCount = apcu_fetch( $key . self::KEY_SUFFIX );
+			for ( $i = 0; $i < self::CAS_MAX_ATTEMPTS; ++$i ) {
+				$oldCount = apcu_fetch( $keyWithSuffix );
 				if ( $oldCount === false ) {
 					$count = $init;
 					$ttl = $this->getExpirationAsTTL( $exptime );
-					if ( apcu_add( $key . self::KEY_SUFFIX, $count, $ttl ) ) {
+					if ( apcu_add( $keyWithSuffix, $count, $ttl ) ) {
 						$result = $count;
 						break;
 					}
 				} elseif ( is_int( $oldCount ) ) {
 					$count = $oldCount + $step;
-					if ( apcu_cas( $key . self::KEY_SUFFIX, $oldCount, $count ) ) {
+					if ( apcu_cas( $keyWithSuffix, $oldCount, $count ) ) {
 						$result = $count;
 						break;
 					}

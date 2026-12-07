@@ -3,22 +3,25 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Wt2Html\TT;
 
+use Wikimedia\Parsoid\Core\SourceRange;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\NodeData\DataParsoid;
 use Wikimedia\Parsoid\Tokens\CommentTk;
+use Wikimedia\Parsoid\Tokens\EmptyLineTk;
 use Wikimedia\Parsoid\Tokens\EndTagTk;
 use Wikimedia\Parsoid\Tokens\EOFTk;
+use Wikimedia\Parsoid\Tokens\IndentPreTk;
 use Wikimedia\Parsoid\Tokens\KV;
 use Wikimedia\Parsoid\Tokens\NlTk;
 use Wikimedia\Parsoid\Tokens\SelfclosingTagTk;
-use Wikimedia\Parsoid\Tokens\SourceRange;
 use Wikimedia\Parsoid\Tokens\TagTk;
 use Wikimedia\Parsoid\Tokens\Token;
+use Wikimedia\Parsoid\Tokens\XMLTagTk;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
 use Wikimedia\Parsoid\Utils\TokenUtils;
 use Wikimedia\Parsoid\Utils\WTUtils;
-use Wikimedia\Parsoid\Wt2Html\TokenTransformManager;
+use Wikimedia\Parsoid\Wt2Html\TokenHandlerPipeline;
 
 /**
  * PRE-handling relies on the following 6-state FSM.
@@ -92,7 +95,7 @@ use Wikimedia\Parsoid\Wt2Html\TokenTransformManager;
  *   the rest of the string.
  * ```
  */
-class PreHandler extends TokenHandler {
+class PreHandler extends LineBasedHandler {
 	// FSM states
 	private const STATE_SOL = 1;
 	private const STATE_PRE = 2;
@@ -103,8 +106,7 @@ class PreHandler extends TokenHandler {
 
 	/** @var int */
 	private $state;
-	/** @var int */
-	private $preTSR;
+	private ?SourceRange $preTSR;
 	/** @var array<Token|string> */
 	private $tokens;
 	/** @var array<Token|string> */
@@ -114,18 +116,15 @@ class PreHandler extends TokenHandler {
 
 	/**
 	 * debug string output of FSM states
-	 * @return array
 	 */
-	private static function stateStr(): array {
-		return [
-			1 => 'sol          ',
-			2 => 'pre          ',
-			3 => 'pre_collect  ',
-			4 => 'sol_after_pre',
-			5 => 'multiline_pre',
-			6 => 'ignore       '
-		];
-	}
+	private const STATE_STR = [
+		1 => 'sol          ',
+		2 => 'pre          ',
+		3 => 'pre_collect  ',
+		4 => 'sol_after_pre',
+		5 => 'multiline_pre',
+		6 => 'ignore       '
+	];
 
 	/**
 	 * Create a token to represent the indent-pre whitespace character.
@@ -153,8 +152,6 @@ class PreHandler extends TokenHandler {
 	 * as a meta-tag, we <pre> tag will not get a 1-char width during DSR computation since
 	 * this meta-tag will consume that width. Accordingly, once we strip this meta-tag in the
 	 * cleanup pass, we will reassign its width to the opening tag width of the <pre> tag.
-	 *
-	 * @return Token
 	 */
 	public static function newIndentPreWS(): Token {
 		return new SelfclosingTagTk( 'meta', [ new KV( 'typeof', 'mw:IndentPreWS' ) ] );
@@ -176,10 +173,10 @@ class PreHandler extends TokenHandler {
 	}
 
 	/**
-	 * @param TokenTransformManager $manager manager enviroment
+	 * @param TokenHandlerPipeline $manager manager enviroment
 	 * @param array $options various configuration options
 	 */
-	public function __construct( TokenTransformManager $manager, array $options ) {
+	public function __construct( TokenHandlerPipeline $manager, array $options ) {
 		parent::__construct( $manager, $options );
 		if ( !empty( $this->options['inlineContext'] ) ) {
 			$this->disabled = true;
@@ -189,7 +186,7 @@ class PreHandler extends TokenHandler {
 		}
 	}
 
-	public function resetState( array $opts ): void {
+	public function resetState( array $options ): void {
 		$this->reset();
 	}
 
@@ -201,7 +198,8 @@ class PreHandler extends TokenHandler {
 		// Initialize to zero to deal with indent-pre
 		// on the very first line where there is no
 		// preceding newline to initialize this.
-		$this->preTSR = 0;
+		// XXX: T405759 should initialize source better
+		$this->preTSR = new SourceRange( 0, 0, null );
 		$this->tokens = [];
 		$this->currLinePreToks = [];
 		$this->wsTkIndex = -1;
@@ -219,7 +217,7 @@ class PreHandler extends TokenHandler {
 	/**
 	 * Wrap buffered tokens with <pre>..</pre>
 	 *
-	 * @return array
+	 * @return list<string|Token>
 	 */
 	private function genPre(): array {
 		$ret = [];
@@ -244,16 +242,27 @@ class PreHandler extends TokenHandler {
 			}
 
 			// Add pre wrapper around the selected tokens
+			// and embed them in a compound IndentPre token
 			$da = null;
-			if ( $this->preTSR !== -1 ) {
+			if ( $this->preTSR !== null ) {
 				$da = new DataParsoid;
-				$da->tsr = new SourceRange( $this->preTSR, $this->preTSR );
+				$da->tsr = clone $this->preTSR;
 			}
-			$ret = [ new TagTk( 'pre', [], $da ) ];
+			$indentPreTk = new IndentPreTk;
+			$indentPreTk->addToken( new TagTk( 'pre', [], $da ) );
 			for ( $j = 0; $j < $i + 1; $j++ ) {
-				$ret[] = $this->tokens[$j];
+				$t = $this->tokens[$j];
+				// The ListHandler will ignore IndentPreTk tokens but
+				// we might have tokenized a listItem on this line from
+				// a template so turn it back to text
+				if ( $t instanceof XMLTagTk && $t->getName() === 'listItem' ) {
+					$t = $t->getAttributeKV( 'bullets' )->srcOffsets->value->substr();
+				}
+				$indentPreTk->addToken( $t );
 			}
-			$ret[] = new EndTagTk( 'pre' );
+			$indentPreTk->addToken( new EndTagTk( 'pre' ) );
+
+			$ret = [ $indentPreTk ];
 			for ( $j = $i + 1; $j < $n; $j++ ) {
 				$t = $this->tokens[$j];
 				if ( self::isIndentPreWS( $t ) ) {
@@ -291,7 +300,7 @@ class PreHandler extends TokenHandler {
 	 * Get results and cleanup state
 	 *
 	 * @param Token|string $token
-	 * @return array
+	 * @return array<string|Token>
 	 */
 	private function purgeBuffers( $token ): array {
 		$this->processCurrLine( $token, true );
@@ -305,7 +314,7 @@ class PreHandler extends TokenHandler {
 	 * Discard pre on this line. Generate pre formatting for previous lines, if any.
 	 *
 	 * @param Token|string $token
-	 * @return array
+	 * @return array<string|Token>
 	 */
 	private function discardCurrLinePre( $token ): array {
 		$ret = $this->genPre();
@@ -315,28 +324,23 @@ class PreHandler extends TokenHandler {
 
 	/**
 	 * Initialize a pre TSR
-	 *
-	 * @param NlTk $nltk
-	 * @return int
 	 */
-	private function initPreTSR( NlTk $nltk ): int {
+	private function initPreTSR( NlTk $nltk ): ?SourceRange {
 		$da = $nltk->dataParsoid;
 		// tsr->end can never be zero, so safe to use tsr->end to check for null/undefined
-		return $da->tsr->end ?? -1;
+		return ( $da->tsr->end ?? null ) !== null ?
+			new SourceRange( $da->tsr->end, $da->tsr->end, $da->tsr->source ) :
+			null;
 	}
 
 	/**
 	 * @inheritDoc
 	 */
-	public function onNewline( NlTk $token ): ?TokenHandlerResult {
+	public function onNewline( NlTk $token ): ?array {
 		$env = $this->env;
 
-		$env->log( 'trace/pre', $this->pipelineId, 'NL    |',
-			$this->state, ':',
-			self::stateStr()[$this->state], '|',
-			static function () use ( $token ) {
-				return PHPUtils::jsonEncode( $token );
-			}
+		$env->trace( 'pre', $this->pipelineId, 'NL    |',
+			self::STATE_STR[$this->state], '|', $token
 		);
 
 		// Whenever we move into SOL-state, init preTSR to
@@ -353,8 +357,8 @@ class PreHandler extends TokenHandler {
 
 			case self::STATE_MULTILINE_PRE:
 			case self::STATE_PRE_COLLECT:
-				$this->processCurrLine( $token );
 				$ret = [];
+				$this->processCurrLine( $token );
 				$this->state = self::STATE_SOL_AFTER_PRE;
 				break;
 
@@ -365,7 +369,9 @@ class PreHandler extends TokenHandler {
 				break;
 
 			case self::STATE_IGNORE:
-				$ret = null; // Signals unmodified token
+				// Returning null will invoke the onAny handler.
+				// Since we want to skip it, return [ $token ].
+				$ret = [ $token ];
 				$this->reset();
 				$this->preTSR = self::initPreTSR( $token );
 				break;
@@ -376,25 +382,17 @@ class PreHandler extends TokenHandler {
 		}
 
 		$env->log( 'debug/pre', $this->pipelineId, 'saved :', $this->tokens );
-		$env->log( 'debug/pre', $this->pipelineId, '---->  ',
-			static function () use ( $ret ) {
-				return PHPUtils::jsonEncode( $ret );
-			}
-		);
+		$env->log( 'debug/pre', $this->pipelineId, '---->   ', $ret );
 
-		return new TokenHandlerResult( $ret, true );
+		return $ret;
 	}
 
 	/**
 	 * @inheritDoc
 	 */
-	public function onEnd( EOFTk $token ): ?TokenHandlerResult {
-		$this->env->log( 'trace/pre', $this->pipelineId, 'eof   |',
-			$this->state, ':',
-			self::stateStr()[$this->state], '|',
-			static function () use ( $token ) {
-				return PHPUtils::jsonEncode( $token );
-			}
+	public function onEnd( EOFTk $token ): ?array {
+		$this->env->trace( 'pre', $this->pipelineId, 'eof   |',
+			self::STATE_STR[$this->state], '|', $token
 		);
 
 		switch ( $this->state ) {
@@ -415,7 +413,9 @@ class PreHandler extends TokenHandler {
 				break;
 
 			case self::STATE_IGNORE:
-				$ret = null;
+				// Returning null will invoke the onAny handler.
+				// Since we want to skip it, return [ $token ].
+				$ret = [ $token ];
 				break;
 
 			default:
@@ -424,32 +424,35 @@ class PreHandler extends TokenHandler {
 		}
 
 		$this->env->log( 'debug/pre', $this->pipelineId, 'saved :', $this->tokens );
-		$this->env->log( 'debug/pre', $this->pipelineId, '---->  ',
-			static function () use ( $ret ){
-				return PHPUtils::jsonEncode( $ret );
-			}
-		);
+		$this->env->log( 'debug/pre', $this->pipelineId, '---->   ', $ret );
 
-		return new TokenHandlerResult( $ret, true );
+		return $ret;
 	}
 
 	/**
 	 * Get updated pre TSR value
 	 *
-	 * @param int $tsr
+	 * @param ?SourceRange $tsr
 	 * @param Token|string $token
-	 * @return int
+	 * @return ?SourceRange
 	 */
-	private function getUpdatedPreTSR( int $tsr, $token ): int {
+	private function getUpdatedPreTSR( ?SourceRange $tsr, $token ): ?SourceRange {
 		if ( $token instanceof CommentTk ) {
-			$tsr = isset( $token->dataParsoid->tsr ) ? $token->dataParsoid->tsr->end :
-				( ( $tsr === -1 ) ? -1 : WTUtils::decodedCommentLength( $token ) + $tsr );
-		} elseif ( $token instanceof SelfclosingTagTk ) {
+			if ( isset( $token->dataParsoid->tsr ) ) {
+				$tsr = new SourceRange(
+					$token->dataParsoid->tsr->end,
+					$token->dataParsoid->tsr->end,
+					$token->dataParsoid->tsr->source
+				);
+			} elseif ( $tsr !== null ) {
+				$tsr = $tsr->offset( WTUtils::decodedCommentLength( $token ) );
+			}
+		} elseif ( $token instanceof SelfclosingTagTk || $token instanceof EmptyLineTk ) {
 			// meta-tag (cannot compute)
-			$tsr = -1;
-		} elseif ( $tsr !== -1 ) {
+			$tsr = null;
+		} elseif ( $tsr !== null ) {
 			// string
-			$tsr += strlen( $token );
+			$tsr = $tsr->offset( strlen( $token ) );
 		}
 		return $tsr;
 	}
@@ -457,21 +460,17 @@ class PreHandler extends TokenHandler {
 	/**
 	 * @inheritDoc
 	 */
-	public function onAny( $token ): ?TokenHandlerResult {
+	public function onAny( $token ): ?array {
 		$env = $this->env;
 
-		$env->log( 'trace/pre', $this->pipelineId, 'any   |',
-			$this->state, ':',
-			self::stateStr()[$this->state], '|',
-			static function () use ( $token ) {
-				return PHPUtils::jsonEncode( $token );
-			}
+		$env->trace( 'pre', $this->pipelineId, 'any   |',
+			self::STATE_STR[$this->state], '|', $token
 		);
 
 		if ( $this->state === self::STATE_IGNORE ) {
-			$env->log( 'error', static function () use ( $token ) {
-				return '!ERROR! IGNORE! Cannot get here: ' . PHPUtils::jsonEncode( $token );
-			} );
+			$env->log( 'error',
+				'!ERROR! IGNORE! Cannot get here: ' . PHPUtils::jsonEncode( $token )
+			);
 			return null;
 		}
 
@@ -509,7 +508,10 @@ class PreHandler extends TokenHandler {
 			case self::STATE_PRE:
 			case self::STATE_PRE_COLLECT:
 			case self::STATE_MULTILINE_PRE:
-				if ( !is_string( $token ) && TokenUtils::isWikitextBlockTag( $token->getName() ) ) {
+				if (
+					$token instanceof XMLTagTk &&
+					TokenUtils::isWikitextBlockTag( $token->getName() )
+				) {
 					$ret = $this->state === self::STATE_PRE ?
 						$this->purgeBuffers( $token ) : $this->discardCurrLinePre( $token );
 					$this->moveToIgnoreState();
@@ -547,12 +549,8 @@ class PreHandler extends TokenHandler {
 		}
 
 		$env->log( 'debug/pre', $this->pipelineId, 'saved :', $this->tokens );
-		$env->log( 'debug/pre', $this->pipelineId, '---->  ',
-			static function () use ( $ret ) {
-				return PHPUtils::jsonEncode( $ret );
-			}
-		);
+		$env->log( 'debug/pre', $this->pipelineId, '---->   ', $ret );
 
-		return new TokenHandlerResult( $ret );
+		return $ret;
 	}
 }

@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -28,7 +14,6 @@ use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserGroupManager;
 use MediaWiki\User\UserGroupMembership;
-use MediaWiki\Xml\Xml;
 
 /**
  * Special page lists various statistics, including the contents of
@@ -44,16 +29,13 @@ class SpecialStatistics extends SpecialPage {
 	private int $users;
 	private int $activeUsers;
 
-	private UserGroupManager $userGroupManager;
-
-	/**
-	 * @param UserGroupManager $userGroupManager
-	 */
-	public function __construct( UserGroupManager $userGroupManager ) {
+	public function __construct(
+		private readonly UserGroupManager $userGroupManager
+	) {
 		parent::__construct( 'Statistics' );
-		$this->userGroupManager = $userGroupManager;
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$this->setHeaders();
 		$this->outputHeader();
@@ -66,7 +48,7 @@ class SpecialStatistics extends SpecialPage {
 		$this->users = SiteStats::users();
 		$this->activeUsers = SiteStats::activeUsers();
 
-		$text = Xml::openElement( 'table', [ 'class' => 'wikitable mw-statistics-table' ] );
+		$text = Html::openElement( 'table', [ 'class' => [ 'wikitable', 'mw-statistics-table' ] ] );
 
 		# Statistic - pages
 		$text .= $this->getPageStats();
@@ -88,7 +70,7 @@ class SpecialStatistics extends SpecialPage {
 			$text .= $this->getOtherStats( $extraStats );
 		}
 
-		$text .= Xml::closeElement( 'table' );
+		$text .= Html::closeElement( 'table' );
 
 		# Customizable footer
 		$footer = $this->msg( 'statistics-footer' );
@@ -140,7 +122,7 @@ class SpecialStatistics extends SpecialPage {
 
 		$specialAllPagesTitle = SpecialPage::getTitleFor( 'Allpages' );
 		$pageStatsHtml = Html::rawElement( 'tr', [],
-			Xml::tags( 'th', [ 'colspan' => '2' ],
+			Html::rawElement( 'th', [ 'colspan' => '2' ],
 				$this->msg( 'statistics-header-pages' )->parse()
 			) ) .
 				$this->formatRow(
@@ -171,9 +153,9 @@ class SpecialStatistics extends SpecialPage {
 		return $pageStatsHtml;
 	}
 
-	private function getEditStats() {
+	private function getEditStats(): string {
 		return Html::rawElement( 'tr', [],
-			Xml::tags( 'th', [ 'colspan' => '2' ],
+			Html::rawElement( 'th', [ 'colspan' => '2' ],
 				$this->msg( 'statistics-header-edits' )->parse()
 			) ) .
 			$this->formatRow( $this->msg( 'statistics-edits' )->parse(),
@@ -187,9 +169,9 @@ class SpecialStatistics extends SpecialPage {
 			);
 	}
 
-	private function getUserStats() {
+	private function getUserStats(): string {
 		return Html::rawElement( 'tr', [],
-			Xml::tags( 'th', [ 'colspan' => '2' ],
+			Html::rawElement( 'th', [ 'colspan' => '2' ],
 				$this->msg( 'statistics-header-users' )->parse()
 			) ) .
 			$this->formatRow( $this->msg( 'statistics-users' )->parse() . ' ' .
@@ -213,7 +195,7 @@ class SpecialStatistics extends SpecialPage {
 			);
 	}
 
-	private function getGroupStats() {
+	private function getGroupStats(): string {
 		$linkRenderer = $this->getLinkRenderer();
 		$lang = $this->getLanguage();
 		$text = '';
@@ -309,17 +291,20 @@ class SpecialStatistics extends SpecialPage {
 	 */
 	private function formatRowHeader( $header ) {
 		return Html::rawElement( 'tr', [],
-			Xml::tags( 'th', [ 'colspan' => '2' ], $this->msg( $header )->parse() )
+			Html::rawElement( 'th', [ 'colspan' => '2' ], $this->msg( $header )->parse() )
 		);
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'wiki';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialStatistics::class, 'SpecialStatistics' );
+// @codeCoverageIgnoreEnd

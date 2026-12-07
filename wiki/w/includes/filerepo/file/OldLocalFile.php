@@ -1,30 +1,24 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-use MediaWiki\FileRepo\File\FileSelectQueryBuilder;
+namespace MediaWiki\FileRepo\File;
+
+use InvalidArgumentException;
+use LogicException;
+use MediaWiki\FileRepo\LocalRepo;
+use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserIdentity;
+use MediaWiki\Utils\MWFileProps;
+use RuntimeException;
+use stdClass;
 use Wikimedia\Rdbms\IDBAccessObject;
 use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\SelectQueryBuilder;
@@ -39,7 +33,7 @@ class OldLocalFile extends LocalFile {
 	/** @var string|int Timestamp */
 	protected $requestedTime;
 
-	/** @var string Archive name */
+	/** @var string|null Archive name */
 	protected $archive_name;
 
 	public const CACHE_VERSION = 1;
@@ -49,9 +43,8 @@ class OldLocalFile extends LocalFile {
 	 * @param Title $title
 	 * @param LocalRepo $repo
 	 * @param string|int|null $time
-	 * @return static
 	 */
-	public static function newFromTitle( $title, $repo, $time = null ) {
+	public static function newFromTitle( $title, $repo, $time = null ): static {
 		# The null default value is only here to avoid an E_STRICT
 		if ( $time === null ) {
 			throw new InvalidArgumentException( __METHOD__ . ' got null for $time parameter' );
@@ -66,9 +59,8 @@ class OldLocalFile extends LocalFile {
 	 * @param Title $title
 	 * @param LocalRepo $repo
 	 * @param string $archiveName
-	 * @return static
 	 */
-	public static function newFromArchiveName( $title, $repo, $archiveName ) {
+	public static function newFromArchiveName( $title, $repo, $archiveName ): static {
 		return new static( $title, $repo, null, $archiveName );
 	}
 
@@ -77,9 +69,8 @@ class OldLocalFile extends LocalFile {
 	 *
 	 * @param stdClass $row
 	 * @param LocalRepo $repo
-	 * @return static
 	 */
-	public static function newFromRow( $row, $repo ) {
+	public static function newFromRow( $row, $repo ): static {
 		$title = Title::makeTitle( NS_FILE, $row->oi_name );
 		$file = new static( $title, $repo, null, $row->oi_archive_name );
 		$file->loadFromRow( $row, 'oi_' );
@@ -96,10 +87,8 @@ class OldLocalFile extends LocalFile {
 	 * @param string $sha1 Base-36 SHA-1
 	 * @param LocalRepo $repo
 	 * @param string|false $timestamp MW_timestamp (optional)
-	 *
-	 * @return static|false
 	 */
-	public static function newFromKey( $sha1, $repo, $timestamp = false ) {
+	public static function newFromKey( $sha1, $repo, $timestamp = false ): static|false {
 		$dbr = $repo->getReplicaDB();
 		$queryBuilder = FileSelectQueryBuilder::newForOldFile( $dbr );
 
@@ -137,6 +126,7 @@ class OldLocalFile extends LocalFile {
 	 * @phan-return array{tables:string[],fields:string[],joins:array}
 	 */
 	public static function getQueryInfo( array $options = [] ) {
+		wfDeprecated( __METHOD__, '1.41' );
 		$dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
 		$queryInfo = FileSelectQueryBuilder::newForOldFile( $dbr, $options )->getQueryInfo();
 		return [
@@ -163,6 +153,7 @@ class OldLocalFile extends LocalFile {
 		}
 	}
 
+	/** @inheritDoc */
 	public function loadFromRow( $row, $prefix = 'img_' ) {
 		$this->archive_name = $row->{"{$prefix}archive_name"};
 		$this->deleted = $row->{"{$prefix}deleted"};
@@ -185,7 +176,7 @@ class OldLocalFile extends LocalFile {
 	 * @return string
 	 */
 	public function getArchiveName() {
-		if ( !isset( $this->archive_name ) ) {
+		if ( $this->archive_name === null ) {
 			$this->load();
 		}
 
@@ -252,7 +243,9 @@ class OldLocalFile extends LocalFile {
 		}
 	}
 
-	private function buildQueryBuilderForLoad( IReadableDatabase $dbr, $options = [ 'omit-nonlazy' ] ) {
+	private function buildQueryBuilderForLoad(
+		IReadableDatabase $dbr, array $options = [ 'omit-nonlazy' ]
+	): FileSelectQueryBuilder {
 		$queryBuilder = FileSelectQueryBuilder::newForOldFile( $dbr, $options );
 		$queryBuilder->where( [ 'oi_name' => $this->getName() ] )
 			->orderBy( 'oi_timestamp', SelectQueryBuilder::SORT_DESC );
@@ -307,26 +300,50 @@ class OldLocalFile extends LocalFile {
 
 		$dbw = $this->repo->getPrimaryDB();
 		[ $major, $minor ] = self::splitMime( $this->mime );
+		$metadata = $this->getMetadataForDb( $dbw );
 
 		wfDebug( __METHOD__ . ': upgrading ' . $this->archive_name . " to the current schema" );
-		$dbw->newUpdateQueryBuilder()
-			->update( 'oldimage' )
-			->set( [
-				'oi_size' => $this->size,
-				'oi_width' => $this->width,
-				'oi_height' => $this->height,
-				'oi_bits' => $this->bits,
-				'oi_media_type' => $this->media_type,
-				'oi_major_mime' => $major,
-				'oi_minor_mime' => $minor,
-				'oi_metadata' => $this->getMetadataForDb( $dbw ),
-				'oi_sha1' => $this->sha1,
-			] )
-			->where( [
-				'oi_name' => $this->getName(),
-				'oi_archive_name' => $this->archive_name,
-			] )
-			->caller( __METHOD__ )->execute();
+		$migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::FileSchemaMigrationStage
+		);
+		if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+			$dbw->newUpdateQueryBuilder()
+				->update( 'oldimage' )
+				->set( [
+					'oi_size' => $this->size,
+					'oi_width' => $this->width,
+					'oi_height' => $this->height,
+					'oi_bits' => $this->bits,
+					'oi_media_type' => $this->media_type,
+					'oi_major_mime' => $major,
+					'oi_minor_mime' => $minor,
+					'oi_metadata' => $metadata,
+					'oi_sha1' => $this->sha1,
+				] )
+				->where( [
+					'oi_name' => $this->getName(),
+					'oi_archive_name' => $this->archive_name,
+				] )
+				->caller( __METHOD__ )->execute();
+		}
+
+		if ( $migrationStage & SCHEMA_COMPAT_WRITE_NEW ) {
+			$dbw->newUpdateQueryBuilder()
+				->update( 'filerevision' )
+				->set( [
+					'fr_size' => $this->size,
+					'fr_width' => $this->width,
+					'fr_height' => $this->height,
+					'fr_bits' => $this->bits,
+					'fr_metadata' => $metadata,
+					'fr_sha1' => $this->sha1,
+				] )
+				->where( [
+					'fr_file' => $this->acquireFileIdFromName(),
+					'fr_archive_name' => $this->archive_name,
+				] )
+				->caller( __METHOD__ )->execute();
+		}
 	}
 
 	protected function reserializeMetadata() {
@@ -348,9 +365,8 @@ class OldLocalFile extends LocalFile {
 
 	/**
 	 * Returns bitfield value
-	 * @return int
 	 */
-	public function getVisibility() {
+	public function getVisibility(): int {
 		$this->load();
 
 		return (int)$this->deleted;
@@ -420,31 +436,75 @@ class OldLocalFile extends LocalFile {
 		$this->setProps( $props );
 
 		$dbw->startAtomic( __METHOD__ );
+
 		$commentFields = $services->getCommentStore()
 			->insert( $dbw, 'oi_description', $comment );
 		$actorId = $services->getActorNormalization()
 			->acquireActorId( $user, $dbw );
-		$dbw->newInsertQueryBuilder()
-			->insertInto( 'oldimage' )
-			->row( [
-				'oi_name' => $this->getName(),
-				'oi_archive_name' => $archiveName,
-				'oi_size' => $props['size'],
-				'oi_width' => intval( $props['width'] ),
-				'oi_height' => intval( $props['height'] ),
-				'oi_bits' => $props['bits'],
-				'oi_actor' => $actorId,
-				'oi_timestamp' => $dbw->timestamp( $timestamp ),
-				'oi_metadata' => $this->getMetadataForDb( $dbw ),
-				'oi_media_type' => $props['media_type'],
-				'oi_major_mime' => $props['major_mime'],
-				'oi_minor_mime' => $props['minor_mime'],
-				'oi_sha1' => $props['sha1'],
-			] + $commentFields )
-			->caller( __METHOD__ )->execute();
+		$migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::FileSchemaMigrationStage
+		);
+		if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+			$dbw->newInsertQueryBuilder()
+				->insertInto( 'oldimage' )
+				->row( [
+						'oi_name' => $this->getName(),
+						'oi_archive_name' => $archiveName,
+						'oi_size' => $props['size'],
+						'oi_width' => intval( $props['width'] ),
+						'oi_height' => intval( $props['height'] ),
+						'oi_bits' => $props['bits'],
+						'oi_actor' => $actorId,
+						'oi_timestamp' => $dbw->timestamp( $timestamp ),
+						'oi_metadata' => $this->getMetadataForDb( $dbw ),
+						'oi_media_type' => $props['media_type'],
+						'oi_major_mime' => $props['major_mime'],
+						'oi_minor_mime' => $props['minor_mime'],
+						'oi_sha1' => $props['sha1'],
+					] + $commentFields )
+				->caller( __METHOD__ )->execute();
+		}
+
+		if ( $migrationStage & SCHEMA_COMPAT_WRITE_NEW ) {
+			$commentFields = $services->getCommentStore()
+				->insert( $dbw, 'fr_description', $comment );
+			$dbw->newInsertQueryBuilder()
+				->insertInto( 'filerevision' )
+				->ignore()
+				->row( [
+						'fr_file' => $this->acquireFileIdFromName(),
+						'fr_size' => $this->size,
+						'fr_width' => intval( $this->width ),
+						'fr_height' => intval( $this->height ),
+						'fr_bits' => $this->bits,
+						'fr_actor' => $actorId,
+						'fr_deleted' => 0,
+						'fr_timestamp' => $dbw->timestamp( $timestamp ),
+						'fr_metadata' => $this->getMetadataForDb( $dbw ),
+						'fr_sha1' => $this->sha1,
+						'fr_archive_name' => $archiveName,
+					] + $commentFields )
+				->caller( __METHOD__ )->execute();
+		}
+
 		$dbw->endAtomic( __METHOD__ );
 
 		return true;
+	}
+
+	/**
+	 * Whether this file has a database record in the file metadata tables.
+	 *
+	 * Unlike exists(), this returns true even when the file blob is missing
+	 * from storage (i.e. the archive name is empty). exists() returns false
+	 * for such "lost" files, but hasDbRecord() returns true because the
+	 * metadata was loaded from the database.
+	 *
+	 * @since 1.47
+	 * @return bool
+	 */
+	public function hasDbRecord(): bool {
+		return parent::exists();
 	}
 
 	/**
@@ -462,3 +522,6 @@ class OldLocalFile extends LocalFile {
 		return parent::exists();
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( OldLocalFile::class, 'OldLocalFile' );

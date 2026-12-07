@@ -1,5 +1,9 @@
 <?php
 
+/**
+ * @license GPL-2.0-or-later
+ */
+
 namespace MediaWiki\Watchlist;
 
 use MediaWiki\User\UserIdentity;
@@ -10,11 +14,9 @@ use Wikimedia\Rdbms\IResultWrapper;
  * Extension mechanism for WatchedItemQueryService
  *
  * @since 1.29
+ * @deprecated since 1.46 use ApiQueryBaseBeforeQueryHook
  *
- * @file
  * @ingroup Watchlist
- *
- * @license GPL-2.0-or-later
  */
 interface WatchedItemQueryServiceExtension {
 

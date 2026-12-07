@@ -3,21 +3,7 @@
 /**
  * HTML form generation and submission handling.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -28,7 +14,6 @@ use InvalidArgumentException;
 use LogicException;
 use MediaWiki\Context\ContextSource;
 use MediaWiki\Context\IContextSource;
-use MediaWiki\Debug\MWDebug;
 use MediaWiki\HookContainer\ProtectedHookAccessorTrait;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\Field\HTMLApiField;
@@ -48,6 +33,7 @@ use MediaWiki\HTMLForm\Field\HTMLInfoField;
 use MediaWiki\HTMLForm\Field\HTMLIntField;
 use MediaWiki\HTMLForm\Field\HTMLMultiSelectField;
 use MediaWiki\HTMLForm\Field\HTMLNamespacesMultiselectField;
+use MediaWiki\HTMLForm\Field\HTMLOrderedMultiselectField;
 use MediaWiki\HTMLForm\Field\HTMLRadioField;
 use MediaWiki\HTMLForm\Field\HTMLSelectAndOtherField;
 use MediaWiki\HTMLForm\Field\HTMLSelectField;
@@ -74,10 +60,10 @@ use MediaWiki\MainConfigNames;
 use MediaWiki\Message\Message;
 use MediaWiki\Page\PageReference;
 use MediaWiki\Parser\Sanitizer;
+use MediaWiki\Session\CsrfTokenSet;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleValue;
-use MediaWiki\Xml\Xml;
 use StatusValue;
 use Stringable;
 use Wikimedia\Message\MessageParam;
@@ -131,6 +117,14 @@ use Wikimedia\Message\MessageSpecifier;
  *                             the message.
  *    'label'               -- alternatively, a raw text message. Overridden by
  *                             label-message
+ *    'description-raw'     -- message text for a message to use as a description text.
+ *    'description-message' -- message key or object for a message to use as a description text.
+ *                             can be an array of msg key and then parameters to
+ *                             the message.
+ *                             Overwrites 'description-messages' and 'description-raw'.
+ *    'description-messages'-- array of message keys/objects. As above, each item can
+ *                             be an array of msg key and then parameters.
+ *                             Overwrites 'description-raw'.
  *    'help-raw'            -- message text for a message to use as a help text.
  *    'help-message'        -- message key or object for a message to use as a help text.
  *                             can be an array of msg key and then parameters to
@@ -146,14 +140,18 @@ use Wikimedia\Message\MessageSpecifier;
  *                             Only used by OOUI form fields.
  *    'required'            -- passed through to the object, indicating that it
  *                             is a required field.
- *    'size'                -- the length of text fields
+ *    'show-optional-flag'  -- (Codex-only) adds an "(optional)" flag to the title to indicate
+ *                             that a field is not required. Must not have `required=true`.
+ *    'optional-message'    -- alternative message key to use for the flag shown
+ *                             with `show-optional-flag`
+ *    'size'                -- the length of text fields; (Codex-only) use large/medium/small for buttons
  *    'filter-callback'     -- a function name to give you the chance to
  *                             massage the inputted value before it's processed.
- *                             @see HTMLFormField::filter()
+ *                             See {@link HTMLFormField::filter}
  *    'validation-callback' -- a function name to give you the chance
  *                             to impose extra validation on the field input. The signature should be
- *                             as documented in {@see HTMLFormField::$mValidationCallback}.
- *                             @see HTMLFormField::validate()
+ *                             as documented in {@link HTMLFormField::$mValidationCallback}.
+ *                             See {@link HTMLFormField::validate}
  *    'name'                -- By default, the 'name' attribute of the input field
  *                             is "wp{$fieldname}".  If you want a different name
  *                             (eg one without the "wp" prefix), specify it here and
@@ -185,6 +183,12 @@ use Wikimedia\Message\MessageSpecifier;
  *                             to set this attribute with the same condition manually.
  *                             You can pass both 'disabled' and this attribute to omit extra
  *                             check, but this would function only for not 'disabled' fields.
+ *    'hide-if-nojs', 'disable-if-nojs' -- The 'hide-if' and 'disable-if' options documented above
+ *                             do not affect the initial HTML form rendering, to allow no-JavaScript
+ *                             users a full use of the form (even fields that would be initially
+ *                             hidden or disabled). If you want fields to be conditionally hidden
+ *                             or disabled in the initial HTML, requiring no-JS users to submit
+ *                             the form in order to access them, use these options instead.
  *    'section'             -- A string name for the section of the form to which the field
  *                             belongs. Subsections may be added using the separator '/', e.g.:
  *                               'section' => 'section1/subsection1'
@@ -255,6 +259,7 @@ class HTMLForm extends ContextSource {
 		'title' => HTMLTitleTextField::class,
 		'user' => HTMLUserTextField::class,
 		'tagmultiselect' => HTMLTagMultiselectField::class,
+		'orderedmultiselect' => HTMLOrderedMultiselectField::class,
 		'usersmultiselect' => HTMLUsersMultiselectField::class,
 		'titlesmultiselect' => HTMLTitlesMultiselectField::class,
 		'namespacesmultiselect' => HTMLNamespacesMultiselectField::class,
@@ -314,6 +319,8 @@ class HTMLForm extends ContextSource {
 	protected $mSubmitText;
 	/** @var string|null */
 	protected $mSubmitTooltip;
+	/** @var bool Whether a lock icon should be attached to the submit button */
+	protected bool $mSubmitLockIcon = false;
 
 	/** @var string|null */
 	protected $mFormIdentifier;
@@ -426,7 +433,6 @@ class HTMLForm extends ContextSource {
 	 * @var array
 	 */
 	protected $availableSubclassDisplayFormats = [
-		'vform',
 		'codex',
 		'ooui',
 	];
@@ -448,7 +454,7 @@ class HTMLForm extends ContextSource {
 	 * @param IContextSource $context Context used to fetch submitted form fields and
 	 *     generate localisation messages
 	 * @param string $messagePrefix A prefix to go in front of default messages
-	 * @return HTMLForm
+	 * @return self
 	 */
 	public static function factory(
 		$displayFormat, $descriptor, IContextSource $context, $messagePrefix = ''
@@ -456,8 +462,6 @@ class HTMLForm extends ContextSource {
 		switch ( $displayFormat ) {
 			case 'codex':
 				return new CodexHTMLForm( $descriptor, $context, $messagePrefix );
-			case 'vform':
-				return new VFormHTMLForm( $descriptor, $context, $messagePrefix );
 			case 'ooui':
 				return new OOUIHTMLForm( $descriptor, $context, $messagePrefix );
 			default:
@@ -493,7 +497,7 @@ class HTMLForm extends ContextSource {
 	 *
 	 * @param array $descriptor Array of Field constructs, as described
 	 * 	in the class documentation
-	 * @return HTMLForm
+	 * @return $this
 	 */
 	public function addFields( $descriptor ) {
 		$loadedDescriptor = [];
@@ -551,7 +555,7 @@ class HTMLForm extends ContextSource {
 	 *   $this->availableDisplayFormats
 	 *
 	 * @since 1.20
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setDisplayFormat( $format ) {
 		if (
@@ -601,7 +605,7 @@ class HTMLForm extends ContextSource {
 	 * @param array &$descriptor Input Descriptor, as described
 	 * 	in the class documentation
 	 *
-	 * @return string Name of a HTMLFormField subclass
+	 * @return class-string<HTMLFormField> Name of a HTMLFormField subclass
 	 */
 	public static function getClassFromDescriptor( $fieldname, &$descriptor ) {
 		if ( isset( $descriptor['class'] ) ) {
@@ -628,20 +632,15 @@ class HTMLForm extends ContextSource {
 	 * @param string $fieldname Name of the field
 	 * @param array $descriptor Input Descriptor, as described
 	 * 	in the class documentation
-	 * @param HTMLForm|null $parent Parent instance of HTMLForm
+	 * @param self $parent Parent instance of HTMLForm
 	 *
-	 * @warning Not passing (or passing null) for $parent is deprecated as of 1.40
 	 * @return HTMLFormField Instance of a subclass of HTMLFormField
 	 */
-	public static function loadInputFromParameters( $fieldname, $descriptor,
-		?HTMLForm $parent = null
-	) {
+	public static function loadInputFromParameters( $fieldname, $descriptor, self $parent ) {
 		$class = static::getClassFromDescriptor( $fieldname, $descriptor );
 
 		$descriptor['fieldname'] = $fieldname;
-		if ( $parent ) {
-			$descriptor['parent'] = $parent;
-		}
+		$descriptor['parent'] = $parent;
 
 		# @todo This will throw a fatal error whenever someone try to use
 		# 'class' to feed a CSS class instead of 'cssclass'. Would be
@@ -655,7 +654,7 @@ class HTMLForm extends ContextSource {
 	 * @warning When doing method chaining, that should be the very last
 	 * method call before displayForm().
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function prepareForm() {
 		# Load data from the request.
@@ -678,7 +677,21 @@ class HTMLForm extends ContextSource {
 	 */
 	public function tryAuthorizedSubmit() {
 		$result = false;
+		if ( $this->requestIsAuthorized() ) {
+			$this->mWasSubmitted = true;
+			$result = $this->trySubmit();
+		}
 
+		return $result;
+	}
+
+	/**
+	 * Return true if the http request passes identity and csrf checks
+	 *
+	 * @since 1.46
+	 * @return bool
+	 */
+	public function requestIsAuthorized(): bool {
 		if ( $this->mFormIdentifier === null ) {
 			$identOkay = true;
 		} else {
@@ -694,18 +707,14 @@ class HTMLForm extends ContextSource {
 				// Session tokens for logged-out users have no security value.
 				// However, if the user gave one, check it in order to give a nice
 				// "session expired" error instead of "permission denied" or such.
-				$tokenOkay = $this->getUser()->matchEditToken( $editToken, $this->mTokenSalt );
+				$tokenOkay = $this->getCsrfTokenSet()->matchTokenField(
+					CsrfTokenSet::DEFAULT_FIELD_NAME, $this->mTokenSalt
+				);
 			} else {
 				$tokenOkay = true;
 			}
 		}
-
-		if ( $tokenOkay && $identOkay ) {
-			$this->mWasSubmitted = true;
-			$result = $this->trySubmit();
-		}
-
-		return $result;
+		return $identOkay && $tokenOkay;
 	}
 
 	/**
@@ -748,11 +757,11 @@ class HTMLForm extends ContextSource {
 	 * function if everything is kosher.
 	 * @stable to override
 	 * @return bool|string|array|Status
-	 *     - Bool true or a good Status object indicates success,
-	 *     - Bool false indicates no submission was attempted,
-	 *     - Anything else indicates failure. The value may be a fatal Status
-	 *       object, an HTML string, or an array of arrays (message keys and
-	 *       params) or strings (message keys)
+	 *   - Bool true or a good Status object indicates success,
+	 *   - Bool false indicates no submission was attempted,
+	 *   - Anything else indicates failure. The value may be a fatal Status
+	 *     object, an HTML string, or an array of arrays (message keys and
+	 *     params) or strings (message keys)
 	 */
 	public function trySubmit() {
 		$valid = true;
@@ -821,7 +830,7 @@ class HTMLForm extends ContextSource {
 
 		$data = $this->filterDataForSubmit( $this->mFieldData );
 
-		$res = call_user_func( $callback, $data, $this );
+		$res = $callback( $data, $this );
 		if ( $res === false ) {
 			$this->mWasSubmitted = false;
 		} elseif ( $res instanceof StatusValue ) {
@@ -855,7 +864,7 @@ class HTMLForm extends ContextSource {
 	 *   HTMLForm::filterDataForSubmit and this HTMLForm object, and must
 	 *   return as documented for HTMLForm::trySubmit
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setSubmitCallback( $cb ) {
 		$this->mSubmitCallback = $cb;
@@ -870,25 +879,12 @@ class HTMLForm extends ContextSource {
 	 *     (so each entry must itself be an array of arguments)
 	 * @phan-param non-empty-array[] $msg
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setValidationErrorMessage( $msg ) {
 		$this->mValidationErrorMessage = $msg;
 
 		return $this;
-	}
-
-	/**
-	 * Set the introductory message, overwriting any existing message.
-	 *
-	 * @param string $msg Complete text of message to display
-	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
-	 * @deprecated since 1.38, use setPreHtml() instead, hard-deprecated since 1.43
-	 */
-	public function setIntro( $msg ) {
-		wfDeprecated( __METHOD__, '1.38' );
-		return $this->setPreHtml( $msg );
 	}
 
 	/**
@@ -927,44 +923,6 @@ class HTMLForm extends ContextSource {
 	 */
 	public function getPreHtml() {
 		return $this->mPre;
-	}
-
-	/**
-	 * Set the introductory message HTML, overwriting any existing message.
-	 *
-	 * @param string $msg Complete HTML of message to display
-	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
-	 * @deprecated since 1.38, use setPreHtml() instead, hard-deprecated since 1.43
-	 */
-	public function setPreText( $msg ) {
-		wfDeprecated( __METHOD__, '1.38' );
-		return $this->setPreHtml( $msg );
-	}
-
-	/**
-	 * Add HTML to introductory message.
-	 *
-	 * @param string $msg Complete HTML of message to display
-	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
-	 * @deprecated since 1.38, use addPreHtml() instead, hard-deprecated since 1.43
-	 */
-	public function addPreText( $msg ) {
-		wfDeprecated( __METHOD__, '1.38' );
-		return $this->addPreHtml( $msg );
-	}
-
-	/**
-	 * Get the introductory message HTML.
-	 *
-	 * @since 1.32
-	 * @return string
-	 * @deprecated since 1.38, use getPreHtml() instead, hard-deprecated since 1.43
-	 */
-	public function getPreText() {
-		wfDeprecated( __METHOD__, '1.38' );
-		return $this->getPreHtml();
 	}
 
 	/**
@@ -1019,49 +977,6 @@ class HTMLForm extends ContextSource {
 	}
 
 	/**
-	 * Add HTML to the header, inside the form.
-	 *
-	 * @param string $msg Additional HTML to display in header
-	 * @param string|null $section The section to add the header to
-	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
-	 * @deprecated since 1.38, use addHeaderHtml() instead, hard-deprecated since 1.43
-	 */
-	public function addHeaderText( $msg, $section = null ) {
-		wfDeprecated( __METHOD__, '1.38' );
-		return $this->addHeaderHtml( $msg, $section );
-	}
-
-	/**
-	 * Set header text, inside the form.
-	 *
-	 * @param string $msg Complete HTML of header to display
-	 * @param string|null $section The section to add the header to
-	 *
-	 * @since 1.19
-	 * @return HTMLForm $this for chaining calls (since 1.20)
-	 * @deprecated since 1.38, use setHeaderHtml() instead, hard-deprecated since 1.43
-	 */
-	public function setHeaderText( $msg, $section = null ) {
-		wfDeprecated( __METHOD__, '1.38' );
-		return $this->setHeaderHtml( $msg, $section );
-	}
-
-	/**
-	 * Get header text.
-	 * @stable to override
-	 *
-	 * @param string|null $section The section to get the header text for
-	 * @since 1.26
-	 * @return string HTML
-	 * @deprecated since 1.38, use getHeaderHtml() instead, hard-deprecated since 1.43
-	 */
-	public function getHeaderText( $section = null ) {
-		wfDeprecated( __METHOD__, '1.38' );
-		return $this->getHeaderHtml( $section );
-	}
-
-	/**
 	 * Add footer HTML, inside the form.
 	 *
 	 * @param string $html Complete text of message to display
@@ -1112,48 +1027,6 @@ class HTMLForm extends ContextSource {
 	}
 
 	/**
-	 * Add footer text, inside the form.
-	 *
-	 * @param string $msg Complete text of message to display
-	 * @param string|null $section The section to add the footer text to
-	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
-	 * @deprecated since 1.38, use addFooterHtml() instead, hard-deprecated since 1.43
-	 */
-	public function addFooterText( $msg, $section = null ) {
-		wfDeprecated( __METHOD__, '1.38' );
-		return $this->addFooterHtml( $msg, $section );
-	}
-
-	/**
-	 * Set footer text, inside the form.
-	 * @since 1.19
-	 *
-	 * @param string $msg Complete text of message to display
-	 * @param string|null $section The section to add the footer text to
-	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
-	 * @deprecated since 1.38, use setFooterHtml() instead, hard-deprecated since 1.43
-	 */
-	public function setFooterText( $msg, $section = null ) {
-		wfDeprecated( __METHOD__, '1.38' );
-		return $this->setFooterHtml( $msg, $section );
-	}
-
-	/**
-	 * Get footer text.
-	 *
-	 * @param string|null $section The section to get the footer text for
-	 * @since 1.26
-	 * @return string
-	 * @deprecated since 1.38, use getFooterHtml() instead, hard-deprecated since 1.43
-	 */
-	public function getFooterText( $section = null ) {
-		wfDeprecated( __METHOD__, '1.38' );
-		return $this->getFooterHtml( $section );
-	}
-
-	/**
 	 * Add HTML to the end of the display.
 	 *
 	 * @param string $html Complete text of message to display
@@ -1192,39 +1065,13 @@ class HTMLForm extends ContextSource {
 	}
 
 	/**
-	 * Add text to the end of the display.
-	 *
-	 * @param string $msg Complete text of message to display
-	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
-	 * @deprecated since 1.38, use addPostHtml() instead, hard-deprecated since 1.43
-	 */
-	public function addPostText( $msg ) {
-		wfDeprecated( __METHOD__, '1.38' );
-		return $this->addPostHtml( $msg );
-	}
-
-	/**
-	 * Set text at the end of the display.
-	 *
-	 * @param string $msg Complete text of message to display
-	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
-	 * @deprecated since 1.38, use setPostHtml() instead, hard-deprecated since 1.43
-	 */
-	public function setPostText( $msg ) {
-		wfDeprecated( __METHOD__, '1.38' );
-		return $this->setPostHtml( $msg );
-	}
-
-	/**
 	 * Set an array of information about sections.
 	 *
 	 * @since 1.42
 	 *
 	 * @param array[] $sections Array of section information, keyed on section name.
 	 *
-	 * @return HTMLForm $this for chaining calls
+	 * @return $this for chaining calls
 	 */
 	public function setSections( $sections ) {
 		if ( $this->getDisplayFormat() !== 'codex' ) {
@@ -1246,7 +1093,7 @@ class HTMLForm extends ContextSource {
 	 * @param mixed $value Field value
 	 * @param array $attribs
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function addHiddenField( $name, $value, array $attribs = [] ) {
 		if ( !is_array( $value ) ) {
@@ -1267,7 +1114,7 @@ class HTMLForm extends ContextSource {
 	 * @param array $fields Associative array of fields to add;
 	 *        mapping names to their values
 	 *
-	 * @return HTMLForm $this for chaining calls
+	 * @return $this for chaining calls
 	 */
 	public function addHiddenFields( array $fields ) {
 		foreach ( $fields as $name => $value ) {
@@ -1302,7 +1149,7 @@ class HTMLForm extends ContextSource {
 	 *  - framed: (boolean=true, optional) OOUI framed attribute.
 	 * @phpcs:ignore Generic.Files.LineLength
 	 * @phan-param array{name:string,value:string,label-message?:string|array<string|MessageParam>|MessageSpecifier,label?:string,label-raw?:string,id?:string,attribs?:array,flags?:string|string[],framed?:bool} $data
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function addButton( $data ) {
 		if ( !is_array( $data ) ) {
@@ -1343,7 +1190,7 @@ class HTMLForm extends ContextSource {
 	 *
 	 * @since 1.24
 	 * @param string|array $salt Salt to use
-	 * @return HTMLForm $this For chaining calls
+	 * @return $this For chaining calls
 	 */
 	public function setTokenSalt( $salt ) {
 		$this->mTokenSalt = $salt;
@@ -1371,7 +1218,6 @@ class HTMLForm extends ContextSource {
 
 	/**
 	 * Get a hidden field for the title of the page if necessary (empty string otherwise)
-	 * @return string
 	 */
 	private function getHiddenTitle(): string {
 		if ( $this->hiddenTitleAddedToForm ) {
@@ -1402,19 +1248,19 @@ class HTMLForm extends ContextSource {
 		# For good measure (it is the default)
 		$this->getOutput()->getMetadata()->setPreventClickjacking( true );
 		$this->getOutput()->addModules( 'mediawiki.htmlform' );
-		$this->getOutput()->addModuleStyles( 'mediawiki.htmlform.styles' );
+		$this->getOutput()->addModuleStyles( [
+			'mediawiki.htmlform.styles',
+			// Html::errorBox and Html::warningBox used by HtmlFormField and HtmlForm::getErrorsOrWarnings
+			'mediawiki.codex.messagebox.styles'
+		] );
 
 		if ( $this->mCollapsible ) {
 			// Preload jquery.makeCollapsible for mediawiki.htmlform
 			$this->getOutput()->addModules( 'jquery.makeCollapsible' );
 		}
 
-		$headerHtml = MWDebug::detectDeprecatedOverride( $this, __CLASS__, 'getHeaderText', '1.38' )
-			? $this->getHeaderText()
-			: $this->getHeaderHtml();
-		$footerHtml = MWDebug::detectDeprecatedOverride( $this, __CLASS__, 'getFooterText', '1.38' )
-			? $this->getFooterText()
-			: $this->getFooterHtml();
+		$headerHtml = $this->getHeaderHtml();
+		$footerHtml = $this->getFooterHtml();
 		$html = $this->getErrorsOrWarnings( $submitResult, 'error' )
 			. $this->getErrorsOrWarnings( $submitResult, 'warning' )
 			. $headerHtml
@@ -1432,7 +1278,7 @@ class HTMLForm extends ContextSource {
 	 *
 	 * @since 1.34
 	 * @param bool $collapsedByDefault Whether the form is collapsed by default (optional).
-	 * @return HTMLForm $this for chaining calls
+	 * @return $this for chaining calls
 	 */
 	public function setCollapsibleOptions( $collapsedByDefault = false ) {
 		$this->mCollapsible = true;
@@ -1540,21 +1386,21 @@ class HTMLForm extends ContextSource {
 		if ( $this->mShowSubmit ) {
 			$attribs = [];
 
-			if ( isset( $this->mSubmitID ) ) {
+			if ( $this->mSubmitID !== null ) {
 				$attribs['id'] = $this->mSubmitID;
 			}
 
-			if ( isset( $this->mSubmitName ) ) {
+			if ( $this->mSubmitName !== null ) {
 				$attribs['name'] = $this->mSubmitName;
 			}
 
-			if ( isset( $this->mSubmitTooltip ) ) {
+			if ( $this->mSubmitTooltip !== null ) {
 				$attribs += Linker::tooltipAndAccesskeyAttribs( $this->mSubmitTooltip );
 			}
 
 			$attribs['class'] = [ 'mw-htmlform-submit' ];
 
-			$buttons .= Xml::submitButton( $this->getSubmitText(), $attribs ) . "\n";
+			$buttons .= Html::submitButton( $this->getSubmitText(), $attribs ) . "\n";
 		}
 
 		if ( $this->mShowCancel ) {
@@ -1587,7 +1433,6 @@ class HTMLForm extends ContextSource {
 
 			// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Always set in self::addButton
 			if ( $button['attribs'] ) {
-				// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Always set in self::addButton
 				$attrs += $button['attribs'];
 			}
 
@@ -1683,8 +1528,9 @@ class HTMLForm extends ContextSource {
 	 * Set the text for the submit button
 	 *
 	 * @param string $t Plaintext
+	 * @param-taint $t escapes_html
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setSubmitText( $t ) {
 		$this->mSubmitText = $t;
@@ -1696,7 +1542,7 @@ class HTMLForm extends ContextSource {
 	 * Identify that the submit button in the form has a destructive action
 	 * @since 1.24
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.28)
+	 * @return $this for chaining calls (since 1.28)
 	 */
 	public function setSubmitDestructive() {
 		$this->mSubmitFlags = [ 'destructive', 'primary' ];
@@ -1710,7 +1556,7 @@ class HTMLForm extends ContextSource {
 	 *
 	 * @param string|Message $msg Message key or Message object
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setSubmitTextMsg( $msg ) {
 		if ( !$msg instanceof Message ) {
@@ -1732,7 +1578,7 @@ class HTMLForm extends ContextSource {
 	/**
 	 * @param string $name Submit button name
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setSubmitName( $name ) {
 		$this->mSubmitName = $name;
@@ -1743,7 +1589,7 @@ class HTMLForm extends ContextSource {
 	/**
 	 * @param string $name Tooltip for the submit button
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setSubmitTooltip( $name ) {
 		$this->mSubmitTooltip = $name;
@@ -1757,10 +1603,29 @@ class HTMLForm extends ContextSource {
 	 * @param string $t
 	 *
 	 * @todo FIXME: Integrity of $t is *not* validated
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setSubmitID( $t ) {
 		$this->mSubmitID = $t;
+
+		return $this;
+	}
+
+	/**
+	 * Attach a "lock" OOUI icon to the submit button. OOUI display mode only.
+	 * Loads the icons-moderation styles module. Guard the call with your own
+	 * reauth-required state.
+	 *
+	 * For a hand-built OOUI button (not through HTMLForm), see
+	 * DataStashTrait::getReauthLockButtonAttribs(). For a standalone icon
+	 * not on a button, see DataStashTrait::getReauthLockOOUIIcon().
+	 *
+	 * @since 1.47
+	 * @return $this for chaining calls
+	 */
+	public function setSubmitLockIcon() {
+		$this->mSubmitLockIcon = true;
+		$this->getOutput()->addModuleStyles( 'oojs-ui.styles.icons-moderation' );
 
 		return $this;
 	}
@@ -1798,7 +1663,7 @@ class HTMLForm extends ContextSource {
 	 *
 	 * @param bool $suppressSubmit Set to false to re-enable the button again
 	 *
-	 * @return HTMLForm $this for chaining calls
+	 * @return $this for chaining calls
 	 */
 	public function suppressDefaultSubmit( $suppressSubmit = true ) {
 		$this->mShowSubmit = !$suppressSubmit;
@@ -1809,7 +1674,7 @@ class HTMLForm extends ContextSource {
 	/**
 	 * Show a cancel button (or prevent it). The button is not shown by default.
 	 * @param bool $show
-	 * @return HTMLForm $this for chaining calls
+	 * @return $this for chaining calls
 	 * @since 1.27
 	 */
 	public function showCancel( $show = true ) {
@@ -1820,7 +1685,7 @@ class HTMLForm extends ContextSource {
 	/**
 	 * Sets the target where the user is redirected to after clicking cancel.
 	 * @param LinkTarget|PageReference|string $target Target as an object or an URL
-	 * @return HTMLForm $this for chaining calls
+	 * @return $this for chaining calls
 	 * @since 1.27
 	 */
 	public function setCancelTarget( $target ) {
@@ -1853,7 +1718,7 @@ class HTMLForm extends ContextSource {
 	 *
 	 * @param string $id New value of the id attribute, or "" to remove
 	 *
-	 * @return HTMLForm $this for chaining calls
+	 * @return $this for chaining calls
 	 */
 	public function setTableId( $id ) {
 		$this->mTableId = $id;
@@ -1864,7 +1729,7 @@ class HTMLForm extends ContextSource {
 	/**
 	 * @param string $id DOM id for the form
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setId( $id ) {
 		$this->mId = $id;
@@ -1874,7 +1739,7 @@ class HTMLForm extends ContextSource {
 
 	/**
 	 * @param string $name 'name' attribute for the form
-	 * @return HTMLForm $this for chaining calls
+	 * @return $this for chaining calls
 	 */
 	public function setName( $name ) {
 		$this->mName = $name;
@@ -1890,8 +1755,9 @@ class HTMLForm extends ContextSource {
 	 *     If true, a wrapper will be displayed, but no legend.
 	 *     If a string, a wrapper will be displayed with that string as a legend.
 	 *     The string will be escaped before being output (this doesn't support HTML).
+	 * @param-taint $legend escapes_html
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setWrapperLegend( $legend ) {
 		$this->mWrapperLegend = $legend;
@@ -1904,7 +1770,7 @@ class HTMLForm extends ContextSource {
 	 * support for gadgets/user scripts is warranted.
 	 * @param array $attributes
 	 * @internal
-	 * @return HTMLForm $this for chaining calls
+	 * @return $this for chaining calls
 	 */
 	public function setWrapperAttributes( $attributes ) {
 		$this->mWrapperAttributes = $attributes;
@@ -1919,7 +1785,7 @@ class HTMLForm extends ContextSource {
 	 *
 	 * @param string|Message $msg Message key or Message object
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setWrapperLegendMsg( $msg ) {
 		if ( !$msg instanceof Message ) {
@@ -1937,7 +1803,7 @@ class HTMLForm extends ContextSource {
 	 *
 	 * @param string $p
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setMessagePrefix( $p ) {
 		$this->mMessagePrefix = $p;
@@ -1950,7 +1816,7 @@ class HTMLForm extends ContextSource {
 	 *
 	 * @param PageReference $t The page the form is on/should be posted to
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setTitle( $t ) {
 		// TODO: make mTitle a PageReference when we have a better way to get URLs, see T282283.
@@ -1971,7 +1837,7 @@ class HTMLForm extends ContextSource {
 	 *
 	 * @param string $method
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setMethod( $method = 'post' ) {
 		$this->mMethod = strtolower( $method );
@@ -2070,12 +1936,8 @@ class HTMLForm extends ContextSource {
 
 					$legend = $this->getLegend( $key );
 
-					$headerHtml = MWDebug::detectDeprecatedOverride( $this, __CLASS__, 'getHeaderText', '1.38' )
-						? $this->getHeaderText( $key )
-						: $this->getHeaderHtml( $key );
-					$footerHtml = MWDebug::detectDeprecatedOverride( $this, __CLASS__, 'getFooterText', '1.38' )
-						? $this->getFooterText( $key )
-						: $this->getFooterHtml( $key );
+					$headerHtml = $this->getHeaderHtml( $key );
+					$footerHtml = $this->getFooterHtml( $key );
 					$section = $headerHtml .
 						$section .
 						$footerHtml;
@@ -2249,7 +2111,7 @@ class HTMLForm extends ContextSource {
 	 *
 	 * @param string|bool $action
 	 *
-	 * @return HTMLForm $this for chaining calls (since 1.20)
+	 * @return $this for chaining calls (since 1.20)
 	 */
 	public function setAction( $action ) {
 		$this->mAction = $action;
@@ -2291,7 +2153,7 @@ class HTMLForm extends ContextSource {
 	 *
 	 * @param string|null $autocomplete
 	 *
-	 * @return HTMLForm $this for chaining calls
+	 * @return $this for chaining calls
 	 */
 	public function setAutocomplete( $autocomplete ) {
 		$this->mAutocomplete = $autocomplete;

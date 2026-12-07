@@ -1,6 +1,10 @@
 <?php
 
+namespace MediaWiki\Collation;
+
+use Collator;
 use MediaWiki\Shell\ShellboxClientFactory;
+use RuntimeException;
 use Shellbox\RPC\RpcClient;
 
 /**
@@ -18,6 +22,7 @@ class RemoteIcuCollation extends Collation {
 		$this->locale = $locale;
 	}
 
+	/** @inheritDoc */
 	public function getSortKey( $string ) {
 		return $this->getSortKeys( [ $string ] )[0];
 	}
@@ -54,13 +59,14 @@ class RemoteIcuCollation extends Collation {
 		return $ret;
 	}
 
+	/** @inheritDoc */
 	public function getSortKeys( $strings ) {
 		if ( !count( $strings ) ) {
 			return [];
 		}
 		$blob = $this->rpcClient->call(
 			'icu-collation',
-			self::class . '::' . 'doGetSortKeys',
+			[ self::class, 'doGetSortKeys' ],
 			[
 				$this->locale,
 				self::encode( array_values( $strings ) )
@@ -76,6 +82,7 @@ class RemoteIcuCollation extends Collation {
 		);
 	}
 
+	/** @inheritDoc */
 	public function getFirstLetter( $string ) {
 		// @phan-suppress-previous-line PhanPluginNeverReturnMethod
 		throw new RuntimeException( __METHOD__ . ': not implemented' );
@@ -94,10 +101,6 @@ class RemoteIcuCollation extends Collation {
 			throw new RuntimeException( "Invalid ICU locale specified for collation: $locale" );
 		}
 
-		// If the special suffix for numeric collation is present, turn on numeric collation.
-		if ( str_ends_with( $locale, '-u-kn' ) ) {
-			$mainCollator->setAttribute( Collator::NUMERIC_COLLATION, Collator::ON );
-		}
 		$ret = [];
 		foreach ( self::decode( $blob ) as $string ) {
 			$ret[] = $mainCollator->getSortKey( $string );
@@ -105,3 +108,6 @@ class RemoteIcuCollation extends Collation {
 		return self::encode( $ret );
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( RemoteIcuCollation::class, 'RemoteIcuCollation' );

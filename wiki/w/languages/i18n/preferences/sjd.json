@@ -32,6 +32,7 @@
 	"prefs-email": "Электроннэ по̄шта оа̄ссмуж",
 	"youremail": "Электроннэ по̄шта:",
 	"prefs-changeemail": "Воа̄йхэ вай вэ̄цксэ электроннэ по̄шта а̄дрез",
+	"tog-requireemail": "Вулкхэллэ пя̄ҋҋтса̄нҍ вуэлльктэм кырьетҍ, лышэ куэссь э электроннэ по̄шта а̄дресс, э оаннӭй нэ̄мм ле̄в пыййма.",
 	"emailconfirmlink": "Роавьнэ то̄н электроннэ по̄шта а̄дрез",
 	"prefs-emailconfirm-label": "Электроннэ по̄шта роавнэмушш:",
 	"emailauthenticated": "То̄н электроннэ по̄шта а̄дресс лӣ $2 $3 ч. роа̄вьна.",
@@ -113,6 +114,7 @@
 	"tog-hideminor": "Пе̄ҋҋтэ удць воа̄йхэзэтҍ о̄дт воа̄йхэзэ нэ̄ммлыстэсьт",
 	"prefs-watchlist": "Кӣчнэмлысст",
 	"prefs-editwatchlist": "Кӣчнэмлыст воа̄йхэмушш",
+	"prefs-editwatchlistlabels-label": "Воа̄йхэ кӣчнэмлыст тӣтэтҍ:",
 	"prefs-editwatchlist-raw": "Воа̄йхэ кӣчнэмлыст текстэнҍ",
 	"prefs-editwatchlist-clear": "Чисстлэ кӣчнэмлыст",
 	"prefs-displaywatchlist": "Вуэзхэллэм оа̄ссмуж",
@@ -125,6 +127,7 @@
 	"tog-watchlistunwatchlinks": "Лажьхэ ма̄ркрэтҍ ({{int:Watchlist-unwatch}}/{{int:Watchlist-unwatch-undo}}) вэ̄ххтэнне лыстэтҍ воа̄йхэзэгуэйм кӣчнэмлысста лажьхэм я кӣчнэмлыстэсьт вэ̄цксэм гуэйкэ (быдт JavaScript ключчье)",
 	"rcfilters-watchlist-preference-label": "JavaScript-ха интэрфейс оаннӭ",
 	"prefs-changeswatchlist": "Вӯзьхуввэй воа̄йхэз",
+	"tog-watch-expiry": "Ӣженэсь пыййма кӣчнэмлыстэсьт лӣйем па̄лль:",
 	"tog-watchlisthideminor": "Пе̄ҋҋтэ удць воа̄йхэзэтҍ кӣчнэмлыстэсьт",
 	"tog-watchlisthidebots": "Пе̄ҋҋтэ бо̄тэ воа̄йхэзэтҍ кӣчнэмлыстэсьт",
 	"tog-watchlisthideown": "Пе̄ҋҋтэ мун воа̄йхэзэтҍ кӣчнэмлыстэсьт",
@@ -134,5 +137,6 @@
 	"prefs-searchoptions": "Озант",
 	"prefs-searchmisc": "Э̄ххтса",
 	"prefs-advancedsearchoptions": "Коамьтна оа̄ссмуж",
+	"prefs-misc": "Мудта оа̄ссмуж",
 	"prefs-reset-confirm": "Ныдтҍ, мунн та̄та мӯн оа̄ссмужэтҍ вуэлльктэ."
 }

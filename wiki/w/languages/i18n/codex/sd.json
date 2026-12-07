@@ -10,7 +10,9 @@
 	"cdx-dialog-close-button-label": "بند ڪريو",
 	"cdx-label-optional-flag": "(اختياري)",
 	"cdx-message-dismiss-button-label": "بند ڪريو",
+	"cdx-popover-close-button-label": "بند ڪريو",
 	"cdx-search-input-search-button-label": "ڳولھيو",
 	"cdx-table-select-all-label": "سڀ قطارون چونڊيو",
-	"cdx-table-pager-button-next-page": "اڳيون صفحو"
+	"cdx-table-pager-button-next-page": "اڳيون صفحو",
+	"cdx-table-no-data-message": "ڪابہ ڊيٽا موجود ناھي."
 }

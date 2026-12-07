@@ -1,28 +1,12 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author DannyS712
  */
 
 namespace MediaWiki\Page;
 
-use JobQueueGroup;
-use LogFormatterFactory;
 use MediaWiki\Cache\BacklinkCacheFactory;
 use MediaWiki\Collation\CollationFactory;
 use MediaWiki\CommentStore\CommentStore;
@@ -30,16 +14,20 @@ use MediaWiki\Config\Config;
 use MediaWiki\Config\ServiceOptions;
 use MediaWiki\Content\ContentModelChange;
 use MediaWiki\Content\IContentHandlerFactory;
+use MediaWiki\DB\WriteDuplicator;
+use MediaWiki\DomainEvent\DomainEventDispatcher;
 use MediaWiki\EditPage\SpamChecker;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\HookContainer\HookContainer;
+use MediaWiki\JobQueue\JobQueueGroup;
 use MediaWiki\Linker\LinkTargetLookup;
+use MediaWiki\Logging\LogFormatterFactory;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Permissions\RestrictionStore;
 use MediaWiki\Revision\ArchivedRevisionLookup;
 use MediaWiki\Revision\RevisionStoreFactory;
 use MediaWiki\Storage\PageUpdaterFactory;
 use MediaWiki\Title\NamespaceInfo;
-use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleFactory;
 use MediaWiki\Title\TitleFormatter;
 use MediaWiki\User\ActorMigration;
@@ -49,7 +37,6 @@ use MediaWiki\User\UserFactory;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\Watchlist\WatchedItemStoreInterface;
 use Psr\Log\LoggerInterface;
-use RepoGroup;
 use Wikimedia\Message\ITextFormatter;
 use Wikimedia\ObjectCache\BagOStuff;
 use Wikimedia\Rdbms\LBFactory;
@@ -80,6 +67,7 @@ class PageCommandFactory implements
 	private SpamChecker $spamChecker;
 	private TitleFormatter $titleFormatter;
 	private HookContainer $hookContainer;
+	private DomainEventDispatcher $eventDispatcher;
 	private WikiPageFactory $wikiPageFactory;
 	private UserFactory $userFactory;
 	private ActorMigration $actorMigration;
@@ -101,6 +89,7 @@ class PageCommandFactory implements
 	private LinkTargetLookup $linkTargetLookup;
 	private RedirectStore $redirectStore;
 	private LogFormatterFactory $logFormatterFactory;
+	private WriteDuplicator $linkWriteDuplicator;
 
 	public function __construct(
 		Config $config,
@@ -114,6 +103,7 @@ class PageCommandFactory implements
 		SpamChecker $spamChecker,
 		TitleFormatter $titleFormatter,
 		HookContainer $hookContainer,
+		DomainEventDispatcher $eventDispatcher,
 		WikiPageFactory $wikiPageFactory,
 		UserFactory $userFactory,
 		ActorMigration $actorMigration,
@@ -134,7 +124,8 @@ class PageCommandFactory implements
 		RestrictionStore $restrictionStore,
 		LinkTargetLookup $linkTargetLookup,
 		RedirectStore $redirectStore,
-		LogFormatterFactory $logFormatterFactory
+		LogFormatterFactory $logFormatterFactory,
+		WriteDuplicator $linkWriteDuplicator
 	) {
 		$this->config = $config;
 		$this->lbFactory = $lbFactory;
@@ -147,6 +138,7 @@ class PageCommandFactory implements
 		$this->spamChecker = $spamChecker;
 		$this->titleFormatter = $titleFormatter;
 		$this->hookContainer = $hookContainer;
+		$this->eventDispatcher = $eventDispatcher;
 		$this->wikiPageFactory = $wikiPageFactory;
 		$this->userFactory = $userFactory;
 		$this->actorMigration = $actorMigration;
@@ -168,14 +160,9 @@ class PageCommandFactory implements
 		$this->linkTargetLookup = $linkTargetLookup;
 		$this->redirectStore = $redirectStore;
 		$this->logFormatterFactory = $logFormatterFactory;
+		$this->linkWriteDuplicator = $linkWriteDuplicator;
 	}
 
-	/**
-	 * @param Authority $performer
-	 * @param PageIdentity $page
-	 * @param string $newContentModel
-	 * @return ContentModelChange
-	 */
 	public function newContentModelChange(
 		Authority $performer,
 		PageIdentity $page,
@@ -200,13 +187,13 @@ class PageCommandFactory implements
 	public function newDeletePage( ProperPageIdentity $page, Authority $deleter ): DeletePage {
 		return new DeletePage(
 			$this->hookContainer,
+			$this->eventDispatcher,
 			$this->revisionStoreFactory->getRevisionStore(),
 			$this->lbFactory,
 			$this->jobQueueGroup,
 			$this->commentStore,
 			new ServiceOptions( DeletePage::CONSTRUCTOR_OPTIONS, $this->config ),
 			$this->mainStash,
-			$this->localWikiID,
 			$this->webRequestID,
 			$this->wikiPageFactory,
 			$this->userFactory,
@@ -215,45 +202,36 @@ class PageCommandFactory implements
 			$this->contLangMsgTextFormatter,
 			$this->redirectStore,
 			$page,
-			$deleter
+			$deleter,
+			$this->linkWriteDuplicator,
+			$this->userEditTracker,
 		);
 	}
 
-	/**
-	 * @param PageIdentity $source
-	 * @param PageIdentity $destination
-	 * @param string|null $timestamp
-	 * @return MergeHistory
-	 */
 	public function newMergeHistory(
 		PageIdentity $source,
 		PageIdentity $destination,
-		?string $timestamp = null
+		?string $timestamp = null,
+		?string $timestampOld = null
 	): MergeHistory {
 		return new MergeHistory(
 			$source,
 			$destination,
 			$timestamp,
+			$timestampOld,
 			$this->lbFactory,
 			$this->contentHandlerFactory,
-			$this->revisionStoreFactory->getRevisionStore(),
 			$this->watchedItemStore,
 			$this->spamChecker,
 			$this->hookContainer,
-			$this->wikiPageFactory,
+			$this->pageUpdaterFactory,
 			$this->titleFormatter,
 			$this->titleFactory,
-			$this->linkTargetLookup,
 			$this
 		);
 	}
 
-	/**
-	 * @param Title $from
-	 * @param Title $to
-	 * @return MovePage
-	 */
-	public function newMovePage( Title $from, Title $to ): MovePage {
+	public function newMovePage( PageIdentity $from, PageIdentity $to ): MovePage {
 		return new MovePage(
 			$from,
 			$to,
@@ -263,9 +241,11 @@ class PageCommandFactory implements
 			$this->watchedItemStore,
 			$this->repoGroup,
 			$this->contentHandlerFactory,
+			$this->mainStash,
 			$this->revisionStoreFactory->getRevisionStore(),
 			$this->spamChecker,
 			$this->hookContainer,
+			$this->eventDispatcher,
 			$this->wikiPageFactory,
 			$this->userFactory,
 			$this->userEditTracker,
@@ -274,17 +254,13 @@ class PageCommandFactory implements
 			$this->pageUpdaterFactory,
 			$this->restrictionStore,
 			$this,
-			$this->logFormatterFactory
+			$this->logFormatterFactory,
+			$this->linkWriteDuplicator
 		);
 	}
 
 	/**
 	 * Create a new command instance for page rollback.
-	 *
-	 * @param PageIdentity $page
-	 * @param Authority $performer
-	 * @param UserIdentity $byUser
-	 * @return RollbackPage
 	 */
 	public function newRollbackPage(
 		PageIdentity $page,

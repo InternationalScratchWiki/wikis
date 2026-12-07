@@ -2,27 +2,13 @@
 /**
  * Parser to extract query parameters out of REQUEST_URI paths.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Request;
 
-use FatalError;
+use MediaWiki\Exception\FatalError;
 use MediaWiki\Utils\UrlUtils;
 use stdClass;
 
@@ -101,7 +87,7 @@ class PathRouter {
 
 		if ( !isset( $options['strict'] ) || !$options['strict'] ) {
 			// Unless this is a strict path make sure that the path has a $1
-			if ( strpos( $path, '$1' ) === false ) {
+			if ( !str_contains( $path, '$1' ) ) {
 				if ( $path[-1] !== '/' ) {
 					$path .= '/';
 				}
@@ -111,7 +97,7 @@ class PathRouter {
 
 		// If 'title' is not specified and our path pattern contains a $1
 		// Add a default 'title' => '$1' rule to the parameters.
-		if ( !isset( $params['title'] ) && strpos( $path, '$1' ) !== false ) {
+		if ( !isset( $params['title'] ) && str_contains( $path, '$1' ) ) {
 			$params['title'] = '$1';
 		}
 		// If the user explicitly marked 'title' as false then omit it from the matches
@@ -229,7 +215,7 @@ class PathRouter {
 		foreach ( $path as $piece ) {
 			if ( preg_match( '/^\$(\d+|key)$/u', $piece ) ) {
 				# For a piece that is only a $1 variable add 1 points of weight
-				$weight += 1;
+				$weight++;
 			} elseif ( preg_match( '/\$(\d+|key)/u', $piece ) ) {
 				# For a piece that simply contains a $1 variable add 2 points of weight
 				$weight += 2;
@@ -377,7 +363,7 @@ class PathRouter {
 
 			// If this match includes a callback, execute it
 			if ( isset( $pattern->options['callback'] ) ) {
-				call_user_func_array( $pattern->options['callback'], [ &$matches, $data ] );
+				$pattern->options['callback']( $matches, $data );
 			}
 		} else {
 			// Our regexp didn't match, return null to signify no match.
@@ -445,6 +431,3 @@ class PathRouter {
 		return $actionPaths;
 	}
 }
-
-/** @deprecated class alias since 1.40 */
-class_alias( PathRouter::class, 'PathRouter' );

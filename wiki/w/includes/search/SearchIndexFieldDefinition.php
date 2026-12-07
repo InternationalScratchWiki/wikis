@@ -1,5 +1,7 @@
 <?php
 
+namespace MediaWiki\Search;
+
 /**
  * Basic infrastructure of the field definition.
  *
@@ -34,7 +36,7 @@ abstract class SearchIndexFieldDefinition implements SearchIndexField {
 
 	/**
 	 * Subfields
-	 * @var SearchIndexFieldDefinition[]
+	 * @var SearchIndexField[]
 	 */
 	protected $subfields = [];
 
@@ -104,7 +106,7 @@ abstract class SearchIndexFieldDefinition implements SearchIndexField {
 	 */
 	public function merge( SearchIndexField $that ) {
 		if ( $this->mergeCallback ) {
-			return call_user_func( $this->mergeCallback, $this, $that );
+			return ( $this->mergeCallback )( $this, $that );
 		}
 		// TODO: which definitions may be compatible?
 		if ( ( $that instanceof self ) && $this->type === $that->type &&
@@ -116,14 +118,14 @@ abstract class SearchIndexFieldDefinition implements SearchIndexField {
 	}
 
 	/**
-	 * @return SearchIndexFieldDefinition[]
+	 * @return SearchIndexField[]
 	 */
 	public function getSubfields() {
 		return $this->subfields;
 	}
 
 	/**
-	 * @param SearchIndexFieldDefinition[] $subfields
+	 * @param SearchIndexField[] $subfields
 	 * @return $this
 	 */
 	public function setSubfields( array $subfields ) {
@@ -153,3 +155,6 @@ abstract class SearchIndexFieldDefinition implements SearchIndexField {
 		return [];
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( SearchIndexFieldDefinition::class, 'SearchIndexFieldDefinition' );

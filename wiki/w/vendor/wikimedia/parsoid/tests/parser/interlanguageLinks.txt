@@ -375,3 +375,67 @@ ill=zh:Chinese#fragment
 !! html/parsoid
 <link rel="mw:PageProp/Language" href="http://zh.wikipedia.org/wiki/Chinese#fragment" data-parsoid='{"stx":"simple","a":{"href":"http://zh.wikipedia.org/wiki/Chinese#fragment"},"sa":{"href":"zh:Chinese#fragment"}}'/>
 !! end
+
+!! test
+{{#interlanguagelink}} parser function as a means to force an interlanguage link (T363538)
+!! options
+ill
+!! wikitext
+*{{#interlanguagelink:mi|Template:Bar}}
+*[[mi:Template:Foo]]
+!! metadata/integrated
+ill=mi:Template:Bar
+!! html/php
+<ul><li class="mw-empty-elt"></li>
+<li><a href="/wiki/Template:Foo" title="Template:Foo">mi:Template:Foo</a></li></ul>
+!! html/parsoid+integrated
+<ul>
+<li><span typeof="mw:Transclusion" data-mw='{"parts":[{"template":{"target":{"wt":"#interlanguagelink:mi","function":"interlanguagelink"},"params":{"1":{"wt":"Template:Bar"}},"i":0}}]}'></span></li>
+<li><a rel="mw:WikiLink" href="./Template:Foo" title="Template:Foo">mi:Template:Foo</a></li>
+</ul>
+!! end
+
+!! test
+{{#interlanguagelink}} parser function as a means to force an interlanguage link, v2 (T363538)
+!! options
+ill
+!! wikitext
+*{{#interlanguagelink:mi|Template:Bat#fragment-kept|caption is ignored}}
+!! metadata/integrated
+ill=mi:Template:Bat#fragment-kept
+!! html/php
+<ul><li class="mw-empty-elt"></li></ul>
+!! html/parsoid+integrated
+<ul>
+<li><span typeof="mw:Transclusion" data-mw='{"parts":[{"template":{"target":{"wt":"#interlanguagelink:mi","function":"interlanguagelink"},"params":{"1":{"wt":"Template:Bat#fragment-kept"},"2":{"wt":"caption is ignored"}},"i":0}}]}'></span></li>
+</ul>
+!! end
+
+!! test
+{{#interlanguagelink}} parser function as a means to force an interlanguage link, v3 (T381977)
+!! options
+ill
+!! wikitext
+*{{#interlanguagelink:mi|_}}
+*{{#interlanguagelink:mi|_Template:Bar}}
+*{{#interlanguagelink:mi|Template:Bar_}}
+*{{#interlanguagelink:mi|Template:Bar
+newline}}
+!! metadata
+!! html/php
+<ul><li>{{#interlanguagelink:mi|_}}</li>
+<li>{{#interlanguagelink:mi|_Template:Bar}}</li>
+<li>{{#interlanguagelink:mi|Template:Bar_}}</li>
+<li>{{#interlanguagelink:mi|Template:Bar</li></ul>
+<p>newline}}
+</p>
+!! html/parsoid+integrated
+<ul typeof="mw:Transclusion" data-mw='{"parts":["*",{"template":{"target":{"wt":"#interlanguagelink:mi","function":"interlanguagelink"},"params":{"1":{"wt":"_"}},"i":0}},"\n*",{"template":{"target":{"wt":"#interlanguagelink:mi","function":"interlanguagelink"},"params":{"1":{"wt":"_Template:Bar"}},"i":1}},"\n*",{"template":{"target":{"wt":"#interlanguagelink:mi","function":"interlanguagelink"},"params":{"1":{"wt":"Template:Bar_"}},"i":2}},"\n*",{"template":{"target":{"wt":"#interlanguagelink:mi","function":"interlanguagelink"},"params":{"1":{"wt":"Template:Bar\nnewline"}},"i":3}}]}'>
+<li>{{#interlanguagelink:mi|_}}</li>
+<li>{{#interlanguagelink:mi|_Template:Bar}}</li>
+<li>{{#interlanguagelink:mi|Template:Bar_}}</li>
+<li>{{#interlanguagelink:mi|Template:Bar</li>
+</ul>
+<span> </span>
+<p>newline}}</p>
+!! end

@@ -6,26 +6,15 @@
  * Deliberately not using MWExceptions to avoid external dependencies, encouraging
  * redistribution.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
 
-use Wikimedia\AtEase\AtEase;
+namespace MediaWiki\Media;
+
+use InvalidArgumentException;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * PNG frame counter.
@@ -33,9 +22,6 @@ use Wikimedia\AtEase\AtEase;
  * @ingroup Media
  */
 class PNGMetadataExtractor {
-	/** @var string */
-	private static $pngSig;
-
 	/** @var int */
 	private static $crcSize;
 
@@ -45,8 +31,11 @@ class PNGMetadataExtractor {
 	public const VERSION = 1;
 	private const MAX_CHUNK_SIZE = 3_145_728; // 3 mebibytes
 
+	/**
+	 * @param string $filename
+	 * @return array
+	 */
 	public static function getMetadata( $filename ) {
-		self::$pngSig = pack( "C8", 137, 80, 78, 71, 13, 10, 26, 10 );
 		self::$crcSize = 4;
 		/* based on list at http://owl.phy.queensu.ca/~phil/exiftool/TagNames/PNG.html#TextualData
 		 * and https://www.w3.org/TR/PNG/#11keywords
@@ -84,6 +73,7 @@ class PNGMetadataExtractor {
 		$height = 0;
 		$bitDepth = 0;
 		$colorType = 'unknown';
+		$exif = null;
 
 		if ( !$filename ) {
 			throw new InvalidArgumentException( __METHOD__ . ": No file name specified" );
@@ -101,7 +91,7 @@ class PNGMetadataExtractor {
 
 		// Check for the PNG header
 		$buf = self::read( $fh, 8 );
-		if ( $buf !== self::$pngSig ) {
+		if ( $buf !== "\x89PNG\x0d\x0a\x1a\x0a" ) {
 			throw new InvalidArgumentException( __METHOD__ . ": Not a valid PNG file; header: $buf" );
 		}
 
@@ -134,26 +124,14 @@ class PNGMetadataExtractor {
 				$bitDepth = ord( substr( $buf, 8, 1 ) );
 				// Detect the color type in British English as per the spec
 				// https://www.w3.org/TR/PNG/#11IHDR
-				switch ( ord( substr( $buf, 9, 1 ) ) ) {
-					case 0:
-						$colorType = 'greyscale';
-						break;
-					case 2:
-						$colorType = 'truecolour';
-						break;
-					case 3:
-						$colorType = 'index-coloured';
-						break;
-					case 4:
-						$colorType = 'greyscale-alpha';
-						break;
-					case 6:
-						$colorType = 'truecolour-alpha';
-						break;
-					default:
-						$colorType = 'unknown';
-						break;
-				}
+				$colorType = match ( ord( substr( $buf, 9, 1 ) ) ) {
+					0 => 'greyscale',
+					2 => 'truecolour',
+					3 => 'index-coloured',
+					4 => 'greyscale-alpha',
+					6 => 'truecolour-alpha',
+					default => 'unknown'
+				};
 			} elseif ( $chunk_type === "acTL" ) {
 				if ( $chunk_size < 4 ) {
 					wfDebug( __METHOD__ . ": acTL chunk too small" );
@@ -210,9 +188,8 @@ class PNGMetadataExtractor {
 				// if compressed
 				if ( $compressionFlag === "\x01" ) {
 					if ( function_exists( 'gzuncompress' ) && $compressionMethod === "\x00" ) {
-						AtEase::suppressWarnings();
-						$content = gzuncompress( $content );
-						AtEase::restoreWarnings();
+						// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+						$content = @gzuncompress( $content );
 
 						if ( $content === false ) {
 							// decompression failed
@@ -230,7 +207,7 @@ class PNGMetadataExtractor {
 				$text[$finalKeyword]['_type'] = 'lang';
 			} elseif ( $chunk_type === 'tEXt' ) {
 				// In case there is no \x00 which will make explode fail.
-				if ( strpos( $buf, "\x00" ) === false ) {
+				if ( !str_contains( $buf, "\x00" ) ) {
 					wfDebug( __METHOD__ . ": Invalid tEXt chunk: no null byte" );
 					continue;
 				}
@@ -241,15 +218,14 @@ class PNGMetadataExtractor {
 					continue;
 				}
 
-				// Theoretically should be case-sensitive, but in practise...
+				// Theoretically should be case-sensitive, but in practice...
 				$keyword = strtolower( $keyword );
 				if ( !isset( self::$textChunks[$keyword] ) ) {
 					// Don't recognize chunk, so skip.
 					continue;
 				}
-				AtEase::suppressWarnings();
-				$content = iconv( 'ISO-8859-1', 'UTF-8', $content );
-				AtEase::restoreWarnings();
+				// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+				$content = @iconv( 'ISO-8859-1', 'UTF-8', $content );
 
 				if ( $content === false ) {
 					wfDebug( __METHOD__ . ": Read error (error with iconv)" );
@@ -262,7 +238,7 @@ class PNGMetadataExtractor {
 			} elseif ( $chunk_type === 'zTXt' ) {
 				if ( function_exists( 'gzuncompress' ) ) {
 					// In case there is no \x00 which will make explode fail.
-					if ( strpos( $buf, "\x00" ) === false ) {
+					if ( !str_contains( $buf, "\x00" ) ) {
 						wfDebug( __METHOD__ . ": No null byte in zTXt chunk" );
 						continue;
 					}
@@ -272,7 +248,7 @@ class PNGMetadataExtractor {
 						wfDebug( __METHOD__ . ": Empty zTXt chunk" );
 						continue;
 					}
-					// Theoretically should be case-sensitive, but in practise...
+					// Theoretically should be case-sensitive, but in practice...
 					$keyword = strtolower( $keyword );
 
 					if ( !isset( self::$textChunks[$keyword] ) ) {
@@ -286,9 +262,8 @@ class PNGMetadataExtractor {
 						continue;
 					}
 
-					AtEase::suppressWarnings();
-					$content = gzuncompress( $content );
-					AtEase::restoreWarnings();
+					// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+					$content = @gzuncompress( $content );
 
 					if ( $content === false ) {
 						// decompression failed
@@ -296,9 +271,8 @@ class PNGMetadataExtractor {
 						continue;
 					}
 
-					AtEase::suppressWarnings();
-					$content = iconv( 'ISO-8859-1', 'UTF-8', $content );
-					AtEase::restoreWarnings();
+					// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+					$content = @iconv( 'ISO-8859-1', 'UTF-8', $content );
 
 					if ( $content === false ) {
 						wfDebug( __METHOD__ . ": iconv error in zTXt chunk" );
@@ -324,7 +298,7 @@ class PNGMetadataExtractor {
 					$t['y'], $t['m'], $t['d'], $t['h'],
 					$t['min'], $t['s'] );
 
-				$exifTime = wfTimestamp( TS_EXIF, $strTime );
+				$exifTime = wfTimestamp( TS::EXIF, $strTime );
 
 				if ( $exifTime ) {
 					$text['DateTime'] = $exifTime;
@@ -351,6 +325,18 @@ class PNGMetadataExtractor {
 						// 3 = dots per cm (from Exif).
 					}
 				}
+			} elseif ( $chunk_type === "eXIf" ) {
+				// There are 4 competing ways to store Exif
+				// in a PNG file. This is the official one.
+				if (
+					$chunk_size < 4 || (
+						substr( $buf, 0, 4 ) !== "II\x2A\x00" &&
+						substr( $buf, 0, 4 ) !== "MM\x00\x2A"
+					)
+				) {
+					wfDebug( __METHOD__ . ": Invalid eXIf tag" );
+				}
+				$exif = $buf;
 			} elseif ( $chunk_type === "IEND" ) {
 				break;
 			}
@@ -371,7 +357,7 @@ class PNGMetadataExtractor {
 				// @todo FIXME: Currently timezones are ignored.
 				// possibly should be wfTimestamp's
 				// responsibility. (at least for numeric TZ)
-				$formatted = wfTimestamp( TS_EXIF, $value );
+				$formatted = wfTimestamp( TS::EXIF, $value );
 				if ( $formatted ) {
 					// Only change if we could convert the
 					// date.
@@ -397,6 +383,7 @@ class PNGMetadataExtractor {
 			'text' => $text,
 			'bitDepth' => $bitDepth,
 			'colorType' => $colorType,
+			'exif' => $exif,
 		];
 	}
 
@@ -405,7 +392,7 @@ class PNGMetadataExtractor {
 	 *
 	 * @param resource $fh The file handle
 	 * @param int $size Size in bytes.
-	 * @throws Exception If too big
+	 * @throws \Exception If too big
 	 * @return string The chunk.
 	 */
 	private static function read( $fh, $size ) {
@@ -423,3 +410,6 @@ class PNGMetadataExtractor {
 		return $result;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( PNGMetadataExtractor::class, 'PNGMetadataExtractor' );

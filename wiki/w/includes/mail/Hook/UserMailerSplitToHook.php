@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Mail\Hook;
 
-use MailAddress;
+use MediaWiki\Mail\MailAddress;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -23,3 +23,6 @@ interface UserMailerSplitToHook {
 	 */
 	public function onUserMailerSplitTo( &$to );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( UserMailerSplitToHook::class, 'MediaWiki\\Hook\\UserMailerSplitToHook' );

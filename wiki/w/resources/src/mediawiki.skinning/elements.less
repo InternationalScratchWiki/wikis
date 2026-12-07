@@ -72,7 +72,9 @@ h6 {
 	// In addition, word-break:break-word forces heading to span multiple lines.
 	// Together, these two rules are a substitute for overflow: hidden.
 	// https://developer.mozilla.org/en-US/docs/Web/CSS/display#flow-root
+	/* stylelint-disable-next-line plugin/no-unsupported-browser-features */
 	display: flow-root;
+	/* stylelint-disable-next-line declaration-property-value-keyword-no-deprecated */
 	word-break: break-word;
 }
 
@@ -219,7 +221,7 @@ pre,
 	/* Create a new block formatting context */
 	overflow-x: hidden;
 	/* Break really long words when they overflow to the next line */
-	word-wrap: break-word;
+	overflow-wrap: break-word;
 }
 
 /* Tables */

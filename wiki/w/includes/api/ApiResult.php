@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -28,7 +14,10 @@ use RuntimeException;
 use stdClass;
 use UnexpectedValueException;
 use Wikimedia\Message\ListParam;
+use Wikimedia\Message\MessageValue;
+use Wikimedia\Message\ParamType;
 use Wikimedia\Message\ScalarParam;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * This class represents the result of the API operations.
@@ -367,7 +356,14 @@ class ApiResult implements ApiSerializable {
 			} elseif ( $value instanceof ScalarParam || $value instanceof ListParam ) {
 				// HACK Support code that puts $msg->getParams() directly into API responses
 				// (e.g. ApiErrorFormatter::formatRawMessage()).
-				$value = $value->getType() === 'text' ? $value->getValue() : $value->toJsonArray();
+				$value = $value->getType() === ParamType::TEXT ? $value->getValue() : $value->toJsonArray();
+				if ( $value instanceof MessageValue ) {
+					$value = $value->toJsonArray();
+				}
+			} elseif ( $value instanceof MessageValue ) {
+				// HACK Support code that puts $msg->getParams() directly into API responses
+				// (e.g. ApiErrorFormatter::formatRawMessage()).
+				$value = $value->toJsonArray();
 			} elseif ( is_callable( [ $value, '__toString' ] ) ) {
 				$value = (string)$value;
 			} else {
@@ -828,7 +824,7 @@ class ApiResult implements ApiSerializable {
 			if ( !is_callable( $transforms['Custom'] ) ) {
 				throw new InvalidArgumentException( __METHOD__ . ': Value for "Custom" must be callable' );
 			}
-			call_user_func_array( $transforms['Custom'], [ &$data, &$metadata ] );
+			$transforms['Custom']( $data, $metadata );
 		}
 
 		if ( ( isset( $transforms['BC'] ) || $transformTypes !== null ) &&
@@ -980,7 +976,6 @@ class ApiResult implements ApiSerializable {
 
 				$data = array_values( $data );
 				$metadata[self::META_TYPE] = 'array';
-				// @phan-suppress-next-line PhanTypeMismatchReturnNullable Type mismatch on pass-by-ref args
 				return $data + $keepMetadata;
 
 			case 'kvp':
@@ -1031,7 +1026,6 @@ class ApiResult implements ApiSerializable {
 				}
 				$metadata[self::META_TYPE] = 'array';
 
-				// @phan-suppress-next-line PhanTypeMismatchReturnNullable Type mismatch on pass-by-ref args
 				return $ret + $keepMetadata;
 
 			default:
@@ -1227,7 +1221,7 @@ class ApiResult implements ApiSerializable {
 	/**
 	 * Format an expiry timestamp for API output
 	 * @since 1.29
-	 * @param string $expiry Expiry timestamp, likely from the database
+	 * @param string|null|false $expiry Expiry timestamp, likely from the database
 	 * @param string $infinity Use this string for infinite expiry
 	 *  (only use this to maintain backward compatibility with existing output)
 	 * @return string Formatted expiry
@@ -1243,7 +1237,7 @@ class ApiResult implements ApiSerializable {
 		) {
 			return $infinity;
 		} else {
-			return wfTimestamp( TS_ISO_8601, $expiry );
+			return wfTimestamp( TS::ISO_8601, $expiry );
 		}
 	}
 

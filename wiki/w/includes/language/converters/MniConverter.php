@@ -1,24 +1,16 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file MniConverter.php
  * @author Nokib Sarkar
  * @author Haoreima
  */
+
+namespace MediaWiki\Language\Converters;
+
+use MediaWiki\Language\LanguageConverterSpecific;
+use Wikimedia\ReplacementArray;
+
 /**
  * Meitei specific converter routines.
  *
@@ -137,12 +129,12 @@ class MniConverter extends LanguageConverterSpecific {
 		self::NUMERALS +
 		self::MTEI_TO_BENG_MAP_EXTRA;
 
-	private function isBeginning( $position, $text ) {
+	private function isBeginning( int $position, string $text ): bool {
 		$at_first = $position === 0;
 		return $at_first || preg_match( self::NON_WORD_CHARACTER_PATTERN, $text[$position - 1] );
 	}
 
-	private function isEndOfWord( $char ) {
+	private function isEndOfWord( string $char ): bool {
 		if ( $char === self::PERIOD ) {
 			return true;
 		}
@@ -150,7 +142,7 @@ class MniConverter extends LanguageConverterSpecific {
 		return count( $matches ) > 0;
 	}
 
-	private function mteiToBengali( $text ) {
+	private function mteiToBengali( string $text ): iterable {
 		$chars = mb_str_split( $text );
 		$l = count( $chars );
 		$i = 0;
@@ -167,7 +159,7 @@ class MniConverter extends LanguageConverterSpecific {
 				 * Others are just extension from "a" by mixing with diacritics
 				 */
 				yield self::CONJUGATE_WITH_O[$char . $chars[ $i + 1 ]];
-				$i += 1;
+				$i++;
 			} elseif (
 				$char === self::HALANTA &&
 				$i > 0 &&
@@ -211,7 +203,7 @@ class MniConverter extends LanguageConverterSpecific {
 				 * Any consonant + ্ + ন = maybe ok
 				 */
 				yield self::MTEI_TO_BENG_MAP[self::NA];
-				$i += 1;
+				$i++;
 				continue;
 			} elseif ( $char === self::U && !$this->isBeginning( $i, $text ) ) {
 				// উ/ঊ in the middle of words are often replaced by ও
@@ -232,7 +224,7 @@ class MniConverter extends LanguageConverterSpecific {
 					$this->isEndOfWord( $chars[ $i + 1 ] )
 				) )
 			) {
-				// Consonants without halantas should end with diacritics of aa sound everytime.
+				// Consonants without halantas should end with diacritics of aa sound every time.
 				yield self::MTEI_TO_BENG_MAP[$char] . self::MTEI_TO_BENG_MAP[self::DIACRITIC_AA];
 			} else {
 				yield (
@@ -240,11 +232,11 @@ class MniConverter extends LanguageConverterSpecific {
 					self::MTEI_TO_BENG_MAP[$char] : $char
 				);
 			}
-			$i += 1;
+			$i++;
 		}
 	}
 
-	public function transliterate( $text ) {
+	public function transliterate( string $text ): string {
 		$transliterated = '';
 		foreach ( $this->mteiToBengali( $text ) as $char ) {
 			$transliterated .= $char;
@@ -290,3 +282,6 @@ class MniConverter extends LanguageConverterSpecific {
 		return $text;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( MniConverter::class, 'MniConverter' );

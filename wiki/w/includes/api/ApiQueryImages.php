@@ -2,26 +2,14 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
+use MediaWiki\Deferred\LinksUpdate\ImageLinksTable;
+use MediaWiki\Linker\LinksMigration;
 use MediaWiki\Title\Title;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
@@ -34,7 +22,11 @@ use Wikimedia\ParamValidator\TypeDef\IntegerDef;
  */
 class ApiQueryImages extends ApiQueryGeneratorBase {
 
-	public function __construct( ApiQuery $query, string $moduleName ) {
+	public function __construct(
+		ApiQuery $query,
+		string $moduleName,
+		private readonly LinksMigration $linksMigration,
+	) {
 		parent::__construct( $query, $moduleName, 'im' );
 	}
 
@@ -42,6 +34,7 @@ class ApiQueryImages extends ApiQueryGeneratorBase {
 		$this->run();
 	}
 
+	/** @inheritDoc */
 	public function executeGenerator( $resultPageSet ) {
 		$this->run( $resultPageSet );
 	}
@@ -56,31 +49,32 @@ class ApiQueryImages extends ApiQueryGeneratorBase {
 		}
 
 		$params = $this->extractRequestParams();
-		$this->addFields( [
-			'il_from',
-			'il_to'
-		] );
+		$queryInfo = $this->linksMigration->getQueryInfo( 'imagelinks' );
 
-		$this->addTables( 'imagelinks' );
+		$this->addTables( $queryInfo['tables'] );
+		$this->addFields( [ 'il_from', 'lt_title' ] );
+		$this->addJoinConds( $queryInfo['joins'] );
+
 		$this->addWhereFld( 'il_from', array_keys( $pages ) );
 		if ( $params['continue'] !== null ) {
-			$db = $this->getDB();
 			$cont = $this->parseContinueParamOrDie( $params['continue'], [ 'int', 'string' ] );
 			$op = $params['dir'] == 'descending' ? '<=' : '>=';
-			$this->addWhere( $db->buildComparison( $op, [
+			$comparison = [
 				'il_from' => $cont[0],
-				'il_to' => $cont[1],
-			] ) );
+				'lt_namespace' => NS_FILE,
+				'lt_title' => $cont[1],
+			];
+			$this->addWhere( $this->getDB()->buildComparison( $op, $comparison ) );
 		}
 
 		$sort = ( $params['dir'] == 'descending' ? ' DESC' : '' );
 		// Don't order by il_from if it's constant in the WHERE clause
 		if ( count( $pages ) === 1 ) {
-			$this->addOption( 'ORDER BY', 'il_to' . $sort );
+			$this->addOption( 'ORDER BY', 'lt_title' . $sort );
 		} else {
 			$this->addOption( 'ORDER BY', [
 				'il_from' . $sort,
-				'il_to' . $sort
+				'lt_title' . $sort
 			] );
 		}
 		$this->addOption( 'LIMIT', $params['limit'] + 1 );
@@ -99,10 +93,13 @@ class ApiQueryImages extends ApiQueryGeneratorBase {
 				// No titles so no results
 				return;
 			}
-			$this->addWhereFld( 'il_to', $images );
+			$this->addWhereFld( 'lt_title', $images );
+			$this->addWhereFld( 'lt_namespace', NS_FILE );
 		}
 
+		$this->setVirtualDomain( ImageLinksTable::VIRTUAL_DOMAIN );
 		$res = $this->select( __METHOD__ );
+		$this->resetVirtualDomain();
 
 		if ( $resultPageSet === null ) {
 			$count = 0;
@@ -110,14 +107,14 @@ class ApiQueryImages extends ApiQueryGeneratorBase {
 				if ( ++$count > $params['limit'] ) {
 					// We've reached the one extra which shows that
 					// there are additional pages to be had. Stop here...
-					$this->setContinueEnumParameter( 'continue', $row->il_from . '|' . $row->il_to );
+					$this->setContinueEnumParameter( 'continue', $row->il_from . '|' . $row->lt_title );
 					break;
 				}
 				$vals = [];
-				ApiQueryBase::addTitleInfo( $vals, Title::makeTitle( NS_FILE, $row->il_to ) );
+				ApiQueryBase::addTitleInfo( $vals, Title::makeTitle( NS_FILE, $row->lt_title ) );
 				$fit = $this->addPageSubItem( $row->il_from, $vals );
 				if ( !$fit ) {
-					$this->setContinueEnumParameter( 'continue', $row->il_from . '|' . $row->il_to );
+					$this->setContinueEnumParameter( 'continue', $row->il_from . '|' . $row->lt_title );
 					break;
 				}
 			}
@@ -128,19 +125,21 @@ class ApiQueryImages extends ApiQueryGeneratorBase {
 				if ( ++$count > $params['limit'] ) {
 					// We've reached the one extra which shows that
 					// there are additional pages to be had. Stop here...
-					$this->setContinueEnumParameter( 'continue', $row->il_from . '|' . $row->il_to );
+					$this->setContinueEnumParameter( 'continue', $row->il_from . '|' . $row->lt_title );
 					break;
 				}
-				$titles[] = Title::makeTitle( NS_FILE, $row->il_to );
+				$titles[] = Title::makeTitle( NS_FILE, $row->lt_title );
 			}
 			$resultPageSet->populateFromTitles( $titles );
 		}
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		return 'public';
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'limit' => [
@@ -166,6 +165,7 @@ class ApiQueryImages extends ApiQueryGeneratorBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		$title = Title::newMainPage()->getPrefixedText();
 		$mp = rawurlencode( $title );
@@ -178,6 +178,7 @@ class ApiQueryImages extends ApiQueryGeneratorBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Images';
 	}

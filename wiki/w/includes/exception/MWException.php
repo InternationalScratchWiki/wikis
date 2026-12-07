@@ -1,24 +1,16 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Exception;
+
+use Exception;
 use MediaWiki\Debug\MWDebug;
+use MediaWiki\Language\LocalisationCache;
+use Wikimedia\Message\MessageParam;
+use Wikimedia\Message\MessageSpecifier;
 
 /**
  * MediaWiki exception
@@ -65,7 +57,9 @@ class MWException extends Exception {
 	 * @param string $key Message name
 	 * @param string $fallback Default message if the message cache can't be
 	 *                  called by the exception
-	 * @param mixed ...$params To pass to wfMessage()
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param MessageParam|MessageSpecifier|string|int|float|list<MessageParam|MessageSpecifier|string|int|float> ...$params
+	 *   See Message::params()
 	 * @return string Message with arguments replaced
 	 */
 	public function msg( $key, $fallback, ...$params ) {
@@ -74,7 +68,7 @@ class MWException extends Exception {
 		if ( $this->useMessageCache() ) {
 			try {
 				$res = wfMessage( $key, ...$params )->text();
-			} catch ( Exception $e ) {
+			} catch ( Exception ) {
 			}
 		}
 		if ( $res === false ) {
@@ -117,3 +111,6 @@ class MWException extends Exception {
 	}
 
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( MWException::class, 'MWException' );

@@ -1,27 +1,21 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Page;
+
 use MediaWiki\Actions\FileDeleteAction;
+use MediaWiki\Deferred\LinksUpdate\LinksTable;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\File\LocalFile;
+use MediaWiki\FileRepo\LocalRepo;
+use MediaWiki\JobQueue\Jobs\HTMLCacheUpdateJob;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleArrayFromResult;
+use RuntimeException;
 use Wikimedia\Rdbms\FakeResultWrapper;
 
 /**
@@ -48,9 +42,6 @@ class WikiFilePage extends WikiPage {
 		$this->mRepo = null;
 	}
 
-	/**
-	 * @param File $file
-	 */
 	public function setFile( File $file ) {
 		$this->mFile = $file;
 		$this->mFileLoaded = true;
@@ -116,9 +107,6 @@ class WikiFilePage extends WikiPage {
 		return $this->mFile->isLocal();
 	}
 
-	/**
-	 * @return File
-	 */
 	public function getFile(): File {
 		$this->loadFile();
 		return $this->mFile;
@@ -207,7 +195,10 @@ class WikiFilePage extends WikiPage {
 		$this->loadFile();
 		$title = $this->mTitle;
 		$file = $this->mFile;
-		$titleFactory = MediaWikiServices::getInstance()->getTitleFactory();
+
+		$services = MediaWikiServices::getInstance();
+		$titleFactory = $services->getTitleFactory();
+		$lbFactory = $services->getDBLoadBalancerFactory();
 
 		if ( !$file instanceof LocalFile ) {
 			wfDebug( __METHOD__ . " is not supported for this file" );
@@ -216,14 +207,16 @@ class WikiFilePage extends WikiPage {
 
 		/** @var LocalRepo $repo */
 		$repo = $file->getRepo();
-		$dbr = $repo->getReplicaDB();
-
+		$wikiId = $repo->getDbDomain();
+		$dbr = $lbFactory->getRemoteReplicaDatabase( $wikiId, LinksTable::VIRTUAL_DOMAIN );
 		$res = $dbr->newSelectQueryBuilder()
-			->select( [ 'page_title' => 'cl_to', 'page_namespace' => (string)NS_CATEGORY ] )
+			->select( [ 'page_title' => 'lt_title', 'page_namespace' => (string)NS_CATEGORY ] )
 			->from( 'page' )
 			->join( 'categorylinks', null, 'page_id = cl_from' )
+			->join( 'linktarget', null, 'cl_target_id = lt_id' )
 			->where( [ 'page_namespace' => $title->getNamespace(), 'page_title' => $title->getDBkey(), ] )
-			->caller( __METHOD__ )->fetchResultSet();
+			->caller( __METHOD__ )
+			->fetchResultSet();
 
 		return $titleFactory->newTitleArrayFromResult( $res );
 	}
@@ -251,9 +244,18 @@ class WikiFilePage extends WikiPage {
 		$file = $this->getFile();
 		if ( $file->exists() && $file->isLocal() && !$file->getRedirected() ) {
 			// Would be an actual file deletion
-			return [ 'delete' => FileDeleteAction::class ] + parent::getActionOverrides();
+			return [ 'delete' => [
+				'class' => FileDeleteAction::class,
+				'services' => [
+					'RepoGroup',
+					'UrlUtils',
+				],
+			] ] + parent::getActionOverrides();
 		}
 		// It should use the normal article deletion interface
 		return parent::getActionOverrides();
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( WikiFilePage::class, 'WikiFilePage' );

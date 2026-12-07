@@ -1,27 +1,14 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\EditPage\Constraint;
 
 use InvalidArgumentException;
-use StatusValue;
+use MediaWiki\PageEdit\PageEditStatus;
+use Wikimedia\Message\MessageValue;
 
 /**
  * Verify the page isn't larger than the maximum
@@ -33,7 +20,7 @@ use StatusValue;
  * @internal
  * @author DannyS712
  */
-class PageSizeConstraint implements IEditConstraint {
+class PageSizeConstraint extends EditConstraint {
 
 	/**
 	 * Same constraint is used for two different errors, use these
@@ -42,23 +29,20 @@ class PageSizeConstraint implements IEditConstraint {
 	public const BEFORE_MERGE = 'check-before-edit-merge';
 	public const AFTER_MERGE = 'check-after-edit-merge';
 
-	private int $contentSize;
-	private int $maxSize;
-	private int $errorCode;
-	private string $type;
+	private readonly int $maxSize;
+	private readonly int $errorCode;
 
 	/**
-	 * @param int $maxSize In kibibytes, from $wgMaxArticleSize
+	 * @param int $maxSize In kilobytes, from $wgMaxArticleSize
 	 * @param int $contentSize
 	 * @param string $type
 	 */
 	public function __construct(
 		int $maxSize,
-		int $contentSize,
-		string $type
+		private readonly int $contentSize,
+		private readonly string $type,
 	) {
-		$this->maxSize = $maxSize * 1024; // Convert from kibibytes
-		$this->contentSize = $contentSize;
+		$this->maxSize = $maxSize * 1024; // Convert from kilobytes
 
 		if ( $type === self::BEFORE_MERGE ) {
 			$this->errorCode = self::AS_CONTENT_TOO_BIG;
@@ -67,35 +51,22 @@ class PageSizeConstraint implements IEditConstraint {
 		} else {
 			throw new InvalidArgumentException( "Invalid type: $type" );
 		}
-
-		$this->type = $type;
 	}
 
-	public function checkConstraint(): string {
-		return $this->contentSize > $this->maxSize ?
-			self::CONSTRAINT_FAILED :
-			self::CONSTRAINT_PASSED;
-	}
-
-	public function getLegacyStatus(): StatusValue {
-		$statusValue = StatusValue::newGood();
+	public function checkConstraint(): PageEditStatus {
 		if ( $this->contentSize > $this->maxSize ) {
-			// Either self::AS_CONTENT_TOO_BIG, if it was too big before merging,
+			// The result is either self::AS_CONTENT_TOO_BIG, if it was too big before merging,
 			// or self::AS_MAX_ARTICLE_SIZE_EXCEEDED, if it was too big after merging
-			$statusValue->setResult( false, $this->errorCode );
+			return PageEditStatus::newFatal( MessageValue::new( 'longpageerror' )
+				->numParams( round( $this->contentSize / 1024, 3 ), $this->maxSize / 1024 )
+			)->setValue( $this->errorCode );
 		}
-		return $statusValue;
+		return PageEditStatus::newGood();
 	}
 
-	/**
-	 * Get the type, so that the two different uses of this constraint can be told
-	 * apart in debug logs.
-	 * @internal
-	 * @codeCoverageIgnore
-	 * @return string
-	 */
-	public function getType(): string {
-		return $this->type;
+	/** @inheritDoc */
+	public function getName(): string {
+		return parent::getName() . ' ' . $this->type;
 	}
 
 }

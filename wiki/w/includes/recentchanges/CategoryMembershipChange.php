@@ -1,35 +1,23 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\RecentChanges;
 
 use MediaWiki\Cache\BacklinkCache;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Title\Title;
-use MediaWiki\User\User;
 use MediaWiki\User\UserIdentity;
 use Wikimedia\Rdbms\IDBAccessObject;
 
 /**
  * Helper class for category membership changes
  *
+ * @internal For use by CategoryMembershipChangeJob
  * @since 1.27
  * @ingroup RecentChanges
  * @author Kai Nissen
@@ -41,7 +29,7 @@ class CategoryMembershipChange {
 	private const CATEGORY_REMOVAL = -1;
 
 	/**
-	 * @var string Current timestamp, set during CategoryMembershipChange::__construct()
+	 * @var string Timestamp of the revision associated with this category membership change
 	 */
 	private $timestamp;
 
@@ -51,9 +39,9 @@ class CategoryMembershipChange {
 	private $pageTitle;
 
 	/**
-	 * @var RevisionRecord|null Latest revision of the categorized page
+	 * @var RevisionRecord Latest revision of the categorized page
 	 */
-	private $revision;
+	private RevisionRecord $revision;
 
 	/** @var bool Whether this was caused by an import */
 	private $forImport;
@@ -65,53 +53,35 @@ class CategoryMembershipChange {
 	 */
 	private $numTemplateLinks = 0;
 
-	/**
-	 * @var callable|null
-	 */
-	private $newForCategorizationCallback = null;
-
-	/** @var BacklinkCache */
-	private $backlinkCache;
+	private BacklinkCache $backlinkCache;
+	private RecentChangeFactory $recentChangeFactory;
 
 	/**
 	 * @param Title $pageTitle Title instance of the categorized page
 	 * @param BacklinkCache $backlinkCache
-	 * @param RevisionRecord|null $revision Latest revision of the categorized page.
-	 * @param bool $forImport Whether this was caused by a import
+	 * @param RevisionRecord $revision Latest revision of the categorized page.
+	 * @param RecentChangeFactory $recentChangeFactory
+	 * @param bool $forImport Whether this was caused by an import
 	 */
 	public function __construct(
-		Title $pageTitle, BacklinkCache $backlinkCache, ?RevisionRecord $revision = null, bool $forImport = false
+		Title $pageTitle,
+		BacklinkCache $backlinkCache,
+		RevisionRecord $revision,
+		RecentChangeFactory $recentChangeFactory,
+		bool $forImport
 	) {
-		// TODO: Update callers of this method to pass for import
 		$this->pageTitle = $pageTitle;
 		$this->revision = $revision;
+		$this->recentChangeFactory = $recentChangeFactory;
 
 		// Use the current timestamp for creating the RC entry when dealing with imported revisions,
 		// since their timestamp may be significantly older than the current time.
 		// This ensures the resulting RC entry won't be immediately reaped by probabilistic RC purging if
 		// the imported revision is older than $wgRCMaxAge (T377392).
-		if ( $revision === null || $forImport ) {
-			$this->timestamp = wfTimestampNow();
-		} else {
-			$this->timestamp = $revision->getTimestamp();
-		}
-		$this->newForCategorizationCallback = [ RecentChange::class, 'newForCategorization' ];
+		$this->timestamp = $forImport ? wfTimestampNow() : $revision->getTimestamp();
+
 		$this->backlinkCache = $backlinkCache;
 		$this->forImport = $forImport;
-	}
-
-	/**
-	 * Overrides the default new for categorization callback
-	 * This is intended for use while testing and will fail if MW_PHPUNIT_TEST is not defined.
-	 *
-	 * @param callable $callback
-	 * @see RecentChange::newForCategorization for callback signiture
-	 */
-	public function overrideNewForCategorizationCallback( callable $callback ) {
-		if ( !defined( 'MW_PHPUNIT_TEST' ) ) {
-			throw new LogicException( 'Cannot override newForCategorization callback in operation.' );
-		}
-		$this->newForCategorizationCallback = $callback;
 	}
 
 	/**
@@ -123,8 +93,6 @@ class CategoryMembershipChange {
 
 	/**
 	 * Create a recentchanges entry for category additions
-	 *
-	 * @param PageIdentity $categoryPage
 	 */
 	public function triggerCategoryAddedNotification( PageIdentity $categoryPage ) {
 		$this->createRecentChangesEntry( $categoryPage, self::CATEGORY_ADDITION );
@@ -132,8 +100,6 @@ class CategoryMembershipChange {
 
 	/**
 	 * Create a recentchanges entry for category removals
-	 *
-	 * @param PageIdentity $categoryPage
 	 */
 	public function triggerCategoryRemovedNotification( PageIdentity $categoryPage ) {
 		$this->createRecentChangesEntry( $categoryPage, self::CATEGORY_REMOVAL );
@@ -156,7 +122,6 @@ class CategoryMembershipChange {
 				$this->numTemplateLinks
 			),
 			$this->pageTitle,
-			$this->getPreviousRevisionTimestamp(),
 			$this->revision,
 			$this->forImport,
 			$type === self::CATEGORY_ADDITION
@@ -164,13 +129,12 @@ class CategoryMembershipChange {
 	}
 
 	/**
-	 * @param string $timestamp Timestamp of the recent change to occur in TS_MW format
+	 * @param string $timestamp Timestamp of the recent change to occur in TS::MW format
 	 * @param PageIdentity $categoryPage Page of the category a page is being added to or removed from
 	 * @param UserIdentity|null $user User object of the user that made the change
 	 * @param string $comment Change summary
 	 * @param PageIdentity $page Page that is being added or removed
-	 * @param string $lastTimestamp Parent revision timestamp of this change in TS_MW format
-	 * @param RevisionRecord|null $revision
+	 * @param RevisionRecord $revision
 	 * @param bool $forImport Whether the associated revision was imported
 	 * @param bool $added true, if the category was added, false for removed
 	 */
@@ -180,13 +144,12 @@ class CategoryMembershipChange {
 		?UserIdentity $user,
 		$comment,
 		PageIdentity $page,
-		$lastTimestamp,
-		$revision,
+		RevisionRecord $revision,
 		bool $forImport,
 		$added
 	) {
-		$deleted = $revision ? $revision->getVisibility() & RevisionRecord::SUPPRESSED_USER : 0;
-		$newRevId = $revision ? $revision->getId() : 0;
+		$deleted = $revision->getVisibility() & RevisionRecord::SUPPRESSED_USER;
+		$newRevId = $revision->getId();
 
 		/**
 		 * T109700 - Default bot flag to true when there is no corresponding RC entry
@@ -197,21 +160,16 @@ class CategoryMembershipChange {
 		$lastRevId = 0;
 		$ip = '';
 
-		# If no revision is given, the change was probably triggered by parser functions
-		if ( $revision !== null ) {
-			$revisionStore = MediaWikiServices::getInstance()->getRevisionStore();
-
-			$correspondingRc = $revisionStore->getRecentChange( $this->revision ) ??
-				$revisionStore->getRecentChange( $this->revision, IDBAccessObject::READ_LATEST );
-			if ( $correspondingRc !== null ) {
-				$bot = $correspondingRc->getAttribute( 'rc_bot' ) ?: 0;
-				$ip = $correspondingRc->getAttribute( 'rc_ip' ) ?: '';
-				$lastRevId = $correspondingRc->getAttribute( 'rc_last_oldid' ) ?: 0;
-			}
+		$revisionStore = MediaWikiServices::getInstance()->getRevisionStore();
+		$correspondingRc = $revisionStore->getRecentChange( $revision ) ??
+			$revisionStore->getRecentChange( $revision, IDBAccessObject::READ_LATEST );
+		if ( $correspondingRc !== null ) {
+			$bot = $correspondingRc->getAttribute( 'rc_bot' ) ?: 0;
+			$ip = $correspondingRc->getAttribute( 'rc_ip' ) ?: '';
+			$lastRevId = $correspondingRc->getAttribute( 'rc_last_oldid' ) ?: 0;
 		}
 
-		/** @var RecentChange $rc */
-		$rc = ( $this->newForCategorizationCallback )(
+		$rc = $this->recentChangeFactory->createCategorizationRecentChange(
 			$timestamp,
 			$categoryPage,
 			$user,
@@ -219,43 +177,23 @@ class CategoryMembershipChange {
 			$page,
 			$lastRevId,
 			$newRevId,
-			$lastTimestamp,
 			$bot,
 			$ip,
 			$deleted,
 			$added,
 			$forImport
 		);
-		$rc->save();
+		$this->recentChangeFactory->insertRecentChange( $rc );
 	}
 
 	/**
-	 * Get the user associated with this change.
-	 *
-	 * If there is no revision associated with the change and thus no editing user
-	 * fallback to a default.
-	 *
-	 * False will be returned if the user name specified in the
-	 * 'autochange-username' message is invalid.
+	 * Get the user associated with this change, or `null` if there is no valid author
+	 * associated with this change.
 	 *
 	 * @return UserIdentity|null
 	 */
 	private function getUser(): ?UserIdentity {
-		if ( $this->revision ) {
-			$user = $this->revision->getUser( RevisionRecord::RAW );
-			if ( $user ) {
-				return $user;
-			}
-		}
-
-		$username = wfMessage( 'autochange-username' )->inContentLanguage()->text();
-
-		$user = User::newSystemUser( $username );
-		if ( $user && !$user->isRegistered() ) {
-			$user->addToDatabase();
-		}
-
-		return $user ?: null;
+		return $this->revision->getUser( RevisionRecord::RAW );
 	}
 
 	/**
@@ -288,23 +226,7 @@ class CategoryMembershipChange {
 
 		return wfMessage( $msgKey, $prefixedText )->inContentLanguage()->text();
 	}
-
-	/**
-	 * Returns the timestamp of the page's previous revision or null if the latest revision
-	 * does not refer to a parent revision
-	 *
-	 * @return null|string
-	 */
-	private function getPreviousRevisionTimestamp() {
-		$rl = MediaWikiServices::getInstance()->getRevisionLookup();
-		$latestRev = $rl->getRevisionByTitle( $this->pageTitle );
-		if ( $latestRev ) {
-			$previousRev = $rl->getPreviousRevision( $latestRev );
-			if ( $previousRev ) {
-				return $previousRev->getTimestamp();
-			}
-		}
-		return null;
-	}
-
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( CategoryMembershipChange::class, 'CategoryMembershipChange' );

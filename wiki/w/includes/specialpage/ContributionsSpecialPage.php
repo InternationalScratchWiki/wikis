@@ -2,39 +2,26 @@
 /**
  * Implements Special:Contributions
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup SpecialPage
  */
 
 namespace MediaWiki\SpecialPage;
 
-use LogEventsList;
+use BadMethodCallException;
 use MediaWiki\Block\Block;
 use MediaWiki\Block\DatabaseBlockStore;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\Field\HTMLMultiSelectField;
 use MediaWiki\HTMLForm\HTMLForm;
+use MediaWiki\Logging\LogEventsList;
 use MediaWiki\MainConfigNames;
-use MediaWiki\Pager\ContribsPager;
 use MediaWiki\Pager\ContributionsPager;
 use MediaWiki\Permissions\PermissionManager;
 use MediaWiki\PoolCounter\PoolCounterWorkViaCallback;
-use MediaWiki\Specials\SpecialUserRights;
+use MediaWiki\Specials\Contribute\ContributeFactory;
+use MediaWiki\Specials\Pager\ContribsPager;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
@@ -42,11 +29,13 @@ use MediaWiki\User\ExternalUserNames;
 use MediaWiki\User\Options\UserOptionsLookup;
 use MediaWiki\User\User;
 use MediaWiki\User\UserFactory;
+use MediaWiki\User\UserGroupAssignmentService;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityLookup;
 use MediaWiki\User\UserNamePrefixSearch;
 use MediaWiki\User\UserNameUtils;
 use MediaWiki\User\UserRigorOptions;
+use OOUI\ButtonWidget;
 use Wikimedia\IPUtils;
 use Wikimedia\Rdbms\IConnectionProvider;
 
@@ -65,21 +54,14 @@ use Wikimedia\Rdbms\IConnectionProvider;
  * @ingroup SpecialPage
  * @since 1.43 Refactored from SpecialContributions
  */
-class ContributionsSpecialPage extends IncludableSpecialPage {
+abstract class ContributionsSpecialPage extends IncludableSpecialPage {
+
+	use ContributionsRangeTrait;
+
 	/** @var array */
 	protected $opts = [];
 	/** @var bool */
 	protected $formErrors = false;
-
-	protected IConnectionProvider $dbProvider;
-	protected NamespaceInfo $namespaceInfo;
-	protected PermissionManager $permissionManager;
-	protected UserNameUtils $userNameUtils;
-	protected UserNamePrefixSearch $userNamePrefixSearch;
-	protected UserOptionsLookup $userOptionsLookup;
-	protected UserFactory $userFactory;
-	protected UserIdentityLookup $userIdentityLookup;
-	protected DatabaseBlockStore $blockStore;
 
 	/**
 	 * @param PermissionManager $permissionManager
@@ -91,38 +73,48 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 	 * @param UserFactory $userFactory
 	 * @param UserIdentityLookup $userIdentityLookup
 	 * @param DatabaseBlockStore $blockStore
+	 * @param UserGroupAssignmentService $userGroupAssignmentService
 	 * @param string $name
-	 * @param string $restriction
 	 */
 	public function __construct(
-		PermissionManager $permissionManager,
-		IConnectionProvider $dbProvider,
-		NamespaceInfo $namespaceInfo,
-		UserNameUtils $userNameUtils,
-		UserNamePrefixSearch $userNamePrefixSearch,
-		UserOptionsLookup $userOptionsLookup,
-		UserFactory $userFactory,
-		UserIdentityLookup $userIdentityLookup,
-		DatabaseBlockStore $blockStore,
+		protected readonly PermissionManager $permissionManager,
+		protected readonly IConnectionProvider $dbProvider,
+		protected readonly NamespaceInfo $namespaceInfo,
+		protected readonly UserNameUtils $userNameUtils,
+		protected readonly UserNamePrefixSearch $userNamePrefixSearch,
+		protected readonly UserOptionsLookup $userOptionsLookup,
+		protected readonly UserFactory $userFactory,
+		protected readonly UserIdentityLookup $userIdentityLookup,
+		protected readonly DatabaseBlockStore $blockStore,
+		protected readonly UserGroupAssignmentService $userGroupAssignmentService,
 		$name,
-		$restriction = ''
 	) {
-		parent::__construct( $name, $restriction );
-		$this->permissionManager = $permissionManager;
-		$this->dbProvider = $dbProvider;
-		$this->namespaceInfo = $namespaceInfo;
-		$this->userNameUtils = $userNameUtils;
-		$this->userNamePrefixSearch = $userNamePrefixSearch;
-		$this->userOptionsLookup = $userOptionsLookup;
-		$this->userFactory = $userFactory;
-		$this->userIdentityLookup = $userIdentityLookup;
-		$this->blockStore = $blockStore;
+		parent::__construct( $name );
+		if ( func_num_args() > 11 ) {
+			// Throw an exception if extra parameters were provided, as the special page can otherwise be used without
+			// the required permission if the code in an extension was not updated and still passes $restriction
+			// instead of overriding ::getRestriction().
+			throw new BadMethodCallException(
+				'The constructor parameters $restriction, $listed, $function, $file and $includable of '
+				. __CLASS__ . ' were removed in 1.47.'
+			);
+		}
 	}
 
 	/**
 	 * @inheritDoc
 	 */
 	public function execute( $par ) {
+		$request = $this->getRequest();
+		$target = $par ?? $request->getText( 'target' );
+		$target = trim( $target );
+
+		if ( $target !== '' ) {
+			// Update the value in the request so that code reading it
+			// directly form the request gets the trimmed value (T378279).
+			$request->setVal( 'target', trim( $target ) );
+		}
+
 		$this->setHeaders();
 		$this->outputHeader();
 		$this->checkPermissions();
@@ -140,11 +132,6 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 			'mediawiki.page.ready'
 		] );
 		$this->addHelpLink( 'Help:User contributions' );
-
-		$request = $this->getRequest();
-
-		$target = $par ?? $request->getVal( 'target', '' );
-		'@phan-var string $target'; // getVal does not return null here
 
 		$this->opts['deletedOnly'] = $request->getBool( 'deletedOnly' );
 
@@ -220,11 +207,33 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 			$out->addHTML( $this->getForm( $this->opts ) );
 			return;
 		}
+		// Add warning message if user doesn't exist
+		$this->addContributionsSubWarning( $userObj );
+
 		$out->addSubtitle( $this->contributionsSub( $userObj, $target ) );
 		$out->setPageTitleMsg(
 			$this->msg( $this->getResultsPageTitleMessageKey( $userObj ) )
 				->rawParams( Html::element( 'bdi', [], $target ) )
+				->params( $target )
 		);
+
+		// "+ New contribution" button
+		$contributeEnabled = ContributeFactory::isEnabledOnCurrentSkin(
+			$this->getSkin(),
+			$this->getConfig()->get( MainConfigNames::SpecialContributeSkinsEnabled )
+		);
+		$isOwnContributionPage = $user->getName() === $target;
+		if ( $contributeEnabled && $isOwnContributionPage ) {
+			$out->enableOOUI();
+			$out->addHTML( ( new ButtonWidget( [
+				'id' => 'mw-specialcontributions-newcontribution',
+				'href' => SpecialPage::getTitleFor( 'Contribute' )->getLinkURL(),
+				'label' => $this->msg( 'sp-contributions-newcontribution' )->text(),
+				'icon' => 'add',
+				'framed' => true,
+				'flags' => 'progressive',
+			] ) )->toString() );
+		}
 
 		# For IP ranges, we want the contributionsSub, but not the skin-dependent
 		# links under 'Tools', which may include irrelevant links like 'Logs'.
@@ -313,11 +322,12 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 			$userIdentity = $notExternal ? $userObj :
 				$this->userIdentityLookup->getUserIdentityByName( $target ) ?? $userObj;
 			$pager = $this->getPager( $userIdentity );
-			if ( IPUtils::isValidRange( $target ) &&
-				!ContribsPager::isQueryableRange( $target, $this->getConfig() )
+			if (
+				IPUtils::isValidRange( $target ) &&
+				!$this->isQueryableRange( $target, $this->getConfig() )
 			) {
 				// Valid range, but outside CIDR limit.
-				$limits = $this->getConfig()->get( MainConfigNames::RangeContributionsCIDRLimit );
+				$limits = $this->getQueryableRangeLimit( $this->getConfig() );
 				$limit = $limits[ IPUtils::isIPv4( $target ) ? 'IPv4' : 'IPv6' ];
 				$out->addWikiMsg( 'sp-contributions-outofrange', $limit );
 			} else {
@@ -330,7 +340,7 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 					$poolKey .= 'u:' . $this->getUser()->getId();
 				}
 				$work = new PoolCounterWorkViaCallback( 'Special' . $this->mName, $poolKey, [
-					'doWork' => function () use ( $pager, $out, $target ) {
+					'doWork' => function () use ( $pager, $out ) {
 						# Show a message about replica DB lag, if applicable
 						$lag = $pager->getDatabase()->getSessionLagStatus()['lag'];
 						if ( $lag > 0 ) {
@@ -349,6 +359,7 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 						$msg = $this->getUser()->isAnon()
 							? 'sp-contributions-concurrency-ip'
 							: 'sp-contributions-concurrency-user';
+						$out->addModuleStyles( 'mediawiki.codex.messagebox.styles' );
 						$out->addHTML(
 							Html::errorBox(
 								$out->msg( $msg )->parse()
@@ -362,12 +373,18 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 			$out->setPreventClickjacking( $pager->getPreventClickjacking() );
 
 			# Show the appropriate "footer" message - WHOIS tools, etc.
-			if ( IPUtils::isValidRange( $target ) &&
-				ContribsPager::isQueryableRange( $target, $this->getConfig() )
+			if ( $this->isQueryableRange( $target, $this->getConfig() )
 			) {
 				$message = 'sp-contributions-footer-anon-range';
 			} elseif ( IPUtils::isIPAddress( $target ) ) {
 				$message = 'sp-contributions-footer-anon';
+			} elseif ( $userObj->isTemp() ) {
+				$message = 'sp-contributions-footer-temp';
+				if ( $this->msg( $message )->isDisabled() ) {
+					// As temp accounts and named accounts have similar properties,
+					// fall back to the "registered" version of the footer
+					$message = 'sp-contributions-footer';
+				}
 			} elseif ( $userObj->isAnon() ) {
 				// No message for non-existing users
 				$message = '';
@@ -398,50 +415,11 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 	 * @return string Appropriately-escaped HTML to be output literally
 	 */
 	protected function contributionsSub( $userObj, $targetName ) {
-		$isAnon = $userObj->isAnon();
-		if ( !$isAnon && $userObj->isHidden() &&
-			!$this->permissionManager->userHasRight( $this->getUser(), 'hideuser' )
-		) {
-			// T120883 if the user is hidden and the viewer cannot see hidden
-			// users, pretend like it does not exist at all.
-			$isAnon = true;
-		}
+		$out = $this->getOutput();
+		$user = $this->getUserLink( $userObj );
 
-		if ( $isAnon ) {
-			// Show a warning message that the user being searched for doesn't exist.
-			// UserNameUtils::isIP returns true for IP address and usemod IPs like '123.123.123.xxx',
-			// but returns false for IP ranges. We don't want to suggest either of these are
-			// valid usernames which we would with the 'contributions-userdoesnotexist' message.
-			if ( !$this->userNameUtils->isIP( $userObj->getName() )
-				&& !IPUtils::isValidRange( $userObj->getName() )
-			) {
-				$this->getOutput()->addHTML( Html::warningBox(
-					$this->getOutput()->msg( 'contributions-userdoesnotexist',
-						wfEscapeWikiText( $userObj->getName() ) )->parse(),
-					'mw-userpage-userdoesnotexist'
-				) );
-				if ( !$this->including() ) {
-					$this->getOutput()->setStatusCode( 404 );
-				}
-			}
-			$user = htmlspecialchars( $userObj->getName() );
-		} else {
-			$user = $this->getLinkRenderer()->makeLink( $userObj->getUserPage(), $userObj->getName() );
-		}
-		$nt = $userObj->getUserPage();
-		$talk = $userObj->getTalkPage();
 		$links = '';
-
-		// T211910. Don't show action links if a range is outside block limit
-		$showForIp = IPUtils::isValid( $userObj ) ||
-			( IPUtils::isValidRange( $userObj ) && ContribsPager::isQueryableRange( $userObj, $this->getConfig() ) );
-
-		// T276306. if the user is hidden and the viewer cannot see hidden, pretend that it does not exist
-		$registeredAndVisible = $userObj->isRegistered() && ( !$userObj->isHidden()
-				|| $this->permissionManager->userHasRight( $this->getUser(), 'hideuser' ) );
-
-		$shouldShowLinks = $talk && ( $registeredAndVisible || $showForIp );
-		if ( $shouldShowLinks ) {
+		if ( $this->shouldDisplayActionLinks( $userObj ) ) {
 			$tools = $this->getUserLinks(
 				$this,
 				$userObj
@@ -452,73 +430,67 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 			}
 			$links = trim( $links ) . Html::closeElement( 'span' );
 
-			// Show a note if the user is blocked and display the last block log entry.
-			// Do not expose the autoblocks, since that may lead to a leak of accounts' IPs,
-			// and also this will display a totally irrelevant log entry as a current block.
-			$shouldShowBlocks = $this->shouldShowBlockLogExtract( $userObj );
-			if ( $shouldShowBlocks ) {
-				// For IP ranges you must give DatabaseBlock::newFromTarget the CIDR string
-				// and not a user object.
-				if ( IPUtils::isValidRange( $userObj->getName() ) ) {
-					$block = $this->blockStore
-						->newFromTarget( $userObj->getName(), $userObj->getName() );
-				} else {
-					$block = $this->blockStore->newFromTarget( $userObj, $userObj );
-				}
-
-				if ( $block !== null && $block->getType() != Block::TYPE_AUTO ) {
-					if ( $block->getType() == Block::TYPE_RANGE ) {
-						$nt = $this->namespaceInfo->getCanonicalName( NS_USER )
-							. ':' . $block->getTargetName();
-					}
-
-					$out = $this->getOutput(); // showLogExtract() wants first parameter by reference
-					if ( $userObj->isAnon() ) {
-						$msgKey = $block->isSitewide() ?
-							'sp-contributions-blocked-notice-anon' :
-							'sp-contributions-blocked-notice-anon-partial';
-					} else {
-						$msgKey = $block->isSitewide() ?
-							'sp-contributions-blocked-notice' :
-							'sp-contributions-blocked-notice-partial';
-					}
-					// Allow local styling overrides for different types of block
-					$class = $block->isSitewide() ?
-						'mw-contributions-blocked-notice' :
-						'mw-contributions-blocked-notice-partial';
-					LogEventsList::showLogExtract(
-						$out,
-						'block',
-						$nt,
-						'',
-						[
-							'lim' => 1,
-							'showIfEmpty' => false,
-							'msgKey' => [
-								$msgKey,
-								$userObj->getName() # Support GENDER in 'sp-contributions-blocked-notice'
-							],
-							'offset' => '', # don't use WebRequest parameter offset
+			// If the user is blocked, display the latest active block log entry
+			if ( $this->shouldShowBlockLogExtract( $userObj ) ) {
+				$blockLogBox = LogEventsList::getBlockLogWarningBox(
+					$this->blockStore,
+					$this->namespaceInfo,
+					$this,
+					$this->getLinkRenderer(),
+					$userObj,
+					null,
+					static function ( array $data ): array {
+						// Allow local styling overrides for different types of block
+						$class = $data['sitewide'] ?
+							'mw-contributions-blocked-notice' :
+							'mw-contributions-blocked-notice-partial';
+						return [
 							'wrap' => Html::rawElement(
 								'div',
 								[ 'class' => $class ],
 								'$1'
+							)
+						];
+					},
+					$this->getContext()
+				);
+				if ( $blockLogBox !== null ) {
+					$out->addHTML( $blockLogBox );
+				}
+
+				$softBlockRange = $this->getSystemSoftBlockTarget( $userObj );
+				if ( $softBlockRange ) {
+					$warningText = $this
+						->msg( 'sp-contributions-blocked-config' )
+						->rawParams(
+							$this->getLinkRenderer()->makeKnownLink(
+								$this->getPageTitle( $softBlockRange ),
+								$softBlockRange
 							),
-						]
+						)
+						->escaped();
+					$warning = Html::warningBox(
+						Html::rawElement( 'p', [], $warningText ),
+						'mw-contributions-softblock',
 					);
+
+					$out->addModuleStyles( 'mediawiki.codex.messagebox.styles' );
+					$out->addHTML( $warning );
 				}
 			}
 		}
 
 		// First subheading. "For Username (talk | block log | logs | etc.)"
 		$userName = $userObj->getName();
-		$subHeadingsHtml = Html::rawElement( 'div', [ 'class' => 'mw-contributions-user-tools' ],
-			$this->msg( 'contributions-subtitle' )->rawParams( $user )->params( $userName )
+		$subHeadingsHtml = Html::rawElement( 'span', [ 'class' => 'mw-contributions-user-tools' ],
+			$this->msg( 'contributions-subtitle' )->rawParams(
+				Html::rawElement( 'bdi', [], $user )
+			)->params( $userName )
 			. ' ' . $links
 		);
 
 		// Second subheading. "A user with 37,208 edits. Account created on 2008-09-17."
-		if ( $talk && $registeredAndVisible ) {
+		if ( $this->shouldDisplayAccountInformation( $userObj ) ) {
 			$editCount = $userObj->getEditCount();
 			$userInfo = $this->msg( 'contributions-edit-count' )
 				->params( $userName )
@@ -535,14 +507,161 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 					->escaped();
 			}
 
+			$subHeadingsHtml .= Html::element( 'br' );
 			$subHeadingsHtml .= Html::rawElement(
-				'div',
+				'span',
 				[ 'class' => 'mw-contributions-editor-info' ],
 				$userInfo
 			);
 		}
 
+		// Second subheading on IP contributions pages. "See broader ranges: /16, /24."
+		if ( $this->shouldShowIPRangeNavigationLinks( $userObj ) ) {
+			$ip = $userObj->getName();
+			if ( IPUtils::isIPv4( $ip ) ) {
+				$ranges = [ 16, 24 ];
+			} else {
+				$ranges = [ 32, 48, 64 ];
+			}
+
+			$ipParts = explode( '/', $ip );
+			if ( count( $ipParts ) !== 2 ) {
+				$baseIp = $ip;
+				$currentRangeWidth = IPUtils::isValidIPv4( $ip ) ? 32 : 128;
+			} else {
+				$baseIp = $ipParts[0];
+				$currentRangeWidth = $ipParts[1];
+			}
+			// Don't suggest going to narrower ranges - going e.g., from 1.2.3.4 to /16 and then to /32
+			// won't take you back to 1.2.3.4.
+			$ranges = array_filter( $ranges, static fn ( $range ) => $range < $currentRangeWidth );
+
+			if ( count( $ranges ) > 0 ) {
+				$rangeLinks = [];
+				$linkRenderer = $this->getLinkRenderer();
+				foreach ( $ranges as $range ) {
+					$target = $baseIp . '/' . $range;
+					if ( !$this->isQueryableRange( $target, $this->getConfig() ) ) {
+						continue;
+					}
+
+					$rangeLinks[] = $linkRenderer->makeKnownLink(
+						$this->getPageTitle( $target ),
+						'/' . $range
+					);
+				}
+
+				$rangesMsg = $this->msg( 'contributions-ip-range-navigation' )
+					->rawParams( $this->getLanguage()->commaList( $rangeLinks ) )
+					->params( count( $rangeLinks ) );
+
+				$subHeadingsHtml .= Html::element( 'br' );
+				$subHeadingsHtml .= Html::rawElement(
+					'span',
+					[ 'class' => 'mw-contributions-ip-range-navigation' ],
+					$rangesMsg->parse()
+				);
+			}
+		}
+
 		return $subHeadingsHtml;
+	}
+
+	/**
+	 * Generate and append the "user not registered" warning message if the target does not exist and is a username
+	 *
+	 * @param User $userObj User object for the target
+	 */
+	protected function addContributionsSubWarning( $userObj ) {
+		$out = $this->getOutput();
+		$isAnon = $userObj->isAnon();
+
+		// Show a warning message that the user being searched for doesn't exist.
+		// UserNameUtils::isIP returns true for IP address and usemod IPs like '123.123.123.xxx',
+		// but returns false for IP ranges. We don't want to suggest either of these are
+		// valid usernames which we would with the 'contributions-userdoesnotexist' message.
+		if (
+			$isAnon &&
+			!$this->userNameUtils->isIP( $userObj->getName() )
+			&& !IPUtils::isValidRange( $userObj->getName() )
+		) {
+			$out->addModuleStyles( 'mediawiki.codex.messagebox.styles' );
+			$out->addHTML( Html::warningBox(
+				$out->msg( 'contributions-userdoesnotexist',
+					wfEscapeWikiText( $userObj->getName() ) )->parse(),
+				'mw-userpage-userdoesnotexist'
+			) );
+			if ( !$this->including() ) {
+				$out->setStatusCode( 404 );
+			}
+		}
+	}
+
+	/**
+	 * Determine whether or not to show the user action links
+	 *
+	 * @param User $userObj User object for the target
+	 * @return bool
+	 */
+	protected function shouldDisplayActionLinks( User $userObj ): bool {
+		// T211910. Don't show action links if a range is outside block limit
+		$showForIp = $this->isValidIPOrQueryableRange( $userObj->getName(), $this->getConfig() );
+
+		$talk = $userObj->getTalkPage();
+
+		// T276306. if the user is hidden and the viewer cannot see hidden, pretend that it does not exist
+		$registeredAndVisible = $userObj->isRegistered() && ( !$userObj->isHidden()
+				|| $this->permissionManager->userHasRight( $this->getUser(), 'hideuser' ) );
+
+		return $talk && ( $registeredAndVisible || $showForIp );
+	}
+
+	/**
+	 * Determine whether or not to show account information
+	 *
+	 * @param User $userObj User object for the target
+	 * @return bool
+	 */
+	protected function shouldDisplayAccountInformation( User $userObj ): bool {
+		$talk = $userObj->getTalkPage();
+
+		// T276306. if the user is hidden and the viewer cannot see hidden, pretend that it does not exist
+		$registeredAndVisible = $userObj->isRegistered() && (
+			!$userObj->isHidden() ||
+			$this->permissionManager->userHasRight( $this->getUser(), 'hideuser' )
+		);
+
+		return $talk && $registeredAndVisible;
+	}
+
+	/**
+	 * Determine whether to show navigation links for IP ranges
+	 *
+	 * @param User $userObj User object for the target
+	 * @return bool
+	 */
+	protected function shouldShowIPRangeNavigationLinks( User $userObj ): bool {
+		if ( $userObj->isRegistered() ) {
+			return false;
+		}
+		return $this->isValidIPOrQueryableRange( $userObj->getName(), $this->getConfig() );
+	}
+
+	/**
+	 * Get a link to the user if they exist
+	 *
+	 * @param User $userObj Target user object
+	 * @return string
+	 */
+	protected function getUserLink( User $userObj ): string {
+		if (
+			$userObj->isAnon() ||
+			( $userObj->isHidden() && !$this->getAuthority()->isAllowed( 'hideuser' ) )
+		) {
+			return htmlspecialchars( $userObj->getName() );
+		} else {
+			return $this->getLinkRenderer()->makeLink( $userObj->getUserPage(), $userObj->getName() );
+		}
 	}
 
 	/**
@@ -576,19 +695,27 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 			);
 		}
 
-		# Block / Change block / Unblock links
+		# Block links
 		if ( $this->permissionManager->userHasRight( $sp->getUser(), 'block' ) ) {
 			if ( $target->getBlock() && $target->getBlock()->getType() != Block::TYPE_AUTO ) {
-				$tools['block'] = $linkRenderer->makeKnownLink( # Change block link
-					SpecialPage::getTitleFor( 'Block', $username ),
-					$sp->msg( 'change-blocklink' )->text(),
-					[ 'class' => 'mw-contributions-link-change-block' ]
-				);
-				$tools['unblock'] = $linkRenderer->makeKnownLink( # Unblock link
-					SpecialPage::getTitleFor( 'Unblock', $username ),
-					$sp->msg( 'unblocklink' )->text(),
-					[ 'class' => 'mw-contributions-link-unblock' ]
-				);
+				if ( $this->getConfig()->get( MainConfigNames::UseCodexSpecialBlock ) ) {
+					$tools['block'] = $linkRenderer->makeKnownLink( # Manage block link
+						SpecialPage::getTitleFor( 'Block', $username ),
+						$sp->msg( 'manage-blocklink' )->text(),
+						[ 'class' => 'mw-contributions-link-manage-block' ]
+					);
+				} else {
+					$tools['block'] = $linkRenderer->makeKnownLink( # Change block link
+						SpecialPage::getTitleFor( 'Block', $username ),
+						$sp->msg( 'change-blocklink' )->text(),
+						[ 'class' => 'mw-contributions-link-change-block' ]
+					);
+					$tools['unblock'] = $linkRenderer->makeKnownLink( # Unblock link
+						SpecialPage::getTitleFor( 'Unblock', $username ),
+						$sp->msg( 'unblocklink' )->text(),
+						[ 'class' => 'mw-contributions-link-unblock' ]
+					);
+				}
 			} else { # User is not blocked
 				$tools['block'] = $linkRenderer->makeKnownLink( # Block link
 					SpecialPage::getTitleFor( 'Block', $username ),
@@ -649,9 +776,7 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 		# (T373988) Don't show some links for temporary accounts
 		if ( !$target->isTemp() ) {
 			# Add a link to change user rights for privileged users
-			$userrightsPage = new SpecialUserRights();
-			$userrightsPage->setContext( $sp->getContext() );
-			if ( $userrightsPage->userCanChangeRights( $target ) ) {
+			if ( $this->userGroupAssignmentService->userCanChangeRights( $sp->getUser(), $target ) ) {
 				$tools['userrights'] = $linkRenderer->makeKnownLink(
 					SpecialPage::getTitleFor( 'Userrights', $username ),
 					$sp->msg( 'sp-contributions-userrights', $username )->text(),
@@ -752,7 +877,7 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 		$target = $pagerOptions['target'] ?? '';
 		$fields['target'] = $this->getTargetField( $target );
 
-		$ns = $pagerOptions['namespace'] ?? null;
+		$ns = $pagerOptions['namespace'] ?? 'all';
 		$fields['namespace'] = [
 			'type' => 'namespaceselect',
 			'label' => $this->msg( 'namespace' )->text(),
@@ -779,7 +904,7 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 			'type' => 'tagfilter',
 			'cssclass' => 'mw-tagfilter-input',
 			'id' => 'tagfilter',
-			'label-message' => [ 'tag-filter', 'parse' ],
+			'label-message' => 'tag-filter',
 			'name' => 'tagfilter',
 			'size' => 20,
 			'section' => 'contribs-top',
@@ -787,7 +912,7 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 		$fields['tagInvert'] = [
 			'type' => 'check',
 			'id' => 'tagInvert',
-			'label' => $this->msg( 'invert' ),
+			'label-message' => 'invert',
 			'name' => 'tagInvert',
 			'hide-if' => [ '===', 'tagfilter', '' ],
 			'section' => 'contribs-top',
@@ -870,6 +995,9 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 			'section' => 'contribs-date',
 		];
 
+		// Allow children classes to modify field options before generating HTML
+		$this->modifyFields( $fields );
+
 		$htmlForm = HTMLForm::factory( 'ooui', $fields, $this->getContext() );
 		$htmlForm
 			->setMethod( 'get' )
@@ -889,9 +1017,7 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 		$htmlForm->prepareForm();
 
 		// Submission is handled elsewhere, but do this to check for and display errors
-		$htmlForm->setSubmitCallback( static function () {
-			return true;
-		} );
+		$htmlForm->setSubmitCallback( static fn () => true );
 		$result = $htmlForm->tryAuthorizedSubmit();
 		if ( !( $result === true || ( $result instanceof Status && $result->isGood() ) ) ) {
 			// Uncollapse if there are errors
@@ -900,6 +1026,16 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 		}
 
 		return $htmlForm->getHTML( $result );
+	}
+
+	/**
+	 * Allow children classes to call this function and make modifications to the
+	 * field options before they're used to create the form in getForm.
+	 *
+	 * @since 1.44
+	 * @param array &$fields
+	 */
+	protected function modifyFields( &$fields ) {
 	}
 
 	/**
@@ -942,11 +1078,7 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 	 * @param UserIdentity $targetUser The normalized target user identity
 	 * @return ContributionsPager
 	 */
-	protected function getPager( $targetUser ) {
-		// TODO: This class and the classes it extends should be abstract, and this
-		// method should be abstract.
-		throw new \LogicException( __METHOD__ . " must be overridden" );
-	}
+	abstract protected function getPager( $targetUser );
 
 	/**
 	 * @inheritDoc
@@ -980,5 +1112,44 @@ class ContributionsSpecialPage extends IncludableSpecialPage {
 	 */
 	public function shouldShowBlockLogExtract( UserIdentity $target ): bool {
 		return !$this->including();
+	}
+
+	/**
+	 * Search system soft blocks ({@link MainConfigSchema::SoftBlockRanges}) affecting the given
+	 * target IP address or range, and return the blocked range if there is one.
+	 *
+	 * @param UserIdentity $target Target to search blocks for.
+	 * @return string|null IP range blocked, or null if the target is not affected by system soft blocks.
+	 */
+	protected function getSystemSoftBlockTarget( UserIdentity $target ): ?string {
+		if ( $target->isRegistered() ) {
+			// Registered users cannot be targeted by $wgSoftBlockRanges
+			return null;
+		}
+
+		$ip = $target->getName();
+
+		if ( IPUtils::isValidRange( $ip ) ) {
+			[ $startHex, $endHex ] = IPUtils::parseRange( $ip );
+			$startIp = IPUtils::formatHex( $startHex );
+			$endIp = IPUtils::formatHex( $endHex );
+
+			// Look for entries covering the entire provided range
+			foreach ( $this->getConfig()->get( MainConfigNames::SoftBlockRanges ) as $range ) {
+				if ( IPUtils::isInRange( $startIp, $range ) && IPUtils::isInRange( $endIp, $range ) ) {
+					return $range;
+				}
+			}
+
+			return null;
+		}
+
+		foreach ( $this->getConfig()->get( MainConfigNames::SoftBlockRanges ) as $range ) {
+			if ( IPUtils::isInRange( $ip, $range ) ) {
+				return $range;
+			}
+		}
+
+		return null;
 	}
 }

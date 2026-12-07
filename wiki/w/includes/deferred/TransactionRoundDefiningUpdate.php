@@ -27,9 +27,10 @@ class TransactionRoundDefiningUpdate
 	}
 
 	public function doUpdate() {
-		call_user_func( $this->callback );
+		( $this->callback )();
 	}
 
+	/** @inheritDoc */
 	public function getOrigin() {
 		return $this->fname;
 	}

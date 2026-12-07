@@ -1,9 +1,11 @@
 {
 	"@metadata": {
 		"authors": [
+			"Dimitrys AF",
 			"Geraki",
 			"Giorgos456",
 			"Glavkos",
+			"Jimkats",
 			"KATRINE1992",
 			"KATRINE1993",
 			"Macofe",
@@ -15,11 +17,10 @@
 			"Warudo"
 		]
 	},
-	"apihelp-main-extended-description": "<div class=\"hlist plainlinks api-main-links\">\n* [[mw:API:Main_page|Τεκμηρίωση]]\n* [[mw:API:FAQ|Συχνές ερωτήσεις]]\n* [https://lists.wikimedia.org/mailman/listinfo/mediawiki-api Λίστα αλληλογραφίας]\n* [https://lists.wikimedia.org/mailman/listinfo/mediawiki-api-announce Ανακοινώσεις API]\n* [https://phabricator.wikimedia.org/maniphest/query/GebfyV4uCaLd/#R Σφάλματα & αιτήματα]\n</div>\n<strong>Κατάσταση:</strong> Όλα τα χαρακτηριστικά που εμφανίζονται σε αυτή τη σελίδα πρέπει να λειτουργούν, αλλά το API είναι ακόμα σε ενεργό ανάπτυξη, και μπορεί να αλλάξει ανά πάσα στιγμή. Εγγραφείτε στη [https://lists.wikimedia.org/hyperkitty/list/mediawiki-api-announce@lists.wikimedia.org/ the mediawiki-api-announce λίστα αλληλογραφίας] για να ειδοποιείστε για ενημερώσεις.\n\n<strong>Εσφαλμένα αιτήματα:</strong> Όταν στέλνονται εσφαλμένα αιτήματα στο API, επιστρέφεται μία κεφαλίδα HTTP (header) με το κλειδί \"MediaWiki-API-Error\" κι έπειτα η τιμή της κεφαλίδας και ο κωδικός σφάλματος που επιστρέφονται ορίζονται στην ίδια τιμή. Για περισσότερες πληροφορίες, δείτε [[mw:API:Errors_and_warnings|API: Σφάλματα και προειδοποιήσεις]].",
-	"apihelp-main-param-action": "Ποια ενέργει να εκτελεστεί.",
+	"apihelp-main-param-action": "Ποια ενέργεια θα εκτελεστεί. Αυτή η παράμετρος θα πρέπει να αποστέλλεται ως μέρος του URL του αιτήματος (όχι στο σώμα POST) για ευκολία χρήσης στην αποσφαλμάτωση, στα αναλυτικά στοιχεία και στη δρομολόγηση ή το φιλτράρισμα αιτημάτων.",
 	"apihelp-main-param-format": "Η μορφή των δεδομένων εξόδου.",
 	"apihelp-main-param-curtimestamp": "Συμπερίληψη της τρέχουσας χρονοσφραγίδας στο αποτέλεσμα.",
-	"apihelp-main-param-origin": "Κατά την πρόσβαση στο API χρησιμοποιώντας ένα cross-domain αίτημα AJAX (ΕΤΠ), το σύνολο αυτό το τομέα προέλευσης. Αυτό πρέπει να περιλαμβάνεται σε κάθε προ-πτήσης αίτηση, και ως εκ τούτου πρέπει να είναι μέρος του URI αιτήματος (δεν είναι η ΘΈΣΗ του σώματος). Αυτό πρέπει να ταιριάζει με μία από τις ρίζες της <code>Προέλευσης</code> κεφαλίδων ακριβώς, γι ' αυτό θα πρέπει να οριστεί σε κάτι σαν <kbd>https://en.wikipedia.org</kbd> ή <kbd>https://meta.wikimedia.org</kbd>. Εάν αυτή η παράμετρος δεν ταιριάζει με την <code>Προέλευση</code> κεφαλίδα, 403 απάντηση θα πρέπει να επιστραφεί. Εάν αυτή η παράμετρος ταιριάζει με την <code>Προέλευση</code> κεφαλίδα και η καταγωγή του είναι στη λίστα επιτρεπόμενων, μια <code>Access-Control-Allow-Origin</code> κεφαλίδα θα πρέπει να ρυθμιστεί.",
+	"apihelp-main-param-origin": "Κατά την πρόσβαση στο API με τη χρήση cross-domain αιτήματος AJAX (CORS), ορίστε αυτή την παράμετρο στον τομέα προέλευσης. Αυτό πρέπει να περιλαμβάνεται σε οποιοδήποτε αίτημα pre-flight και, επομένως, πρέπει να αποτελεί μέρος του URL του αιτήματος (όχι στο σώμα POST).\n\nΓια αιτήματα με ταυτοποίηση, η τιμή αυτή πρέπει να αντιστοιχεί ακριβώς σε μία από τις προελεύσεις στην κεφαλίδα <code>Origin</code>, οπότε θα πρέπει να οριστεί σε κάτι σαν <kbd>https://en.wikipedia.org</kbd> ή <kbd>https://meta.wikimedia.org</kbd>. Εάν αυτή η παράμετρος δεν αντιστοιχεί στην κεφαλίδα <code>Origin</code>, θα επιστραφεί μια απόκριση 403. Εάν αυτή η παράμετρος αντιστοιχεί στην κεφαλίδα <code>Origin</code> και η προέλευση επιτρέπεται, θα οριστούν οι κεφαλίδες <code>Access-Control-Allow-Origin</code> και <code>Access-Control-Allow-Credentials</code>.\n\nΓια αιτήματα χωρίς ταυτοποίηση, καθορίστε την τιμή <kbd>*</kbd>. Αυτό θα έχει ως αποτέλεσμα να οριστεί η κεφαλίδα <code>Access-Control-Allow-Origin</code>, αλλά η κεφαλίδα <code>Access-Control-Allow-Credentials</code> θα είναι <code>false</code> και όλα τα δεδομένα που αφορούν συγκεκριμένο χρήστη θα περιοριστούν.",
 	"apihelp-main-param-uselang": "Γλώσσα για τις μεταφράσεις μηνυμάτων. <kbd>[[Special:ApiHelp/query+siteinfo|action=query&meta=siteinfo]]</kbd> με <kbd>siprop=languages</kbd> επιστρέφει μια λίστα με κωδικούς γλωσσών, ή καθορίστε <kbd>user</kbd> για να χρησιμοποιήσετε την προτίμηση γλώσσας του τρέχοντα χρήστη, ή καθορίστε <kbd>content</kbd> για να χρησιμοποιήσετε τη γλώσσα περιεχομένου αυτού του wiki.",
 	"apihelp-block-summary": "Φραγή χρήστη",
 	"apihelp-block-param-user": "Όνομα χρήστη, διεύθυνση IP ή εύρος διευθύνσεων IP που θέλετε να επιβάλετε φραγή.",
@@ -42,7 +43,7 @@
 	"apihelp-compare-paramvalue-prop-diffsize": "Το μέγεθος της διαφοράς HTML σε μπάιτ.",
 	"apihelp-createaccount-summary": "Δημιουργήστε νέο λογαριασμό χρήστη.",
 	"apihelp-delete-summary": "Διαγραφή σελίδας.",
-	"apihelp-delete-example-simple": "Διαγραφή <kbd>Main Page</kbd>.",
+	"apihelp-delete-example-simple": "Διαγραφή [[{{MediaWiki:Mainpage}}]].",
 	"apihelp-disabled-summary": "Αυτό το δομοστοιχείο έχει απενεργοποιηθεί.",
 	"apihelp-edit-summary": "Δημιουργία και επεξεργασία σελίδων.",
 	"apihelp-edit-param-sectiontitle": "Ο τίτλος νέας ενότητας.",
@@ -118,6 +119,8 @@
 	"apihelp-query+imageinfo-param-urlheight": "Παρόμοιο με το $1urlwidth.",
 	"apihelp-query+images-param-limit": "Πόσα αρχεία να επιστραφούν.",
 	"apihelp-query+users-paramvalue-prop-gender": "Επισημαίνει το φύλο του χρήστη. Επιστρέφει «αρσενικό», «θηλυκό» ή «άγνωστο»",
+	"apihelp-languagesearch-param-search": "Συμβολοσειρά αναζήτησης.",
+	"api-help-general": "<div class=\"hlist plainlinks api-main-links\">\n* [[mw:API:Main_page|Τεκμηρίωση]]\n* [[mw:API:FAQ|Συχνές ερωτήσεις]]\n* [https://lists.wikimedia.org/mailman/listinfo/mediawiki-api Λίστα αλληλογραφίας]\n* [https://lists.wikimedia.org/mailman/listinfo/mediawiki-api-announce Ανακοινώσεις API]\n* [https://phabricator.wikimedia.org/maniphest/query/GebfyV4uCaLd/#R Σφάλματα & αιτήματα]\n</div>\n<strong>Κατάσταση:</strong> Όλα τα χαρακτηριστικά που εμφανίζονται σε αυτή τη σελίδα πρέπει να λειτουργούν, αλλά το API είναι ακόμα σε ενεργό ανάπτυξη, και μπορεί να αλλάξει ανά πάσα στιγμή. Εγγραφείτε στη [https://lists.wikimedia.org/hyperkitty/list/mediawiki-api-announce@lists.wikimedia.org/ the mediawiki-api-announce λίστα αλληλογραφίας] για να ειδοποιείστε για ενημερώσεις.\n\n<strong>Εσφαλμένα αιτήματα:</strong> Όταν στέλνονται εσφαλμένα αιτήματα στο API, επιστρέφεται μία κεφαλίδα HTTP (header) με το κλειδί \"MediaWiki-API-Error\" κι έπειτα η τιμή της κεφαλίδας και ο κωδικός σφάλματος που επιστρέφονται ορίζονται στην ίδια τιμή. Για περισσότερες πληροφορίες, δείτε [[mw:API:Errors_and_warnings|API: Σφάλματα και προειδοποιήσεις]].",
 	"api-help-templatedparams-header": "Προτυποποιημένες παράμετροι",
 	"api-help-param-type-limit": "Τύπος: ακέραιος ή <kbd>max</kbd>",
 	"apierror-invalidmethod": "Μη έγκυρη μέθοδος HTTP. Μπορείτε να χρησιμοποιήσετε τα GET ή POST.",

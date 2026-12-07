@@ -1,37 +1,27 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Preferences;
 
 use MediaWiki\Config\ServiceOptions;
+use MediaWiki\Content\WikitextContent;
 use MediaWiki\Html\Html;
+use MediaWiki\Language\MessageLocalizer;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Parser\ParserFactory;
 use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Parser\ParserOutputFlags;
+use MediaWiki\Parser\ParserOutputLinkTypes;
 use MediaWiki\Parser\Parsoid\LintErrorChecker;
+use MediaWiki\Revision\MutableRevisionRecord;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\SpecialPage\SpecialPageFactory;
 use MediaWiki\Title\TitleFactory;
+use MediaWiki\User\User;
 use MediaWiki\User\UserIdentity;
-use MessageLocalizer;
 use OOUI\ButtonWidget;
 
 /**
@@ -42,7 +32,6 @@ class SignatureValidator {
 	/** @var array Made public for use in services */
 	public const CONSTRUCTOR_OPTIONS = [
 		MainConfigNames::SignatureAllowedLintErrors,
-		MainConfigNames::VirtualRestConfig,
 	];
 
 	/** @var UserIdentity */
@@ -140,7 +129,10 @@ class SignatureValidator {
 				// Messages used here:
 				// * linterror-bogus-image-options
 				// * linterror-deletable-table-tag
+				// * linterror-duplicate-ids
+				// * linterror-empty-heading
 				// * linterror-fostered
+				// * linterror-fostered-transparent
 				// * linterror-html5-misnesting
 				// * linterror-inline-media-caption
 				// * linterror-large-tables
@@ -161,6 +153,7 @@ class SignatureValidator {
 				// * linterror-tidy-whitespace-bug
 				// * linterror-unclosed-quotes-in-heading
 				// * linterror-wikilink-in-extlink
+				// * linterror-template-arg-in-extension-tag
 				$label = $this->localizer->msg( "linterror-{$error['type']}" )->parse();
 				$docsLink = new ButtonWidget( [
 					'href' =>
@@ -253,17 +246,18 @@ class SignatureValidator {
 		// This has to use Parsoid because PHP Parser doesn't produce this information,
 		// it just fixes up the result quietly.
 
-		$disabled = array_merge(
-			[
-				// Always appears with 'missing-end-tag', we can ignore it to
-				// simplify the error message
-				'multiple-unclosed-formatting-tags',
-			],
-			$this->serviceOptions->get(
-				MainConfigNames::SignatureAllowedLintErrors
-			)
+		$disabled = [
+			// Always appears with 'missing-end-tag', we can ignore it to
+			// simplify the error message
+			'multiple-unclosed-formatting-tags',
+			...$this->serviceOptions->get( MainConfigNames::SignatureAllowedLintErrors ),
+		];
+
+		$revision = MutableRevisionRecord::newFromContent(
+			$this->titleFactory->newMainPage(),
+			new WikitextContent( $signature )
 		);
-		return $this->lintErrorChecker->checkSome( $signature, $disabled );
+		return $this->lintErrorChecker->checkSome( $revision, $disabled );
 	}
 
 	/**
@@ -282,23 +276,31 @@ class SignatureValidator {
 		);
 
 		// Checking user or talk links is easy
-		$links = $pout->getLinks();
-		$username = $this->user->getName();
-		if (
-			isset( $links[ NS_USER ][ strtr( $username, ' ', '_' ) ] ) ||
-			isset( $links[ NS_USER_TALK ][ strtr( $username, ' ', '_' ) ] )
+		$user = User::newFromIdentity( $this->user );
+		$userPage = $user->getUserPage();
+		$userTalkPage = $user->getTalkPage();
+		foreach (
+			$pout->getLinkList( ParserOutputLinkTypes::LOCAL )
+			as [ 'link' => $link ]
 		) {
-			return true;
+			if (
+				$link->isSameLinkAs( $userPage ) ||
+				$link->isSameLinkAs( $userTalkPage )
+			) {
+				return true;
+			}
 		}
 
 		// Checking the contributions link is harder, because the special page name and the username in
 		// the "subpage parameter" are not normalized for us.
-		$splinks = $pout->getLinksSpecial();
-		foreach ( $splinks as $dbkey => $unused ) {
-			[ $name, $subpage ] = $this->specialPageFactory->resolveAlias( $dbkey );
+		foreach (
+			$pout->getLinkList( ParserOutputLinkTypes::SPECIAL )
+			as [ 'link' => $link ]
+		) {
+			[ $name, $subpage ] = $this->specialPageFactory->resolveAlias( $link->getDBkey() );
 			if ( $name === 'Contributions' && $subpage ) {
 				$userTitle = $this->titleFactory->makeTitleSafe( NS_USER, $subpage );
-				if ( $userTitle && $userTitle->getText() === $username ) {
+				if ( $userTitle && $userTitle->isSameLinkAs( $userPage ) ) {
 					return true;
 				}
 			}

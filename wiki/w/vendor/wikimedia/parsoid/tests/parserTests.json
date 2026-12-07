@@ -7,96 +7,109 @@
 			"domNormalizerTests.txt": {},
 			"encapParserTests.txt": {},
 			"i18nParserTests.txt": {},
-			"sectionWrappingParserTests.txt": {},
+			"pFragmentHandlerTests.txt": {},
 			"regressions.txt": {},
+			"sectionWrappingParserTests.txt": {},
 			"selserWrappingParserTests.txt": {},
 			"separatorTests.txt": {},
-			"tableFixupsParserTests.txt": {}
+			"tableFixupsParserTests.txt": {},
+			"tokenStreamPatcher.txt": {},
+			"treeBuilder.txt": {},
+			"wtsTests.txt": {},
+			"v3ParserFunctions.txt": {}
 		}
 	},
 	"core": {
 		"project": "mediawiki/core",
-		"latestCommit": "9893167e97909e0fb1951ac651414743b051b3cc",
+		"latestCommit": "b4f1332b1e7d662fc7282dea8fe4d90d33a3ca8b",
 		"targets": {
 			"comments.txt": {
 				"path": "tests/parser/comments.txt",
-				"expectedSHA1": "38288b6baa071579b9cbb410175c07ad92d6c56a"
+				"expectedSHA1": "c3483fbff5593b9ad735ceb722e29136a3b56197"
 			},
 			"badCharacters.txt": {
 				"path": "tests/parser/badCharacters.txt",
-				"expectedSHA1": "9594789e80e678a291ce91700d33c8225fa759b9"
+				"expectedSHA1": "e7600d196c77d4affb44e39a400fa443c8f4caaa"
+			},
+			"catAndLangLinks.txt": {
+				"path": "tests/parser/catAndLangLinks.txt",
+				"expectedSHA1": "bf6c584c21653b3c811d2375584c79452ea268f6"
 			},
 			"definitionLists.txt": {
 				"path": "tests/parser/definitionLists.txt",
-				"expectedSHA1": "8d5e29541a7ff2a2af26059133b44204f445da39"
+				"expectedSHA1": "308ec699822edff32c246fc3b584301dde784b57"
 			},
 			"extLinks.txt": {
 				"path": "tests/parser/extLinks.txt",
-				"expectedSHA1": "58cb994455d29522dbe989a06679e2fb5d9b70ca"
+				"expectedSHA1": "cd96e52664abe7ea22686cddf2a3d1f3d5ad3bd3"
+			},
+			"fuzzTests.txt": {
+				"path": "tests/parser/fuzzTests.txt",
+				"expectedSHA1": "781dec506deb2082736eaf4b76d0dcb69cb6cd14"
 			},
 			"headings.txt": {
 				"path": "tests/parser/headings.txt",
-				"expectedSHA1": "ae6b4b6a00e37d0558b424aad51198dc5e8c2dbe"
+				"expectedSHA1": "ef30a03e20c6d26dd0d873306806b5b9eacd9fbb"
 			},
 			"indentPre.txt": {
 				"path": "tests/parser/indentPre.txt",
-				"expectedSHA1": "319114cd7afc669fc180c8bc77ecbaec04fc6878"
+				"expectedSHA1": "362ab400140358e415bfc9ccd3ed64ee6537fa98"
 			},
 			"indicators.txt": {
 				"path": "tests/parser/indicators.txt",
-				"expectedSHA1": "ce4a7b5106c4ad884d806bb046e2dac23650e909"
+				"expectedSHA1": "7585cf2f4af77eb36e6cb91961011c6878c7f223"
 			},
 			"interlanguageLinks.txt": {
 				"path": "tests/parser/interlanguageLinks.txt",
-				"expectedSHA1": "3d29f5a5717399e423452b60e1d630e7cc79b422"
+				"expectedSHA1": "c4baed03cf993f15a1c395246a30012ec6f6d68a"
 			},
 			"interwikiLinks.txt": {
 				"path": "tests/parser/interwikiLinks.txt",
-				"expectedSHA1": "a9be27ede62fa4d43a9a43f378bbba1045828e72"
+				"expectedSHA1": "93de962028b0d1df132f90831c92adfb13ae71dd"
 			},
 			"langParserTests.txt": {
 				"path": "tests/parser/langParserTests.txt",
-				"expectedSHA1": "4fe17dc6ecf53c7990891d07839d0bf53844abcd"
+				"expectedSHA1": "b751a2259fbe72b7ee831c2c42d6ee2c1066719e"
 			},
-			"legacyHeadings.txt": {
-				"path": "tests/parser/legacyHeadings.txt",
-				"expectedSHA1": "258734a9dc6883370ebfa4897ddc5fd8a0dd412b"
-			},
-			"legacyMedia.txt": {
-				"path": "tests/parser/legacyMedia.txt",
-				"expectedSHA1": "7a3c25ec01543a273c4d075e610b42ff861ce562"
+			"langParserTests2.txt": {
+				"path": "tests/parser/langParserTests2.txt",
+				"expectedSHA1": "9da423abd7c6cd78f768bca090bca0dbbcea523f"
 			},
 			"magicLinks.txt": {
 				"path": "tests/parser/magicLinks.txt",
-				"expectedSHA1": "e6fad7c8d28ab33cc151b4fd0f5eece05729348c"
+				"expectedSHA1": "29bae4647f1762d443903c2245743dd6927398ce"
 			},
 			"magicWords.txt": {
 				"path": "tests/parser/magicWords.txt",
-				"expectedSHA1": "5c2711b71d29e98c1fb7f29123cd554b0f7351d0"
+				"expectedSHA1": "d0be92b956cd1f7d3ebfeadd3c39f66c5daa82ff"
 			},
 			"media.txt": {
 				"path": "tests/parser/media.txt",
-				"expectedSHA1": "14ebf0f53192a967f083f9b561d19fb6e550ad51"
+				"expectedSHA1": "053ca1f9fdd0bc7840812c2ab4ea298f1dd2a872"
+			},
+			"mediaLinks.txt": {
+				"path": "tests/parser/mediaLinks.txt",
+				"expectedSHA1": "2217c157b7d4029e522a6525937cbdff5e7e6bfe"
 			},
 			"parserTests.txt": {
 				"path": "tests/parser/parserTests.txt",
-				"expectedSHA1": "cead82e215483949c008893b1053594e0f097aff"
+				"expectedSHA1": "16dc8341ba85d14bdebf57fba7a22ed699701acd"
 			},
 			"preTags.txt": {
 				"path": "tests/parser/preTags.txt",
-				"expectedSHA1": "0d59819b43876d6f72b10626f96910e945cc44fd"
+				"expectedSHA1": "bc8f697e4a2b7ce2f3ddddb49f5ac37025d089e7"
 			},
 			"pst.txt": {
 				"path": "tests/parser/pst.txt",
-				"expectedSHA1": "1f112b32b59b8792c4d23c968452a3b3eaad2d68"
+				"expectedSHA1": "64b10f34849840b31516c6343ea9530bcf2e3bf5"
 			},
 			"pWrapping.txt": {
 				"path": "tests/parser/pWrapping.txt",
-				"expectedSHA1": "9f4f9812521ba7498ba32ea12fb41e8ff193a862"
+				"expectedSHA1": "8fff1919318df61203fefab5a64e0d6908ea832e"
 			},
 			"preprocessor.txt": {
 				"path": "tests/parser/preprocessor.txt",
-				"expectedSHA1": "cd277668331ac87d58c3f3ec3a48749b0fecdce6"
+				"expectedSHA1": "f4c03c85555667fd97f73cd48e560d67b6333b8d"
 			},
 			"quotes.txt": {
 				"path": "tests/parser/quotes.txt",
@@ -104,25 +117,33 @@
 			},
 			"redirects.txt": {
 				"path": "tests/parser/redirects.txt",
-				"expectedSHA1": "0bdeb1119ff7043550752e9cca49ade2e5698b72"
+				"expectedSHA1": "78081a42fb382f3209e7ebc341cc9c1078cdbe4d"
+			},
+			"sanitizer.txt": {
+				"path": "tests/parser/sanitizer.txt",
+				"expectedSHA1": "fcd6c00a845452eb532cfe233f240566a087cd44"
 			},
 			"tables.txt": {
 				"path": "tests/parser/tables.txt",
-				"expectedSHA1": "85aa16cb9fe2bc5f040ff5bd147162f1e408e9fd"
+				"expectedSHA1": "95d76ab240cdd1c87c02079c2e9f2d02f08fdde2"
+			},
+			"wikiLinks.txt": {
+				"path": "tests/parser/wikiLinks.txt",
+				"expectedSHA1": "33c94b100279b755cddfd4c911fe644068a8da86"
 			},
 			"wtEscaping.txt": {
 				"path": "tests/parser/wtEscaping.txt",
-				"expectedSHA1": "257c17560286981ceca412d4af5f5a2e731cb229"
+				"expectedSHA1": "c62d513e804d62f33b64ac5754f756aa962971dd"
 			}
 		}
 	},
 	"TMH": {
 		"project": "mediawiki/extensions/TimedMediaHandler",
-		"latestCommit": "45745d6d3facc08d92980c69d690a673eb1125fc",
+		"latestCommit": "c1748ce4e43fcc427dc749d27e5c095054fa548e",
 		"targets": {
 			"timedMediaHandlerParserTests.txt": {
 				"path": "tests/parser/parserTests.txt",
-				"expectedSHA1": "fbf20107153b3c6c7e8d6f8b4125855f52443bd6"
+				"expectedSHA1": "605b5cbaacc647d8ccc250e0f5bdf86bade67c29"
 			}
 		}
 	}

@@ -6,13 +6,26 @@
  * Represents files in a repository.
  */
 
+namespace MediaWiki\FileRepo\File;
+
+use LogicException;
 use MediaWiki\Config\ConfigException;
 use MediaWiki\Context\IContextSource;
+use MediaWiki\Context\RequestContext;
+use MediaWiki\FileRepo\FileRepo;
+use MediaWiki\FileRepo\ForeignAPIRepo;
+use MediaWiki\FileRepo\LocalRepo;
 use MediaWiki\HookContainer\ProtectedHookAccessorTrait;
+use MediaWiki\JobQueue\Jobs\HTMLCacheUpdateJob;
 use MediaWiki\Language\Language;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Media\MediaHandler;
+use MediaWiki\Media\MediaHandlerState;
+use MediaWiki\Media\MediaTransformError;
+use MediaWiki\Media\MediaTransformOutput;
+use MediaWiki\Media\ThumbnailImage;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Permissions\Authority;
@@ -20,7 +33,9 @@ use MediaWiki\PoolCounter\PoolCounterWorkViaCallback;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserIdentity;
+use RuntimeException;
 use Shellbox\Command\BoxedCommand;
+use StatusValue;
 use Wikimedia\FileBackend\FileBackend;
 use Wikimedia\FileBackend\FSFile\FSFile;
 use Wikimedia\FileBackend\FSFile\TempFSFile;
@@ -29,21 +44,7 @@ use Wikimedia\ObjectCache\WANObjectCache;
 /**
  * Base code for files.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup FileAbstraction
  */
@@ -69,7 +70,7 @@ use Wikimedia\ObjectCache\WANObjectCache;
  * The convenience services $services->getRepoGroup()->getLocalRepo()->newFile()
  * and $services->getRepoGroup()->findFile() should be sufficient in most cases.
  *
- * @TODO: DI - Instead of using MediaWikiServices::getInstance(), a service should
+ * @todo DI - Instead of using MediaWikiServices::getInstance(), a service should
  * ideally accept a RepoGroup in its constructor and then, use $this->repoGroup->findFile()
  * and $this->repoGroup->getLocalRepo()->newFile().
  *
@@ -140,42 +141,42 @@ abstract class File implements MediaHandlerState {
 	/** @var Title */
 	protected $redirectedTitle;
 
-	/** @var FSFile|false False if undefined */
+	/** @var FSFile|false|null False if undefined */
 	protected $fsFile;
 
-	/** @var MediaHandler */
+	/** @var MediaHandler|null */
 	protected $handler;
 
-	/** @var string The URL corresponding to one of the four basic zones */
+	/** @var string|null The URL corresponding to one of the four basic zones */
 	protected $url;
 
-	/** @var string File extension */
+	/** @var string|null File extension */
 	protected $extension;
 
 	/** @var string|null The name of a file from its title object */
 	protected $name;
 
-	/** @var string The storage path corresponding to one of the zones */
+	/** @var string|null The storage path corresponding to one of the zones */
 	protected $path;
 
 	/** @var string|null Relative path including trailing slash */
 	protected $hashPath;
 
-	/** @var int|false Number of pages of a multipage document, or false for
+	/** @var int|false|null Number of pages of a multipage document, or false for
 	 *    documents which aren't multipage documents
 	 */
 	protected $pageCount;
 
-	/** @var string|false URL of transformscript (for example thumb.php) */
+	/** @var string|false|null URL of transformscript (for example thumb.php) */
 	protected $transformScript;
 
 	/** @var Title */
 	protected $redirectTitle;
 
-	/** @var bool Whether the output of transform() for this file is likely to be valid. */
+	/** @var bool|null Whether the output of transform() for this file is likely to be valid. */
 	protected $canRender;
 
-	/** @var bool Whether this media file is in a format that is unlikely to
+	/** @var bool|null Whether this media file is in a format that is unlikely to
 	 *    contain viruses or malicious content
 	 */
 	protected $isSafeFile;
@@ -360,7 +361,7 @@ abstract class File implements MediaHandlerState {
 	 * @return string
 	 */
 	public function getExtension() {
-		if ( !isset( $this->extension ) ) {
+		if ( $this->extension === null ) {
 			$n = strrpos( $this->getName(), '.' );
 			$this->extension = self::normalizeExtension(
 				$n ? substr( $this->getName(), $n + 1 ) : '' );
@@ -392,30 +393,70 @@ abstract class File implements MediaHandlerState {
 	}
 
 	/**
-	 * Return the URL of the file
-	 * @stable to override
+	 * Return the URL to the original file
 	 *
+	 * @stable to override
 	 * @return string
 	 */
 	public function getUrl() {
-		if ( !isset( $this->url ) ) {
+		if ( $this->url === null ) {
+			// NOTE: Keep in sync with LocalFile::getUrlForPurge
 			$this->assertRepoDefined();
 			$ext = $this->getExtension();
 			$this->url = $this->repo->getZoneUrl( 'public', $ext ) . '/' . $this->getUrlRel();
 		}
 
-		return $this->url;
+		return $this->appendRequestProvenance( $this->url, [
+			'format' => 'original',
+		] );
 	}
 
 	/**
-	 * Get short description URL for a files based on the page ID
-	 * @stable to override
+	 * Add information about where a URL to an image was generated.
 	 *
-	 * @return string|null
-	 * @since 1.27
+	 * @param string $url URL for this original file or its thumbnail
+	 * @param array{generator?:string, format?:string} $provenance
+	 * @return string URL, possibly with additional query parameters
 	 */
-	public function getDescriptionShortUrl() {
-		return null;
+	final public function appendRequestProvenance( string $url, array $provenance ) {
+		$config = MediaWikiServices::getInstance()->getMainConfig();
+		if ( !$config->get( MainConfigNames::TrackMediaRequestProvenance ) ) {
+			return $url;
+		}
+
+		if ( str_contains( $url, '?' ) ) {
+			[ $url, $queryString ] = explode( '?', $url, 2 );
+			$query = wfCgiToArray( $queryString );
+		} else {
+			$query = [];
+		}
+
+		$site = $config->get( MainConfigNames::ServerName );
+		$entryPoint = defined( 'MEDIAWIKI_JOB_RUNNER' ) ? 'job' : MW_ENTRY_POINT;
+		if (
+			( $query['utm_content'] ?? null ) === 'original' &&
+			( $provenance['format'] ?? null ) === 'thumbnail'
+		) {
+			// Special case for when an original file is used as a thumbnail in a page
+			$provenance['format'] = 'thumbnail_unscaled';
+		}
+
+		// We use UTM parameters, because they're likely to be stripped by search engines and other
+		// places that we don't want to pollute with this information.
+		$lesserEvil = [
+			// Site which is requesting the image, e.g. 'www.mediawiki.org'
+			'utm_source' => $query['utm_source'] ?? $site,
+			// Software component involved, e.g. 'parser' or 'imageinfo'
+			// Entry point is used as fallback if not specified, e.g. 'index', 'api', 'rest'
+			'utm_campaign' => $provenance['generator'] ?? $query['utm_campaign'] ?? $entryPoint,
+			// Format of the requested image, 'original', 'thumbnail' or 'thumbnail_unscaled'
+			'utm_content' => $provenance['format'] ?? $query['utm_content'] ?? null,
+		];
+
+		// Append like this for consistent order of query params:
+		// tracking params first in this order, anything else at the end.
+		// Values defined above override the original query.
+		return wfAppendQuery( $url, array_filter( $lesserEvil ) + $query );
 	}
 
 	/**
@@ -473,7 +514,7 @@ abstract class File implements MediaHandlerState {
 	 * @return string|false ForeignAPIFile::getPath can return false
 	 */
 	public function getPath() {
-		if ( !isset( $this->path ) ) {
+		if ( $this->path === null ) {
 			$this->assertRepoDefined();
 			$this->path = $this->repo->getZonePath( 'public' ) . '/' . $this->getRel();
 		}
@@ -490,11 +531,10 @@ abstract class File implements MediaHandlerState {
 	 */
 	public function getLocalRefPath() {
 		$this->assertRepoDefined();
-		if ( !isset( $this->fsFile ) ) {
+		if ( !$this->fsFile ) {
 			$timer = MediaWikiServices::getInstance()->getStatsFactory()
 				->getTiming( 'media_thumbnail_generate_fetchoriginal_seconds' )
-				->copyToStatsdAt( 'media.thumbnail.generate.fetchoriginal' );
-			$timer->start();
+				->start();
 
 			$this->fsFile = $this->repo->getLocalReference( $this->getPath() );
 
@@ -757,13 +797,16 @@ abstract class File implements MediaHandlerState {
 	 * @return string|false
 	 */
 	public function getMetadata() {
+		wfDeprecated( __METHOD__, '1.37' ); // since 1.47
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function getHandlerState( string $key ) {
 		return $this->handlerState[$key] ?? null;
 	}
 
+	/** @inheritDoc */
 	public function setHandlerState( string $key, $value ) {
 		$this->handlerState[$key] = $value;
 	}
@@ -887,7 +930,7 @@ abstract class File implements MediaHandlerState {
 	 * @return bool
 	 */
 	public function canRender() {
-		if ( !isset( $this->canRender ) ) {
+		if ( $this->canRender === null ) {
 			$this->canRender = $this->getHandler() && $this->handler->canRender( $this ) && $this->exists();
 		}
 
@@ -940,7 +983,7 @@ abstract class File implements MediaHandlerState {
 	 * @return bool
 	 */
 	public function isSafeFile() {
-		if ( !isset( $this->isSafeFile ) ) {
+		if ( $this->isSafeFile === null ) {
 			$this->isSafeFile = $this->getIsSafeFileUncached();
 		}
 
@@ -1050,8 +1093,8 @@ abstract class File implements MediaHandlerState {
 	/**
 	 * @return string|false
 	 */
-	private function getTransformScript() {
-		if ( !isset( $this->transformScript ) ) {
+	protected function getTransformScript() {
+		if ( $this->transformScript === null ) {
 			$this->transformScript = false;
 			if ( $this->repo ) {
 				$script = $this->repo->getThumbScriptUrl();
@@ -1097,15 +1140,26 @@ abstract class File implements MediaHandlerState {
 	 *
 	 * @stable to override
 	 * @param array $params Handler-specific parameters
-	 * @param int $flags Bitfield that supports THUMB_* constants
-	 * @return string|null
+	 * @param int $flags If this bitfield contains self::THUMB_FULL_NAME,
+	 *  force the use of an unabbreviated name for backwards compatibility.
+	 * @return string|false
 	 */
 	public function thumbName( $params, $flags = 0 ) {
-		$name = ( $this->repo && !( $flags & self::THUMB_FULL_NAME ) )
+		return $this->generateThumbName( $this->getSourcePartOfThumbName( $flags ), $params );
+	}
+
+	/**
+	 * Get the source part of the thumb name, which may either be the name of
+	 * the file, or an abbreviation with the same extension. UploadStashFile
+	 * overrides this to use the stash key.
+	 *
+	 * @param int $flags See thumbName()
+	 * @return string
+	 */
+	protected function getSourcePartOfThumbName( $flags = 0 ) {
+		return ( $this->repo && !( $flags & self::THUMB_FULL_NAME ) )
 			? $this->repo->nameForThumb( $this->getName() )
 			: $this->getName();
-
-		return $this->generateThumbName( $name, $params );
 	}
 
 	/**
@@ -1114,16 +1168,19 @@ abstract class File implements MediaHandlerState {
 	 *
 	 * @param string $name
 	 * @param array $params Parameters which will be passed to MediaHandler::makeParamString
-	 * @return string|null
+	 * @return string|false
 	 */
 	public function generateThumbName( $name, $params ) {
 		if ( !$this->getHandler() ) {
-			return null;
+			return false;
 		}
 		$extension = $this->getExtension();
 		[ $thumbExt, ] = $this->getHandler()->getThumbType(
 			$extension, $this->getMimeType(), $params );
 		$thumbName = $this->getHandler()->makeParamString( $params );
+		if ( !$thumbName ) {
+			return false;
+		}
 
 		if ( $this->repo->supportsSha1URLs() ) {
 			$thumbName .= '-' . $this->getSha1() . '.' . $thumbExt;
@@ -1136,6 +1193,48 @@ abstract class File implements MediaHandlerState {
 		}
 
 		return $thumbName;
+	}
+
+	/**
+	 * Invert thumbName(), extracting a parameter array from a string of the
+	 * form "<params>-<source>" or "<params>-thumbnail.<ext>". If the string
+	 * can't be parsed or is not canonical, return null.
+	 *
+	 * @param string $name The thumb name
+	 * @param int $flags If this bitfield contains self::THUMB_FULL_NAME, the
+	 *  unabbreviated name will be used unconditionally.
+	 * @return ?array The parameters, or null if the string was invalid
+	 */
+	public function parseThumbName( string $name, int $flags = 0 ): ?array {
+		$handler = $this->getHandler();
+		if ( !$handler ) {
+			// No valid thumbnails
+			return null;
+		}
+		$sourcePart = $this->getSourcePartOfThumbName( $flags );
+		$sourceExt = $this->getExtension();
+		$thumbExt = FileBackend::extensionFromPath( $name );
+		if ( $sourceExt !== $thumbExt ) {
+			$nameWithoutThumbExt = substr( $name, 0, -strlen( ".$thumbExt" ) );
+		} else {
+			$nameWithoutThumbExt = $name;
+		}
+		if ( !str_ends_with( $nameWithoutThumbExt, "-$sourcePart" ) ) {
+			// Wrong source part
+			return null;
+		}
+		$paramString = substr( $nameWithoutThumbExt, 0, -strlen( "-$sourcePart" ) );
+		$params = $handler->parseParamString( $paramString );
+		if ( $params === false ) {
+			return null;
+		}
+		// Validate thumb extension
+		[ $expectedThumbExt, ] = $this->getHandler()->getThumbType(
+			$sourceExt, $this->getMimeType(), $params );
+		if ( $thumbExt !== $expectedThumbExt ) {
+			return null;
+		}
+		return $params;
 	}
 
 	/**
@@ -1230,13 +1329,9 @@ abstract class File implements MediaHandlerState {
 			$handler->normaliseParams( $this, $normalisedParams );
 
 			$thumbName = $this->thumbName( $normalisedParams );
-			$thumbUrl = $this->getThumbUrl( $thumbName );
 			// final thumb path, if the media handler decides to use a thumbnail for the given params
 			$thumbPath = $this->getThumbPath( $thumbName );
-			if ( isset( $normalisedParams['isFilePageThumb'] ) && $normalisedParams['isFilePageThumb'] ) {
-				// Use a versioned URL on file description pages
-				$thumbUrl = $this->getFilePageThumbUrl( $thumbUrl );
-			}
+			$thumbUrl = $this->modifyClientThumbUrl( $this->getThumbUrl( $thumbName ), $normalisedParams );
 
 			if ( $this->repo ) {
 				// Defer rendering if a 404 handler is set up...
@@ -1260,10 +1355,10 @@ abstract class File implements MediaHandlerState {
 						break;
 					}
 				} elseif ( $flags & self::RENDER_FORCE ) {
-					wfDebug( __METHOD__ . " forcing rendering per flag File::RENDER_FORCE" );
+					wfDebug( __METHOD__ . ": forcing rendering per flag File::RENDER_FORCE" );
 				}
 
-				// If the backend is ready-only, don't keep generating thumbnails
+				// If the backend is read-only, don't keep generating thumbnails
 				// only to return transformation errors, just return the error now.
 				if ( $this->repo->getReadOnlyReason() !== false ) {
 					$thumb = $this->transformErrorOutput( $thumbPath, $thumbUrl, $params, $flags );
@@ -1295,7 +1390,7 @@ abstract class File implements MediaHandlerState {
 			}
 		} while ( false );
 
-		return is_object( $thumb ) ? $thumb : false;
+		return $thumb ?: false;
 	}
 
 	/**
@@ -1330,34 +1425,22 @@ abstract class File implements MediaHandlerState {
 		$handler->normaliseParams( $this, $normalisedParams );
 
 		$thumbName = $this->thumbName( $normalisedParams );
-		$thumbUrl = $this->getThumbUrl( $thumbName );
 		// final thumb path, if the media handler decides to use a thumbnail for the given params
 		$thumbPath = $this->getThumbPath( $thumbName );
-		if ( isset( $normalisedParams['isFilePageThumb'] ) && $normalisedParams['isFilePageThumb'] ) {
-			// Use a versioned URL on file description pages
-			$thumbUrl = $this->getFilePageThumbUrl( $thumbUrl );
-		}
-
+		$thumbUrl = $this->modifyClientThumbUrl( $this->getThumbUrl( $thumbName ), $normalisedParams );
 		$tmpThumbPath = $tmpFile->getPath();
 
 		if ( $handler->supportsBucketing() ) {
 			$this->generateBucketsIfNeeded( $normalisedParams, $flags );
 		}
 
-		# T367110
-		# Calls to doTransform() can recur back on $this->transform()
-		# depending on implementation. One such example is PagedTiffHandler.
-		# TimingMetric->start() and stop() cannot be used in this situation
-		# so we will track the time manually.
-		$starttime = microtime( true );
+		$timer = $statsFactory->getTiming( 'media_thumbnail_generate_transform_seconds' )->start();
 
 		// Actually render the thumbnail...
 		$thumb = $handler->doTransform( $this, $tmpThumbPath, $thumbUrl, $transformParams );
 		$tmpFile->bind( $thumb ); // keep alive with $thumb
 
-		$statsFactory->getTiming( 'media_thumbnail_generate_transform_seconds' )
-			->copyToStatsdAt( 'media.thumbnail.generate.transform' )
-			->observe( ( microtime( true ) - $starttime ) * 1000 );
+		$timer->stop();
 
 		if ( !$thumb ) { // bad params?
 			$thumb = false;
@@ -1373,9 +1456,9 @@ abstract class File implements MediaHandlerState {
 			// Copy the thumbnail from the file system into storage...
 
 			$timer = $statsFactory->getTiming( 'media_thumbnail_generate_store_seconds' )
-				->copyToStatsdAt( 'media.thumbnail.generate.store' );
-			$timer->start();
+				->start();
 
+			wfDebug( __METHOD__ . ": copying $tmpThumbPath to $thumbPath" );
 			$disposition = $this->getThumbDisposition( $thumbName );
 			$status = $this->repo->quickImport( $tmpThumbPath, $thumbPath, $disposition );
 			if ( $status->isOK() ) {
@@ -1421,8 +1504,7 @@ abstract class File implements MediaHandlerState {
 
 		$timer = MediaWikiServices::getInstance()->getStatsFactory()
 			->getTiming( 'media_thumbnail_generate_bucket_seconds' )
-			->copyToStatsdAt( 'media.thumbnail.generate.bucket' );
-		$timer->start();
+			->start();
 
 		$params['physicalWidth'] = $bucket;
 		$params['width'] = $bucket;
@@ -1502,11 +1584,7 @@ abstract class File implements MediaHandlerState {
 		// everyone does it at once.
 		if ( $this->getSize() >= 1e7 ) { // 10 MB
 			$work = new PoolCounterWorkViaCallback( 'GetLocalFileCopy', sha1( $this->getName() ),
-				[
-					'doWork' => function () {
-						return $this->getLocalRefPath();
-					}
-				]
+				[ 'doWork' => $this->getLocalRefPath( ... ) ]
 			);
 			$srcPath = $work->execute();
 		} else {
@@ -1534,7 +1612,7 @@ abstract class File implements MediaHandlerState {
 	/**
 	 * Returns the name of the thumb for a given bucket
 	 * @param int $bucket
-	 * @return string
+	 * @return string|false
 	 */
 	protected function getBucketThumbName( $bucket ) {
 		return $this->thumbName( [ 'physicalWidth' => $bucket ] );
@@ -1569,12 +1647,19 @@ abstract class File implements MediaHandlerState {
 	/**
 	 * Get a MediaHandler instance for this file
 	 *
+	 * @param Language|null $lang The language this media handler will use to localize
+	 *   descriptions. If null, descriptions will not work.
+	 *   Note that $this->handler->getLanguage() will return the language specified in
+	 *   the last call of this function (or MediaHandler::setLanguage directly).
 	 * @return MediaHandler|false Registered MediaHandler for file's MIME type
 	 *   or false if none found
 	 */
-	public function getHandler() {
-		if ( !isset( $this->handler ) ) {
-			$this->handler = MediaHandler::getHandler( $this->getMimeType() );
+	public function getHandler( ?Language $lang = null ) {
+		if ( !$this->handler ) {
+			$lang ??= RequestContext::getMain()->getLanguage();
+			$this->handler = MediaHandler::getHandler( $this->getMimeType(), $lang );
+		} elseif ( $lang ) {
+			$this->handler->setLanguage( $lang );
 		}
 
 		return $this->handler;
@@ -1644,7 +1729,7 @@ abstract class File implements MediaHandlerState {
 		$title = $this->getTitle();
 		if ( $title ) {
 			$title->invalidateCache();
-			$hcu = MediaWikiServices::getInstance()->getHtmlCacheUpdater();
+			$hcu = MediaWikiServices::getInstance()->getHTMLCacheUpdater();
 			$hcu->purgeTitleUrls( $title, $hcu::PURGE_INTENT_TXROUND_REFLECTED );
 		}
 	}
@@ -1921,16 +2006,25 @@ abstract class File implements MediaHandlerState {
 	}
 
 	/**
-	 * Append a version parameter to the end of a file URL
-	 * Only to be used on File pages.
+	 * Append URL query parameters to a thumbnail URL that are intended to be processed by the browser
+	 * viewing the final page, or by some proxy, but not by the media handler or the thumbnail server.
+	 *
+	 * Currently used to add a cache-busting parameter to the thumbnails on file description pages.
+	 *
 	 * @internal
 	 *
-	 * @param string $url Unversioned URL
+	 * @param string $url Thumbnail URL (may point to an original file too)
+	 * @param array $handlerParams Media handler parameters
 	 * @return string
 	 */
-	public function getFilePageThumbUrl( $url ) {
-		if ( $this->repo->isLocal() ) {
-			return wfAppendQuery( $url, urlencode( $this->getTimestamp() ) );
+	public function modifyClientThumbUrl( $url, $handlerParams ) {
+		if ( $this->repo->isLocal() && ( $handlerParams['isFilePageThumb'] ?? null ) ) {
+			// Use a versioned URL on file description pages
+			return wfAppendQuery( $url, [ '_' => $this->getTimestamp() ] );
+		} elseif ( $handlerParams['requestProvenance'] ?? null ) {
+			return $this->appendRequestProvenance( $url, [
+				'generator' => $handlerParams['requestProvenance'],
+			] );
 		} else {
 			return $url;
 		}
@@ -2008,10 +2102,7 @@ abstract class File implements MediaHandlerState {
 		return (bool)$this->repo->getHashLevels();
 	}
 
-	/**
-	 * @return never
-	 */
-	protected function readOnlyError() {
+	protected function readOnlyError(): never {
 		throw new LogicException( static::class . ': write operations are not supported' );
 	}
 
@@ -2043,7 +2134,7 @@ abstract class File implements MediaHandlerState {
 
 	/**
 	 * @param IContextSource|false $context
-	 * @return array[]|false
+	 * @return array<string,array[]>|false
 	 */
 	public function formatMetadata( $context = false ) {
 		$handler = $this->getHandler();
@@ -2105,9 +2196,8 @@ abstract class File implements MediaHandlerState {
 	 * Return the deletion bitfield
 	 * STUB
 	 * @stable to override
-	 * @return int
 	 */
-	public function getVisibility() {
+	public function getVisibility(): int {
 		return 0;
 	}
 
@@ -2199,7 +2289,7 @@ abstract class File implements MediaHandlerState {
 	 * @return int|false
 	 */
 	public function pageCount() {
-		if ( !isset( $this->pageCount ) ) {
+		if ( $this->pageCount === null ) {
 			if ( $this->getHandler() && $this->handler->isMultiPage( $this ) ) {
 				$this->pageCount = $this->handler->pageCount( $this );
 			} else {
@@ -2244,21 +2334,28 @@ abstract class File implements MediaHandlerState {
 	}
 
 	/**
+	 * Get short description URL for a files based on the page ID
+	 * @stable to override
+	 *
+	 * @return string|null
+	 * @since 1.27
+	 */
+	public function getDescriptionShortUrl() {
+		return null;
+	}
+
+	/**
 	 * Get the HTML text of the description page, if available
 	 * @stable to override
 	 *
-	 * @param Language|null $lang Optional language to fetch description in
+	 * @param Language $lang Language to fetch description in.
 	 * @return string|false HTML
 	 * @return-taint escaped
 	 */
-	public function getDescriptionText( ?Language $lang = null ) {
-		global $wgLang;
-
+	public function getDescriptionText( Language $lang ) {
 		if ( !$this->repo || !$this->repo->fetchDescription ) {
 			return false;
 		}
-
-		$lang ??= $wgLang;
 
 		$renderUrl = $this->repo->getDescriptionRenderUrl( $this->getName(), $lang->getCode() );
 		if ( $renderUrl ) {
@@ -2281,7 +2378,7 @@ abstract class File implements MediaHandlerState {
 						$ttl = WANObjectCache::TTL_UNCACHEABLE;
 					}
 
-					return $res;
+					return $res ?? false;
 				}
 			);
 		}
@@ -2329,7 +2426,7 @@ abstract class File implements MediaHandlerState {
 	 * Get the 14-character timestamp of the file upload
 	 *
 	 * @stable to override
-	 * @return string|false TS_MW timestamp or false on failure
+	 * @return string|false TS::MW timestamp or false on failure
 	 */
 	public function getTimestamp() {
 		$this->assertRepoDefined();
@@ -2338,7 +2435,7 @@ abstract class File implements MediaHandlerState {
 	}
 
 	/**
-	 * Returns the timestamp (in TS_MW format) of the last change of the description page.
+	 * Returns the timestamp (in TS::MW format) of the last change of the description page.
 	 * Returns false if the file does not have a description page, or retrieving the timestamp
 	 * would be expensive.
 	 * @since 1.25
@@ -2404,34 +2501,51 @@ abstract class File implements MediaHandlerState {
 	}
 
 	/**
-	 * @return string
+	 * Long description. Shown under image on image description page surrounded by ().
+	 *
+	 * Until MediaWiki 1.45, the return value was poorly documented, and some handlers returned HTML
+	 * while others returned plain text. When calling this method, you should treat it as returning
+	 * unsafe HTML, and call `Sanitizer::removeSomeTags()` on the result.
+	 *
+	 * @param Language $lang User language to return the description in (since 1.46)
+	 * @return string HTML (possibly unsafe, call `Sanitizer::removeSomeTags()` on the result)
+	 * @return-taint tainted
 	 */
-	public function getLongDesc() {
-		$handler = $this->getHandler();
+	public function getLongDesc( Language $lang ) {
+		$handler = $this->getHandler( $lang );
 		if ( $handler ) {
 			return $handler->getLongDesc( $this );
 		} else {
-			return MediaHandler::getGeneralLongDesc( $this );
+			return MediaHandler::getGeneralLongDesc( $this, $lang );
 		}
 	}
 
 	/**
-	 * @return string
+	 * Short description. Shown on Special:Search results.
+	 *
+	 * Until MediaWiki 1.45, the return value was poorly documented, and some handlers returned HTML
+	 * while others returned plain text. When calling this method, you should treat it as returning
+	 * unsafe HTML, and call `Sanitizer::removeSomeTags()` on the result.
+	 *
+	 * @param Language $lang User language to return the description in (since 1.46)
+	 * @return string HTML (possibly unsafe, call `Sanitizer::removeSomeTags()` on the result)
+	 * @return-taint tainted
 	 */
-	public function getShortDesc() {
-		$handler = $this->getHandler();
+	public function getShortDesc( Language $lang ) {
+		$handler = $this->getHandler( $lang );
 		if ( $handler ) {
 			return $handler->getShortDesc( $this );
 		} else {
-			return MediaHandler::getGeneralShortDesc( $this );
+			return MediaHandler::getGeneralShortDesc( $this, $lang );
 		}
 	}
 
 	/**
-	 * @return string
+	 * @param Language $lang Language to return the description in (since 1.46)
+	 * @return string plain text
 	 */
-	public function getDimensionsString() {
-		$handler = $this->getHandler();
+	public function getDimensionsString( Language $lang ) {
+		$handler = $this->getHandler( $lang );
 		if ( $handler ) {
 			return $handler->getDimensionsString( $this );
 		} else {
@@ -2524,3 +2638,6 @@ abstract class File implements MediaHandlerState {
 		return true;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( File::class, 'File' );

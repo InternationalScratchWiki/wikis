@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -22,13 +8,14 @@ namespace MediaWiki\Specials;
 
 use MediaWiki\Html\Html;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Message\Message;
 use MediaWiki\Parser\Sanitizer;
 use MediaWiki\Password\UserPasswordPolicy;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserGroupManager;
 use MediaWiki\User\UserGroupMembership;
-use MediaWiki\Xml\Xml;
+use Wikimedia\Message\ListType;
 
 /**
  * This special page lists the defined password policies for user groups.
@@ -40,14 +27,10 @@ use MediaWiki\Xml\Xml;
  */
 class SpecialPasswordPolicies extends SpecialPage {
 
-	private UserGroupManager $userGroupManager;
-
-	/**
-	 * @param UserGroupManager $userGroupManager
-	 */
-	public function __construct( UserGroupManager $userGroupManager ) {
+	public function __construct(
+		private readonly UserGroupManager $userGroupManager,
+	) {
 		parent::__construct( 'PasswordPolicies' );
-		$this->userGroupManager = $userGroupManager;
 	}
 
 	/**
@@ -65,10 +48,10 @@ class SpecialPasswordPolicies extends SpecialPage {
 		$this->addHelpLink( 'Manual:$wgPasswordPolicy' );
 
 		$out->addHTML(
-			Xml::openElement( 'table', [ 'class' => 'wikitable mw-passwordpolicies-table' ] ) .
+			Html::openElement( 'table', [ 'class' => [ 'wikitable', 'mw-passwordpolicies-table' ] ] ) .
 				'<tr>' .
-				Xml::element( 'th', null, $this->msg( 'passwordpolicies-group' )->text() ) .
-				Xml::element( 'th', null, $this->msg( 'passwordpolicies-policies' )->text() ) .
+			Html::element( 'th', [], $this->msg( 'passwordpolicies-group' )->text() ) .
+			Html::element( 'th', [], $this->msg( 'passwordpolicies-policies' )->text() ) .
 				'</tr>'
 		);
 
@@ -126,7 +109,7 @@ class SpecialPasswordPolicies extends SpecialPage {
 
 		}
 
-		$out->addHTML( Xml::closeElement( 'table' ) );
+		$out->addHTML( Html::closeElement( 'table' ) );
 	}
 
 	/**
@@ -163,9 +146,8 @@ class SpecialPasswordPolicies extends SpecialPage {
 			}
 
 			$flagMsgs = [];
-			foreach ( array_filter( $flags ) as $flag => $value ) {
+			foreach ( array_filter( $flags ) as $flag => $unused ) {
 				$flagMsg = $this->msg( 'passwordpolicies-policyflag-' . strtolower( $flag ) );
-				$flagMsg->params( $value );
 				$flagMsgs[] = $flagMsg;
 			}
 			if ( $flagMsgs ) {
@@ -173,7 +155,7 @@ class SpecialPasswordPolicies extends SpecialPage {
 					'passwordpolicies-policy-displaywithflags',
 					$msg,
 					'<span class="mw-passwordpolicies-policy-name">' . $gp . '</span>',
-					$this->getLanguage()->commaList( $flagMsgs )
+					Message::listParam( $flagMsgs, ListType::COMMA )
 				)->parse();
 			} else {
 				$ret[] = $this->msg(
@@ -190,13 +172,16 @@ class SpecialPasswordPolicies extends SpecialPage {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'users';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialPasswordPolicies::class, 'SpecialPasswordPolicies' );
+// @codeCoverageIgnoreEnd

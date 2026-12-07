@@ -1,28 +1,17 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\FileRepo\File;
+
+use MediaWiki\FileRepo\ForeignDBRepo;
 use MediaWiki\Language\Language;
 use MediaWiki\MediaWikiServices;
-use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserIdentity;
+use MediaWiki\WikiMap\WikiMap;
 use Wikimedia\ObjectCache\WANObjectCache;
 use Wikimedia\Rdbms\DBUnexpectedError;
 
@@ -44,18 +33,16 @@ class ForeignDBFile extends LocalFile {
 	 * @param string $srcPath
 	 * @param int $flags
 	 * @param array $options
-	 * @return Status
 	 */
-	public function publish( $srcPath, $flags = 0, array $options = [] ) {
+	public function publish( $srcPath, $flags = 0, array $options = [] ): never {
 		$this->readOnlyError();
 	}
 
 	/**
 	 * @param int[] $versions
 	 * @param bool $unsuppress
-	 * @return Status
 	 */
-	public function restore( $versions = [], $unsuppress = false ) {
+	public function restore( $versions = [], $unsuppress = false ): never {
 		$this->readOnlyError();
 	}
 
@@ -63,17 +50,15 @@ class ForeignDBFile extends LocalFile {
 	 * @param string $reason
 	 * @param UserIdentity $user
 	 * @param bool $suppress
-	 * @return Status
 	 */
-	public function deleteFile( $reason, UserIdentity $user, $suppress = false ) {
+	public function deleteFile( $reason, UserIdentity $user, $suppress = false ): never {
 		$this->readOnlyError();
 	}
 
 	/**
 	 * @param Title $target
-	 * @return Status
 	 */
-	public function move( $target ) {
+	public function move( $target ): never {
 		$this->readOnlyError();
 	}
 
@@ -86,17 +71,49 @@ class ForeignDBFile extends LocalFile {
 	}
 
 	/**
-	 * @param Language|null $lang Optional language to fetch description in.
+	 * Get short description URL for a file based on the page ID.
+	 *
+	 * @return string|null
+	 * @throws DBUnexpectedError
+	 * @since 1.27
+	 */
+	public function getDescriptionShortUrl() {
+		$dbr = $this->repo->getReplicaDB();
+		$pageId = $dbr->newSelectQueryBuilder()
+			->select( 'page_id' )
+			->from( 'page' )
+			->where( [ 'page_namespace' => NS_FILE, 'page_title' => $this->title->getDBkey() ] )
+			->caller( __METHOD__ )->fetchField();
+
+		if ( $pageId === false ) {
+			return null;
+		}
+
+		// NOTE: FileRepo supports a "articleUrl" field that would let
+		// us form pretty URLs in theory. But, consumers like Wikimedia
+		// Commons don't set this field today, and we have no method
+		// to make these URLs. The closest we have is FileRepo::getDescriptionUrl
+		// but that hardcodes the Image-namespace.
+		//
+		// T428296: This is intentionally unlocalised to produce a consistent and short URL
+		$wikiId = WikiMap::getWikiIdFromDbDomain( $this->repo->getDbDomain() );
+		$url = WikiMap::getForeignURL( $wikiId, "Special:Redirect/page/$pageId" );
+		if ( $url === false ) {
+			return null;
+		}
+
+		return $url;
+	}
+
+	/**
+	 * @param Language $lang Language to fetch description in.
 	 * @return string|false
 	 */
-	public function getDescriptionText( ?Language $lang = null ) {
-		global $wgLang;
-
+	public function getDescriptionText( Language $lang ) {
 		if ( !$this->repo->fetchDescription ) {
 			return false;
 		}
 
-		$lang ??= $wgLang;
 		$renderUrl = $this->repo->getDescriptionRenderUrl( $this->getName(), $lang->getCode() );
 		if ( !$renderUrl ) {
 			return false;
@@ -130,33 +147,12 @@ class ForeignDBFile extends LocalFile {
 					$ttl = WANObjectCache::TTL_UNCACHEABLE;
 				}
 
-				return $res;
+				return $res ?? false;
 			}
 		);
 	}
 
-	/**
-	 * Get short description URL for a file based on the page ID.
-	 *
-	 * @return string|null
-	 * @throws DBUnexpectedError
-	 * @since 1.27
-	 */
-	public function getDescriptionShortUrl() {
-		$dbr = $this->repo->getReplicaDB();
-		$pageId = $dbr->newSelectQueryBuilder()
-			->select( 'page_id' )
-			->from( 'page' )
-			->where( [ 'page_namespace' => NS_FILE, 'page_title' => $this->title->getDBkey() ] )
-			->caller( __METHOD__ )->fetchField();
-
-		if ( $pageId !== false ) {
-			$url = $this->repo->makeUrl( [ 'curid' => $pageId ] );
-			if ( $url !== false ) {
-				return $url;
-			}
-		}
-		return null;
-	}
-
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ForeignDBFile::class, 'ForeignDBFile' );

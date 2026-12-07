@@ -1,24 +1,14 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\FileRepo\File;
+
+use MediaWiki\FileRepo\FileRepo;
 use MediaWiki\Logger\LoggerFactory;
+use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
@@ -81,10 +71,6 @@ class LocalFileMoveBatch {
 	/** @var LocalFile|null */
 	private $targetFile;
 
-	/**
-	 * @param LocalFile $file
-	 * @param Title $target
-	 */
 	public function __construct( LocalFile $file, Title $target ) {
 		$this->file = $file;
 		$this->target = $target;
@@ -122,12 +108,28 @@ class LocalFileMoveBatch {
 		$this->oldCount = 0;
 		$archiveNames = [];
 
-		$result = $this->db->newSelectQueryBuilder()
-			->select( [ 'oi_archive_name', 'oi_deleted' ] )
-			->forUpdate() // ignore snapshot
-			->from( 'oldimage' )
-			->where( [ 'oi_name' => $this->oldName ] )
-			->caller( __METHOD__ )->fetchResultSet();
+		$migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::FileSchemaMigrationStage
+		);
+		if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+			$result = $this->db->newSelectQueryBuilder()
+				->select( [ 'oi_archive_name', 'oi_deleted' ] )
+				->forUpdate() // ignore snapshot
+				->from( 'oldimage' )
+				->where( [ 'oi_name' => $this->oldName ] )
+				->caller( __METHOD__ )->fetchResultSet();
+		} else {
+			$result = $this->db->newSelectQueryBuilder()
+				->select( [
+					'oi_archive_name' => 'fr_archive_name',
+					'oi_deleted' => 'fr_deleted',
+				] )
+				->forUpdate() // ignore snapshot
+				->from( 'filerevision' )
+				->join( 'file', null, 'fr_file = file_id' )
+				->where( [ 'file_name' => $this->oldName, 'file_deleted' => 0, 'file_latest != fr_id' ] )
+				->caller( __METHOD__ )->fetchResultSet();
+		}
 
 		foreach ( $result as $row ) {
 			$archiveNames[] = $row->oi_archive_name;
@@ -336,34 +338,45 @@ class LocalFileMoveBatch {
 		$status = $repo->newGood();
 		$dbw = $this->db;
 
-		// Lock the image row
-		$hasCurrent = $dbw->newSelectQueryBuilder()
-			->from( 'image' )
-			->where( [ 'img_name' => $this->oldName ] )
-			->forUpdate()
-			->caller( __METHOD__ )
-			->fetchRowCount();
+		$migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::FileSchemaMigrationStage
+		);
+		if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+			// Lock the image row
+			$hasCurrent = $dbw->newSelectQueryBuilder()
+				->from( 'image' )
+				->where( [ 'img_name' => $this->oldName ] )
+				->forUpdate()
+				->caller( __METHOD__ )
+				->fetchRowCount();
 
-		// Lock the oldimage rows
-		$oldRowCount = $dbw->newSelectQueryBuilder()
-			->from( 'oldimage' )
-			->where( [ 'oi_name' => $this->oldName ] )
-			->forUpdate()
-			->caller( __METHOD__ )
-			->fetchRowCount();
-
-		if ( $hasCurrent ) {
-			$status->successCount++;
+			// Lock the oldimage rows
+			$oldRowCount = $dbw->newSelectQueryBuilder()
+				->from( 'oldimage' )
+				->where( [ 'oi_name' => $this->oldName ] )
+				->forUpdate()
+				->caller( __METHOD__ )
+				->fetchRowCount();
+			if ( $hasCurrent ) {
+				$status->successCount++;
+			} else {
+				$status->failCount++;
+			}
+			$status->successCount += $oldRowCount;
+			// T36934: oldCount is based on files that actually exist.
+			// There may be more DB rows than such files, in which case $affected
+			// can be greater than $total. We use max() to avoid negatives here.
+			$status->failCount += max( 0, $this->oldCount - $oldRowCount );
+			if ( $status->failCount ) {
+				$status->error( 'imageinvalidfilename' );
+			}
 		} else {
-			$status->failCount++;
-		}
-		$status->successCount += $oldRowCount;
-		// T36934: oldCount is based on files that actually exist.
-		// There may be more DB rows than such files, in which case $affected
-		// can be greater than $total. We use max() to avoid negatives here.
-		$status->failCount += max( 0, $this->oldCount - $oldRowCount );
-		if ( $status->failCount ) {
-			$status->error( 'imageinvalidfilename' );
+			$status->successCount += $this->db->newSelectQueryBuilder()
+				->forUpdate() // ignore snapshot
+				->from( 'filerevision' )
+				->join( 'file', null, 'fr_file = file_id' )
+				->where( [ 'file_name' => $this->oldName, 'file_deleted' => 0 ] )
+				->caller( __METHOD__ )->fetchRowCount();
 		}
 
 		return $status;
@@ -376,26 +389,74 @@ class LocalFileMoveBatch {
 	protected function doDBUpdates() {
 		$dbw = $this->db;
 
-		// Update current image
-		$dbw->newUpdateQueryBuilder()
-			->update( 'image' )
-			->set( [ 'img_name' => $this->newName ] )
-			->where( [ 'img_name' => $this->oldName ] )
-			->caller( __METHOD__ )->execute();
+		$migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::FileSchemaMigrationStage
+		);
+		if ( ( $migrationStage & SCHEMA_COMPAT_WRITE_NEW ) && $this->file->getFileIdFromName() ) {
+			// Any non-zero value means deleted, this includes suppressed files
+			$deleted = $dbw->newSelectQueryBuilder()
+				->select( 'file_id' )
+				->from( 'file' )
+				->where( [ 'file_name' => $this->newName ] )
+				->andWhere( $dbw->expr( 'file_deleted', '!=', 0 ) )
+				->caller( __METHOD__ )->fetchField();
 
-		// Update old images
-		$dbw->newUpdateQueryBuilder()
-			->update( 'oldimage' )
-			->set( [
-				'oi_name' => $this->newName,
-				'oi_archive_name' => new RawSQLValue( $dbw->strreplace(
-					'oi_archive_name',
-					$dbw->addQuotes( $this->oldName ),
-					$dbw->addQuotes( $this->newName )
-				) ),
-			] )
-			->where( [ 'oi_name' => $this->oldName ] )
-			->caller( __METHOD__ )->execute();
+			if ( $deleted ) {
+				// Overwriting an existing file that was deleted.
+				// Once the file deletion storage refactor starts,
+				// this should change to update deleted revisions too.
+				$dbw->newDeleteQueryBuilder()
+					->deleteFrom( 'file' )
+					->where( [ 'file_id' => $deleted ] )
+					->caller( __METHOD__ )->execute();
+
+				// Paranoia
+				$dbw->newUpdateQueryBuilder()
+					->update( 'filerevision' )
+					->set( [ 'fr_file' => $this->file->getFileIdFromName() ] )
+					->where( [ 'fr_file' => $deleted ] )
+					->caller( __METHOD__ )->execute();
+			}
+
+			$dbw->newUpdateQueryBuilder()
+				->update( 'file' )
+				->set( [ 'file_name' => $this->newName ] )
+				->where( [ 'file_id' => $this->file->getFileIdFromName() ] )
+				->caller( __METHOD__ )->execute();
+
+			$dbw->newUpdateQueryBuilder()
+				->update( 'filerevision' )
+				->set( [
+					'fr_archive_name' => new RawSQLValue( $dbw->strreplace(
+						'fr_archive_name',
+						$dbw->addQuotes( $this->oldName ),
+						$dbw->addQuotes( $this->newName )
+					) ),
+				] )
+				->where( [ 'fr_file' => $this->file->getFileIdFromName() ] )
+				->caller( __METHOD__ )->execute();
+
+		}
+		if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+			$dbw->newUpdateQueryBuilder()
+				->update( 'image' )
+				->set( [ 'img_name' => $this->newName ] )
+				->where( [ 'img_name' => $this->oldName ] )
+				->caller( __METHOD__ )->execute();
+
+			$dbw->newUpdateQueryBuilder()
+				->update( 'oldimage' )
+				->set( [
+					'oi_name' => $this->newName,
+					'oi_archive_name' => new RawSQLValue( $dbw->strreplace(
+						'oi_archive_name',
+						$dbw->addQuotes( $this->oldName ),
+						$dbw->addQuotes( $this->newName )
+					) ),
+				] )
+				->where( [ 'oi_name' => $this->oldName ] )
+				->caller( __METHOD__ )->execute();
+		}
 	}
 
 	/**
@@ -403,10 +464,9 @@ class LocalFileMoveBatch {
 	 * @return array[]
 	 */
 	protected function getMoveTriplets() {
-		$moves = array_merge( [ $this->cur ], $this->olds );
 		$triplets = []; // The format is: (srcUrl, destZone, destUrl)
 
-		foreach ( $moves as $move ) {
+		foreach ( [ $this->cur, ...$this->olds ] as $move ) {
 			// $move: (oldRelativePath, newRelativePath)
 			$srcUrl = $this->file->repo->getVirtualUrl() . '/public/' . rawurlencode( $move[0] );
 			$triplets[] = [ $srcUrl, 'public', $move[1] ];
@@ -488,3 +548,6 @@ class LocalFileMoveBatch {
 		$this->file->repo->cleanupBatch( $files );
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( LocalFileMoveBatch::class, 'LocalFileMoveBatch' );

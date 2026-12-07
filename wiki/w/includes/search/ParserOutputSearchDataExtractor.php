@@ -2,28 +2,14 @@
 
 namespace MediaWiki\Search;
 
-use MediaWiki\Category\Category;
 use MediaWiki\Parser\ParserOutput;
+use MediaWiki\Parser\ParserOutputLinkTypes;
 use MediaWiki\Title\Title;
 
 /**
  * Extracts data from ParserOutput for indexing in the search engine.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @since 1.28
  */
 class ParserOutputSearchDataExtractor {
@@ -37,9 +23,11 @@ class ParserOutputSearchDataExtractor {
 	public function getCategories( ParserOutput $parserOutput ) {
 		$categories = [];
 
-		foreach ( $parserOutput->getCategoryNames() as $key ) {
-			$name = Category::newFromName( $key )->getName();
-			$categories[] = str_replace( '_', ' ', $name );
+		foreach (
+			$parserOutput->getLinkList( ParserOutputLinkTypes::CATEGORY )
+			as [ 'link' => $link ]
+		) {
+			$categories[] = $link->getText();
 		}
 
 		return $categories;
@@ -65,11 +53,14 @@ class ParserOutputSearchDataExtractor {
 	public function getOutgoingLinks( ParserOutput $parserOutput ) {
 		$outgoingLinks = [];
 
-		foreach ( $parserOutput->getLinks() as $linkedNamespace => $namespaceLinks ) {
-			foreach ( $namespaceLinks as $linkedDbKey => $_ ) {
-				$outgoingLinks[] =
-					Title::makeTitle( $linkedNamespace, $linkedDbKey )->getPrefixedDBkey();
-			}
+		foreach (
+			$parserOutput->getLinkList( ParserOutputLinkTypes::LOCAL )
+			as [ 'link' => $link ]
+		) {
+			// XXX should use a TitleFormatter
+			// XXX why is this a DBkey when all of the others are text?
+			$outgoingLinks[] =
+				Title::newFromLinkTarget( $link )->getPrefixedDBkey();
 		}
 
 		return $outgoingLinks;
@@ -84,11 +75,13 @@ class ParserOutputSearchDataExtractor {
 	public function getTemplates( ParserOutput $parserOutput ) {
 		$templates = [];
 
-		foreach ( $parserOutput->getTemplates() as $tNS => $templatesInNS ) {
-			foreach ( $templatesInNS as $tDbKey => $_ ) {
-				$templateTitle = Title::makeTitle( $tNS, $tDbKey );
-				$templates[] = $templateTitle->getPrefixedText();
-			}
+		foreach (
+			$parserOutput->getLinkList( ParserOutputLinkTypes::TEMPLATE )
+			as [ 'link' => $link ]
+		) {
+			// XXX should use a TitleFormatter
+			$templates[] =
+				Title::newFromLinkTarget( $link )->getPrefixedText();
 		}
 
 		return $templates;

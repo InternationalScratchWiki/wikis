@@ -1,28 +1,19 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  */
 
 use MediaWiki\Category\CategoriesRdf;
+use MediaWiki\Deferred\LinksUpdate\CategoryLinksTable;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Maintenance\Maintenance;
+use MediaWiki\RecentChanges\RecentChange;
+use MediaWiki\Utils\BatchRowIterator;
 use MediaWiki\Utils\MWTimestamp;
 use Wikimedia\Purtle\RdfWriter;
 use Wikimedia\Purtle\TurtleRdfWriter;
 use Wikimedia\Rdbms\IReadableDatabase;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 // @codeCoverageIgnoreStart
 require_once __DIR__ . '/Maintenance.php';
@@ -113,10 +104,10 @@ SPARQLD;
 		$now = new MWTimestamp();
 		$rcMaxAge = $this->getConfig()->get( MainConfigNames::RCMaxAge );
 
-		if ( (int)$now->getTimestamp( TS_UNIX ) - (int)$startTS->getTimestamp( TS_UNIX ) > $rcMaxAge ) {
+		if ( (int)$now->getTimestamp( TS::UNIX ) - (int)$startTS->getTimestamp( TS::UNIX ) > $rcMaxAge ) {
 			$this->error( "Start timestamp too old, maximum RC age is $rcMaxAge!" );
 		}
-		if ( (int)$now->getTimestamp( TS_UNIX ) - (int)$endTS->getTimestamp( TS_UNIX ) > $rcMaxAge ) {
+		if ( (int)$now->getTimestamp( TS::UNIX ) - (int)$endTS->getTimestamp( TS::UNIX ) > $rcMaxAge ) {
 			$this->error( "End timestamp too old, maximum RC age is $rcMaxAge!" );
 		}
 
@@ -139,7 +130,7 @@ SPARQLD;
 		$prefixes = preg_replace( [ '/^@/m', '/\s*[.]$/m' ], '', $prefixes );
 		fwrite( $output, $prefixes );
 
-		$dbr = $this->getDB( DB_REPLICA, [ 'vslow' ] );
+		$dbr = $this->getAnalyticsReplica();
 
 		// Deletes go first because if the page was deleted, other changes
 		// do not matter. This only gets true deletes, i.e. not pages that were restored.
@@ -174,19 +165,18 @@ SPARQLD;
 
 	/**
 	 * Get SPARQL for updating set of categories
-	 * @param IReadableDatabase $dbr
 	 * @param string[] $deleteUrls List of URIs to be deleted, with <>
 	 * @param string[] $pages List of categories: id => title
 	 * @param string $mark Marks which operation requests the query
 	 * @return string SPARQL query
 	 */
-	private function getCategoriesUpdate( IReadableDatabase $dbr, $deleteUrls, $pages, $mark ) {
+	private function getCategoriesUpdate( $deleteUrls, $pages, $mark ) {
 		if ( !$deleteUrls ) {
 			return "";
 		}
 
 		if ( $pages ) {
-			$this->writeParentCategories( $dbr, $pages );
+			$this->writeParentCategories( $pages );
 		}
 
 		return "# $mark\n" . sprintf( self::SPARQL_DELETE, implode( ' ', $deleteUrls ) ) .
@@ -196,12 +186,12 @@ SPARQLD;
 	/**
 	 * Write parent data for a set of categories.
 	 * The list has the child categories.
-	 * @param IReadableDatabase $dbr
 	 * @param string[] $pages List of child categories: id => title
 	 */
-	private function writeParentCategories( IReadableDatabase $dbr, $pages ) {
-		foreach ( $this->getCategoryLinksIterator( $dbr, array_keys( $pages ), __METHOD__ ) as $row ) {
-			$this->categoriesRdf->writeCategoryLinkData( $pages[$row->cl_from], $row->cl_to );
+	private function writeParentCategories( $pages ) {
+		$dbrLinks = $this->getAnalyticsReplica( CategoryLinksTable::VIRTUAL_DOMAIN );
+		foreach ( $this->getCategoryLinksIterator( $dbrLinks, array_keys( $pages ), __METHOD__ ) as $row ) {
+			$this->categoriesRdf->writeCategoryLinkData( $pages[$row->cl_from], $row->lt_title );
 		}
 	}
 
@@ -212,7 +202,7 @@ SPARQLD;
 	 */
 	public function updateTS( $timestamp ) {
 		$dumpUrl = '<' . $this->categoriesRdf->getDumpURI() . '>';
-		$ts = wfTimestamp( TS_ISO_8601, $timestamp );
+		$ts = wfTimestamp( TS::ISO_8601, $timestamp );
 		$tsQuery = <<<SPARQL
 DELETE {
   $dumpUrl schema:dateModified ?o .
@@ -232,45 +222,32 @@ SPARQL;
 	 * Set up standard iterator for retrieving category changes.
 	 * @param IReadableDatabase $dbr
 	 * @param string[] $columns List of additional fields to get
-	 * @param string[] $extra_tables List of additional tables to join
 	 * @param string $fname Name of the calling function
 	 * @return BatchRowIterator
 	 */
 	private function setupChangesIterator(
 		IReadableDatabase $dbr,
 		array $columns,
-		array $extra_tables,
 		string $fname
 	) {
-		$tables = [ 'recentchanges', 'page_props', 'category' ];
-		if ( $extra_tables ) {
-			$tables = array_merge( $tables, $extra_tables );
-		}
 		$it = new BatchRowIterator( $dbr,
-			$tables,
+			$dbr->newSelectQueryBuilder()
+				->from( 'recentchanges' )
+				->leftJoin( 'page_props', null, [ 'pp_propname' => 'hiddencat', 'pp_page = rc_cur_id' ] )
+				->leftJoin( 'category', null, [ 'cat_title = rc_title' ] )
+				->select( array_merge( $columns, [
+					'rc_title',
+					'rc_cur_id',
+					'pp_propname',
+					'cat_pages',
+					'cat_subcats',
+					'cat_files'
+				] ) )
+				->caller( $fname ),
 			[ 'rc_timestamp' ],
 			$this->mBatchSize
 		);
 		$this->addTimestampConditions( $it, $dbr );
-		$it->addJoinConditions(
-			[
-				'page_props' => [
-					'LEFT JOIN', [ 'pp_propname' => 'hiddencat', 'pp_page = rc_cur_id' ]
-				],
-				'category' => [
-					'LEFT JOIN', [ 'cat_title = rc_title' ]
-				]
-			]
-		);
-		$it->setFetchColumns( array_merge( $columns, [
-			'rc_title',
-			'rc_cur_id',
-			'pp_propname',
-			'cat_pages',
-			'cat_subcats',
-			'cat_files'
-		] ) );
-		$it->setCaller( $fname );
 		return $it;
 	}
 
@@ -281,10 +258,10 @@ SPARQL;
 	 * @return BatchRowIterator
 	 */
 	protected function getNewCatsIterator( IReadableDatabase $dbr, $fname ) {
-		$it = $this->setupChangesIterator( $dbr, [], [], $fname );
-		$it->addConditions( [
+		$it = $this->setupChangesIterator( $dbr, [], $fname );
+		$it->sqb->conds( [
 			'rc_namespace' => NS_CATEGORY,
-			'rc_new' => 1,
+			'rc_source' => RecentChange::SRC_NEW,
 		] );
 		return $it;
 	}
@@ -299,18 +276,14 @@ SPARQL;
 		$it = $this->setupChangesIterator(
 			$dbr,
 			[ 'page_title', 'page_namespace' ],
-			[ 'page' ],
 			$fname
 		);
-		$it->addConditions( [
+		$it->sqb->conds( [
 			'rc_namespace' => NS_CATEGORY,
-			'rc_new' => 0,
+			'rc_source' => RecentChange::SRC_LOG,
 			'rc_log_type' => 'move',
-			'rc_type' => RC_LOG,
 		] );
-		$it->addJoinConditions( [
-			'page' => [ 'JOIN', 'rc_cur_id = page_id' ],
-		] );
+		$it->sqb->join( 'page', null, 'rc_cur_id = page_id' );
 		$this->addIndex( $it );
 		return $it;
 	}
@@ -323,24 +296,24 @@ SPARQL;
 	 */
 	protected function getDeletedCatsIterator( IReadableDatabase $dbr, $fname ) {
 		$it = new BatchRowIterator( $dbr,
-			'recentchanges',
+			$dbr->newSelectQueryBuilder()
+				->from( 'recentchanges' )
+				->select( [ 'rc_cur_id', 'rc_title' ] )
+				->where( [
+					'rc_namespace' => NS_CATEGORY,
+					'rc_source' => RecentChange::SRC_LOG,
+					'rc_log_type' => 'delete',
+					'rc_log_action' => 'delete',
+					// We will fetch ones that do not have page record. If they do,
+					// this means they were restored, thus restoring handler will pick it up.
+					'NOT EXISTS (SELECT * FROM page WHERE page_id = rc_cur_id)',
+				] )
+				->caller( $fname ),
 			[ 'rc_timestamp' ],
 			$this->mBatchSize
 		);
 		$this->addTimestampConditions( $it, $dbr );
-		$it->addConditions( [
-			'rc_namespace' => NS_CATEGORY,
-			'rc_new' => 0,
-			'rc_log_type' => 'delete',
-			'rc_log_action' => 'delete',
-			'rc_type' => RC_LOG,
-			// We will fetch ones that do not have page record. If they do,
-			// this means they were restored, thus restoring handler will pick it up.
-			'NOT EXISTS (SELECT * FROM page WHERE page_id = rc_cur_id)',
-		] );
 		$this->addIndex( $it );
-		$it->setFetchColumns( [ 'rc_cur_id', 'rc_title' ] );
-		$it->setCaller( $fname );
 		return $it;
 	}
 
@@ -351,13 +324,12 @@ SPARQL;
 	 * @return BatchRowIterator
 	 */
 	protected function getRestoredCatsIterator( IReadableDatabase $dbr, $fname ) {
-		$it = $this->setupChangesIterator( $dbr, [], [], $fname );
-		$it->addConditions( [
+		$it = $this->setupChangesIterator( $dbr, [], $fname );
+		$it->sqb->conds( [
 			'rc_namespace' => NS_CATEGORY,
-			'rc_new' => 0,
+			'rc_source' => RecentChange::SRC_LOG,
 			'rc_log_type' => 'delete',
 			'rc_log_action' => 'restore',
-			'rc_type' => RC_LOG,
 			// We will only fetch ones that have page record
 			'EXISTS (SELECT page_id FROM page WHERE page_id = rc_cur_id)',
 		] );
@@ -368,16 +340,15 @@ SPARQL;
 	/**
 	 * Fetch categorization changes or edits
 	 * @param IReadableDatabase $dbr
-	 * @param int $type
+	 * @param string $source
 	 * @param string $fname Name of the calling function
 	 * @return BatchRowIterator
 	 */
-	protected function getChangedCatsIterator( IReadableDatabase $dbr, $type, $fname ) {
-		$it = $this->setupChangesIterator( $dbr, [], [], $fname );
-		$it->addConditions( [
+	protected function getChangedCatsIterator( IReadableDatabase $dbr, $source, $fname ) {
+		$it = $this->setupChangesIterator( $dbr, [], $fname );
+		$it->sqb->conds( [
 			'rc_namespace' => NS_CATEGORY,
-			'rc_new' => 0,
-			'rc_type' => $type,
+			'rc_source' => $source,
 		] );
 		$this->addIndex( $it );
 		return $it;
@@ -389,7 +360,7 @@ SPARQL;
 	 * @param IReadableDatabase $dbr
 	 */
 	private function addTimestampConditions( BatchRowIterator $it, IReadableDatabase $dbr ) {
-		$it->addConditions( [
+		$it->sqb->conds( [
 			$dbr->expr( 'rc_timestamp', '>=', $dbr->timestamp( $this->startTS ) ),
 			$dbr->expr( 'rc_timestamp', '<', $dbr->timestamp( $this->endTS ) ),
 		] );
@@ -397,11 +368,10 @@ SPARQL;
 
 	/**
 	 * Need to force index, somehow on terbium the optimizer chooses wrong one
-	 * @param BatchRowIterator $it
 	 */
 	private function addIndex( BatchRowIterator $it ) {
-		$it->addOptions( [
-			'USE INDEX' => [ 'recentchanges' => 'rc_new_name_timestamp' ]
+		$it->sqb->options( [
+			'USE INDEX' => [ 'recentchanges' => 'rc_source_name_timestamp' ]
 		] );
 	}
 
@@ -413,18 +383,23 @@ SPARQL;
 	 * @return Traversable
 	 */
 	protected function getCategoryLinksIterator( IReadableDatabase $dbr, array $ids, $fname ) {
+		$qb = $dbr->newSelectQueryBuilder()
+			->select( [ 'cl_from', 'lt_title' ] )
+			->from( 'categorylinks' )
+			->join( 'linktarget', null, 'cl_target_id=lt_id' )
+			->where( [
+				'cl_type' => 'subcat',
+				'cl_from' => $ids
+			] )
+			->caller( $fname );
+			$primaryKey = [ 'cl_from', 'cl_target_id' ];
+
 		$it = new BatchRowIterator(
 			$dbr,
-			'categorylinks',
-			[ 'cl_from', 'cl_to' ],
+			$qb,
+			$primaryKey,
 			$this->mBatchSize
 		);
-		$it->addConditions( [
-			'cl_type' => 'subcat',
-			'cl_from' => $ids
-		] );
-		$it->setFetchColumns( [ 'cl_from', 'cl_to' ] );
-		$it->setCaller( $fname );
 		return new RecursiveIteratorIterator( $it );
 	}
 
@@ -451,13 +426,13 @@ SPARQL;
 				$deleteUrls[] = '<' . $this->categoriesRdf->labelToUrl( $row->rc_title ) . '>';
 				$this->processed[$row->rc_cur_id] = true;
 			}
-			fwrite( $output, $this->getCategoriesUpdate( $dbr, $deleteUrls, [], "Deletes" ) );
+			fwrite( $output, $this->getCategoriesUpdate( $deleteUrls, [], "Deletes" ) );
 		}
 	}
 
 	/**
 	 * Write category data to RDF.
-	 * @param stdclass $row Database row
+	 * @param stdClass $row Database row
 	 */
 	private function writeCategoryData( $row ) {
 		$this->categoriesRdf->writeCategoryData(
@@ -494,7 +469,7 @@ SPARQL;
 				$this->processed[$row->rc_cur_id] = true;
 			}
 
-			fwrite( $output, $this->getCategoriesUpdate( $dbr, $deleteUrls, $pages, "Moves" ) );
+			fwrite( $output, $this->getCategoriesUpdate( $deleteUrls, $pages, "Moves" ) );
 		}
 	}
 
@@ -522,7 +497,7 @@ SPARQL;
 				continue;
 			}
 
-			$this->writeParentCategories( $dbr, $pages );
+			$this->writeParentCategories( $pages );
 
 			fwrite( $output, $this->getInsertRdf() );
 		}
@@ -551,7 +526,7 @@ SPARQL;
 				continue;
 			}
 
-			$this->writeParentCategories( $dbr, $pages );
+			$this->writeParentCategories( $pages );
 			fwrite( $output, $this->getInsertRdf() );
 		}
 	}
@@ -567,7 +542,7 @@ SPARQL;
 		// aren't actually interesting for us. Some way to know which are interesting?
 		// We can capture recategorization on the next step, but not change in hidden status.
 
-		foreach ( $this->getChangedCatsIterator( $dbr, RC_EDIT, __METHOD__ ) as $batch ) {
+		foreach ( $this->getChangedCatsIterator( $dbr, RecentChange::SRC_EDIT, __METHOD__ ) as $batch ) {
 			$pages = [];
 			$deleteUrls = [];
 			foreach ( $batch as $row ) {
@@ -583,7 +558,7 @@ SPARQL;
 				$deleteUrls[] = '<' . $this->categoriesRdf->labelToUrl( $row->rc_title ) . '>';
 			}
 
-			fwrite( $output, $this->getCategoriesUpdate( $dbr, $deleteUrls, $pages, "Edits" ) );
+			fwrite( $output, $this->getCategoriesUpdate( $deleteUrls, $pages, "Edits" ) );
 		}
 	}
 
@@ -598,7 +573,7 @@ SPARQL;
 		// Categorization change can add new parents and change counts
 		// for the parent category.
 
-		foreach ( $this->getChangedCatsIterator( $dbr, RC_CATEGORIZE, __METHOD__ ) as $batch ) {
+		foreach ( $this->getChangedCatsIterator( $dbr, RecentChange::SRC_CATEGORIZE, __METHOD__ ) as $batch ) {
 			/*
 			 * Note that on categorization event, cur_id points to
 			 * the child page, not the parent category!
@@ -682,7 +657,7 @@ SPARQL;
 				}
 			}
 
-			fwrite( $output, $this->getCategoriesUpdate( $dbr, $deleteUrls, $pages, "Changes" ) );
+			fwrite( $output, $this->getCategoriesUpdate( $deleteUrls, $pages, "Changes" ) );
 		}
 	}
 }

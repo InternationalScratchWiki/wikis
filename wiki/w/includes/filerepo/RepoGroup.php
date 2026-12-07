@@ -1,33 +1,31 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\FileRepo;
+
+use InvalidArgumentException;
+use MediaWiki\FileRepo\File\File;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Title\Title;
+use MediaWiki\Utils\MWFileProps;
+use Wikimedia\FileBackend\FileBackend;
 use Wikimedia\Mime\MimeAnalyzer;
+use Wikimedia\ObjectCache\MapCacheLRU;
 use Wikimedia\ObjectCache\WANObjectCache;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Prioritized list of file repositories.
  *
  * @ingroup FileRepo
+ *
+ * @todo Add the remaining array keys when we upgrade to phan 6 (which supports multiline types)
+ * @phpcs:ignore Generic.Files.LineLength.TooLong
+ * @phan-type FileRepoInfo = array{class:class-string<LocalRepo>,name:string,backend?:string|FileBackend,lockManager?:string,favicon?:string,zones?:array,url?:string,hashLevels?:int,transformVia404?:bool}
  */
 class RepoGroup {
 	/** @var LocalRepo */
@@ -42,7 +40,10 @@ class RepoGroup {
 	/** @var bool */
 	protected $reposInitialised = false;
 
-	/** @var array */
+	/**
+	 * @var array
+	 * @phan-var FileRepoInfo
+	 */
 	protected $localInfo;
 
 	/** @var array */
@@ -62,6 +63,7 @@ class RepoGroup {
 	 * MediaWikiServices::getRepoGroup.
 	 *
 	 * @param array $localInfo Associative array for local repo's info
+	 * @phan-param FileRepoInfo $localInfo
 	 * @param array $foreignInfo Array of repository info arrays.
 	 *   Each info array is an associative array with the 'class' member
 	 *   giving the class name. The entire array is passed to the repository
@@ -97,7 +99,7 @@ class RepoGroup {
 	 *                   before.
 	 *   latest:         If true, load from the latest available data into File objects
 	 * @phpcs:ignore Generic.Files.LineLength
-	 * @phan-param array{time?:mixed,ignoreRedirect?:bool,private?:bool|MediaWiki\Permissions\Authority,latest?:bool} $options
+	 * @phan-param array{time?:mixed,ignoreRedirect?:bool,private?:bool|\MediaWiki\Permissions\Authority,latest?:bool} $options
 	 * @return File|false False if title is not found
 	 */
 	public function findFile( $title, $options = [] ) {
@@ -109,7 +111,7 @@ class RepoGroup {
 			$options['latest'] = $options['bypassCache']; // b/c
 		}
 		if ( isset( $options['time'] ) && $options['time'] !== false ) {
-			$options['time'] = wfTimestamp( TS_MW, $options['time'] );
+			$options['time'] = wfTimestamp( TS::MW, $options['time'] );
 		} else {
 			$options['time'] = false;
 		}
@@ -164,17 +166,17 @@ class RepoGroup {
 	 * Search repositories for many files at once.
 	 *
 	 * @param array $inputItems An array of titles, or an array of findFile() options with
-	 *    the "title" option giving the title. Example:
-	 *
-	 *     $findItem = [ 'title' => $title, 'private' => true ];
-	 *     $findBatch = [ $findItem ];
-	 *     $repo->findFiles( $findBatch );
-	 *
-	 *    No title should appear in $items twice, as the result use titles as keys
+	 *   the "title" option giving the title. Example:
+	 *   ```
+	 *   $findItem = [ 'title' => $title, 'private' => true ];
+	 *   $findBatch = [ $findItem ];
+	 *   $repo->findFiles( $findBatch );
+	 *   ```
+	 *   No title should appear in $items twice, as the result use titles as keys
 	 * @param int $flags Supports:
-	 *     - FileRepo::NAME_AND_TIME_ONLY : return a (search title => (title,timestamp)) map.
-	 *       The search title uses the input titles; the other is the final post-redirect title.
-	 *       All titles are returned as string DB keys and the inner array is associative.
+	 *   - FileRepo::NAME_AND_TIME_ONLY : return a (search title => (title,timestamp)) map.
+	 *     The search title uses the input titles; the other is the final post-redirect title.
+	 *     All titles are returned as string DB keys and the inner array is associative.
 	 * @return array Map of (file name => File objects) for matches or (search title => (title,timestamp))
 	 */
 	public function findFiles( array $inputItems, $flags = 0 ) {
@@ -197,10 +199,7 @@ class RepoGroup {
 
 		foreach ( $this->foreignRepos as $repo ) {
 			// Remove found files from $items
-			foreach ( $images as $name => $image ) {
-				unset( $items[$name] );
-			}
-
+			$items = array_diff_key( $items, $images );
 			$images = array_merge( $images, $repo->findFiles( $items, $flags ) );
 		}
 
@@ -275,7 +274,7 @@ class RepoGroup {
 		foreach ( $this->foreignRepos as $repo ) {
 			$result = array_merge( $result, $repo->findBySha1( $hash ) );
 		}
-		usort( $result, [ File::class, 'compare' ] );
+		usort( $result, File::compare( ... ) );
 
 		return $result;
 	}
@@ -297,7 +296,7 @@ class RepoGroup {
 		}
 		// sort the merged (and presorted) sublist of each hash
 		foreach ( $result as $hash => $files ) {
-			usort( $result[$hash], [ File::class, 'compare' ] );
+			usort( $result[$hash], File::compare( ... ) );
 		}
 
 		return $result;
@@ -402,14 +401,16 @@ class RepoGroup {
 	 * @return LocalRepo
 	 */
 	public function newCustomLocalRepo( $info = [] ) {
-		// @phan-suppress-next-line PhanTypeMismatchReturnSuperType
 		return $this->newRepo( $info + $this->localInfo );
 	}
 
 	/**
 	 * Create a repo class based on an info structure
-	 * @param array $info
-	 * @return FileRepo
+	 * @template T of FileRepo
+	 * @todo Add the remaining array keys when we upgrade to phan 6 (which supports multiline types)
+	 * @phpcs:ignore Generic.Files.LineLength.TooLong
+	 * @param array{class:class-string<T>,name:string,backend?:string|FileBackend,lockManager?:string,favicon?:string,zones?:array,url?:string,hashLevels?:int,transformVia404?:bool} $info
+	 * @return T
 	 */
 	protected function newRepo( $info ) {
 		$class = $info['class'];
@@ -459,7 +460,7 @@ class RepoGroup {
 
 	/**
 	 * Clear RepoGroup process cache used for finding a file
-	 * @param PageIdentity|string|null $title File page or file name, or null to clear all files
+	 * @param PageIdentity|LinkTarget|string|null $title File page or file name, or null to clear all files
 	 */
 	public function clearCache( $title = null ) {
 		if ( $title == null ) {
@@ -471,3 +472,6 @@ class RepoGroup {
 		}
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( RepoGroup::class, 'RepoGroup' );

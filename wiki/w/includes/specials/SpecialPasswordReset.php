@@ -1,33 +1,22 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use ErrorPageError;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Exception\ThrottledError;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\MainConfigNames;
+use MediaWiki\MediaWikiServices;
 use MediaWiki\SpecialPage\FormSpecialPage;
+use MediaWiki\SpecialPage\SpecialPage;
+use MediaWiki\Specials\Helpers\LoginHelper;
 use MediaWiki\Status\Status;
 use MediaWiki\User\PasswordReset;
 use MediaWiki\User\User;
-use ThrottledError;
 
 /**
  * Special page for requesting a password reset email.
@@ -39,17 +28,21 @@ use ThrottledError;
  * @ingroup SpecialPage
  */
 class SpecialPasswordReset extends FormSpecialPage {
-	private PasswordReset $passwordReset;
+	/** @var LoginHelper */
+	protected $loginHelper = null;
 
-	/**
-	 * @param PasswordReset $passwordReset
-	 */
-	public function __construct( PasswordReset $passwordReset ) {
-		parent::__construct( 'PasswordReset', 'editmyprivateinfo' );
-
-		$this->passwordReset = $passwordReset;
+	public function __construct(
+		private readonly PasswordReset $passwordReset,
+	) {
+		parent::__construct( 'PasswordReset' );
 	}
 
+	/** @inheritDoc */
+	public function getRestriction(): string {
+		return 'editmyprivateinfo';
+	}
+
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
@@ -69,9 +62,26 @@ class SpecialPasswordReset extends FormSpecialPage {
 	}
 
 	/**
+	 * Get the login helper.
+	 * @return LoginHelper
+	 */
+	private function getLoginHelper(): LoginHelper {
+		if ( $this->loginHelper === null ) {
+			$this->loginHelper = new LoginHelper( $this->getContext() );
+		}
+		return $this->loginHelper;
+	}
+
+	/**
 	 * @param string|null $par
 	 */
 	public function execute( $par ) {
+		// Use the authentication-popup skin in popup mode.
+		if ( $this->getLoginHelper()->isDisplayModePopup() ) {
+			$skinFactory = MediaWikiServices::getInstance()->getSkinFactory();
+			$this->getContext()->setSkin( $skinFactory->makeSkin( 'authentication-popup' ) );
+		}
+
 		$out = $this->getOutput();
 		$out->disallowUserJs();
 		parent::execute( $par );
@@ -104,15 +114,29 @@ class SpecialPasswordReset extends FormSpecialPage {
 		return $a;
 	}
 
+	/**
+	 * Get preserved URL parameters.
+	 * @return array
+	 */
+	private function getPreservedParams(): array {
+		$loginHelper = new LoginHelper( $this->getContext() );
+		return $loginHelper->getPreservedParams( [] );
+	}
+
+	/** @inheritDoc */
+	protected function getForm() {
+		$form = parent::getForm();
+		$form->setAction( $this->getFullTitle()->getFullURL( $this->getPreservedParams() ) );
+		return $form;
+	}
+
 	/** @inheritDoc */
 	protected function getDisplayFormat() {
-		return 'ooui';
+		return 'codex';
 	}
 
 	public function alterForm( HTMLForm $form ) {
 		$resetRoutes = $this->getConfig()->get( MainConfigNames::PasswordResetRoutes );
-
-		$form->setSubmitDestructive();
 
 		$form->addHiddenFields( $this->getRequest()->getValues( 'returnto', 'returntoquery' ) );
 
@@ -171,8 +195,28 @@ class SpecialPasswordReset extends FormSpecialPage {
 			}
 			$output->addWikiMsg( 'passwordreset-success-info', $info );
 
-			// Add a return to link to the main page.
-			$output->returnToMain();
+			if ( $this->getLoginHelper()->isDisplayModePopup() ) {
+				$linkRenderer = MediaWikiServices::getInstance()->getLinkRendererFactory()->create();
+				$linkClasses = [
+					'mw-authentication-popup-return-to-login',
+					'mw-authentication-popup-link',
+					'cdx-button',
+					'cdx-button--fake-button',
+					'cdx-button--fake-button--enabled',
+					'cdx-button--weight-primary',
+					'cdx-button--action-progressive',
+				];
+				$link = $linkRenderer->makeLink(
+					SpecialPage::getTitleFor( 'Userlogin' ),
+					$this->msg( 'returnto-login' )->text(),
+					[ 'class' => $linkClasses ],
+					$this->getPreservedParams()
+				);
+				$output->addHTML( $link );
+			} else {
+				// Add a return to link to the main page.
+				$output->returnToMain();
+			}
 		}
 
 		return $result;
@@ -196,8 +240,10 @@ class SpecialPasswordReset extends FormSpecialPage {
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialPasswordReset::class, 'SpecialPasswordReset' );
+// @codeCoverageIgnoreEnd

@@ -5,8 +5,8 @@ namespace MediaWiki\Diff\TextDiffer;
 use DomainException;
 use InvalidArgumentException;
 use MediaWiki\Language\Language;
+use MediaWiki\Language\MessageLocalizer;
 use MediaWiki\Output\OutputPage;
-use MessageLocalizer;
 use UnexpectedValueException;
 
 /**
@@ -87,6 +87,7 @@ class ManifoldTextDiffer implements TextDiffer {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	public function getFormatContext( string $format ) {
 		return $this->getDifferForFormat( $format )->getFormatContext( $format );
 	}
@@ -157,8 +158,6 @@ class ManifoldTextDiffer implements TextDiffer {
 
 	/**
 	 * Disable text differs apart from the one with the given name.
-	 *
-	 * @param string $name
 	 */
 	public function setEngine( string $name ) {
 		$this->diffEngine = $name;
@@ -212,8 +211,6 @@ class ManifoldTextDiffer implements TextDiffer {
 	/**
 	 * Initialize an object which may be a subclass of BaseTextDiffer, passing
 	 * down injected dependencies.
-	 *
-	 * @param TextDiffer $differ
 	 */
 	public function injectDeps( TextDiffer $differ ) {
 		if ( $differ instanceof BaseTextDiffer ) {
@@ -273,8 +270,8 @@ class ManifoldTextDiffer implements TextDiffer {
 	 * which the first element is the TextDiffer object, and the second element
 	 * is the list of formats which the TextDiffer will handle.
 	 *
-	 * @param array $formats
-	 * @return array|array{0:TextDiffer,1:string[]}
+	 * @param string[] $formats
+	 * @return array<array{0:TextDiffer,1:string[]}>
 	 */
 	private function splitBatchByDiffer( $formats ) {
 		$result = [];

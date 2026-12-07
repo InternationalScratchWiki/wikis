@@ -2,21 +2,7 @@
 /**
  * Parser cache specific expiry check.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Parser
  */
@@ -26,9 +12,10 @@ namespace MediaWiki\Parser;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Utils\MWTimestamp;
+use Wikimedia\Assert\Assert;
 use Wikimedia\JsonCodec\JsonCodecable;
 use Wikimedia\JsonCodec\JsonCodecableTrait;
-use Wikimedia\Reflection\GhostFieldAccessTrait;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Parser cache specific expiry check.
@@ -36,37 +23,44 @@ use Wikimedia\Reflection\GhostFieldAccessTrait;
  * @ingroup Parser
  */
 class CacheTime implements ParserCacheMetadata, JsonCodecable {
-	use GhostFieldAccessTrait;
 	use JsonCodecableTrait;
 
 	/**
-	 * @var true[] ParserOptions which have been taken into account
+	 * @var array<string,true> ParserOptions which have been taken into account
 	 * to produce output, option names stored in array keys.
 	 */
-	protected $mParseUsedOptions = [];
+	protected array $mParseUsedOptions = [];
 
 	/**
-	 * @var string|int TS_MW timestamp when this object was generated, or -1 for not cacheable. Used
-	 * in ParserCache.
+	 * @var string TS::MW timestamp when this object was generated, or
+	 *  '' if not yet set. Used in ParserCache.
 	 */
-	protected $mCacheTime = '';
+	protected string $mCacheTime = '';
 
 	/**
-	 * @var int|null Seconds after which the object should expire, use 0 for not cacheable. Used in
-	 * ParserCache.
+	 * @var int|null Seconds after which the object should expire, use 0
+	 *  for not cacheable and null for "the default cache expiration time"
+	 *  (which is assumed to be greater than zero).
+	 *  Used in ParserCache.
 	 */
-	protected $mCacheExpiry = null;
+	protected ?int $mCacheExpiry = null;
 
 	/**
 	 * @var int|null Revision ID that was parsed
 	 */
-	protected $mCacheRevisionId = null;
+	protected ?int $mCacheRevisionId = null;
 
 	/**
-	 * @return string|int TS_MW timestamp
+	 * @var string|null Human-readable label identifying what caused the
+	 * current cache expiry value (e.g. "Template:Foo (currentday)").
+	 * Updated only when updateCacheExpiry() actually lowers the TTL.
+	 */
+	protected ?string $mCacheExpirySource = null;
+
+	/**
+	 * @return string TS::MW timestamp
 	 */
 	public function getCacheTime() {
-		// NOTE: keep support for undocumented used of -1 to mean "not cacheable".
 		if ( $this->mCacheTime === '' ) {
 			$this->mCacheTime = MWTimestamp::now();
 		}
@@ -83,20 +77,20 @@ class CacheTime implements ParserCacheMetadata, JsonCodecable {
 	/**
 	 * setCacheTime() sets the timestamp expressing when the page has been rendered.
 	 * This does not control expiry, see updateCacheExpiry() for that!
-	 * @param string $t TS_MW timestamp
+	 * @param string $t TS::MW timestamp
 	 * @return string
 	 */
-	public function setCacheTime( $t ) {
-		// NOTE: keep support for undocumented used of -1 to mean "not cacheable".
-		if ( is_string( $t ) && $t !== '-1' ) {
-			$t = MWTimestamp::convert( TS_MW, $t );
+	public function setCacheTime( $t ): string {
+		if ( !is_string( $t ) ) {
+			wfDeprecated( __METHOD__ . ": with non-string argument (" . get_debug_type( $t ) . ")", "1.46" );
+			$t = (string)$t;
 		}
+		// A long time ago we used to use -1 to mean "not cacheable"
+		Assert::invariant( $t !== '-1', "not a TS::MW timestamp" );
 
-		if ( $t === -1 || $t === '-1' ) {
-			wfDeprecatedMsg( __METHOD__ . ' called with -1 as an argument', '1.36' );
-		}
-
-		return wfSetVar( $this->mCacheTime, $t );
+		$old = $this->mCacheTime;
+		$this->mCacheTime = MWTimestamp::convert( TS::MW, $t );
+		return $old;
 	}
 
 	/**
@@ -116,13 +110,11 @@ class CacheTime implements ParserCacheMetadata, JsonCodecable {
 	}
 
 	/**
-	 * Sets the number of seconds after which this object should expire.
+	 * Reduce the number of seconds after which this object should expire.
 	 *
 	 * This value is used with the ParserCache.
 	 * If called with a value greater than the value provided at any previous call,
-	 * the new call has no effect. The value returned by getCacheExpiry is smaller
-	 * or equal to the smallest number that was provided as an argument to
-	 * updateCacheExpiry().
+	 * the new call has no effect.
 	 *
 	 * Avoid using 0 if at all possible. Consider JavaScript for highly dynamic content.
 	 *
@@ -131,12 +123,17 @@ class CacheTime implements ParserCacheMetadata, JsonCodecable {
 	 * See also WikiPage::triggerOpportunisticLinksUpdate.
 	 *
 	 * @param int $seconds
+	 * @param string|null $source Human-readable label identifying what is
+	 *   responsible for this TTL (e.g. a magic word or template name).
+	 *   Recorded only when the expiry is actually lowered. @since 1.46
+	 * @deprecated since 1.46 Calling this method without $source.
 	 */
-	public function updateCacheExpiry( $seconds ) {
+	public function updateCacheExpiry( $seconds, ?string $source = null ) {
 		$seconds = (int)$seconds;
 
 		if ( $this->mCacheExpiry === null || $this->mCacheExpiry > $seconds ) {
 			$this->mCacheExpiry = $seconds;
+			$this->mCacheExpirySource = $source;
 		}
 	}
 
@@ -144,29 +141,44 @@ class CacheTime implements ParserCacheMetadata, JsonCodecable {
 	 * Returns the number of seconds after which this object should expire.
 	 * This method is used by ParserCache to determine how long the ParserOutput can be cached.
 	 * The timestamp of expiry can be calculated by adding getCacheExpiry() to getCacheTime().
-	 * The value returned by getCacheExpiry is smaller or equal to the smallest number
-	 * that was provided to a call of updateCacheExpiry(), and smaller or equal to the
-	 * value of $wgParserCacheExpireTime.
-	 * @return int
+	 * The value returned by getCacheExpiry() is smaller or equal to the
+	 * value of $wgParserCacheExpireTime and influenced by the values provided
+	 * to calls to updateCacheExpiry(), but child classes may adjust the raw
+	 * value: for example, to add minimums, dynamic adjustments, or reductions
+	 * to the default expiry based on output properties.
+	 *
+	 * @note Use the protected $mCacheExpiry property to access the "real"
+	 * minimum value provided to `updateCacheExpiry`, but as this should
+	 * generally not be accessed outside this class no public getter method
+	 * has been provided.
+	 * @note This method should return 0 if and only if ::isCacheable()
+	 *   returns false.
 	 */
 	public function getCacheExpiry(): int {
 		$parserCacheExpireTime = MediaWikiServices::getInstance()->getMainConfig()
 			->get( MainConfigNames::ParserCacheExpireTime );
-
-		// NOTE: keep support for undocumented used of -1 to mean "not cacheable".
-		if ( $this->mCacheTime !== '' && $this->mCacheTime < 0 ) {
-			return 0;
-		}
 
 		$expire = min( $this->mCacheExpiry ?? $parserCacheExpireTime, $parserCacheExpireTime );
 		return $expire > 0 ? $expire : 0;
 	}
 
 	/**
+	 * @return string|null Human-readable label identifying what caused the
+	 *   current cache expiry, or null if no source was recorded.
+	 * @see updateCacheExpiry()
+	 * @since 1.46
+	 */
+	public function getCacheExpirySource(): ?string {
+		return $this->mCacheExpirySource;
+	}
+
+	/**
 	 * @return bool
 	 */
 	public function isCacheable() {
-		return $this->getCacheExpiry() > 0;
+		// Must return false if $mCacheExpiry is 0, but may return false
+		// in other cases as well, if subclasses wish to extend this.
+		return $this->mCacheExpiry === null || $this->mCacheExpiry > 0;
 	}
 
 	/**
@@ -180,7 +192,7 @@ class CacheTime implements ParserCacheMetadata, JsonCodecable {
 	public function expired( $touched ) {
 		$cacheEpoch = MediaWikiServices::getInstance()->getMainConfig()->get( MainConfigNames::CacheEpoch );
 
-		$expiry = MWTimestamp::convert( TS_MW, MWTimestamp::time() - $this->getCacheExpiry() );
+		$expiry = MWTimestamp::convert( TS::MW, MWTimestamp::time() - $this->getCacheExpiry() );
 
 		return !$this->isCacheable() // parser says it's not cacheable
 			|| $this->getCacheTime() < $touched
@@ -197,7 +209,7 @@ class CacheTime implements ParserCacheMetadata, JsonCodecable {
 	 * deployed. Someday that should probably be changed.
 	 *
 	 * @since 1.23
-	 * @param int $id The affected article's current revision id
+	 * @param int $id The affected article's latest revision id
 	 * @return bool
 	 */
 	public function isDifferentRevision( $id ) {
@@ -259,6 +271,7 @@ class CacheTime implements ParserCacheMetadata, JsonCodecable {
 			'CacheExpiry' => $this->mCacheExpiry,
 			'CacheTime' => $this->mCacheTime,
 			'CacheRevisionId' => $this->mCacheRevisionId,
+			'CacheExpirySource' => $this->mCacheExpirySource,
 		];
 	}
 
@@ -276,52 +289,16 @@ class CacheTime implements ParserCacheMetadata, JsonCodecable {
 		// WARNING: When changing how this class is serialized, follow the instructions
 		// at <https://www.mediawiki.org/wiki/Manual:Parser_cache/Serialization_compatibility>!
 
-		if ( array_key_exists( 'AccessedOptions', $jsonData ) ) {
-			// Backwards compatibility for ParserOutput
-			$this->mParseUsedOptions = $jsonData['AccessedOptions'] ?: [];
-		} elseif ( array_key_exists( 'UsedOptions', $jsonData ) ) {
-			// Backwards compatibility
-			$this->recordOptions( $jsonData['UsedOptions'] ?: [] );
-		} else {
-			$this->mParseUsedOptions = $jsonData['ParseUsedOptions'] ?? [];
-		}
+		$this->mParseUsedOptions = $jsonData['ParseUsedOptions'] ?? [];
 		$this->mCacheExpiry = $jsonData['CacheExpiry'] ?? null;
 		$this->mCacheTime = $jsonData['CacheTime'] ?? '';
 		$this->mCacheRevisionId = $jsonData['CacheRevisionId'] ?? null;
-	}
+		$this->mCacheExpirySource = $jsonData['CacheExpirySource'] ?? null;
 
-	public function __wakeup() {
-		// Backwards compatibility, pre 1.36
-		$priorOptions = $this->getGhostFieldValue( 'mUsedOptions' );
-		if ( $priorOptions ) {
-			$this->recordOptions( $priorOptions );
-		}
-	}
-
-	public function __get( $name ) {
-		if ( property_exists( get_called_class(), $name ) ) {
-			// Direct access to a public property, deprecated.
-			wfDeprecatedMsg( "CacheTime::{$name} public read access deprecated", '1.38' );
-			return $this->$name;
-		} elseif ( property_exists( $this, $name ) ) {
-			// Dynamic property access, deprecated.
-			wfDeprecatedMsg( "CacheTime::{$name} dynamic property read access deprecated", '1.38' );
-			return $this->$name;
-		} else {
-			trigger_error( "Inaccessible property via __set(): $name" );
-			return null;
-		}
-	}
-
-	public function __set( $name, $value ) {
-		if ( property_exists( get_called_class(), $name ) ) {
-			// Direct access to a public property, deprecated.
-			wfDeprecatedMsg( "CacheTime::$name public write access deprecated", '1.38' );
-			$this->$name = $value;
-		} else {
-			// Dynamic property access, deprecated.
-			wfDeprecatedMsg( "CacheTime::$name dynamic property write access deprecated", '1.38' );
-			$this->$name = $value;
+		// Backward compatibility
+		if ( $this->mCacheTime === '-1' ) {
+			$this->mCacheExpiry = 0;
+			$this->mCacheTime = '';
 		}
 	}
 }

@@ -1,31 +1,23 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use ErrorPageError;
 use MediaWiki\Auth\AuthManager;
+use MediaWiki\Block\Block;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Html\Html;
 use MediaWiki\Language\FormatterFactory;
 use MediaWiki\Logger\LoggerFactory;
+use MediaWiki\Permissions\PermissionStatus;
 use MediaWiki\SpecialPage\LoginSignupSpecialPage;
+use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
+use MediaWiki\User\UserIdentity;
+use MediaWiki\User\UserIdentityUtils;
 use StatusValue;
 
 /**
@@ -48,33 +40,29 @@ class SpecialCreateAccount extends LoginSignupSpecialPage {
 		'authform-wrongtoken' => 'sessionfailure',
 	];
 
-	private FormatterFactory $formatterFactory;
-
-	/**
-	 * @param AuthManager $authManager
-	 * @param FormatterFactory $formatterFactory
-	 */
-	public function __construct( AuthManager $authManager, FormatterFactory $formatterFactory ) {
-		parent::__construct( 'CreateAccount', 'createaccount' );
+	public function __construct(
+		AuthManager $authManager,
+		private readonly FormatterFactory $formatterFactory,
+		private readonly UserIdentityUtils $identityUtils,
+	) {
+		parent::__construct( 'CreateAccount' );
 
 		$this->setAuthManager( $authManager );
-		$this->formatterFactory = $formatterFactory;
 	}
 
+	/** @inheritDoc */
+	public function getRestriction(): string {
+		return 'createaccount';
+	}
+
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function checkPermissions() {
-		parent::checkPermissions();
-
-		$performer = $this->getAuthority();
-		$authManager = $this->getAuthManager();
-
-		$status = $this->mPosted ?
-			$authManager->authorizeCreateAccount( $performer ) :
-			$authManager->probablyCanCreateAccount( $performer );
-
+		$status = $this->authorizeAccountCreation();
 		if ( !$status->isGood() ) {
 			$formatter = $this->formatterFactory->getStatusFormatter( $this->getContext() );
 			throw new ErrorPageError(
@@ -84,20 +72,129 @@ class SpecialCreateAccount extends LoginSignupSpecialPage {
 		}
 	}
 
+	/** @inheritDoc */
+	protected function checkPermissionsOrShowError(): bool {
+		$status = $this->authorizeAccountCreation();
+		if (
+			$status instanceof PermissionStatus &&
+			$this->isBlockedOnlyByIp( $status ) &&
+			!$this->getRequest()->getBool( 'blockdetails' )
+		) {
+			$this->showIpBlockedPage();
+			return false;
+		}
+		if ( !$status->isGood() ) {
+			$this->showPermissionErrorPage( $status );
+			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Check if the user can create an account, and log the failure if they cannot.
+	 *
+	 * Depending on whether the form was posted or not, uses {@see AuthManager::authorizeCreateAccount()}
+	 * or {@see AuthManager::definitelyCanCreateAccount()}.
+	 */
+	private function authorizeAccountCreation(): StatusValue {
+		parent::checkPermissions();
+
+		$performer = $this->getAuthority();
+		$authManager = $this->getAuthManager();
+
+		$status = $this->mPosted ?
+			$authManager->authorizeCreateAccount( $performer ) :
+			$authManager->definitelyCanCreateAccount( $performer );
+
+		if ( $this->mPosted && !$status->isGood() ) {
+			$messages = [];
+			foreach ( $status->getMessages() as $message ) {
+				$messages[] = $message->getKey();
+			}
+			$this->logAuthResult(
+				false, $performer->getUser(),
+				implode( '|', $messages )
+			);
+		}
+		return $status;
+	}
+
+	/** @inheritDoc */
 	protected function getLoginSecurityLevel() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function getDefaultAction( $subPage ) {
 		return AuthManager::ACTION_CREATE;
 	}
 
+	/** @inheritDoc */
 	public function getDescription() {
 		return $this->msg( 'createaccount' );
 	}
 
+	/** @inheritDoc */
 	protected function isSignup() {
 		return true;
+	}
+
+	/**
+	 * Whether the create account form should display a link to the login form
+	 * (in addition to whatever the skin provides).
+	 *
+	 * Hidden by default; revealed by passing the showlogin=1 query parameter.
+	 *
+	 * @return bool
+	 */
+	private function showLoginLink() {
+		return $this->getRequest()->getBool( 'showlogin' );
+	}
+
+	/** @inheritDoc */
+	protected function getFieldDefinitions( array $fieldInfo, array $requests ) {
+		$fieldDefinitions = parent::getFieldDefinitions( $fieldInfo, $requests );
+
+		// Mirror the login form's "create account" link with a link back to the
+		// login form. Gated on showExtraInformation() like the reverse link, so it
+		// is suppressed during continue/redirect steps.
+		if ( $this->showExtraInformation() && $this->showLoginLink() ) {
+			$linkq = wfArrayToCgi( $this->getPreservedParams( [ 'reset' => true ] ) );
+			$fieldDefinitions['login'] = [
+				'type' => 'info',
+				'raw' => true,
+				'cssclass' => 'mw-form-related-link-container',
+				'linkQuery' => $linkq,
+				'default' => function ( $params ) {
+					// Progressive Codex button (normal weight) rendered as a link.
+					$buttonClasses = 'cdx-button cdx-button--weight-normal '
+						. 'cdx-button--action-progressive '
+						. 'cdx-button--fake-button cdx-button--fake-button--enabled';
+					return Html::rawElement( 'div',
+						[ 'id' => 'mw-createaccount-login' ],
+						Html::element( 'h3',
+							[ 'id' => 'mw-createaccount-login-heading' ],
+							$this->msg( 'userlogin-haveaccount' )->text()
+						)
+						. Html::element( 'a',
+							[
+								'id' => 'mw-createaccount-login-join',
+								'href' => SpecialPage::getTitleFor( 'Userlogin' )
+									->getLocalURL( $params['linkQuery'] ),
+								'class' => 'mw-authentication-popup-link ' . $buttonClasses,
+								'target' => '_self',
+								'tabindex' => 100,
+							],
+							$this->msg( 'pt-login-button' )->text()
+						)
+					);
+				},
+				// Should appear at end.
+				'weight' => 1000,
+			];
+		}
+
+		return $fieldDefinitions;
 	}
 
 	/**
@@ -114,21 +211,8 @@ class SpecialCreateAccount extends LoginSignupSpecialPage {
 		$injected_html = '';
 		if ( $direct ) {
 			# Only save preferences if the user is not creating an account for someone else.
-			if ( !$this->proxyAccountCreation ) {
-				$this->getHookRunner()->onAddNewAccount( $user, false );
-
-				// If the user does not have a session cookie at this point, they probably need to
-				// do something to their browser.
-				if ( !$this->hasSessionCookie() ) {
-					$this->mainLoginForm( [ /*?*/ ], $session->getProvider()->whyNoSession() );
-					// TODO something more specific? This used to use nocookiesnew
-					// FIXME should redirect to login page instead?
-					return;
-				}
-			} else {
+			if ( $this->proxyAccountCreation ) {
 				$byEmail = false; // FIXME no way to set this
-
-				$this->getHookRunner()->onAddNewAccount( $user, $byEmail );
 
 				$out = $this->getOutput();
 				// @phan-suppress-next-line PhanImpossibleCondition
@@ -167,6 +251,7 @@ class SpecialCreateAccount extends LoginSignupSpecialPage {
 			$welcome_creation_msg, $injected_html, $extraMessages );
 	}
 
+	/** @inheritDoc */
 	protected function getToken() {
 		return $this->getRequest()->getSession()->getToken( '', 'createaccount' );
 	}
@@ -175,22 +260,121 @@ class SpecialCreateAccount extends LoginSignupSpecialPage {
 		$this->getRequest()->getSession()->resetToken( 'createaccount' );
 	}
 
+	/** @inheritDoc */
 	protected function getTokenName() {
 		return 'wpCreateaccountToken';
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'users';
 	}
 
-	protected function logAuthResult( $success, $status = null ) {
+	/** @inheritDoc */
+	protected function logAuthResult( $success, UserIdentity $performer, $status = null ) {
 		LoggerFactory::getInstance( 'authevents' )->info( 'Account creation attempt', [
 			'event' => 'accountcreation',
 			'successful' => $success,
-			'status' => strval( $status ),
+			'accountType' => $this->identityUtils->getShortUserTypeInternal( $performer ),
+			'status' => strval( $status )
+		] + $this->getRequest()->getSecurityLogContext( $performer ) );
+	}
+
+	/**
+	 * Check if all blocks that prevent account creation target an IP address or an IP range,
+	 * including autoblocks (which also target IPs).
+	 */
+	private function isBlockedOnlyByIp( PermissionStatus $status ): bool {
+		$block = $status->getBlock();
+		if ( !$block ) {
+			return false;
+		}
+		foreach ( $block->toArray() as $originalBlock ) {
+			if ( !in_array(
+				$originalBlock->getType(),
+				[ Block::TYPE_IP, Block::TYPE_RANGE, Block::TYPE_AUTO ],
+				true
+			) ) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Show the full error message. This is the same as the page for {@see ErrorPageError},
+	 * but it has buttons instead of the "Return to" link.
+	 */
+	private function showPermissionErrorPage( StatusValue $status ): void {
+		$message = $this->formatterFactory->getStatusFormatter( $this->getContext() )
+			->getMessage( $status );
+
+		$out = $this->getOutput();
+		$out->prepareErrorPage();
+		$out->setPageTitleMsg( $this->msg( 'createacct-error' ) );
+		$out->addJsConfigVars( 'wgErrorPageMessageKey', $message->getKey() );
+		$out->addHTML( $message->parseAsBlock() . $this->getPermissionErrorActionButtonsHtml() );
+	}
+
+	/**
+	 * Show a short explanation instead of the form when the user cannot create an
+	 * account because of an IP block. A link opens the page with the full block message.
+	 */
+	private function showIpBlockedPage(): void {
+		$detailsUrl = $this->getPageTitle()->getFullURL(
+			[ 'blockdetails' => 1 ] + $this->getPreservedParams()
+		);
+
+		$out = $this->getOutput();
+		$out->prepareErrorPage();
+		$out->setPageTitleMsg( $this->msg( 'createaccount' ) );
+		$out->addHTML( Html::rawElement( 'div', [ 'class' => 'mw-createaccount-ipblocked' ],
+			$this->msg( 'createacct-ipblocked-text' )->parseAsBlock() .
+			$this->getPermissionErrorActionButtonsHtml() .
+			Html::rawElement( 'div', [ 'id' => 'mw-createaccount-ipblocked-details' ],
+				$this->msg( 'createacct-ipblocked-details' )->params( $detailsUrl )->parseAsBlock()
+			)
+		) );
+	}
+
+	/**
+	 * Get the buttons to log in or to go back to the previous page. They are shown
+	 * when the user cannot create an account.
+	 */
+	private function getPermissionErrorActionButtonsHtml(): string {
+		$this->getOutput()->addModuleStyles( [
+			'mediawiki.htmlform.codex.styles',
+			'mediawiki.special.userlogin.signup.styles',
 		] );
+		$buttonClasses = 'cdx-button cdx-button--fake-button cdx-button--fake-button--enabled '
+			. 'mw-authentication-popup-link';
+
+		$loginButton = Html::element( 'a',
+			[
+				'id' => 'mw-createaccount-permerror-login',
+				'class' => $buttonClasses . ' cdx-button--action-progressive cdx-button--weight-primary',
+				'href' => SpecialPage::getTitleFor( 'Userlogin' )
+					->getLocalURL( $this->getPreservedParams( [ 'reset' => true ] ) ),
+			],
+			$this->msg( 'createacct-permerror-login' )->text()
+		);
+		$returnButton = Html::element( 'a',
+			[
+				'id' => 'mw-createaccount-permerror-return',
+				'class' => $buttonClasses,
+				'href' => ( Title::newFromText( $this->mReturnTo ) ?: Title::newMainPage() )
+					->createFragmentTarget( $this->mReturnToAnchor )->getLinkURL( $this->mReturnToQuery ),
+			],
+			$this->msg( 'createacct-permerror-return' )->text()
+		);
+
+		return Html::rawElement( 'div', [ 'class' => 'mw-createaccount-permissionerror-actions' ],
+			$loginButton . $returnButton
+		);
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialCreateAccount::class, 'SpecialCreateAccount' );
+// @codeCoverageIgnoreEnd

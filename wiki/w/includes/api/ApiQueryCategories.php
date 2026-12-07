@@ -2,29 +2,17 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
+use MediaWiki\Deferred\LinksUpdate\CategoryLinksTable;
 use MediaWiki\Title\Title;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * A query module to enumerate categories the set of pages belong to.
@@ -41,10 +29,12 @@ class ApiQueryCategories extends ApiQueryGeneratorBase {
 		$this->run();
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		return 'public';
 	}
 
+	/** @inheritDoc */
 	public function executeGenerator( $resultPageSet ) {
 		$this->run( $resultPageSet );
 	}
@@ -62,18 +52,8 @@ class ApiQueryCategories extends ApiQueryGeneratorBase {
 		$prop = array_fill_keys( (array)$params['prop'], true );
 		$show = array_fill_keys( (array)$params['show'], true );
 
-		$this->addFields( [
-			'cl_from',
-			'cl_to'
-		] );
-
-		$this->addFieldsIf( [ 'cl_sortkey', 'cl_sortkey_prefix' ], isset( $prop['sortkey'] ) );
-		$this->addFieldsIf( 'cl_timestamp', isset( $prop['timestamp'] ) );
-
-		$this->addTables( 'categorylinks' );
-		$this->addWhereFld( 'cl_from', array_keys( $pages ) );
+		$cats = [];
 		if ( $params['categories'] ) {
-			$cats = [];
 			foreach ( $params['categories'] as $cat ) {
 				$title = Title::newFromText( $cat );
 				if ( !$title || $title->getNamespace() !== NS_CATEGORY ) {
@@ -82,70 +62,147 @@ class ApiQueryCategories extends ApiQueryGeneratorBase {
 					$cats[] = $title->getDBkey();
 				}
 			}
+
 			if ( !$cats ) {
 				// No titles so no results
 				return;
 			}
-			$this->addWhereFld( 'cl_to', $cats );
 		}
 
+		$filteredRows = [];
+		$hiddenCategories = [];
+		$needHidden = isset( $prop['hidden'] ) || isset( $show['!hidden'] ) || isset( $show['hidden'] );
+		$needFiltering = isset( $show['hidden'] ) || isset( $show['!hidden'] );
+
+		$continueFrom = null;
 		if ( $params['continue'] !== null ) {
-			$db = $this->getDB();
 			$cont = $this->parseContinueParamOrDie( $params['continue'], [ 'int', 'string' ] );
-			$op = $params['dir'] == 'descending' ? '<=' : '>=';
-			$this->addWhere( $db->buildComparison( $op, [
-				'cl_from' => $cont[0],
-				'cl_to' => $cont[1],
-			] ) );
+			$continueFrom = [ $cont[0], $cont[1] ];
 		}
 
-		if ( isset( $show['hidden'] ) && isset( $show['!hidden'] ) ) {
-			$this->dieWithError( 'apierror-show' );
+		$db = $this->getDB();
+
+		$this->setVirtualDomain( CategoryLinksTable::VIRTUAL_DOMAIN );
+		$categoryLinksDb = $this->getDB();
+
+		$fields = [ 'cl_from', 'lt_title' ];
+		if ( isset( $prop['sortkey'] ) ) {
+			$fields[] = 'cl_sortkey';
+			$fields[] = 'cl_sortkey_prefix';
 		}
-		if ( isset( $show['hidden'] ) || isset( $show['!hidden'] ) || isset( $prop['hidden'] ) ) {
-			$this->addOption( 'STRAIGHT_JOIN' );
-			$this->addTables( [ 'page', 'page_props' ] );
-			$this->addFieldsIf( 'pp_propname', isset( $prop['hidden'] ) );
-			$this->addJoinConds( [
-				'page' => [ 'LEFT JOIN', [
-					'page_namespace' => NS_CATEGORY,
-					'page_title = cl_to' ] ],
-				'page_props' => [ 'LEFT JOIN', [
-					'pp_page=page_id',
-					'pp_propname' => 'hiddencat' ] ]
-			] );
-			if ( isset( $show['hidden'] ) ) {
-				$this->addWhere( $this->getDB()->expr( 'pp_propname', '!=', null ) );
-			} elseif ( isset( $show['!hidden'] ) ) {
-				$this->addWhere( [ 'pp_propname' => null ] );
+		if ( isset( $prop['timestamp'] ) ) {
+			$fields[] = 'cl_timestamp';
+		}
+
+		$isFirstBatch = true;
+		$loopCount = 0;
+		$maxLoops = 20;
+		while ( count( $filteredRows ) < $params['limit'] + 1 ) {
+			if ( $loopCount > $maxLoops ) {
+				// Safety limit to prevent excessive iterations
+				break;
 			}
+
+			$queryBuilder = $categoryLinksDb->newSelectQueryBuilder()
+				->select( $fields )
+				->from( 'categorylinks' )
+				->join( 'linktarget', null, 'cl_target_id = lt_id' )
+				->where( [ 'cl_from' => array_keys( $pages ), 'lt_namespace' => NS_CATEGORY ] )
+				->caller( __METHOD__ );
+
+			if ( $cats !== [] ) {
+				$queryBuilder->andWhere( [ 'lt_title' => $cats ] );
+			}
+
+			if ( $continueFrom !== null ) {
+				// Use strict comparison for subsequent batches to skip the continue row
+				if ( $isFirstBatch ) {
+					$op = $params['dir'] == 'descending' ? '<=' : '>=';
+				} else {
+					$op = $params['dir'] == 'descending' ? '<' : '>';
+				}
+				$queryBuilder->andWhere( $categoryLinksDb->buildComparison( $op, [
+					'cl_from' => $continueFrom[0],
+					'lt_title' => $continueFrom[1],
+				] ) );
+			}
+
+			$sort = ( $params['dir'] == 'descending' ? ' DESC' : '' );
+			if ( count( $pages ) === 1 ) {
+				$queryBuilder->orderBy( 'lt_title' . $sort );
+			} else {
+				$queryBuilder->orderBy( [ 'cl_from' . $sort, 'lt_title' . $sort ] );
+			}
+			$queryBuilder->limit( $params['limit'] + 1 );
+
+			$res = $queryBuilder->fetchResultSet();
+
+			$isFirstBatch = false;
+
+			$batchRows = [];
+			$categories = [];
+
+			foreach ( $res as $row ) {
+				$batchRows[] = $row;
+				$categories[] = $row->lt_title;
+			}
+
+			if ( $categories === [] ) {
+				// No more rows available
+				break;
+			}
+
+			if ( $needHidden ) {
+				$hiddenQueryBuilder = $db->newSelectQueryBuilder()
+					->select( [ 'pp_page', 'pp_propname', 'page_title' ] )
+					->from( 'page_props' )
+					->join( 'page', null, 'page_id = pp_page' )
+					->where( [
+						'pp_propname' => 'hiddencat',
+						'page_namespace' => NS_CATEGORY,
+						'page_title' => $categories
+					] )
+					->caller( __METHOD__ );
+
+				$hiddenRes = $hiddenQueryBuilder->fetchResultSet();
+
+				foreach ( $hiddenRes as $hiddenRow ) {
+					$hiddenCategories[$hiddenRow->page_title] = true;
+				}
+			}
+
+			if ( $needFiltering ) {
+				foreach ( $batchRows as $row ) {
+					if ( isset( $show['hidden'] ) === isset( $hiddenCategories[$row->lt_title] ) ) {
+						$filteredRows[] = $row;
+					}
+				}
+			} else {
+				$filteredRows = array_merge( $filteredRows, $batchRows );
+			}
+
+			if ( count( $batchRows ) < $params['limit'] + 1 ) {
+				break;
+			}
+
+			$loopCount++;
+			$lastRow = end( $batchRows );
+			$continueFrom = [ $lastRow->cl_from, $lastRow->lt_title ];
 		}
 
-		$sort = ( $params['dir'] == 'descending' ? ' DESC' : '' );
-		// Don't order by cl_from if it's constant in the WHERE clause
-		if ( count( $pages ) === 1 ) {
-			$this->addOption( 'ORDER BY', 'cl_to' . $sort );
-		} else {
-			$this->addOption( 'ORDER BY', [
-				'cl_from' . $sort,
-				'cl_to' . $sort
-			] );
-		}
-		$this->addOption( 'LIMIT', $params['limit'] + 1 );
-
-		$res = $this->select( __METHOD__ );
+		$this->resetVirtualDomain();
 
 		$count = 0;
 		if ( $resultPageSet === null ) {
-			foreach ( $res as $row ) {
+			foreach ( $filteredRows as $row ) {
 				if ( ++$count > $params['limit'] ) {
 					// We've reached the one extra which shows that
 					// there are additional pages to be had. Stop here...
-					$this->setContinueEnumParameter( 'continue', $row->cl_from . '|' . $row->cl_to );
+					$this->setContinueEnumParameter( 'continue', $row->cl_from . '|' . $row->lt_title );
 					break;
 				}
 
-				$title = Title::makeTitle( NS_CATEGORY, $row->cl_to );
+				$title = Title::makeTitle( NS_CATEGORY, $row->lt_title );
 				$vals = [];
 				ApiQueryBase::addTitleInfo( $vals, $title );
 				if ( isset( $prop['sortkey'] ) ) {
@@ -153,34 +210,35 @@ class ApiQueryCategories extends ApiQueryGeneratorBase {
 					$vals['sortkeyprefix'] = $row->cl_sortkey_prefix;
 				}
 				if ( isset( $prop['timestamp'] ) ) {
-					$vals['timestamp'] = wfTimestamp( TS_ISO_8601, $row->cl_timestamp );
+					$vals['timestamp'] = wfTimestamp( TS::ISO_8601, $row->cl_timestamp );
 				}
 				if ( isset( $prop['hidden'] ) ) {
-					$vals['hidden'] = $row->pp_propname !== null;
+					$vals['hidden'] = isset( $hiddenCategories[$row->lt_title] );
 				}
 
 				$fit = $this->addPageSubItem( $row->cl_from, $vals );
 				if ( !$fit ) {
-					$this->setContinueEnumParameter( 'continue', $row->cl_from . '|' . $row->cl_to );
+					$this->setContinueEnumParameter( 'continue', $row->cl_from . '|' . $row->lt_title );
 					break;
 				}
 			}
 		} else {
 			$titles = [];
-			foreach ( $res as $row ) {
+			foreach ( $filteredRows as $row ) {
 				if ( ++$count > $params['limit'] ) {
 					// We've reached the one extra which shows that
 					// there are additional pages to be had. Stop here...
-					$this->setContinueEnumParameter( 'continue', $row->cl_from . '|' . $row->cl_to );
+					$this->setContinueEnumParameter( 'continue', $row->cl_from . '|' . $row->lt_title );
 					break;
 				}
 
-				$titles[] = Title::makeTitle( NS_CATEGORY, $row->cl_to );
+				$titles[] = Title::makeTitle( NS_CATEGORY, $row->lt_title );
 			}
 			$resultPageSet->populateFromTitles( $titles );
 		}
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'prop' => [
@@ -222,6 +280,7 @@ class ApiQueryCategories extends ApiQueryGeneratorBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&prop=categories&titles=Albert%20Einstein'
@@ -231,6 +290,7 @@ class ApiQueryCategories extends ApiQueryGeneratorBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Categories';
 	}

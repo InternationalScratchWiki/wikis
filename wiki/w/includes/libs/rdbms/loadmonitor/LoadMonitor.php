@@ -1,34 +1,18 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms;
 
-use Liuggio\StatsdClient\Factory\StatsdDataFactoryInterface;
 use Psr\Log\LoggerInterface;
-use Psr\Log\NullLogger;
 use RuntimeException;
 use Wikimedia\ObjectCache\BagOStuff;
 use Wikimedia\ObjectCache\IStoreKeyEncoder;
 use Wikimedia\ObjectCache\WANObjectCache;
 use Wikimedia\Rdbms\Platform\ISQLPlatform;
 use Wikimedia\ScopedCallback;
-use Wikimedia\Stats\NullStatsdDataFactory;
+use Wikimedia\Stats\StatsFactory;
 
 /**
  * Basic DB load monitor with no external dependencies
@@ -47,8 +31,8 @@ class LoadMonitor implements ILoadMonitor {
 	protected $wanCache;
 	/** @var LoggerInterface */
 	protected $logger;
-	/** @var StatsdDataFactoryInterface */
-	protected $statsd;
+	/** @var StatsFactory */
+	protected $statsFactory;
 	/** @var int|float */
 	private $maxConnCount;
 	private int $totalConnectionsAdjustment;
@@ -63,19 +47,26 @@ class LoadMonitor implements ILoadMonitor {
 	private const VERSION = 3;
 
 	/** Target time-till-refresh for DB server states */
-	private const STATE_TARGET_TTL = 10;
+	private const STATE_TARGET_TTL = 15;
 	/** Seconds to persist DB server states on cache (fresh or stale) */
 	private const STATE_PRESERVE_TTL = 60;
 
 	/**
 	 * @inheritDoc
 	 */
-	public function __construct( ILoadBalancer $lb, BagOStuff $srvCache, WANObjectCache $wCache, $options ) {
+	public function __construct(
+		ILoadBalancer $lb,
+		BagOStuff $srvCache,
+		WANObjectCache $wCache,
+		LoggerInterface $logger,
+		StatsFactory $statsFactory,
+		$options
+	) {
 		$this->lb = $lb;
 		$this->srvCache = $srvCache;
 		$this->wanCache = $wCache;
-		$this->logger = new NullLogger();
-		$this->statsd = new NullStatsdDataFactory();
+		$this->logger = $logger;
+		$this->statsFactory = $statsFactory;
 		if ( isset( $options['maxConnCount'] ) ) {
 			$this->maxConnCount = (int)( $options['maxConnCount'] );
 		} else {
@@ -85,12 +76,8 @@ class LoadMonitor implements ILoadMonitor {
 		$this->totalConnectionsAdjustment = (int)( $options['totalConnectionsAdjustment'] ?? 10 );
 	}
 
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
-	}
-
-	public function setStatsdDataFactory( StatsdDataFactoryInterface $statsFactory ) {
-		$this->statsd = $statsFactory;
 	}
 
 	public function scaleLoads( array &$weightByServer ) {
@@ -121,7 +108,7 @@ class LoadMonitor implements ILoadMonitor {
 		}
 
 		if ( $circuitBreakingEnabled ) {
-			throw new DBUnexpectedError(
+			throw new DBConnectionError(
 				null, 'Database servers in ' . $this->lb->getClusterName() . ' are overloaded. ' .
 				'In order to protect application servers, the circuit breaking to databases of this section ' .
 				'have been activated. Please try again a few seconds.'
@@ -174,7 +161,7 @@ class LoadMonitor implements ILoadMonitor {
 		return $stateByServerIndex;
 	}
 
-	protected function getStateFromWanCache( $i, ?array $srvPrevState ) {
+	protected function getStateFromWanCache( int $i, ?array $srvPrevState ): array {
 		$hit = true;
 		$key = $this->makeStateKey( $this->wanCache, $i );
 		$state = $this->wanCache->getWithSetCallback(
@@ -201,7 +188,7 @@ class LoadMonitor implements ILoadMonitor {
 		return $state;
 	}
 
-	protected function makeStateKey( IStoreKeyEncoder $cache, int $i ) {
+	protected function makeStateKey( IStoreKeyEncoder $cache, int $i ): string {
 		return $cache->makeGlobalKey(
 			'rdbms-gauge',
 			self::VERSION,
@@ -219,7 +206,6 @@ class LoadMonitor implements ILoadMonitor {
 	 * @throws DBAccessError
 	 */
 	protected function computeServerState( int $i, ?array $previousState ) {
-		$startTime = $this->getCurrentTime();
 		// Double check for circular recursion in computeServerStates()/getWeightScale().
 		// Mainly, connection attempts should use LoadBalancer::getServerConnection()
 		// rather than something that will pick a server based on the server states.
@@ -246,7 +232,7 @@ class LoadMonitor implements ILoadMonitor {
 		if ( $conn ) {
 			try {
 				$connCount = $this->getConnCountForDb( $conn );
-			} catch ( DBError $e ) {
+			} catch ( DBError ) {
 				$connCount = false;
 			}
 		} else {
@@ -271,7 +257,11 @@ class LoadMonitor implements ILoadMonitor {
 				[ 'db_server' => $serverName ]
 			);
 		} else {
-			$this->statsd->timing( "loadbalancer.connCount.$cluster.$statServerName", $connCount );
+			$this->statsFactory->getGauge( 'rdbms_open_connection_total' )
+				->setLabel( 'db_cluster', $cluster )
+				->setLabel( 'db_server', $serverName )
+				->set( (int)$connCount );
+
 			if ( $connCount > $this->maxConnCount ) {
 				$this->logger->warning(
 					"Server {db_server} has {conn_count} open connections (>= {max_conn})",
@@ -313,10 +303,8 @@ class LoadMonitor implements ILoadMonitor {
 		return $this->getCurrentTime() - $state[self::STATE_AS_OF] < self::STATE_TARGET_TTL;
 	}
 
-	/**
-	 * @return ScopedCallback
-	 */
-	private function acquireServerStatesLoopGuard() {
+	#[\NoDiscard]
+	private function acquireServerStatesLoopGuard(): ScopedCallback {
 		if ( $this->serverStatesKeyLocked ) {
 			throw new RuntimeException(
 				"Circular recursion detected while regenerating server states cache. " .

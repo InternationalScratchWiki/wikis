@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Media\Hook;
 
-use ThumbnailImage;
+use MediaWiki\Media\ThumbnailImage;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -27,3 +27,6 @@ interface ThumbnailBeforeProduceHTMLHook {
 		&$linkAttribs
 	);
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ThumbnailBeforeProduceHTMLHook::class, 'MediaWiki\\Hook\\ThumbnailBeforeProduceHTMLHook' );

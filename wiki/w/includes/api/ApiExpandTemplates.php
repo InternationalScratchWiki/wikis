@@ -2,21 +2,7 @@
 /**
  * Copyright © 2007 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -38,18 +24,14 @@ use Wikimedia\ParamValidator\ParamValidator;
  * @ingroup API
  */
 class ApiExpandTemplates extends ApiBase {
-	private RevisionStore $revisionStore;
-	private ParserFactory $parserFactory;
 
 	public function __construct(
 		ApiMain $main,
 		string $action,
-		RevisionStore $revisionStore,
-		ParserFactory $parserFactory
+		private readonly RevisionStore $revisionStore,
+		private readonly ParserFactory $parserFactory,
 	) {
 		parent::__construct( $main, $action );
-		$this->revisionStore = $revisionStore;
-		$this->parserFactory = $parserFactory;
 	}
 
 	public function execute() {
@@ -91,7 +73,7 @@ class ApiExpandTemplates extends ApiBase {
 				$this->dieWithError( [ 'apierror-nosuchrevid', $revid ] );
 			}
 			$pTitleObj = $titleObj;
-			$titleObj = Title::newFromLinkTarget( $rev->getPageAsLinkTarget() );
+			$titleObj = Title::newFromPageIdentity( $rev->getPage() );
 			if ( $titleProvided && !$titleObj->equals( $pTitleObj ) ) {
 				$this->addWarning( [ 'apierror-revwrongpage', $rev->getId(),
 					wfEscapeWikiText( $pTitleObj->getPrefixedText() ) ] );
@@ -118,7 +100,6 @@ class ApiExpandTemplates extends ApiBase {
 			$parser = $this->parserFactory->getInstance();
 			$parser->startExternalParse( $titleObj, $options, Parser::OT_PREPROCESS );
 			$dom = $parser->preprocessToDom( $params['text'] );
-			// @phan-suppress-next-line PhanUndeclaredMethodInCallable
 			if ( is_callable( [ $dom, 'saveXML' ] ) ) {
 				// @phan-suppress-next-line PhanUndeclaredMethod
 				$xml = $dom->saveXML();
@@ -178,8 +159,8 @@ class ApiExpandTemplates extends ApiBase {
 				if ( isset( $prop['volatile'] ) ) {
 					$retval['volatile'] = $frame->isVolatile();
 				}
-				if ( isset( $prop['ttl'] ) && $frame->getTTL() !== null ) {
-					$retval['ttl'] = $frame->getTTL();
+				if ( isset( $prop['ttl'] ) && $p_output->hasReducedExpiry() ) {
+					$retval['ttl'] = $p_output->getCacheExpiry();
 				}
 				if ( isset( $prop['wikitext'] ) ) {
 					$retval['wikitext'] = $wikitext;
@@ -211,6 +192,7 @@ class ApiExpandTemplates extends ApiBase {
 		$result->addValue( null, $this->getModuleName(), $retval );
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'title' => null,
@@ -245,6 +227,7 @@ class ApiExpandTemplates extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=expandtemplates&text={{Project:Sandbox}}'
@@ -252,6 +235,7 @@ class ApiExpandTemplates extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Expandtemplates';
 	}

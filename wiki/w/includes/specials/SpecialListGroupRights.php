@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -22,13 +8,17 @@ namespace MediaWiki\Specials;
 
 use MediaWiki\Html\Html;
 use MediaWiki\Language\ILanguageConverter;
-use MediaWiki\Languages\LanguageConverterFactory;
+use MediaWiki\Language\LanguageConverterFactory;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Message\Message;
 use MediaWiki\Parser\Sanitizer;
 use MediaWiki\Permissions\GroupPermissionsLookup;
 use MediaWiki\SpecialPage\SpecialPage;
+use MediaWiki\Specials\Helpers\UserRequirementsConditionFormatterTrait;
 use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
+use MediaWiki\Title\TitleValue;
+use MediaWiki\User\RestrictedUserGroupConfigReader;
 use MediaWiki\User\User;
 use MediaWiki\User\UserGroupManager;
 use MediaWiki\User\UserGroupMembership;
@@ -43,28 +33,22 @@ use MediaWiki\User\UserGroupMembership;
  */
 class SpecialListGroupRights extends SpecialPage {
 
-	private NamespaceInfo $nsInfo;
-	private UserGroupManager $userGroupManager;
-	private ILanguageConverter $languageConverter;
-	private GroupPermissionsLookup $groupPermissionsLookup;
+	use UserRequirementsConditionFormatterTrait;
 
-	/**
-	 * @param NamespaceInfo $nsInfo
-	 * @param UserGroupManager $userGroupManager
-	 * @param LanguageConverterFactory $languageConverterFactory
-	 * @param GroupPermissionsLookup $groupPermissionsLookup
-	 */
+	public const RESTRICTED_GROUPS_SECTION_ID = 'restricted_groups';
+	private const RESTRICTED_GROUPS_ID_PREFIX = 'group_restrictions-';
+
+	private readonly ILanguageConverter $languageConverter;
+
 	public function __construct(
-		NamespaceInfo $nsInfo,
-		UserGroupManager $userGroupManager,
+		private readonly NamespaceInfo $nsInfo,
+		private readonly UserGroupManager $userGroupManager,
 		LanguageConverterFactory $languageConverterFactory,
-		GroupPermissionsLookup $groupPermissionsLookup
+		private readonly GroupPermissionsLookup $groupPermissionsLookup,
+		private readonly RestrictedUserGroupConfigReader $restrictedUserGroupConfigReader,
 	) {
 		parent::__construct( 'Listgrouprights' );
-		$this->nsInfo = $nsInfo;
-		$this->userGroupManager = $userGroupManager;
 		$this->languageConverter = $languageConverterFactory->getLanguageConverter( $this->getContentLanguage() );
-		$this->groupPermissionsLookup = $groupPermissionsLookup;
 	}
 
 	/**
@@ -82,7 +66,7 @@ class SpecialListGroupRights extends SpecialPage {
 		$out->wrapWikiMsg( "<div class=\"mw-listgrouprights-key\">\n$1\n</div>", 'listgrouprights-key' );
 
 		$out->addHTML(
-			Html::openElement( 'table', [ 'class' => 'wikitable mw-listgrouprights-table' ] ) .
+			Html::openElement( 'table', [ 'class' => [ 'wikitable', 'mw-listgrouprights-table' ] ] ) .
 				'<tr>' .
 				Html::element( 'th', [], $this->msg( 'listgrouprights-group' )->text() ) .
 				Html::element( 'th', [], $this->msg( 'listgrouprights-rights' )->text() ) .
@@ -102,6 +86,7 @@ class SpecialListGroupRights extends SpecialPage {
 
 		$linkRenderer = $this->getLinkRenderer();
 		$lang = $this->getLanguage();
+		$restrictedGroups = $this->restrictedUserGroupConfigReader->getConfig();
 
 		foreach ( $allGroups as $group ) {
 			$permissions = $this->groupPermissionsLookup->getGrantedPermissions( $group );
@@ -124,7 +109,7 @@ class SpecialListGroupRights extends SpecialPage {
 				);
 			}
 
-			$groupWithParentheses = $this->msg( 'parentheses' )->rawParams( $group )->escaped();
+			$groupWithParentheses = $this->msg( 'parentheses' )->plaintextParams( $group )->escaped();
 			$groupname = "<br /><code>$groupWithParentheses</code>";
 
 			if ( $group === 'user' ) {
@@ -145,6 +130,16 @@ class SpecialListGroupRights extends SpecialPage {
 				$grouplink = '';
 			}
 
+			$restrictionsLink = '';
+			if ( array_key_exists( $group, $restrictedGroups ) && $restrictedGroups[$group]->hasAnyConditions() ) {
+				$restrictionsSection = Sanitizer::escapeIdForAttribute( self::RESTRICTED_GROUPS_ID_PREFIX . $group );
+				$restrictionsLink = Html::rawElement( 'p', [],
+					$this->msg( 'listgrouprights-restricted' )
+						->params( '#' . $restrictionsSection )
+						->parse()
+				);
+			}
+
 			$revoke = $this->groupPermissionsLookup->getRevokedPermissions( $group );
 			$addgroups = $addGroups[$group] ?? [];
 			$removegroups = $removeGroups[$group] ?? [];
@@ -153,7 +148,7 @@ class SpecialListGroupRights extends SpecialPage {
 
 			$id = $group == '*' ? false : Sanitizer::escapeIdForAttribute( $group );
 			$out->addHTML( Html::rawElement( 'tr', [ 'id' => $id ], "
-				<td>$grouppage$groupname$grouplink</td>
+				<td>$grouppage$groupname$grouplink$restrictionsLink</td>
 					<td>" .
 					$this->formatPermissions( $permissions, $revoke, $addgroups, $removegroups,
 						$addgroupsSelf, $removegroupsSelf ) .
@@ -162,6 +157,7 @@ class SpecialListGroupRights extends SpecialPage {
 			) );
 		}
 		$out->addHTML( Html::closeElement( 'table' ) );
+		$this->outputRestrictedGroupsConfig();
 		$this->outputNamespaceProtectionInfo();
 	}
 
@@ -244,6 +240,100 @@ class SpecialListGroupRights extends SpecialPage {
 		$out->addHTML( Html::closeElement( 'table' ) );
 	}
 
+	private function outputRestrictedGroupsConfig() {
+		$out = $this->getOutput();
+		$restrictedGroups = $this->restrictedUserGroupConfigReader->getConfig();
+
+		$allGroups = array_merge(
+			$this->userGroupManager->listAllGroups(),
+			$this->userGroupManager->listAllImplicitGroups()
+		);
+		$restrictedGroups = array_filter(
+			$restrictedGroups,
+			static fn ( $restriction, $group ) => in_array( $group, $allGroups ) && $restriction->hasAnyConditions(),
+			ARRAY_FILTER_USE_BOTH
+		);
+
+		if ( !$restrictedGroups ) {
+			return;
+		}
+
+		$header = $this->msg( 'listgrouprights-restrictedgroups-header' )->text();
+		$out->addHTML(
+			Html::element( 'h2', [
+				'id' => Sanitizer::escapeIdForAttribute( self::RESTRICTED_GROUPS_SECTION_ID )
+			], $header ) .
+			Html::openElement( 'table', [ 'class' => 'wikitable mw-listgrouprights-table' ] ) .
+			Html::rawElement( 'tr', [],
+				Html::element(
+					'th',
+					[],
+					$this->msg( 'listgrouprights-group' )->text()
+				) .
+				Html::element(
+					'th',
+					[],
+					$this->msg( 'listgrouprights-restrictedgroups-config' )->text()
+				)
+			)
+		);
+		ksort( $restrictedGroups );
+
+		$lang = $this->getLanguage();
+		$linkRenderer = $this->getLinkRenderer();
+		foreach ( $restrictedGroups as $group => $groupConfig ) {
+			$out->addHTML(
+				Html::openElement(
+					'tr',
+					[ 'id' => Sanitizer::escapeIdForAttribute( self::RESTRICTED_GROUPS_ID_PREFIX . $group ) ]
+				) .
+				Html::rawElement(
+					'td',
+					[],
+					$linkRenderer->makeKnownLink(
+						new TitleValue( NS_SPECIAL, $this->getLocalName(), $group ),
+						$lang->getGroupName( $group )
+					)
+				) .
+				Html::openElement( 'td' )
+			);
+
+			$conditionsParts = [];
+			$memberConditions = $groupConfig->getMemberConditions();
+			if ( $memberConditions ) {
+				$memberHtml = $this->msg( 'listgrouprights-restrictedgroups-memberconditions' )->parse();
+				$memberHtml .= Html::rawElement( 'ul', [],
+					Html::rawElement( 'li', [], $this->formatCondition( $memberConditions ) )
+				);
+				$conditionsParts[] = $memberHtml;
+			}
+			$updaterConditions = $groupConfig->getUpdaterConditions();
+			if ( $updaterConditions ) {
+				$updaterHtml = $this->msg( 'listgrouprights-restrictedgroups-updaterconditions' )->parse();
+				$updaterHtml .= Html::rawElement( 'ul', [],
+					Html::rawElement( 'li', [], $this->formatCondition( $updaterConditions ) )
+				);
+				$conditionsParts[] = $updaterHtml;
+			}
+			if ( $groupConfig->canBeIgnored() ) {
+				$conditionsParts[] = $this->msg( 'listgrouprights-restrictedgroups-bypassable' )
+					->params( User::getRightDescription( 'ignore-restricted-groups' ) )
+					->rawParams( Html::element( 'code', [], 'ignore-restricted-groups' ) )
+					->parse();
+			}
+			if ( $groupConfig->allowsAutomaticDemotion() ) {
+				$conditionsParts[] = $this->msg( 'listgrouprights-restrictedgroups-autodemotion' )->parse();
+			}
+			$out->addHTML( implode( '', $conditionsParts ) );
+
+			$out->addHTML(
+				Html::closeElement( 'td' ) .
+				Html::closeElement( 'tr' )
+			);
+		}
+		$out->addHTML( Html::closeElement( 'table' ) );
+	}
+
 	/**
 	 * Create a user-readable list of permissions from the given array.
 	 *
@@ -281,7 +371,6 @@ class SpecialListGroupRights extends SpecialPage {
 
 		sort( $r );
 
-		$lang = $this->getLanguage();
 		$allGroups = $this->userGroupManager->listAllGroups();
 
 		$changeGroups = [
@@ -307,7 +396,7 @@ class SpecialListGroupRights extends SpecialPage {
 					// For grep: listgrouprights-addgroup, listgrouprights-removegroup,
 					// listgrouprights-addgroup-self, listgrouprights-removegroup-self
 					$r[] = $this->msg( 'listgrouprights-' . $messageKey,
-						$lang->listToText( $groupLinks ), count( $changeGroup ) )->parse();
+						Message::listParam( $groupLinks ), count( $changeGroup ) )->parse();
 				}
 			}
 		}
@@ -319,10 +408,13 @@ class SpecialListGroupRights extends SpecialPage {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'users';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialListGroupRights::class, 'SpecialListGroupRights' );
+// @codeCoverageIgnoreEnd

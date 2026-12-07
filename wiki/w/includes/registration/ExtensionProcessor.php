@@ -81,6 +81,7 @@ class ExtensionProcessor implements Processor {
 	 */
 	protected const CORE_ATTRIBS = [
 		'ParsoidModules',
+		'RestModuleFiles',
 		'RestRoutes',
 		'SkinOOUIThemes',
 		'SkinCodexThemes',
@@ -91,6 +92,11 @@ class ExtensionProcessor implements Processor {
 		'TempUserSerialMappings',
 		'DatabaseVirtualDomains',
 		'UserOptionsStoreProviders',
+		'NotificationHandlers',
+		'NotificationMiddleware',
+		'RecentChangeSources',
+		'ShadowPageProviders',
+		'CodeHighlightProviders',
 		'LogParamsAllowedClasses',
 	];
 
@@ -101,6 +107,7 @@ class ExtensionProcessor implements Processor {
 	 * @see getExtractedInfo
 	 */
 	protected const MERGE_STRATEGIES = [
+		'wgAddGroups' => 'array_merge_recursive',
 		'wgAuthManagerAutoConfig' => 'array_plus_2d',
 		'wgCapitalLinkOverrides' => 'array_plus',
 		'wgExtraGenderNamespaces' => 'array_plus',
@@ -112,6 +119,7 @@ class ExtensionProcessor implements Processor {
 		'wgNamespacesWithSubpages' => 'array_plus',
 		'wgPasswordPolicy' => 'array_merge_recursive',
 		'wgRateLimits' => 'array_plus_2d',
+		'wgRemoveGroups' => 'array_merge_recursive',
 		'wgRevokePermissions' => 'array_plus_2d',
 	];
 
@@ -148,6 +156,7 @@ class ExtensionProcessor implements Processor {
 		'TranslationAliasesDirs',
 		'ForeignResourcesDir',
 		'Hooks',
+		'DomainEventIngresses',
 		'MessagePosterModule',
 		'MessagesDirs',
 		'OOUIThemePaths',
@@ -184,12 +193,12 @@ class ExtensionProcessor implements Processor {
 	 *
 	 * Keyed by the name of the extension that it belongs to
 	 *
-	 * @var callable[]
+	 * @var array<string,callable>
 	 */
 	protected $callbacks = [];
 
 	/**
-	 * @var array
+	 * @var array<string,array<string,mixed>> Indexed by extension name and self::CREDIT_ATTRIBS
 	 */
 	protected $credits = [];
 
@@ -198,7 +207,7 @@ class ExtensionProcessor implements Processor {
 	 * Each element is an array of strings.
 	 * 'files' is just a list, 'classes' and 'namespaces' are associative.
 	 *
-	 * @var string[][]
+	 * @var array{files: string[], classes: array<string,string>, namespaces: array<string,string>}
 	 */
 	protected $autoload = [
 		'files' => [],
@@ -210,7 +219,7 @@ class ExtensionProcessor implements Processor {
 	 * Autoloader information for development.
 	 * Same structure as $autoload.
 	 *
-	 * @var string[][]
+	 * @var array{files: string[], classes: array<string,string>, namespaces: array<string,string>}
 	 */
 	protected $autoloadDev = [
 		'files' => [],
@@ -230,7 +239,7 @@ class ExtensionProcessor implements Processor {
 	 * Extension attributes, keyed by name =>
 	 *  settings.
 	 *
-	 * @var array
+	 * @var array<string,array>
 	 */
 	protected $extAttributes = [];
 
@@ -260,8 +269,8 @@ class ExtensionProcessor implements Processor {
 	public function extractInfo( $path, array $info, $version ) {
 		$dir = dirname( $path );
 		$this->extractHooks( $info, $path );
+		$this->extractDomainEventIngresses( $info, $path );
 		$this->extractExtensionMessagesFiles( $dir, $info );
-		$this->extractRestModuleFiles( $dir, $info );
 		$this->extractMessagesDirs( $dir, $info );
 		$this->extractTranslationAliasesDirs( $dir, $info );
 		$this->extractSkins( $dir, $info );
@@ -269,6 +278,7 @@ class ExtensionProcessor implements Processor {
 		$this->extractNamespaces( $info );
 		$this->extractImplicitRights( $info );
 		$this->extractResourceLoaderModules( $dir, $info );
+		$this->extractInstallerTasks( $dir, $info );
 		if ( isset( $info['ServiceWiringFiles'] ) ) {
 			$this->extractPathBasedGlobal(
 				'wgServiceWiringFiles',
@@ -301,7 +311,15 @@ class ExtensionProcessor implements Processor {
 						'class' => $className,
 					];
 				}
-				$module['name'] = $name;
+				$module['name'] ??= $name;
+				$module['extension-name'] = $name;
+			}
+		}
+
+		// Prepend path to REST module files
+		if ( isset( $info['RestModuleFiles'] ) ) {
+			foreach ( $info['RestModuleFiles'] as &$file ) {
+				$file = "$dir/$file";
 			}
 		}
 
@@ -351,6 +369,7 @@ class ExtensionProcessor implements Processor {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getExtractedInfo( bool $includeDev = false ) {
 		// Make sure the merge strategies are set
 		foreach ( $this->globals as $key => $val ) {
@@ -389,6 +408,7 @@ class ExtensionProcessor implements Processor {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getRequirements( array $info, $includeDev ) {
 		// Quick shortcuts
 		if ( !$includeDev || !isset( $info['dev-requires'] ) ) {
@@ -570,9 +590,21 @@ class ExtensionProcessor implements Processor {
 	}
 
 	/**
-	 * Register namespaces with the appropriate global settings
+	 * Extract domain event subscribers.
 	 *
-	 * @param array $info
+	 * @param array $info attributes and associated values from extension.json
+	 * @param string $path path to extension.json
+	 */
+	protected function extractDomainEventIngresses( array $info, string $path ) {
+		$this->attributes['DomainEventIngresses'] ??= [];
+		foreach ( $info['DomainEventIngresses'] ?? [] as $subscriber ) {
+			$subscriber['extensionPath'] = $path;
+			$this->attributes['DomainEventIngresses'][] = $subscriber;
+		}
+	}
+
+	/**
+	 * Register namespaces with the appropriate global settings
 	 */
 	protected function extractNamespaces( array $info ) {
 		if ( isset( $info['namespaces'] ) ) {
@@ -618,7 +650,7 @@ class ExtensionProcessor implements Processor {
 		}
 	}
 
-	protected function extractResourceLoaderModules( $dir, array $info ) {
+	protected function extractResourceLoaderModules( string $dir, array $info ) {
 		$defaultPaths = $info['ResourceFileModulePaths'] ?? false;
 		if ( isset( $defaultPaths['localBasePath'] ) ) {
 			if ( $defaultPaths['localBasePath'] === '' ) {
@@ -658,7 +690,7 @@ class ExtensionProcessor implements Processor {
 					$data['localBasePath'] = "$dir/{$data['localBasePath']}";
 				}
 			}
-			$this->attributes['QUnitTestModules']["test.{$info['name']}"] = $data;
+			$this->attributes['QUnitTestModule']["test.{$info['name']}"] = $data;
 		}
 
 		if ( isset( $info['MessagePosterModule'] ) ) {
@@ -675,21 +707,12 @@ class ExtensionProcessor implements Processor {
 		}
 	}
 
-	protected function extractExtensionMessagesFiles( $dir, array $info ) {
+	protected function extractExtensionMessagesFiles( string $dir, array $info ) {
 		if ( isset( $info['ExtensionMessagesFiles'] ) ) {
 			foreach ( $info['ExtensionMessagesFiles'] as &$file ) {
 				$file = "$dir/$file";
 			}
 			$this->globals["wgExtensionMessagesFiles"] += $info['ExtensionMessagesFiles'];
-		}
-	}
-
-	protected function extractRestModuleFiles( $dir, array $info ) {
-		$var = MainConfigNames::RestAPIAdditionalRouteFiles;
-		if ( isset( $info['RestModuleFiles'] ) ) {
-			foreach ( $info['RestModuleFiles'] as &$file ) {
-				$this->globals["wg$var"][] = "$dir/$file";
-			}
 		}
 	}
 
@@ -745,8 +768,6 @@ class ExtensionProcessor implements Processor {
 
 	/**
 	 * Extract any user rights that should be granted implicitly.
-	 *
-	 * @param array $info
 	 */
 	protected function extractImplicitRights( array $info ) {
 		// Rate limits are only configurable for rights that are either in wgImplicitRights
@@ -823,6 +844,18 @@ class ExtensionProcessor implements Processor {
 		}
 	}
 
+	protected function extractInstallerTasks( string $path, array $info ): void {
+		if ( isset( $info['InstallerTasks'] ) ) {
+			// Use a fixed path for the schema base path for now. This could be
+			// made configurable if there were a use case for that.
+			$schemaBasePath = $path . '/sql';
+			foreach ( $info['InstallerTasks'] as $taskSpec ) {
+				$this->attributes['InstallerTasks'][]
+					= $taskSpec + [ 'schemaBasePath' => $schemaBasePath ];
+			}
+		}
+	}
+
 	/**
 	 * Set configuration settings for manifest_version == 1
 	 *
@@ -851,13 +884,17 @@ class ExtensionProcessor implements Processor {
 	 *
 	 * @param string[] $value
 	 * @param string $dir
+	 * @param bool $ensurePathSuffix
 	 *
 	 * @return string[]
 	 */
-	private function applyPath( array $value, string $dir ): array {
+	private function applyPath( array $value, string $dir, bool $ensurePathSuffix = false ): array {
 		$result = [];
 
 		foreach ( $value as $k => $v ) {
+			if ( $ensurePathSuffix && !str_ends_with( $v, '/' ) ) {
+				$v .= '/';
+			}
 			$result[$k] = $dir . '/' . $v;
 		}
 
@@ -892,10 +929,6 @@ class ExtensionProcessor implements Processor {
 					$value[ExtensionRegistry::MERGE_STRATEGY] = $data['merge_strategy'];
 				}
 				$this->addConfigGlobal( "$prefix$key", $value, $info['name'] );
-				$data['providedby'] = $info['name'];
-				if ( isset( $info['ConfigRegistry'][0] ) ) {
-					$data['configregistry'] = array_keys( $info['ConfigRegistry'] )[0];
-				}
 			}
 		}
 	}
@@ -924,7 +957,7 @@ class ExtensionProcessor implements Processor {
 		$this->globals[$key] = $value;
 	}
 
-	protected function extractPathBasedGlobal( $global, $dir, $paths ) {
+	protected function extractPathBasedGlobal( string $global, string $dir, array $paths ) {
 		foreach ( $paths as $path ) {
 			$this->globals[$global][] = "$dir/$path";
 		}
@@ -937,7 +970,6 @@ class ExtensionProcessor implements Processor {
 	 * @param string $name
 	 * @param array $value
 	 * @param array &$array
-	 *
 	 */
 	protected function storeToArrayRecursive( $path, $name, $value, &$array ) {
 		if ( !is_array( $value ) ) {
@@ -983,7 +1015,7 @@ class ExtensionProcessor implements Processor {
 	 *
 	 * @param bool $includeDev
 	 *
-	 * @return array[] The autoload info.
+	 * @return array{files: string[], classes: array<string,string>, namespaces: array<string,string>}
 	 */
 	public function getExtractedAutoloadInfo( bool $includeDev = false ): array {
 		$autoload = $this->autoload;
@@ -1008,10 +1040,6 @@ class ExtensionProcessor implements Processor {
 		return $autoload;
 	}
 
-	/**
-	 * @param array $info
-	 * @param string $dir
-	 */
 	private function extractAutoload( array $info, string $dir ) {
 		if ( isset( $info['load_composer_autoloader'] ) && $info['load_composer_autoloader'] === true ) {
 			$file = "$dir/vendor/autoload.php";
@@ -1026,7 +1054,7 @@ class ExtensionProcessor implements Processor {
 		}
 
 		if ( isset( $info['AutoloadNamespaces'] ) ) {
-			$paths = $this->applyPath( $info['AutoloadNamespaces'], $dir );
+			$paths = $this->applyPath( $info['AutoloadNamespaces'], $dir, true );
 			$this->autoload['namespaces'] += $paths;
 		}
 
@@ -1036,7 +1064,7 @@ class ExtensionProcessor implements Processor {
 		}
 
 		if ( isset( $info['TestAutoloadNamespaces'] ) ) {
-			$paths = $this->applyPath( $info['TestAutoloadNamespaces'], $dir );
+			$paths = $this->applyPath( $info['TestAutoloadNamespaces'], $dir, true );
 			$this->autoloadDev['namespaces'] += $paths;
 		}
 	}

@@ -6,6 +6,7 @@ namespace Wikimedia\Parsoid\Wt2Html\DOM\Processors;
 use Wikimedia\Assert\Assert;
 use Wikimedia\Parsoid\Config\Env;
 use Wikimedia\Parsoid\Core\ContentMetadataCollectorStringSets as CMCSS;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\Sanitizer;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\DOM\Element;
@@ -13,8 +14,7 @@ use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\Html2Wt\WTSUtils;
 use Wikimedia\Parsoid\NodeData\DataMw;
 use Wikimedia\Parsoid\NodeData\DataMwError;
-use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
+use Wikimedia\Parsoid\NodeData\TempData;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\Title;
@@ -24,15 +24,47 @@ use Wikimedia\Parsoid\Wt2Html\PegTokenizer;
 use Wikimedia\Parsoid\Wt2Html\Wt2HtmlDOMProcessor;
 
 class AddMediaInfo implements Wt2HtmlDOMProcessor {
+	// phpcs:disable Generic.Files.LineLength.TooLong
+
+	/**
+	 * Batch size to use for fetching page data to avoid exceeding LinkCache::MAX_SIZE
+	 * This should be synchronized with AddRedLinks::LINK_BATCH_SIZE
+	 * TODO(os): Merge both into one constant or refactor getPageInfo to already handle LINK_BATCH_SIZE itself
+	 */
+	private const LINK_BATCH_SIZE = 5000;
+
+	/**
+	 * @param Env $env
+	 * @param list<string> $titles
+	 * @return array<string,array>
+	 */
+	private static function getPageInfoBatched(
+		Env $env, array $titles
+	): array {
+		$pageInfo = [];
+		foreach (
+			array_chunk( $titles, self::LINK_BATCH_SIZE ) as $chunk
+		) {
+			$pageInfo = array_replace(
+				$pageInfo,
+				$env->getDataAccess()->getPageInfo(
+					$env->getPageConfig(),
+					$chunk
+				)
+			);
+		}
+		return $pageInfo;
+	}
+
 	/**
 	 * Extract the dimensions for media.
 	 *
 	 * @param Env $env
-	 * @param array $attrs
-	 * @param array $info
-	 * @phan-param array{size:array{height?:int,width?:int},format:string} $attrs
-	 * @return array
+	 * @param array{dims:array{height?:int,width?:int},format:string} $attrs
+	 * @param array{height:int,width:int,thumburl?:string,thumbheight?:int,thumbwidth?:int,mediatype:string,mustRender?:mixed} $info
+	 * @return array{height: int, width: int}
 	 */
+	// phpcs:enable Generic.Files.LineLength.TooLong
 	private static function handleSize( Env $env, array $attrs, array $info ): array {
 		$height = $info['height'];
 		$width = $info['width'];
@@ -59,6 +91,7 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 		if ( $info['mediatype'] === 'AUDIO' ) {
 			// FIXME: TMH uses 23 but VE wants 32
 			$height = /* height || */32; // Arguably, audio should respect a defined height
+			// FIXME: Default width should be scaled by the upright factor
 			$width = max( 35, $width ?: $env->getSiteConfig()->widthOption() );
 		}
 
@@ -266,6 +299,7 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 		$size = self::handleSize( $env, $attrs, $info );
 		DOMDataUtils::addNormalizedAttribute( $audio, 'height', (string)$size['height'], null, true );
 		DOMDataUtils::addNormalizedAttribute( $audio, 'width', (string)$size['width'], null, true );
+		// T133673: Inline style matches TMH
 		$audio->setAttribute( 'style', "width: {$size['width']}px;" );
 
 		// Hardcoded until defined heights are respected.
@@ -363,14 +397,37 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 		$doc = $span->ownerDocument;
 		$img = $doc->createElement( 'img' );
 
-		if ( $alt !== null ) {
-			$img->setAttribute( 'alt', $alt );
-		}
-
 		self::copyOverAttribute( $img, $span, 'resource' );
 
-		$img->setAttribute( 'src', self::getPath( $info ) );
-		$img->setAttribute( 'decoding', 'async' );
+		$imgAttribs = $info['thumbattribs'] ?? [
+			'decoding' => 'async',
+		];
+		// For attributes we copy over or use addNormalizedAttribute for,
+		// don't use the version from $imgAttribs
+		foreach ( [ 'width', 'height', 'resource', 'lang' ] as $name ) {
+			unset( $imgAttribs[$name] );
+		}
+		// override 'alt'
+		if ( $alt !== null ) {
+			$imgAttribs['alt'] = $alt;
+		}
+		// override 'src'
+		$imgAttribs['src'] = self::getPath( $info );
+		// Fill in srcset for "responsive" images if it is missing.
+		if ( empty( $imgAttribs['srcset'] ) && !empty( $info['responsiveUrls'] ) ) {
+			$candidates = [];
+			foreach ( $info['responsiveUrls'] as $density => $url ) {
+				$candidates[] = $url . ' ' . $density . 'x';
+			}
+			if ( $candidates ) {
+				$imgAttribs['srcset'] = implode( ', ', $candidates );
+			}
+		}
+
+		// Set image attributes
+		foreach ( $imgAttribs as $name => $value ) {
+			$img->setAttribute( $name, $value );
+		}
 
 		if ( $span->hasAttribute( 'lang' ) ) {
 			self::copyOverAttribute( $img, $span, 'lang' );
@@ -384,17 +441,6 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 		$size = self::handleSize( $env, $attrs, $info );
 		DOMDataUtils::addNormalizedAttribute( $img, 'height', (string)$size['height'], null, true );
 		DOMDataUtils::addNormalizedAttribute( $img, 'width', (string)$size['width'], null, true );
-
-		// Handle "responsive" images, i.e. srcset
-		if ( !empty( $info['responsiveUrls'] ) ) {
-			$candidates = [];
-			foreach ( $info['responsiveUrls'] as $density => $url ) {
-				$candidates[] = $url . ' ' . $density . 'x';
-			}
-			if ( $candidates ) {
-				$img->setAttribute( 'srcset', implode( ', ', $candidates ) );
-			}
-		}
 
 		return $img;
 	}
@@ -423,7 +469,9 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 			$errs = array_merge( $dataMw->errors, $errs );
 		}
 		$dataMw->errors = $errs;
-		if ( $alt !== null ) {
+		// Looks like $alt is "" for scenarios where the only
+		// content there is rendering-transparent
+		if ( $alt !== null && $alt !== "" ) {
 			DOMCompat::replaceChildren( $span, $span->ownerDocument->createTextNode( $alt ) );
 		}
 	}
@@ -440,16 +488,18 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 	}
 
 	private static function replaceAnchor(
-		Env $env, PegTokenizer $urlParser, Element $container,
+		Env $env, PegTokenizer $urlParser, array $errs,
 		Element $oldAnchor, array $attrs, DataMw $dataMw, bool $isImage,
-		?string $captionText, int $page, string $lang
+		?string $captionText, int $page, string $lang, bool $isManualThumb
 	): Element {
 		$doc = $oldAnchor->ownerDocument;
 		$attr = WTSUtils::getAttrFromDataMw( $dataMw, 'link', true );
 
-		if ( $isImage ) {
+		if ( $isImage || $errs ) {
 			$anchor = $doc->createElement( 'a' );
-			$addDescriptionLink = static function ( Title $title ) use ( $env, $anchor, $page, $lang ) {
+			$addDescriptionLink = static function ( Title $title ) use (
+				$env, $anchor, $page, $lang, $isManualThumb
+			): void {
 				$href = $env->makeLink( $title );
 				$qs = [];
 				if ( $page > 0 ) {
@@ -462,10 +512,14 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 					$href .= '?' . http_build_query( $qs );
 				}
 				$anchor->setAttribute( 'href', $href );
-				$anchor->setAttribute( 'class', 'mw-file-description' );
+				// The file description class is omitted to prevent MultimediaViewer
+				// from launching and instead direct to the file description page
+				if ( !$isManualThumb ) {
+					$anchor->setAttribute( 'class', 'mw-file-description' );
+				}
 			};
 			if ( $attr !== null ) {
-				$discard = true;
+				$discard = !$errs;
 				$val = $attr->value['txt'];
 				if ( $val === '' ) {
 					// No href if link= was specified
@@ -473,7 +527,6 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 				} elseif ( $urlParser->tokenizeURL( $val ) !== false ) {
 					// An external link!
 					$href = Sanitizer::cleanUrl( $env->getSiteConfig(), $val, 'external' );
-					$anchor->setAttribute( 'href', $href );
 					// Similar to AddLinkAttributes
 					$extLinkAttribs = $env->getExternalLinkAttribs( $href );
 					foreach ( $extLinkAttribs as $key => $val ) {
@@ -481,6 +534,8 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 							foreach ( $val as $v ) {
 								DOMUtils::addRel( $anchor, $v );
 							}
+						} elseif ( $key === 'class' ) {
+							DOMCompat::getClassList( $anchor )->add( ...$val );
 						} else {
 							$anchor->setAttribute( $key, $val );
 						}
@@ -526,6 +581,7 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 
 		$validContainers = [];
 		$files = [];
+		$limitFallbackTitles = [];
 
 		$containers = DOMCompat::querySelectorAll( $root, '[typeof*="mw:File"]' );
 
@@ -552,7 +608,7 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 				// during treebuiling.  Try to be a little lenient about that
 				// instead of bailing out
 				$anchor = $anchor->firstChild;
-				$anchorNodeName = DOMCompat::nodeName( $anchor );
+				$anchorNodeName = DOMUtils::nodeName( $anchor );
 				if ( $anchorNodeName !== 'a' ) {
 					$reopenedAFE[] = $anchor;
 				}
@@ -565,13 +621,13 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 				continue;
 			}
 			$span = $anchor->firstChild;
-			if ( !( $span instanceof Element && DOMCompat::nodeName( $span ) === 'span' ) ) {
+			if ( !( $span instanceof Element && DOMUtils::nodeName( $span ) === 'span' ) ) {
 				$env->log( 'error', 'Unexpected structure when adding media info.' );
 				continue;
 			}
 			$caption = $anchor->nextSibling;
 			$isInlineMedia = WTUtils::isInlineMedia( $container );
-			if ( !$isInlineMedia && DOMCompat::nodeName( $caption ) !== 'figcaption' ) {
+			if ( !$isInlineMedia && DOMUtils::nodeName( $caption ) !== 'figcaption' ) {
 				$env->log( 'error', 'Unexpected structure when adding media info.' );
 				continue;
 			}
@@ -607,6 +663,10 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 				'width' => (int)DOMCompat::getAttribute( $span, 'data-width' ) ?: null,
 				'height' => (int)DOMCompat::getAttribute( $span, 'data-height' ) ?: null,
 			];
+			$uprightFactor = DOMCompat::getAttribute( $span, 'data-upright' );
+			if ( $uprightFactor !== null ) {
+				$uprightFactor = (float)$uprightFactor;
+			}
 
 			$page = WTSUtils::getAttrFromDataMw( $dataMw, 'page', true );
 			if ( $page ) {
@@ -625,13 +685,23 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 			$thumbtime = WTSUtils::getAttrFromDataMw( $dataMw, 'thumbtime', true );
 			$starttime = WTSUtils::getAttrFromDataMw( $dataMw, 'starttime', true );
 			if ( $thumbtime || $starttime ) {
-				$seek = $thumbtime && $thumbtime->value !== null
+				$seek = $thumbtime && ( $thumbtime->value['txt'] ?? false )
 					? $thumbtime->value['txt']
-					: ( $starttime && $starttime->value !== null ? $starttime->value['txt'] : '' );
+					: ( $starttime->value['txt'] ?? '' );
 				$seek = self::parseTimeString( $seek );
 				if ( $seek !== null ) {
-					$dims['seek'] = $seek;
+					// Cast this back to a string since TMH's validateParam
+					// expects it that way
+					$dims['seek'] = (string)$seek;
 				}
+			}
+
+			// Indicate that the width that was set was as a result of default sizing
+			if (
+				$dims['width'] !== null &&
+				DOMCompat::getClassList( $container )->contains( 'mw-default-size' )
+			) {
+				$dims['isDefault'] = true;
 			}
 
 			$attrs = [
@@ -640,35 +710,46 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 				'title' => $env->makeTitleFromText( $span->textContent ),
 			];
 
+			// title for getFileInfo, which expects the file DB key.
+			$pageInfoKey = $attrs['title']->getPrefixedText();
+
+			$errs = [];
+			$manualKey = null;
 			$file = [ $attrs['title']->getDBKey(), $dims ];
 			$infoKey = md5( json_encode( $file ) );
-			$files[$infoKey] = $file;
-			$errs = [];
 
-			$manualKey = null;
-			$manualthumb = WTSUtils::getAttrFromDataMw( $dataMw, 'manualthumb', true );
-			if ( $manualthumb !== null ) {
-				$val = $manualthumb->value['txt'];
-				$title = $env->makeTitleFromText( $val, $attrs['title']->getNamespace(), true );
-				if ( $title === null ) {
-					$errs[] = self::makeErr(
-						'apierror-invalidtitle',
-						'Invalid thumbnail title.',
-						[ 'name' => $val ]
-					);
-				} else {
-					$file = [ $title->getDBkey(), $dims ];
-					$manualKey = md5( json_encode( $file ) );
-					$files[$manualKey] = $file;
+			if ( DOMDataUtils::getDataParsoid( $container )->getTempFlag( TempData::MEDIA_OVER_LIMIT ) ) {
+				$limitFallbackTitles[$pageInfoKey] = $file;
+				$infoKey = false;
+			} else {
+				$files[$infoKey] = $file;
+
+				$manualthumb = WTSUtils::getAttrFromDataMw( $dataMw, 'manualthumb', true );
+				if ( $manualthumb !== null ) {
+					$val = $manualthumb->value['txt'];
+					$title = $env->makeTitleFromText( $val, $attrs['title']->getNamespace(), true );
+					if ( $title === null ) {
+						$errs[] = self::makeErr(
+							'apierror-invalidtitle',
+							'Invalid thumbnail title.',
+							[ 'name' => $val ]
+						);
+					} else {
+						$file = [ $title->getDBkey(), $dims ];
+						$manualKey = md5( json_encode( $file ) );
+						$files[$manualKey] = $file;
+					}
 				}
 			}
 
 			$validContainers[] = [
 				'container' => $container,
 				'attrs' => $attrs,
+				'upright' => $uprightFactor,
 				// Pass the anchor because we did some work to find it above
 				'anchor' => $anchor,
 				'infoKey' => $infoKey,
+				'pageInfoKey' => $pageInfoKey,
 				'manualKey' => $manualKey,
 				'errs' => $errs,
 			];
@@ -678,7 +759,7 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 			return;
 		}
 
-		$start = microtime( true );
+		$start = hrtime( true );
 
 		$infos = $env->getDataAccess()->getFileInfo(
 			$env->getPageConfig(),
@@ -687,7 +768,7 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 
 		if ( $env->profiling() ) {
 			$profile = $env->getCurrentProfile();
-			$profile->bumpMWTime( "Media", 1000 * ( microtime( true ) - $start ), "api" );
+			$profile->bumpMWTime( "Media", hrtime( true ) - $start, "api" );
 			$profile->bumpCount( "Media" );
 		}
 
@@ -695,6 +776,19 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 			array_keys( $files ),
 			$infos
 		);
+		$limitFallbackInfo = [];
+		if ( $limitFallbackTitles ) {
+			$env->getDataAccess()->addTrackingCategory(
+				$env->getPageConfig(),
+				$env->getMetadata(),
+				'media-limit-reached'
+			);
+			$env->getMetadata()->setOutputFlag( 'prevent-selective-update' );
+			$limitFallbackInfo = self::getPageInfoBatched(
+				$env,
+				array_keys( $limitFallbackTitles )
+			);
+		}
 
 		$hasThumb = false;
 		$needsTMHModules = false;
@@ -704,25 +798,46 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 			$anchor = $c['anchor'];
 			$span = $anchor->firstChild;
 			$attrs = $c['attrs'];
+			$uprightFactor = $c['upright'];
 			$dataMw = DOMDataUtils::getDataMw( $container );
 			$errs = $c['errs'];
 
 			$hasThumb = $hasThumb || DOMUtils::hasTypeOf( $container, 'mw:File/Thumb' );
 
-			$info = $files[$c['infoKey']];
-			if ( !$info ) {
+			$broken = false;
+			// In case of image limit was reached, determine, if file exists or not
+			if ( $c['infoKey'] === false ) {
+				$pageInfo = $limitFallbackInfo[$c['pageInfoKey']] ?? null;
+				// If file does not exist, add error and category
+				if ( $pageInfo === null || ( !empty( $pageInfo['missing'] ) && empty( $pageInfo['known'] ) ) ) {
+					$broken = true;
+					$env->getDataAccess()->addTrackingCategory(
+						$env->getPageConfig(),
+						$env->getMetadata(),
+						'broken-file-category'
+					);
+					$errs[] = self::makeErr( 'apierror-filedoesnotexist', 'This image does not exist.' );
+				}
+				$errs[] = self::makeErr(
+					'apierror-imagelimitexceeded',
+					'Image is not rendered due to image limit was exceeded',
+					[]
+				);
+			} elseif ( !$files[$c['infoKey']] ) {
+				$broken = true;
 				$env->getDataAccess()->addTrackingCategory(
 					$env->getPageConfig(),
 					$env->getMetadata(),
 					'broken-file-category'
 				);
 				$errs[] = self::makeErr( 'apierror-filedoesnotexist', 'This image does not exist.' );
-			} elseif ( isset( $info['thumberror'] ) ) {
-				$errs[] = self::makeErr( 'apierror-unknownerror', $info['thumberror'] );
+			} elseif ( isset( $files[$c['infoKey']]['thumberror'] ) ) {
+				$errs[] = self::makeErr( 'apierror-unknownerror', $files[$c['infoKey']]['thumberror'] );
 			}
 
-			// FIXME: Should we fallback to $info if there are errors with $manualinfo?
-			// What does the legacy parser do?
+			$info = $files[$c['infoKey']] ?? null;
+			$isManualThumb = false;
+
 			if ( $c['manualKey'] !== null ) {
 				$manualinfo = $files[$c['manualKey']];
 				if ( !$manualinfo ) {
@@ -731,6 +846,7 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 					$errs[] = self::makeErr( 'apierror-unknownerror', $manualinfo['thumberror'] );
 				} else {
 					$info = $manualinfo;
+					$isManualThumb = true;
 				}
 			}
 
@@ -742,9 +858,7 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 				$captionText = null;
 			} else {
 				if ( WTUtils::isInlineMedia( $container ) ) {
-					$caption = ContentUtils::createAndLoadDocumentFragment(
-						$container->ownerDocument, $dataMw->caption ?? ''
-					);
+					$caption = $dataMw->caption ?? $container->ownerDocument->createDocumentFragment();
 				} else {
 					$caption = DOMCompat::querySelector( $container, 'figcaption' );
 					// If the caption had tokens, it was placed in a DOMFragment
@@ -753,8 +867,7 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 						$caption->firstChild &&
 						DOMUtils::hasTypeOf( $caption->firstChild, 'mw:DOMFragment' )
 					) {
-						$id = DOMDataUtils::getDataParsoid( $caption->firstChild )->html;
-						$caption = $env->getDOMFragment( $id );
+						$caption = WTUtils::getDOMFragmentContents( $caption->firstChild );
 					}
 				}
 				$captionText = trim( WTUtils::textContentFromCaption( $caption ) );
@@ -802,26 +915,39 @@ class AddMediaInfo implements Wt2HtmlDOMProcessor {
 			// Add mw:Error to the RDFa type.
 			if ( $errs ) {
 				self::handleErrors( $container, $span, $errs, $dataMw, $alt );
-				continue;
+				$elt = $span;
+			} else {
+				$elt = self::$handler( $env, $span, $attrs, $info, $dataMw, $container, $alt );
+				DOMCompat::getClassList( $elt )->add( 'mw-file-element' );
 			}
 
-			$needsTMHModules = $needsTMHModules || !$isImage;
-
+			// Record a missing file too, as the legacy parser does.
+			// Special:WantedFiles uses the imagelinks table.
 			$env->getMetadata()->addImage(
 				$attrs['title'],
 				$info['timestamp'] ?? null,
 				$info['sha1'] ?? null,
 			);
 
-			$elt = self::$handler( $env, $span, $attrs, $info, $dataMw, $container, $alt );
-			DOMCompat::getClassList( $elt )->add( 'mw-file-element' );
+			if ( $broken ) {
+				continue;
+			}
 
 			$anchor = self::replaceAnchor(
-				$env, $urlParser, $container, $anchor, $attrs, $dataMw, $isImage, $captionText,
+				$env, $urlParser, $errs, $anchor, $attrs, $dataMw, $isImage, $captionText,
 				(int)( $attrs['dims']['page'] ?? 0 ),
-				$attrs['dims']['lang'] ?? ''
+				$attrs['dims']['lang'] ?? '',
+				$isManualThumb
 			);
 			$anchor->appendChild( $elt );
+
+			// Add style & class for upright images to support thumbnail scaling
+			if ( $uprightFactor !== null && $elt instanceof Element ) {
+				DOMCompat::getClassList( $elt )->add( 'mw-file-upright' );
+				$elt->setAttribute( 'style', "--mw-file-upright: {$uprightFactor}" );
+			}
+
+			$needsTMHModules = $needsTMHModules || ( !$isImage && !$errs );
 
 			if ( isset( $dataMw->attribs ) && count( $dataMw->attribs ) === 0 ) {
 				unset( $dataMw->attribs );

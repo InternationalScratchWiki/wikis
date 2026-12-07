@@ -3,7 +3,6 @@
 namespace MediaWiki\Edit;
 
 use MediaWiki\Json\JsonCodec;
-use MediaWiki\Parser\Parsoid\PageBundleJsonTrait;
 use Wikimedia\ObjectCache\BagOStuff;
 
 /**
@@ -11,7 +10,6 @@ use Wikimedia\ObjectCache\BagOStuff;
  * @since 1.39
  */
 class SimpleParsoidOutputStash implements ParsoidOutputStash {
-	use PageBundleJsonTrait;
 
 	public function __construct(
 		private JsonCodec $jsonCodec,
@@ -57,8 +55,9 @@ class SimpleParsoidOutputStash implements ParsoidOutputStash {
 		$jsonic = $this->bagOfStuff->get( $key ) ?? [];
 
 		if ( !is_array( $jsonic ) ) {
-			// Defend against old stashed data.
-			// Only needed for a couple of days after this code has been deployed.
+			// Defend against old stashed data: MW 1.39 stored a string.
+			// We're supposed to maintain upgrade compatibility with the
+			// last two LTS releases, so we can remove this in MW 1.48.
 			return null;
 		}
 		if ( !isset( $jsonic['pb'] ) ) {

@@ -1,6 +1,6 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\RecentChanges\Hook;
 
 use MediaWiki\User\User;
 
@@ -16,6 +16,7 @@ interface MarkPatrolledCompleteHook {
 	 * This hook is called after an edit is marked patrolled.
 	 *
 	 * @since 1.35
+	 * @deprecated Since 1.47 - Use {@link MarkPatrolledAuditHook} instead
 	 *
 	 * @param int $rcid ID of the revision marked as patrolled
 	 * @param User $user User who marked the edit patrolled
@@ -27,3 +28,6 @@ interface MarkPatrolledCompleteHook {
 		$auto
 	);
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( MarkPatrolledCompleteHook::class, 'MediaWiki\\Hook\\MarkPatrolledCompleteHook' );

@@ -4,11 +4,11 @@
 			"Bmansurov",
 			"Casual",
 			"CoderSI",
+			"Mainculprit",
 			"Malikxan",
 			"Nataev",
 			"Sociologist",
-			"Таржимон",
-			"Mainculprit"
+			"Таржимон"
 		]
 	},
 	"preferences": "Moslamalar",
@@ -180,5 +180,6 @@
 	"prefs-searchoptions": "Qidiruv",
 	"prefs-searchmisc": "Umumiy",
 	"prefs-advancedsearchoptions": "Qoʻshimcha moslamalar",
+	"prefs-misc": "Boshqa moslamalar",
 	"restoreprefs": "Barcha moslamalarni dastlabki holatiga qaytarish"
 }

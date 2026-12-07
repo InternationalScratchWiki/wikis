@@ -1,41 +1,34 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author Kunal Mehta <legoktm@debian.org>
  */
 namespace MediaWiki\Linker;
 
-use HtmlArmor;
-use MediaWiki\Cache\LinkCache;
 use MediaWiki\Config\ServiceOptions;
+use MediaWiki\Context\IContextSource;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Html\Html;
 use MediaWiki\Language\Language;
+use MediaWiki\Linker\LinkTarget as MWLinkTarget;
+use MediaWiki\MainConfigNames;
 use MediaWiki\Message\Message;
+use MediaWiki\Page\LinkCache;
 use MediaWiki\Page\PageReference;
-use MediaWiki\Parser\Parser;
-use MediaWiki\Parser\Sanitizer;
 use MediaWiki\SpecialPage\SpecialPageFactory;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleFormatter;
 use MediaWiki\Title\TitleValue;
-use Wikimedia\Assert\Assert;
+use MediaWiki\User\TempUser\TempUserConfig;
+use MediaWiki\User\TempUser\TempUserDetailsLookup;
+use MediaWiki\User\UserIdentity;
+use MediaWiki\User\UserIdentityLookup;
+use MediaWiki\User\UserNameUtils;
+use MediaWiki\Utils\UrlUtils;
+use Wikimedia\HtmlArmor\HtmlArmor;
+use Wikimedia\Parsoid\Core\LinkTarget;
 
 /**
  * Class that generates HTML for internal links.
@@ -47,7 +40,9 @@ use Wikimedia\Assert\Assert;
 class LinkRenderer {
 
 	public const CONSTRUCTOR_OPTIONS = [
-		'renderForComment',
+		MainConfigNames::NoFollowLinks,
+		MainConfigNames::NoFollowNsExceptions,
+		MainConfigNames::NoFollowDomainExceptions,
 	];
 
 	/**
@@ -71,47 +66,50 @@ class LinkRenderer {
 	 */
 	private $comment = false;
 
-	/**
-	 * @var TitleFormatter
-	 */
-	private $titleFormatter;
-
-	/**
-	 * @var LinkCache
-	 */
-	private $linkCache;
+	/** @var bool */
+	private $noFollowLinks;
+	/** @var int[] */
+	private $noFollowNsExceptions;
+	/** @var string[] */
+	private $noFollowDomainExceptions;
 
 	/** @var HookRunner */
 	private $hookRunner;
 
-	/**
-	 * @var SpecialPageFactory
-	 */
-	private $specialPageFactory;
+	private UserLinkRenderer $userLinkRenderer;
 
 	/**
 	 * @internal For use by LinkRendererFactory
-	 *
-	 * @param TitleFormatter $titleFormatter
-	 * @param LinkCache $linkCache
-	 * @param SpecialPageFactory $specialPageFactory
-	 * @param HookContainer $hookContainer
-	 * @param ServiceOptions $options
 	 */
 	public function __construct(
-		TitleFormatter $titleFormatter,
-		LinkCache $linkCache,
-		SpecialPageFactory $specialPageFactory,
+		private TitleFormatter $titleFormatter,
+		private LinkCache $linkCache,
+		private SpecialPageFactory $specialPageFactory,
 		HookContainer $hookContainer,
-		ServiceOptions $options
+		TempUserConfig $tempUserConfig,
+		TempUserDetailsLookup $tempUserDetailsLookup,
+		UserIdentityLookup $userIdentityLookup,
+		UserNameUtils $userNameUtils,
+		private UrlUtils $urlUtils,
+		ServiceOptions $options,
+		bool $renderForComment
 	) {
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
-		$this->comment = $options->get( 'renderForComment' );
+		$this->noFollowLinks = $options->get( MainConfigNames::NoFollowLinks );
+		$this->noFollowNsExceptions = $options->get( MainConfigNames::NoFollowNsExceptions );
+		$this->noFollowDomainExceptions = $options->get( MainConfigNames::NoFollowDomainExceptions );
+		$this->comment = $renderForComment;
 
-		$this->titleFormatter = $titleFormatter;
-		$this->linkCache = $linkCache;
-		$this->specialPageFactory = $specialPageFactory;
 		$this->hookRunner = new HookRunner( $hookContainer );
+		$this->userLinkRenderer = new UserLinkRenderer(
+			$hookContainer,
+			$tempUserConfig,
+			$specialPageFactory,
+			$this,
+			$tempUserDetailsLookup,
+			$userIdentityLookup,
+			$userNameUtils
+		);
 	}
 
 	/**
@@ -152,8 +150,6 @@ class LinkRenderer {
 
 	/**
 	 * True when the links will be rendered in an edit summary or log comment.
-	 *
-	 * @return bool
 	 */
 	public function isForComment(): bool {
 		// This option only exists to power a hack in Wikibase's onHtmlPageLinkRendererEnd hook.
@@ -172,16 +168,15 @@ class LinkRenderer {
 	 * you would like to add title="Text when hovering!", you would set this to [ 'title' => 'Text
 	 * when hovering!' ]
 	 * @param-taint $extraAttribs none
-	 * @param array $query Parameters you would like to add to the URL. For example, if you would
-	 * like to add ?redirect=no&debug=1, you would set this to [ 'redirect' => 'no', 'debug' => '1' ]
+	 * @param array $query Parameters you would like to add to the URL. For example, to
+	 * add `?redirect=no&debug=true`, you would pass `[ 'redirect' => 'no', 'debug' => 'true' ]`
 	 * @param-taint $query none
 	 * @return string HTML
 	 * @return-taint escaped
 	 */
 	public function makeLink(
-		$target, $text = null, array $extraAttribs = [], array $query = []
+		LinkTarget|PageReference $target, $text = null, array $extraAttribs = [], array $query = []
 	) {
-		Assert::parameterType( [ LinkTarget::class, PageReference::class ], $target, '$target' );
 		if ( $this->castToTitle( $target )->isKnown() ) {
 			return $this->makeKnownLink( $target, $text, $extraAttribs, $query );
 		} else {
@@ -189,7 +184,14 @@ class LinkRenderer {
 		}
 	}
 
-	private function runBeginHook( $target, &$text, &$extraAttribs, &$query ) {
+	/**
+	 * @param LinkTarget $target $target
+	 * @param string|HtmlArmor|null &$text
+	 * @param array &$extraAttribs
+	 * @param array &$query
+	 * @return string|null|void
+	 */
+	private function runBeginHook( $target, &$text, array &$extraAttribs, array &$query ) {
 		$ret = null;
 		if ( !$this->hookRunner->onHtmlPageLinkRendererBegin(
 			// @phan-suppress-next-line PhanTypeMismatchArgument Type mismatch on pass-by-ref args
@@ -211,23 +213,21 @@ class LinkRenderer {
 	 * @param-taint $target none
 	 * @param string|HtmlArmor|null $text Text that the user can click on to visit the link.
 	 * @param-taint $text escapes_html
-	 * @param string $classes CSS classes to add
+	 * @param string|array $classes CSS classes to add
 	 * @param-taint $classes none
 	 * @param array $extraAttribs Attributes you would like to add to the <a> tag. For example, if
 	 * you would like to add title="Text when hovering!", you would set this to [ 'title' => 'Text
 	 * when hovering!' ]
 	 * @param-taint $extraAttribs none
-	 * @param array $query Parameters you would like to add to the URL. For example, if you would
-	 * like to add ?redirect=no&debug=1, you would set this to [ 'redirect' => 'no', 'debug' => '1' ]
+	 * @param array $query Parameters you would like to add to the URL. For example, to
+	 * add `?redirect=no&debug=true`, you would pass `[ 'redirect' => 'no', 'debug' => 'true' ]`
 	 * @param-taint $query none
 	 * @return string
 	 * @return-taint escaped
 	 */
 	public function makePreloadedLink(
-		$target, $text = null, $classes = '', array $extraAttribs = [], array $query = []
+		LinkTarget|PageReference $target, $text = null, $classes = [], array $extraAttribs = [], array $query = []
 	) {
-		Assert::parameterType( [ LinkTarget::class, PageReference::class ], $target, '$target' );
-
 		// Run begin hook
 		$ret = $this->runBeginHook( $target, $text, $extraAttribs, $query );
 		if ( $ret !== null ) {
@@ -235,15 +235,19 @@ class LinkRenderer {
 		}
 		$target = $this->normalizeTarget( $target );
 		$url = $this->getLinkURL( $target, $query );
-		$attribs = [ 'class' => $classes ];
+		// Define empty attributes here for consistent order in the output
+		$attribs = [ 'href' => null, 'class' => [], 'title' => null ];
+
 		$prefixedText = $this->titleFormatter->getPrefixedText( $target );
 		if ( $prefixedText !== '' ) {
 			$attribs['title'] = $prefixedText;
 		}
 
-		$attribs = [
-			'href' => $url,
-		] + $this->mergeAttribs( $attribs, $extraAttribs );
+		$attribs = array_merge( $attribs, $extraAttribs, [ 'href' => $url ] );
+
+		Html::addClass( $classes, Html::expandClassList( $extraAttribs['class'] ?? [] ) );
+		// Stringify attributes for hook compatibility
+		$attribs['class'] = Html::expandClassList( $classes );
 
 		$text ??= $this->getLinkText( $target );
 
@@ -266,16 +270,15 @@ class LinkRenderer {
 	 * you would like to add title="Text when hovering!", you would set this to [ 'title' => 'Text
 	 * when hovering!' ]
 	 * @param-taint $extraAttribs none
-	 * @param array $query Parameters you would like to add to the URL. For example, if you would
-	 * like to add ?redirect=no&debug=1, you would set this to [ 'redirect' => 'no', 'debug' => '1' ]
+	 * @param array $query Parameters you would like to add to the URL. For example, to
+	 * add `?redirect=no&debug=true`, you would pass `[ 'redirect' => 'no', 'debug' => 'true' ]`
 	 * @param-taint $query none
 	 * @return string HTML
 	 * @return-taint escaped
 	 */
 	public function makeKnownLink(
-		$target, $text = null, array $extraAttribs = [], array $query = []
+		LinkTarget|PageReference $target, $text = null, array $extraAttribs = [], array $query = []
 	) {
-		Assert::parameterType( [ LinkTarget::class, PageReference::class ], $target, '$target' );
 		if ( $target instanceof LinkTarget ) {
 			$isExternal = $target->isExternal();
 		} else {
@@ -287,7 +290,7 @@ class LinkRenderer {
 		if ( $isExternal ) {
 			$classes[] = 'extiw';
 		}
-		$colour = $this->getLinkClasses( $target );
+		$colour = $this->getLinkClasses( $target, $this->isDefaultLinkCaption( $target, $text ) );
 		if ( $colour !== '' ) {
 			$classes[] = $colour;
 		}
@@ -295,7 +298,7 @@ class LinkRenderer {
 		return $this->makePreloadedLink(
 			$target,
 			$text,
-			implode( ' ', $classes ),
+			$classes,
 			$extraAttribs,
 			$query
 		);
@@ -312,16 +315,15 @@ class LinkRenderer {
 	 * you would like to add title="Text when hovering!", you would set this to [ 'title' => 'Text
 	 * when hovering!' ]
 	 * @param-taint $extraAttribs none
-	 * @param array $query Parameters you would like to add to the URL. For example, if you would
-	 * like to add ?redirect=no&debug=1, you would set this to [ 'redirect' => 'no', 'debug' => '1' ]
+	 * @param array $query Parameters you would like to add to the URL. For example, to
+	 * add `?redirect=no&debug=true`, you would pass `[ 'redirect' => 'no', 'debug' => 'true' ]`
 	 * @param-taint $query none
 	 * @return string
 	 * @return-taint escaped
 	 */
 	public function makeBrokenLink(
-		$target, $text = null, array $extraAttribs = [], array $query = []
+		LinkTarget|PageReference $target, $text = null, array $extraAttribs = [], array $query = []
 	) {
-		Assert::parameterType( [ LinkTarget::class, PageReference::class ], $target, '$target' );
 		// Run legacy hook
 		$ret = $this->runBeginHook( $target, $text, $extraAttribs, $query );
 		if ( $ret !== null ) {
@@ -343,7 +345,10 @@ class LinkRenderer {
 		}
 
 		$url = $this->getLinkURL( $target, $query );
-		$attribs = [ 'class' => 'new' ];
+		$classes = rtrim( 'new ' . $this->getLinkClasses( $target, $this->isDefaultLinkCaption( $target, $text ) ) );
+		// Define empty attributes here for consistent order in the output
+		$attribs = [ 'href' => null, 'class' => $classes, 'title' => null ];
+
 		$prefixedText = $this->titleFormatter->getPrefixedText( $target );
 		if ( $prefixedText !== '' ) {
 			// This ends up in parser cache!
@@ -352,9 +357,11 @@ class LinkRenderer {
 				->text();
 		}
 
-		$attribs = [
-			'href' => $url,
-		] + $this->mergeAttribs( $attribs, $extraAttribs );
+		$attribs = array_merge( $attribs, $extraAttribs, [ 'href' => $url ] );
+
+		Html::addClass( $attribs['class'], 'new' );
+		// Stringify attributes for hook compatibility
+		$attribs['class'] = Html::expandClassList( $attribs['class'] ?? [] );
 
 		$text ??= $this->getLinkText( $target );
 
@@ -370,7 +377,7 @@ class LinkRenderer {
 	 * @param string|HtmlArmor|Message $text Text of link; will be escaped if
 	 *  a string.
 	 * @param-taint $text escapes_html
-	 * @param LinkTarget $title LinkTarget object used for title specific link attributes
+	 * @param LinkTarget|PageReference $title Where the link is being rendered, used for title specific link attributes
 	 * @param-taint $title none
 	 * @param string $linktype Type of external link. Gets added to the classes
 	 * @param-taint $linktype escapes_html
@@ -379,16 +386,16 @@ class LinkRenderer {
 	 * @return string
 	 */
 	public function makeExternalLink(
-		string $url, $text, LinkTarget $title, $linktype = '', $attribs = []
+		string $url, $text, LinkTarget|PageReference $title, $linktype = '', $attribs = []
 	) {
-		$class = 'external';
+		$originalUrl = $url;
+		$attribs['class'] ??= [];
+		Html::addClass( $attribs['class'], 'external' );
 		if ( $linktype ) {
-			$class .= " $linktype";
+			Html::addClass( $attribs['class'], $linktype );
 		}
-		if ( isset( $attribs['class'] ) && $attribs['class'] ) {
-			$class .= " {$attribs['class']}";
-		}
-		$attribs['class'] = $class;
+		// Stringify attributes for hook compatibility
+		$attribs['class'] = Html::expandClassList( $attribs['class'] );
 
 		if ( $text instanceof Message ) {
 			$text = $text->escaped();
@@ -398,15 +405,11 @@ class LinkRenderer {
 			'@phan-var string $text';
 		}
 
-		$newRel = Parser::getExternalLinkRel( $url, $title );
-		if ( !isset( $attribs['rel'] ) || $attribs['rel'] === '' ) {
-			$attribs['rel'] = $newRel;
-		} elseif ( $newRel !== null ) {
-			// Merge the rel attributes.
-			$newRels = explode( ' ', $newRel );
-			$oldRels = explode( ' ', $attribs['rel'] );
-			$combined = array_unique( array_merge( $newRels, $oldRels ) );
-			$attribs['rel'] = implode( ' ', $combined );
+		$newRel = $this->getExternalLinkRel( $url, $title );
+		if ( $newRel !== null ) {
+			$attribs['rel'] ??= [];
+			Html::addClass( $attribs['rel'], $newRel );
+			$attribs['rel'] = Html::expandClassList( $attribs['rel'] );
 		}
 		$link = '';
 		$success = $this->hookRunner->onLinkerMakeExternalLink(
@@ -416,7 +419,21 @@ class LinkRenderer {
 				. "with url {$url} and text {$text} to {$link}" );
 			return $link;
 		}
-		$attribs['href'] = $url;
+		// Make a valid LinkTarget from the $title
+		$contextTitle = $title instanceof LinkTarget ? $title : TitleValue::newFromPage( $title );
+		$this->hookRunner->onLinkerMakeExternalLinkWithContext(
+			$url, $text, $attribs, $linktype, $contextTitle
+		);
+		// For compatibility with Parsoid, record the original URL for blocked
+		// or redirected URLs. (T420043)
+		if ( $url !== $originalUrl ) {
+			$attribs['data-mw-original-href'] = $originalUrl;
+		}
+		if ( $url === null ) {
+			unset( $attribs['href'] );
+		} else {
+			$attribs['href'] = $url;
+		}
 		return Html::rawElement( 'a', $attribs, $text );
 	}
 
@@ -436,10 +453,13 @@ class LinkRenderer {
 	 * @param Language $lang
 	 * @param Title $target Destination to redirect
 	 * @param bool $forceKnown Should the image be shown as a bluelink regardless of existence?
+	 * @param bool $addLinkTag Should a <link> tag be added?
 	 * @return string Containing HTML with redirect link
 	 */
-	public function makeRedirectHeader( Language $lang, Title $target, bool $forceKnown = false ) {
-		$html = '<ul class="redirectText">';
+	public function makeRedirectHeader(
+		Language $lang, Title $target,
+		bool $forceKnown = false, bool $addLinkTag = false
+	) {
 		if ( $forceKnown ) {
 			$link = $this->makeKnownLink(
 				$target,
@@ -459,12 +479,43 @@ class LinkRenderer {
 		}
 
 		$redirectToText = wfMessage( 'redirectto' )->inLanguage( $lang )->escaped();
+		$linkTag = '';
+		if ( $addLinkTag ) {
+			$linkTag = Html::rawElement( 'link', [
+				'rel' => 'mw:PageProp/redirect',
+				'href' => $this->getLinkURL( $this->normalizeTarget( $target ) ),
+			] );
+		}
 
 		return Html::rawElement(
 			'div', [ 'class' => 'redirectMsg' ],
 			Html::rawElement( 'p', [], $redirectToText ) .
 			Html::rawElement( 'ul', [ 'class' => 'redirectText' ],
 				Html::rawElement( 'li', [], $link ) )
+		) . $linkTag;
+	}
+
+	/**
+	 * Render a user page link (or user contributions for anonymous and
+	 * temporary users). Returns potentially cached link HTML.
+	 *
+	 * @param UserIdentity $targetUser The user to render a link for.
+	 * @param IContextSource $context
+	 * @param ?string $altUserName Optional text to display instead of the user
+	 *   name, or `null` to use the user name.
+	 * @param array<string,string> $attributes Optional extra HTML attributes
+	 *   for the link.
+	 * @return string HTML fragment
+	 * @since 1.45
+	 */
+	public function makeUserLink(
+		UserIdentity $targetUser,
+		IContextSource $context,
+		?string $altUserName = null,
+		array $attributes = []
+	): string {
+		return $this->userLinkRenderer->userLink(
+			$targetUser, $context, $altUserName, $attributes
 		);
 	}
 
@@ -482,7 +533,7 @@ class LinkRenderer {
 	 * @return null|string
 	 * @return-taint escaped
 	 */
-	private function buildAElement( $target, $text, array $attribs, $isKnown ) {
+	private function buildAElement( LinkTarget|PageReference $target, $text, array $attribs, $isKnown ) {
 		$ret = null;
 		if ( !$this->hookRunner->onHtmlPageLinkRendererEnd(
 			// @phan-suppress-next-line PhanTypeMismatchArgument Type mismatch on pass-by-ref args
@@ -498,7 +549,7 @@ class LinkRenderer {
 	 * @param LinkTarget|PageReference $target Page that will be visited when the user clicks on the link.
 	 * @return string
 	 */
-	private function getLinkText( $target ) {
+	private function getLinkText( LinkTarget|PageReference $target ) {
 		$prefixedText = $this->titleFormatter->getPrefixedText( $target );
 		// If the target is just a fragment, with no title, we return the fragment
 		// text.  Otherwise, we return the title text itself.
@@ -511,11 +562,11 @@ class LinkRenderer {
 
 	/**
 	 * @param LinkTarget|PageReference $target Page that will be visited when the user clicks on the link.
-	 * @param array $query Parameters you would like to add to the URL. For example, if you would
-	 * like to add ?redirect=no&debug=1, you would set this to [ 'redirect' => 'no', 'debug' => '1' ]
+	 * @param array $query Parameters you would like to add to the URL. For example, to
+	 * add `?redirect=no&debug=true`, you would pass `[ 'redirect' => 'no', 'debug' => 'true' ]`
 	 * @return string non-escaped text
 	 */
-	private function getLinkURL( $target, $query = [] ) {
+	private function getLinkURL( LinkTarget|PageReference $target, $query = [] ) {
 		if ( $this->forceArticlePath ) {
 			$realQuery = $query;
 			$query = [];
@@ -536,9 +587,9 @@ class LinkRenderer {
 	 *
 	 * @internal For use by Linker::getImageLinkMTOParams()
 	 * @param LinkTarget|PageReference $target Page that will be visited when the user clicks on the link.
-	 * @return LinkTarget
+	 * @return MWLinkTarget
 	 */
-	public function normalizeTarget( $target ) {
+	public function normalizeTarget( LinkTarget|PageReference $target ): MWLinkTarget {
 		$target = $this->castToLinkTarget( $target );
 		if ( $target->getNamespace() === NS_SPECIAL && !$target->isExternal() ) {
 			[ $name, $subpage ] = $this->specialPageFactory->resolveAlias(
@@ -557,66 +608,51 @@ class LinkRenderer {
 	}
 
 	/**
-	 * Merges two sets of attributes
-	 *
-	 * @param array $defaults
-	 * @param array $attribs
-	 *
-	 * @return array
-	 */
-	private function mergeAttribs( $defaults, $attribs ) {
-		if ( !$attribs ) {
-			return $defaults;
-		}
-		# Merge the custom attribs with the default ones, and iterate
-		# over that, deleting all "false" attributes.
-		$ret = [];
-		$merged = Sanitizer::mergeAttributes( $defaults, $attribs );
-		foreach ( $merged as $key => $val ) {
-			# A false value suppresses the attribute
-			if ( $val !== false ) {
-				$ret[$key] = $val;
-			}
-		}
-		return $ret;
-	}
-
-	/**
 	 * Returns CSS classes to add to a known link.
 	 *
 	 * Note that most CSS classes set on wikilinks are actually handled elsewhere (e.g. in
 	 * makeKnownLink() or in LinkHolderArray).
 	 *
 	 * @param LinkTarget|PageReference $target Page that will be visited when the user clicks on the link.
+	 * @param bool $isDefaultCaption Whether the link text is the default caption for the target.
 	 * @return string CSS class
 	 */
-	public function getLinkClasses( $target ) {
-		Assert::parameterType( [ LinkTarget::class, PageReference::class ], $target, '$target' );
-		$target = $this->castToLinkTarget( $target );
+	public function getLinkClasses( LinkTarget|PageReference $target, bool $isDefaultCaption = false ) {
+		if ( $target instanceof LinkTarget ) {
+			$isExternal = $target->isExternal();
+		} else {
+			// $target instanceof PageReference
+			// treat all PageReferences as local for now
+			$isExternal = false;
+		}
 		// Don't call LinkCache if the target is "non-proper"
-		if ( $target->isExternal() || $target->getText() === '' || $target->getNamespace() < 0 ) {
+		if ( $isExternal || $target->getDBkey() === '' ) {
 			return '';
+		}
+		$classes = $this->userLinkRenderer->getLinkClasses( $target, $isDefaultCaption );
+		if ( $target->getNamespace() < 0 ) {
+			return implode( ' ', $classes );
 		}
 		// Make sure the target is in the cache
 		$id = $this->linkCache->addLinkObj( $target );
 		if ( $id == 0 ) {
 			// Doesn't exist
-			return '';
+			return implode( ' ', $classes );
 		}
 
 		if ( $this->linkCache->getGoodLinkFieldObj( $target, 'redirect' ) ) {
 			# Page is a redirect
-			return 'mw-redirect';
+			$classes[] = 'mw-redirect';
 		}
 
-		return '';
+		return implode( ' ', $classes );
 	}
 
 	/**
 	 * @param LinkTarget|PageReference $target Page that will be visited when the user clicks on the link.
 	 * @return Title
 	 */
-	private function castToTitle( $target ): Title {
+	private function castToTitle( LinkTarget|PageReference $target ): Title {
 		if ( $target instanceof LinkTarget ) {
 			return Title::newFromLinkTarget( $target );
 		}
@@ -626,13 +662,95 @@ class LinkRenderer {
 
 	/**
 	 * @param LinkTarget|PageReference $target Page that will be visited when the user clicks on the link.
-	 * @return LinkTarget
+	 * @return MWLinkTarget
 	 */
-	private function castToLinkTarget( $target ): LinkTarget {
+	private function castToLinkTarget( LinkTarget|PageReference $target ): MWLinkTarget {
 		if ( $target instanceof PageReference ) {
 			return Title::newFromPageReference( $target );
 		}
-		// $target instanceof LinkTarget
-		return $target;
+		if ( $target instanceof MWLinkTarget ) {
+			return $target;
+		}
+		return TitleValue::newFromLinkTarget( $target );
 	}
+
+	/**
+	 * Checks if the provided caption can be considered a default link caption
+	 * for the given target page.
+	 *
+	 * A caption is default if, after stripping HTML tags and decoding HTML entities in it:
+	 *   - it's a suffix of the target's prefixed title, and
+	 *   - the target's prefixed title, after stripping the caption from the end,
+	 *     ends with a colon, slash, or is empty.
+	 *
+	 * NOTE: For a given title, there may be multiple captions that are considered default.
+	 *   For example, for "User:Admin/Sandbox", the default captions will be: "Sandbox",
+	 *   "Admin/Sandbox", and "User:Admin/Sandbox".
+	 *
+	 * Examples:
+	 *  - Target: "Help:Contents", Caption: "Contents" => true
+	 *  - Target: "Help:Contents", Caption: "Help:Contents" => true
+	 *  - Target: "Help:Contents", Caption: "ents" => false
+	 *  - Target: "User:~2025-1", Caption: "&#126;2025-1" => true
+	 *
+	 * @return bool
+	 */
+	public function isDefaultLinkCaption(
+		LinkTarget|PageReference|null $targetPage,
+		string|HtmlArmor|null $caption
+	): bool {
+		// If the target page is invalid, it has no default caption
+		if ( $targetPage === null ) {
+			return false;
+		}
+		if ( $caption instanceof HtmlArmor ) {
+			$caption = HtmlArmor::getHtml( $caption );
+		}
+		$caption ??= $this->getLinkText( $targetPage );
+		$caption = html_entity_decode( strip_tags( $caption ) );
+		$captionLength = mb_strlen( $caption );
+
+		$prefixedTitle = $this->titleFormatter->getPrefixedText( $targetPage );
+		$titleLength = mb_strlen( $prefixedTitle );
+
+		if ( $captionLength > $titleLength ) {
+			return false;
+		}
+
+		$titleSuffix = mb_substr( $prefixedTitle, -$captionLength );
+		if ( $titleSuffix !== $caption ) {
+			return false;
+		}
+
+		if ( $titleLength === $captionLength ) {
+			return true;
+		}
+
+		$precedingChar = mb_substr( $prefixedTitle, -$captionLength - 1, 1 );
+		if ( $precedingChar === ':' || $precedingChar === '/' ) {
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Get the rel attribute for a particular external link.
+	 *
+	 * @since 1.47
+	 * @param string|false $url Optional URL, to extract the domain from for rel =>
+	 *   nofollow if appropriate
+	 * @param LinkTarget|PageReference|null $title Optional page, for wgNoFollowNsExceptions lookups
+	 * @return string|null Rel attribute for $url
+	 */
+	public function getExternalLinkRel( $url = false, LinkTarget|PageReference|null $title = null ): ?string {
+		if (
+			$this->noFollowLinks
+			&& ( !$title || !in_array( $title->getNamespace(), $this->noFollowNsExceptions ) )
+			&& ( !$url || !$this->urlUtils->matchesDomainList( $url, $this->noFollowDomainExceptions ) )
+		) {
+			return 'nofollow';
+		}
+		return null;
+	}
+
 }

@@ -2,36 +2,26 @@
 /**
  * License selector for use on Special:Upload.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup SpecialPage
  * @author Ævar Arnfjörð Bjarmason <avarab@gmail.com>
  * @copyright Copyright © 2005, Ævar Arnfjörð Bjarmason
  */
 
+namespace MediaWiki\Specials\FormFields;
+
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLFormField;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Specials\Helpers\License;
 
 /**
  * A License class for use on Special:Upload
  */
 class Licenses extends HTMLFormField {
 	protected string $msg;
+	/** @var License[] */
 	protected array $lines = [];
 	protected string $html;
 	protected ?string $selected;
@@ -120,9 +110,9 @@ class Licenses extends HTMLFormField {
 	}
 
 	/**
-	 * @param array &$list
-	 * @param array $path
-	 * @param mixed $item
+	 * @param License[] &$list
+	 * @param int[] $path
+	 * @param License $item
 	 */
 	protected function stackItem( &$list, $path, $item ) {
 		$position =& $list;
@@ -186,7 +176,7 @@ class Licenses extends HTMLFormField {
 	/**
 	 * Accessor for $this->lines
 	 *
-	 * @return array
+	 * @return License[]
 	 */
 	public function getLines() {
 		return $this->lines;
@@ -231,3 +221,8 @@ class Licenses extends HTMLFormField {
 		return $html;
 	}
 }
+
+// @codeCoverageIgnoreStart
+/** @deprecated class alias since 1.46 */
+class_alias( Licenses::class, 'Licenses' );
+// @codeCoverageIgnoreEnd

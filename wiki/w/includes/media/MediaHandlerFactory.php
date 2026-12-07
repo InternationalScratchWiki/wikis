@@ -2,25 +2,15 @@
 /**
  * Media-handling base classes and generic functionality.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
 
+namespace MediaWiki\Media;
+
+use MediaWiki\Language\Language;
+use MediaWiki\Language\LanguageFactory;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -51,64 +41,55 @@ class MediaHandlerFactory {
 		'image/jpx' => Jpeg2000Handler::class,
 	];
 
-	/** @var LoggerInterface */
-	private $logger;
-
-	/** @var array */
+	/** @var array<string,class-string<MediaHandler>> */
 	private $registry;
 
 	/**
-	 * Instance cache of MediaHandler objects by mimetype
-	 *
-	 * @var MediaHandler[]
-	 */
-	private $handlers;
-
-	/**
+	 * @param LanguageFactory $langFactory
 	 * @param LoggerInterface $logger
-	 * @param array $registry
+	 * @param array<string,class-string<MediaHandler>> $registry
 	 */
 	public function __construct(
-		LoggerInterface $logger,
+		private LanguageFactory $langFactory,
+		private LoggerInterface $logger,
 		array $registry
 	) {
-		$this->logger = $logger;
 		$this->registry = $registry + self::CORE_HANDLERS;
 	}
 
-	protected function getHandlerClass( $type ) {
-		return $this->registry[$type] ?? false;
-	}
-
 	/**
-	 * @param string $type mimetype
-	 * @return MediaHandler|false
+	 * @param string $mimeType
+	 * @param Language|string|null $lang Language object or language code
+	 * @return MediaHandler|null
 	 */
-	public function getHandler( $type ) {
-		if ( isset( $this->handlers[$type] ) ) {
-			return $this->handlers[$type];
+	public function getHandler(
+		string $mimeType,
+		Language|string|null $lang = null
+	): ?MediaHandler {
+		$class = $this->registry[$mimeType] ?? null;
+		if ( !$class ) {
+			$this->logger->debug( 'no handler found for {type}.', [ 'type' => $mimeType ] );
+			return null;
 		}
 
-		$class = $this->getHandlerClass( $type );
-		if ( $class !== false ) {
-			/** @var MediaHandler $handler */
-			$handler = new $class;
-			if ( !$handler->isEnabled() ) {
-				$this->logger->debug(
-					'{class} is not enabled.',
-					[ 'class' => $class ]
-				);
-				$handler = false;
+		/** @var MediaHandler $handler */
+		$handler = new $class();
+		if ( !$handler->isEnabled() ) {
+			$this->logger->debug( '{class} is not enabled.', [ 'class' => $class ] );
+			return null;
+		}
+
+		if ( $lang !== null ) {
+			if ( !( $lang instanceof Language ) ) {
+				$lang = $this->langFactory->getLanguage( $lang );
 			}
-		} else {
-			$this->logger->debug(
-				'no handler found for {type}.',
-				[ 'type' => $type ]
-			);
-			$handler = false;
+			$handler->setLanguage( $lang );
 		}
 
-		$this->handlers[$type] = $handler;
+		$handler->emitSubclassDeprecations();
 		return $handler;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( MediaHandlerFactory::class, 'MediaHandlerFactory' );

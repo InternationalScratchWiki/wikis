@@ -2,31 +2,17 @@
 /**
  * Copyright © 2008 Soxred93
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use MediaWiki\Cache\LinkBatchFactory;
+use MediaWiki\FileRepo\RepoGroup;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\Page\PageReferenceValue;
 use MediaWiki\SpecialPage\WantedQueryPage;
 use MediaWiki\Title\Title;
-use RepoGroup;
 use Wikimedia\Rdbms\IConnectionProvider;
 
 /**
@@ -37,24 +23,17 @@ use Wikimedia\Rdbms\IConnectionProvider;
  */
 class SpecialWantedFiles extends WantedQueryPage {
 
-	private RepoGroup $repoGroup;
-
-	/**
-	 * @param RepoGroup $repoGroup
-	 * @param IConnectionProvider $dbProvider
-	 * @param LinkBatchFactory $linkBatchFactory
-	 */
 	public function __construct(
-		RepoGroup $repoGroup,
+		private readonly RepoGroup $repoGroup,
 		IConnectionProvider $dbProvider,
-		LinkBatchFactory $linkBatchFactory
+		LinkBatchFactory $linkBatchFactory,
 	) {
 		parent::__construct( 'Wantedfiles' );
-		$this->repoGroup = $repoGroup;
 		$this->setDatabaseProvider( $dbProvider );
 		$this->setLinkBatchFactory( $linkBatchFactory );
 	}
 
+	/** @inheritDoc */
 	protected function getPageHeader() {
 		# Specifically setting to use "Wanted Files" (NS_MAIN) as title, so as to get what
 		# category would be used on main namespace pages, for those tricky wikipedia
@@ -78,8 +57,7 @@ class SpecialWantedFiles extends WantedQueryPage {
 
 		if ( $category ) {
 			return $this
-				->msg( 'wantedfiletext-cat' . $noForeign )
-				->params( $category->getFullText() )
+				->msg( 'wantedfiletext-cat' . $noForeign, $category->getFullText() )
 				->parseAsBlock();
 		} else {
 			return $this
@@ -127,32 +105,30 @@ class SpecialWantedFiles extends WantedQueryPage {
 		return (bool)$this->repoGroup->findFile( $title );
 	}
 
+	/** @inheritDoc */
 	public function getQueryInfo() {
 		return [
 			'tables' => [
 				'imagelinks',
+				'linktarget',
 				'page',
 				'redirect',
-				'img1' => 'image',
-				'img2' => 'image',
 			],
 			'fields' => [
 				'namespace' => NS_FILE,
-				'title' => 'il_to',
+				'title' => 'lt_title',
 				'value' => 'COUNT(*)'
 			],
 			'conds' => [
-				'img1.img_name' => null,
+				'page_title' => null,
 				// We also need to exclude file redirects
-				'img2.img_name' => null,
+				'rd_from' => null,
 			],
-			'options' => [ 'GROUP BY' => 'il_to' ],
+			'options' => [ 'GROUP BY' => 'lt_title' ],
 			'join_conds' => [
-				'img1' => [ 'LEFT JOIN',
-					'il_to = img1.img_name'
-				],
+				'linktarget' => [ 'JOIN', [ 'il_target_id = lt_id' ] ],
 				'page' => [ 'LEFT JOIN', [
-					'il_to = page_title',
+					'lt_title = page_title',
 					'page_namespace' => NS_FILE,
 				] ],
 				'redirect' => [ 'LEFT JOIN', [
@@ -160,20 +136,20 @@ class SpecialWantedFiles extends WantedQueryPage {
 					'rd_namespace' => NS_FILE,
 					'rd_interwiki' => ''
 				] ],
-				'img2' => [ 'LEFT JOIN',
-					'rd_title = img2.img_name'
-				]
 			]
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'maintenance';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.40
  */
 class_alias( SpecialWantedFiles::class, 'WantedFilesPage' );
+// @codeCoverageIgnoreEnd

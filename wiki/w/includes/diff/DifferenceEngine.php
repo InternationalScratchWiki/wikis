@@ -2,25 +2,19 @@
 /**
  * User interface for the difference engine.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
+ * @license GPL-2.0-or-later
  *
  * @file
  * @ingroup DifferenceEngine
  */
 
+namespace MediaWiki\Diff;
+
+use BadMethodCallException;
+use Exception;
+use InvalidArgumentException;
+use LogicException;
+use MediaWiki\ChangeTags\ChangeTagsFormatter;
 use MediaWiki\CommentFormatter\CommentFormatter;
 use MediaWiki\Content\Content;
 use MediaWiki\Content\IContentHandlerFactory;
@@ -28,6 +22,7 @@ use MediaWiki\Context\ContextSource;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Debug\DeprecationHelper;
 use MediaWiki\Diff\TextDiffer\ManifoldTextDiffer;
+use MediaWiki\Exception\PermissionsError;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Html\Html;
 use MediaWiki\Language\Language;
@@ -36,10 +31,14 @@ use MediaWiki\Linker\LinkRenderer;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
+use MediaWiki\Page\Article;
 use MediaWiki\Page\ParserOutputAccess;
 use MediaWiki\Page\WikiPageFactory;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Permissions\PermissionStatus;
+use MediaWiki\RecentChanges\ChangesList;
+use MediaWiki\RecentChanges\RecentChange;
+use MediaWiki\RecentChanges\RecentChangeLookup;
 use MediaWiki\Revision\ArchivedRevisionLookup;
 use MediaWiki\Revision\BadRevisionException;
 use MediaWiki\Revision\RevisionRecord;
@@ -55,6 +54,8 @@ use MediaWiki\User\UserGroupMembership;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityUtils;
 use Wikimedia\Rdbms\IConnectionProvider;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * DifferenceEngine is responsible for rendering the difference between two revisions as HTML.
@@ -254,6 +255,8 @@ class DifferenceEngine extends ContextSource {
 	private UserGroupManager $userGroupManager;
 	private UserEditTracker $userEditTracker;
 	private UserIdentityUtils $userIdentityUtils;
+	private RecentChangeLookup $recentChangeLookup;
+	private ChangeTagsFormatter $changeTagsFormatter;
 
 	/** @var Message[] */
 	private $revisionLoadErrors = [];
@@ -293,6 +296,8 @@ class DifferenceEngine extends ContextSource {
 		$this->userGroupManager = $services->getUserGroupManager();
 		$this->userEditTracker = $services->getUserEditTracker();
 		$this->userIdentityUtils = $services->getUserIdentityUtils();
+		$this->recentChangeLookup = $services->getRecentChangeLookup();
+		$this->changeTagsFormatter = $services->getChangeTagsFormatter();
 	}
 
 	/**
@@ -404,7 +409,7 @@ class DifferenceEngine extends ContextSource {
 		}
 		try {
 			return $slot->getContent();
-		} catch ( BadRevisionException $e ) {
+		} catch ( BadRevisionException ) {
 			$this->addRevisionLoadError( $which );
 			return null;
 		}
@@ -502,7 +507,7 @@ class DifferenceEngine extends ContextSource {
 	}
 
 	/**
-	 * Get the ID of new revision (right pane) of the diff. 0 for the current revision,
+	 * Get the ID of new revision (right pane) of the diff. 0 for the latest revision,
 	 * false if the new revision does not exist, null if it's unsaved.
 	 * To get a real revision ID instead of 0, call loadRevisionData() first.
 	 * @return int|false|null
@@ -576,16 +581,22 @@ class DifferenceEngine extends ContextSource {
 		$out = $this->getOutput();
 
 		$missing = [];
-		if ( $this->mOldid && ( !$this->mOldRevisionRecord || !$this->mOldContent ) ) {
+		if ( $this->mOldid && !$this->mOldRevisionRecord ) {
 			$missing[] = $this->deletedIdMarker( $this->mOldid );
 		}
-		if ( !$this->mNewRevisionRecord || !$this->mNewContent ) {
+		if ( $this->mNewid && !$this->mNewRevisionRecord ) {
 			$missing[] = $this->deletedIdMarker( $this->mNewid );
 		}
 
 		$out->setPageTitleMsg( $this->msg( 'errorpagetitle' ) );
-		$msg = $this->msg( 'difference-missing-revision' )
-			->params( $this->getLanguage()->listToText( $missing ) )
+
+		// Don't display the deletion log for the main page, it's probably not useful
+		$key = $this->getTitle()->equals( Title::newMainPage() ) ?
+			'difference-missing-revision-nolog' :
+			'difference-missing-revision';
+
+		$msg = $this->msg( $key )
+			->params( Message::listParam( $missing ) )
 			->numParams( count( $missing ) )
 			->parseAsBlock();
 		$out->addHTML( $msg );
@@ -609,12 +620,13 @@ class DifferenceEngine extends ContextSource {
 	}
 
 	/**
-	 * Get the permission errors associated with the revisions for the current diff.
+	 * Check whether the user can read both of the pages for the current diff.
 	 *
-	 * @param Authority $performer
-	 * @return array[] Array of arrays of the arguments to wfMessage to explain permissions problems.
+	 * This does not check access to deleted revisions, use isUserAllowedToSeeRevisions() for that.
+	 *
+	 * @since 1.44
 	 */
-	public function getPermissionErrors( Authority $performer ) {
+	public function authorizeView( Authority $performer ): PermissionStatus {
 		$this->loadRevisionData();
 		$permStatus = PermissionStatus::newEmpty();
 		if ( $this->mNewPage ) {
@@ -623,7 +635,7 @@ class DifferenceEngine extends ContextSource {
 		if ( $this->mOldPage ) {
 			$performer->authorizeRead( 'read', $this->mOldPage, $permStatus );
 		}
-		return $permStatus->toLegacyErrorArray();
+		return $permStatus;
 	}
 
 	/**
@@ -758,9 +770,9 @@ class DifferenceEngine extends ContextSource {
 		}
 
 		$user = $this->getUser();
-		$permErrors = $this->getPermissionErrors( $this->getAuthority() );
-		if ( $permErrors ) {
-			throw new PermissionsError( 'read', $permErrors );
+		$permStatus = $this->authorizeView( $this->getAuthority() );
+		if ( !$permStatus->isGood() ) {
+			throw new PermissionsError( 'read', $permStatus );
 		}
 
 		$rollback = '';
@@ -873,7 +885,7 @@ class DifferenceEngine extends ContextSource {
 			}
 
 			if ( $this->mOldRevisionRecord->isMinor() ) {
-				$oldminor = ChangesList::flag( 'minor' );
+				$oldminor = ChangesList::flag( 'minor', $this->getContext() );
 			} else {
 				$oldminor = '';
 			}
@@ -882,7 +894,11 @@ class DifferenceEngine extends ContextSource {
 
 			$ldel = $this->revisionDeleteLink( $oldRevRecord );
 			$oldRevisionHeader = $this->getRevisionHeader( $oldRevRecord, 'complete' );
-			$oldChangeTags = ChangeTags::formatSummaryRow( $this->mOldTags, 'diff', $this->getContext() );
+			$oldChangeTags = $this->changeTagsFormatter->formatTagsAsSummaryList(
+				$this->mOldTags,
+				$this->getContext(),
+				$this->getAuthority()
+			);
 			$oldRevComment = $this->commentFormatter
 				->formatRevision(
 					$oldRevRecord, $user, !$diffOnly, !$this->unhide, /** disable parentheseses */ false
@@ -935,7 +951,7 @@ class DifferenceEngine extends ContextSource {
 		}
 
 		if ( $this->mNewRevisionRecord->isMinor() ) {
-			$newminor = ChangesList::flag( 'minor' );
+			$newminor = ChangesList::flag( 'minor', $this->getContext() );
 		} else {
 			$newminor = '';
 		}
@@ -967,7 +983,11 @@ class DifferenceEngine extends ContextSource {
 
 		$newRevisionHeader = $this->getRevisionHeader( $newRevRecord, 'complete' ) .
 			' ' . implode( ' ', $formattedRevisionTools );
-		$newChangeTags = ChangeTags::formatSummaryRow( $this->mNewTags, 'diff', $this->getContext() );
+		$newChangeTags = $this->changeTagsFormatter->formatTagsAsSummaryList(
+			$this->mNewTags,
+			$this->getContext(),
+			$this->getAuthority()
+		);
 		$newRevComment = $this->commentFormatter->formatRevision(
 			$newRevRecord, $user, !$diffOnly, !$this->unhide, /** disable parentheseses */ false
 		);
@@ -976,6 +996,8 @@ class DifferenceEngine extends ContextSource {
 			$defaultComment = $this->msg( 'changeslist-nocomment' )->escaped();
 			$newRevComment = "<span class=\"comment mw-comment-none\">$defaultComment</span>";
 		}
+
+		$newMobileFooter = $this->getMobileFooter( $newRevRecord, $formattedRevisionTools );
 
 		$newHeader = '<div id="mw-diff-ntitle1"><strong>' . $newRevisionHeader . '</strong></div>' .
 			'<div id="mw-diff-ntitle2">' . Linker::revUserTools( $newRevRecord, !$this->unhide ) .
@@ -996,6 +1018,13 @@ class DifferenceEngine extends ContextSource {
 				'class' => 'mw-diff-revision-history-links'
 			], $breadCrumbs )
 		);
+
+		$out->addHTML(
+			Html::rawElement( 'div', [
+				'class' => 'mw-diff-mobile-footer'
+			], $newMobileFooter )
+		);
+		$addMessageBoxStyles = false;
 		# If the diff cannot be shown due to a deleted revision, then output
 		# the diff header and links to unhide (if available)...
 		if ( $this->shouldBeHiddenFromUser( $this->getAuthority() ) ) {
@@ -1014,6 +1043,7 @@ class DifferenceEngine extends ContextSource {
 				];
 			}
 			$out->addHTML( Html::warningBox( $this->msg( ...$msg )->parse(), 'plainlinks' ) );
+			$addMessageBoxStyles = true;
 		# Otherwise, output a regular diff...
 		} else {
 			# Add deletion notice if the user is viewing deleted content
@@ -1021,12 +1051,14 @@ class DifferenceEngine extends ContextSource {
 			if ( $deleted ) {
 				$msg = $suppressed ? 'rev-suppressed-diff-view' : 'rev-deleted-diff-view';
 				$notice = Html::warningBox( $this->msg( $msg )->parse(), 'plainlinks' );
+				$addMessageBoxStyles = true;
 			}
 
 			# Add an error if the content can't be loaded
 			$this->getSlotContents();
 			foreach ( $this->getRevisionLoadErrors() as $msg ) {
 				$notice .= Html::warningBox( $msg->parse() );
+				$addMessageBoxStyles = true;
 			}
 
 			// Check if inline switcher will be needed
@@ -1046,6 +1078,9 @@ class DifferenceEngine extends ContextSource {
 				$out->addHTML( $this->markPatrolledLink() );
 			}
 		}
+		if ( $addMessageBoxStyles ) {
+			$out->addModuleStyles( 'mediawiki.codex.messagebox.styles' );
+		}
 	}
 
 	/**
@@ -1057,7 +1092,8 @@ class DifferenceEngine extends ContextSource {
 			$parts += $slotDiffRenderer->getTablePrefix( $this->getContext(), $this->mNewPage );
 		}
 		ksort( $parts );
-		if ( count( array_filter( $parts ) ) > 0 ) {
+		$nonEmptyParts = array_values( array_filter( $parts ) );
+		if ( $nonEmptyParts ) {
 			$language = $this->getLanguage();
 			$attrs = [
 				'class' => 'mw-diff-table-prefix',
@@ -1065,7 +1101,7 @@ class DifferenceEngine extends ContextSource {
 				'lang' => $language->getCode(),
 			];
 			$this->getOutput()->addHTML(
-				Html::rawElement( 'div', $attrs, implode( '', $parts ) ) );
+				Html::rawElement( 'div', $attrs, implode( '', $nonEmptyParts ) ) );
 		}
 	}
 
@@ -1088,7 +1124,8 @@ class DifferenceEngine extends ContextSource {
 				$this->mMarkPatrolledLink = '';
 			} else {
 				$patrolLinkClass = 'patrollink';
-				$this->mMarkPatrolledLink = ' <span class="' . $patrolLinkClass . '" data-mw="interface">[' .
+				$this->mMarkPatrolledLink = ' <span class="' . $patrolLinkClass . '"' .
+					' data-mw-interface>[' .
 					$this->linkRenderer->makeKnownLink(
 						$this->mNewPage,
 						$this->msg( 'markaspatrolleddiff' )->text(),
@@ -1128,7 +1165,7 @@ class DifferenceEngine extends ContextSource {
 			RecentChange::isInRCLifespan( $this->mNewRevisionRecord->getTimestamp(), 21600 )
 		) {
 			// Look for an unpatrolled change corresponding to this diff
-			$change = RecentChange::newFromConds(
+			$change = $this->recentChangeLookup->getRecentChangeByConds(
 				[
 					'rc_this_oldid' => $this->mNewid,
 					'rc_patrolled' => RecentChange::PRC_UNPATROLLED
@@ -1218,7 +1255,7 @@ class DifferenceEngine extends ContextSource {
 
 			$out->setRevisionId( $this->mNewid );
 			$out->setRevisionIsCurrent( $this->mNewRevisionRecord->isCurrent() );
-			$out->setRevisionTimestamp( $this->mNewRevisionRecord->getTimestamp() );
+			$out->getMetadata()->setRevisionTimestamp( $this->mNewRevisionRecord->getTimestamp() );
 			$out->setArticleFlag( true );
 
 			if ( !$this->hookRunner->onArticleRevisionViewCustom(
@@ -1238,42 +1275,48 @@ class DifferenceEngine extends ContextSource {
 					$wikiPage = $this->wikiPageFactory->newFromTitle( $this->mNewPage );
 				}
 
-				$parserOptions = $wikiPage->makeParserOptions( $this->getContext() );
+				# Use appropriate parser options for the Article.
+				$article = Article::newFromWikiPage( $wikiPage, $this->getContext() );
+				$parserOptions = $article->getParserOptions();
+				// Override the render reason.
 				$parserOptions->setRenderReason( 'diff-page' );
 
-				$parserOutputAccess = MediaWikiServices::getInstance()->getParserOutputAccess();
-				$status = $parserOutputAccess->getParserOutput(
-					$wikiPage,
-					$parserOptions,
-					$this->mNewRevisionRecord,
-					// we already checked
-					ParserOutputAccess::OPT_NO_AUDIENCE_CHECK |
-					// Update cascading protection
-					ParserOutputAccess::OPT_LINKS_UPDATE
+				$errors = [];
+				$parserOutput = $article->getPage()->getParserOutput(
+					$parserOptions, $this->mNewRevisionRecord,
+					options: [
+						// we already checked
+						ParserOutputAccess::OPT_NO_AUDIENCE_CHECK => true,
+						// Update cascading protection
+						ParserOutputAccess::OPT_LINKS_UPDATE => true,
+					],
+					errors: $errors
 				);
-				if ( $status->isOK() ) {
-					$parserOutput = $status->getValue();
+
+				if ( $parserOutput !== false ) {
 					// Allow extensions to change parser output here
 					if ( $this->hookRunner->onDifferenceEngineRenderRevisionAddParserOutput(
 						$this, $out, $parserOutput, $wikiPage )
 					) {
-						$out->addParserOutput( $parserOutput, [
-							'enableSectionEditLinks' => $this->mNewRevisionRecord->isCurrent()
-								&& $this->getAuthority()->probablyCan(
-									'edit',
-									$this->mNewRevisionRecord->getPage()
-								),
+						$editLinks = $this->mNewRevisionRecord->isCurrent()
+							&& $this->getAuthority()->probablyCan(
+								'edit',
+								$this->mNewRevisionRecord->getPage() );
+						if ( !$editLinks ) {
+							$parserOptions->setSuppressSectionEditLinks();
+						}
+						$out->addParserOutput( $parserOutput, $parserOptions, [
 							'absoluteURLs' => $this->slotDiffOptions['expand-url'] ?? false
 						] );
 					}
 				} else {
-					$out->addHTML(
-						Html::errorBox(
-							$out->parseAsInterface(
-								$status->getWikiText( false, false, $this->getLanguage() )
-							)
-						)
-					);
+					$out->addModuleStyles( 'mediawiki.codex.messagebox.styles' );
+					// @phan-suppress-next-line PhanEmptyForeach $errors written by-reference
+					foreach ( $errors as $msg ) {
+						$out->addHTML( Html::errorBox(
+							$this->msg( $msg )->parse()
+						) );
+					}
 				}
 			}
 		}
@@ -1357,7 +1400,6 @@ class DifferenceEngine extends ContextSource {
 		$stats = MediaWikiServices::getInstance()->getStatsFactory();
 		$stats->getCounter( 'diff_cache_total' )
 			->setLabel( 'status', $cacheStatus )
-			->copyToStatsdAt( 'diff_cache.' . $cacheStatus )
 			->increment();
 	}
 
@@ -1403,7 +1445,6 @@ class DifferenceEngine extends ContextSource {
 		$key = false;
 		$services = MediaWikiServices::getInstance();
 		$cache = $services->getMainWANObjectCache();
-		$stats = $services->getStatsdDataFactory();
 		if ( $this->mOldid && $this->mNewid ) {
 			$key = $cache->makeKey( ...$this->getDiffBodyCacheKeyParams() );
 
@@ -1497,7 +1538,6 @@ class DifferenceEngine extends ContextSource {
 	 *
 	 * @param string $headerText The text of the header
 	 * @return string
-	 *
 	 */
 	protected function getSlotHeader( $headerText ) {
 		// The old revision is missing on oldid=<first>&diff=prev; only 2 columns in that case.
@@ -1590,13 +1630,13 @@ class DifferenceEngine extends ContextSource {
 
 	/**
 	 * @param array $options for the difference engine. Available options:
-	 *    - diff-type: The text diff format, e.g. "table" or "inline". If the
-	 *      specified format is not supported, the option will be ignored, so
-	 *      the site default format (table) will be used.
-	 *    - expand-url: If true, put full URLs in href attributes (for action=render)
-	 *      FIXME: expand-url is not a slot diff option, it is a DifferenceEngine option.
-	 *    - inline-toggle: If true, and the inline format is supported
-	 *      a format selector toggle switch will be shown.
+	 *   - diff-type: The text diff format, e.g. "table" or "inline". If the
+	 *     specified format is not supported, the option will be ignored, so
+	 *     the site default format (table) will be used.
+	 *   - expand-url: If true, put full URLs in href attributes (for action=render)
+	 *     FIXME: expand-url is not a slot diff option, it is a DifferenceEngine option.
+	 *   - inline-toggle: If true, and the inline format is supported
+	 *     a format selector toggle switch will be shown.
 	 */
 	public function setSlotDiffOptions( $options ) {
 		$validatedOptions = [];
@@ -1712,7 +1752,7 @@ class DifferenceEngine extends ContextSource {
 		if ( $this->getConfig()->get( MainConfigNames::ShowHostnames ) ) {
 			$data[] = wfHostname();
 		}
-		$data[] = wfTimestamp( TS_DB );
+		$data[] = ConvertibleTimestamp::now( TS::DB );
 
 		return "<!-- diff generator: " .
 			implode( " ", array_map( "htmlspecialchars", $data ) ) .
@@ -1802,7 +1842,7 @@ class DifferenceEngine extends ContextSource {
 		if ( count( $revisionIdList ) > 0 ) {
 			foreach ( $revisionIdList as $revisionId ) {
 				$revision = $this->revisionStore->getRevisionById( $revisionId );
-				if ( $revision->getUser( RevisionRecord::FOR_THIS_USER, $this->getAuthority() ) ) {
+				if ( $revision && $revision->getUser( RevisionRecord::FOR_THIS_USER, $this->getAuthority() ) ) {
 					$nEdits++;
 				}
 			}
@@ -1831,7 +1871,7 @@ class DifferenceEngine extends ContextSource {
 				if ( $numUsers == 1 && $users[0]->getName() == $newRevUserText ) {
 					$numUsers = 0; // special case to say "by the same user" instead of "by one other user"
 				}
-			} catch ( InvalidArgumentException $e ) {
+			} catch ( InvalidArgumentException ) {
 				$numUsers = 0;
 			}
 
@@ -1938,7 +1978,7 @@ class DifferenceEngine extends ContextSource {
 		$header .= Html::element( 'span',
 			[
 				'class' => 'mw-diff-timestamp',
-				'data-timestamp' => wfTimestamp( TS_ISO_8601, $revtimestamp ),
+				'data-timestamp' => wfTimestamp( TS::ISO_8601, $revtimestamp ),
 			], ''
 		);
 
@@ -1988,7 +2028,7 @@ class DifferenceEngine extends ContextSource {
 					'editfont'
 				)
 			],
-			'data-mw' => 'interface',
+			'data-mw-interface' => '',
 		] );
 		$userLang = htmlspecialchars( $this->getLanguage()->getHtmlCode() );
 
@@ -2063,7 +2103,7 @@ class DifferenceEngine extends ContextSource {
 		if ( $oldRevision ) {
 			$this->mOldRevisionRecord = $oldRevision;
 			$this->mOldid = $oldRevision->getId();
-			$this->mOldPage = Title::newFromLinkTarget( $oldRevision->getPageAsLinkTarget() );
+			$this->mOldPage = Title::newFromPageIdentity( $oldRevision->getPage() );
 			// This method is meant for edit diffs and such so there is no reason to provide a
 			// revision that's not readable to the user, but check it just in case.
 			$this->mOldContent = $oldRevision->getContent( SlotRecord::MAIN,
@@ -2077,7 +2117,7 @@ class DifferenceEngine extends ContextSource {
 		}
 		$this->mNewRevisionRecord = $newRevision;
 		$this->mNewid = $newRevision->getId();
-		$this->mNewPage = Title::newFromLinkTarget( $newRevision->getPageAsLinkTarget() );
+		$this->mNewPage = Title::newFromPageIdentity( $newRevision->getPage() );
 		$this->mNewContent = $newRevision->getContent( SlotRecord::MAIN,
 			RevisionRecord::FOR_THIS_USER, $this->getAuthority() );
 		if ( !$this->mNewContent ) {
@@ -2168,7 +2208,7 @@ class DifferenceEngine extends ContextSource {
 
 	/**
 	 * Load revision metadata for the specified revisions. If newid is 0, then compare
-	 * the old revision in oldid to the current revision of the current page (as defined
+	 * the old revision in oldid to the latest revision of the current page (as defined
 	 * by the request context); if oldid is 0, then compare the revision in newid to the
 	 * immediately previous one.
 	 *
@@ -2197,35 +2237,29 @@ class DifferenceEngine extends ContextSource {
 			$this->mNewRevisionRecord = $this->revisionStore->getRevisionByTitle( $this->getTitle() );
 		}
 
-		if ( !$this->mNewRevisionRecord instanceof RevisionRecord ) {
-			return false;
-		}
-
-		// Update the new revision ID in case it was 0 (makes life easier doing UI stuff)
-		$this->mNewid = $this->mNewRevisionRecord->getId();
-		$this->mNewPage = $this->mNewid ?
-			Title::newFromLinkTarget( $this->mNewRevisionRecord->getPageAsLinkTarget() ) :
-			null;
-
 		// Load the old RevisionRecord object
 		$this->mOldRevisionRecord = false;
 		if ( $this->mOldid ) {
 			$this->mOldRevisionRecord = $this->revisionStore->getRevisionById( $this->mOldid );
-		} elseif ( $this->mOldid === 0 ) {
+		} elseif ( $this->mOldid === 0 && $this->mNewRevisionRecord instanceof RevisionRecord ) {
 			$revRecord = $this->revisionStore->getPreviousRevision( $this->mNewRevisionRecord );
 			// No previous revision; mark to show as first-version only.
 			$this->mOldid = $revRecord ? $revRecord->getId() : false;
 			$this->mOldRevisionRecord = $revRecord ?? false;
 		} /* elseif ( $this->mOldid === false ) leave mOldRevisionRecord false; */
 
-		if ( $this->mOldRevisionRecord === null ) {
+		if ( $this->mOldRevisionRecord === null || $this->mNewRevisionRecord === null ) {
 			return false;
 		}
 
+		// Update the new revision ID in case it was 0 (makes life easier doing UI stuff)
+		$this->mNewid = $this->mNewRevisionRecord->getId();
+		$this->mNewPage = $this->mNewid ?
+			Title::newFromPageIdentity( $this->mNewRevisionRecord->getPage() ) :
+			null;
+
 		if ( $this->mOldRevisionRecord && $this->mOldRevisionRecord->getId() ) {
-			$this->mOldPage = Title::newFromLinkTarget(
-				$this->mOldRevisionRecord->getPageAsLinkTarget()
-			);
+			$this->mOldPage = Title::newFromPageIdentity( $this->mOldRevisionRecord->getPage() );
 		} else {
 			$this->mOldPage = null;
 		}
@@ -2243,7 +2277,7 @@ class DifferenceEngine extends ContextSource {
 			foreach ( $tagIds as $tagId ) {
 				try {
 					$tags[] = $changeTagDefStore->getName( (int)$tagId );
-				} catch ( NameTableAccessException $exception ) {
+				} catch ( NameTableAccessException ) {
 					continue;
 				}
 			}
@@ -2261,7 +2295,7 @@ class DifferenceEngine extends ContextSource {
 		foreach ( $tagIds as $tagId ) {
 			try {
 				$tags[] = $changeTagDefStore->getName( (int)$tagId );
-			} catch ( NameTableAccessException $exception ) {
+			} catch ( NameTableAccessException ) {
 				continue;
 			}
 		}
@@ -2276,7 +2310,6 @@ class DifferenceEngine extends ContextSource {
 	 *
 	 * @return bool Whether the content of both revisions could be loaded successfully.
 	 *   (When mOldRev is false, that still counts as a success.)
-	 *
 	 */
 	public function loadText() {
 		if ( $this->mTextLoaded == 2 ) {
@@ -2381,4 +2414,95 @@ class DifferenceEngine extends ContextSource {
 		return $this->slotDiffOptions['diff-type'] ?? 'table';
 	}
 
+	/**
+	 * @param RevisionRecord|null $newRevRecord
+	 * @param array $formattedRevisionTools
+	 * @return string
+	 */
+	private function getMobileFooter( ?RevisionRecord $newRevRecord, array $formattedRevisionTools ): string {
+		$this->getOutput()->addModuleStyles( [ 'codex-styles' ] );
+		$summary = Html::rawElement(
+			'summary',
+			[ "class" => "cdx-accordion--has-icon" ],
+			Html::rawElement(
+				'h3',
+				[ "class" => "cdx-accordion__header" ],
+				Html::rawElement(
+					'span',
+					[ 'class' => 'cdx-accordion__header__title' ],
+					Linker::revUserTools( $newRevRecord, !$this->unhide )
+				)
+			)
+		);
+		$rollbackLink = '';
+		if ( $this->mNewRevisionRecord->isCurrent() &&
+			$this->getAuthority()->probablyCan( 'rollback', $this->mNewPage )
+		) {
+			$rollbackLink = Linker::generateRollback(
+				$this->mNewRevisionRecord,
+				$this->getContext(),
+				[ 'noBrackets' ]
+			);
+		}
+		$user = $newRevRecord->getUser();
+		$userGroups = [];
+		if ( $user !== null ) {
+			$userGroups = $this->userGroupManager->getUserGroups( $user );
+		}
+		$userGroupCount = count( $userGroups );
+		$userEditCount = $user === null ? '' : $this->getUserEditCount( $user );
+		$userGroupList = [];
+		foreach ( $userGroups as $userGroup ) {
+			$userGroupList[] = $this->msg( "group-$userGroup" )->escaped();
+		}
+		if ( $userGroupCount == 0 ) {
+			$userGroupsPopover = '';
+		} else {
+			$popover = Html::rawElement(
+				'div',
+				[ 'class' => 'cdx-popover mw-diff-usergroups-popover', 'role' => 'tooltip' ],
+				Html::rawElement(
+					'div',
+					[ 'class' => 'cdx-popover__body' ],
+					$this->msg( 'diff-usergroups-list', $this->getLanguage()->commaList( $userGroupList ) )->escaped()
+				) . Html::rawElement( 'div', [ 'class' => 'cdx-popover__arrow' ] )
+			);
+			$popoverTrigger = Html::element(
+				'span',
+				[ 'class' => 'cdx-popover-trigger cdx-button__icon cdx-icon cdx-icon--info ', 'tabindex' => '0' ],
+			);
+			$userGroupsPopover = Html::rawElement(
+				'div',
+				[ 'class' => 'mw-diff-usermetadata' ],
+
+				Html::element( 'span',
+					[ 'class' => 'mw-diff-usergroups-popover-text' ],
+					$this->msg( 'diff-usergroups', $userGroupCount )->text()
+				) .
+				Html::rawElement(
+					'div',
+					[ 'class' => 'mw-diff-usergroups-popover-wrapper' ],
+					$popoverTrigger . $popover
+				)
+			);
+		}
+
+		$content = Html::rawElement(
+			'div',
+			[ "class" => "cdx-accordion__content" ],
+			$userGroupsPopover
+			. $userEditCount
+			. $rollbackLink
+			. implode( '', $formattedRevisionTools )
+		);
+		return Html::rawElement(
+			'details',
+			[ "class" => "mw-diff-new-mobile-footer-accordion cdx-accordion cdx-accordion--separation-minimal" ],
+			$summary . $content
+		);
+	}
+
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( DifferenceEngine::class, 'DifferenceEngine' );

@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -24,8 +10,6 @@ use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use UnexpectedValueException;
-use Wikimedia\AtEase\AtEase;
-use ZipDirectoryReader;
 
 /**
  * @defgroup Mime Mime
@@ -34,12 +18,125 @@ use ZipDirectoryReader;
  */
 
 /**
- * Detect MIME types of a file by mapping file extensions or parsing file contents.
+ * MIME type analyzer for MediaWiki.
+ *
+ * This class prioritizes built-in MIME type guesses over external detection
+ * (e.g., PHP's finfo or OS-level tools) for security reasons.
+ *
+ * Public wikis accept file uploads from untrusted users. Some file types
+ * (like .docx or .xlsx) are valid ZIP archives and may be misidentified
+ * by general-purpose detectors as "application/zip". Serving them as ZIP
+ * could enable unexpected behavior or security risks.
+ *
+ * MediaWiki’s internal mapping ensures consistent, secure handling of known
+ * file types across all platforms. External detection is used only as a fallback
+ * when no built-in rule matches.
  *
  * @since 1.28
  * @ingroup Mime
+ * @see https://www.mediawiki.org/wiki/Manual:MIME_type_detection
  */
 class MimeAnalyzer implements LoggerAwareInterface {
+
+	/** Use the full, built-in MIME mapping rather than load from a file */
+	public const USE_INTERNAL = 'internal';
+
+	/** Longest "mimetype" ZIP entry that is read (with room for whitespace) */
+	private const MAX_ZIP_MIMETYPE_LENGTH = 128;
+
+	private const MAGIC_NUMBERS = [
+		// Multimedia...
+		'MThd'             => 'audio/midi',
+		'OggS'             => 'application/ogg',
+		'ID3'              => 'audio/mpeg',
+		"\xff\xfb"         => 'audio/mpeg', // MPEG-1 layer 3
+		"\xff\xf3"         => 'audio/mpeg', // MPEG-2 layer 3 (lower sample rates)
+		"\xff\xe3"         => 'audio/mpeg', // MPEG-2.5 layer 3 (very low sample rates)
+
+		// Image formats...
+		// Note that WMF may have a bare header, no magic number.
+		"\x01\x00\x09\x00" => 'application/x-msmetafile', // Possibly prone to false positives?
+		"\xd7\xcd\xc6\x9a" => 'application/x-msmetafile',
+		'%PDF'             => 'application/pdf',
+		'gimp xcf'         => 'image/x-xcf',
+		"\xff\x0a"         => 'image/jxl',
+		"\x00\x00\x00\x0C\x4A\x58\x4C\x20\x0D\x0A\x87\x0A" => 'image/jxl',
+
+		// 3D
+		'glTF'             => 'model/gltf-binary',
+
+		// Some forbidden fruit...
+		'MZ'               => 'application/octet-stream', // DOS/Windows executable
+		"\xca\xfe\xba\xbe" => 'application/octet-stream', // Mach-O binary
+		"\x7fELF"          => 'application/octet-stream', // ELF binary
+	];
+
+	private const RECOGNIZABLE_EXTENSIONS = [
+		// Types recognized by getimagesize()
+		'gif' => true,
+		'jpeg' => true,
+		'jpg' => true,
+		'png' => true,
+		'swf' => true,
+		'psd' => true,
+		'bmp' => true,
+		'tiff' => true,
+		'tif' => true,
+		'jpc' => true,
+		'jp2' => true,
+		'jpx' => true,
+		'jb2' => true,
+		'swc' => true,
+		'iff' => true,
+		'wbmp' => true,
+		'xbm' => true,
+
+		// Formats we recognize magic numbers for
+		'djvu' => true,
+		'ogx' => true,
+		'ogg' => true,
+		'ogv' => true,
+		'oga' => true,
+		'spx' => true,
+		'opus' => true,
+		'mid' => true,
+		'pdf' => true,
+		'wmf' => true,
+		'xcf' => true,
+		'webm' => true,
+		'mkv' => true,
+		'mka' => true,
+		'webp' => true,
+		'mp3' => true,
+		'jxl' => true,
+
+		// XML formats we sure hope we recognize reliably
+		'svg' => true,
+
+		// 3D formats
+		'stl' => true,
+		'glb' => true,
+	];
+
+	private const MAJOR_MIME_TYPES = [
+		// See the definition of the `img_major_mime` enum in tables-generated.sql
+		'unknown' => true,
+		'application' => true,
+		'audio' => true,
+		'image' => true,
+		'text' => true,
+		'video' => true,
+		'message' => true,
+		'model' => true,
+		'multipart' => true,
+		'chemical' => true,
+	];
+
+	private const PACK_MASKS = [
+		'UTF-16BE' => 'n*',
+		'UTF-16LE' => 'v*',
+	];
+
 	/** @var string */
 	protected $typeFile;
 	/** @var string */
@@ -74,9 +171,6 @@ class MimeAnalyzer implements LoggerAwareInterface {
 	/** @var LoggerInterface */
 	private $logger;
 
-	/** @var string Use the full, built-in MIME mapping rather than load from a file */
-	public const USE_INTERNAL = 'internal';
-
 	/**
 	 * @param array $params Configuration map, includes:
 	 *   - typeFile: path to file with the list of known MIME types
@@ -108,7 +202,7 @@ class MimeAnalyzer implements LoggerAwareInterface {
 	protected function loadFiles(): void {
 		# Allow media handling extensions adding MIME-types and MIME-info
 		if ( $this->initCallback ) {
-			call_user_func( $this->initCallback, $this );
+			( $this->initCallback )( $this );
 		}
 
 		$rawTypes = $this->extraTypes;
@@ -242,7 +336,7 @@ class MimeAnalyzer implements LoggerAwareInterface {
 		}
 	}
 
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
 	}
 
@@ -251,8 +345,6 @@ class MimeAnalyzer implements LoggerAwareInterface {
 	 *
 	 * As an extension author, you are encouraged to submit patches to
 	 * MediaWiki's core to add new MIME types to MimeMap.php.
-	 *
-	 * @param string $types
 	 */
 	public function addExtraTypes( string $types ): void {
 		$this->extraTypes .= "\n" . $types;
@@ -263,8 +355,6 @@ class MimeAnalyzer implements LoggerAwareInterface {
 	 *
 	 * As an extension author, you are encouraged to submit patches to
 	 * MediaWiki's core to add new MIME info to MimeMap.php.
-	 *
-	 * @param string $info
 	 */
 	public function addExtraInfo( string $info ): void {
 		$this->extraInfo .= "\n" . $info;
@@ -386,30 +476,6 @@ class MimeAnalyzer implements LoggerAwareInterface {
 	}
 
 	/**
-	 * Returns true if the MIME type is known to represent an image format
-	 * supported by the PHP GD library.
-	 *
-	 * @deprecated since 1.40
-	 * @param string $mime
-	 * @return bool
-	 */
-	public function isPHPImageType( string $mime ): bool {
-		wfDeprecated( __METHOD__, '1.40' );
-		// As defined by imagegetsize and image_type_to_mime
-		static $types = [
-			'image/gif', 'image/jpeg', 'image/png',
-			'image/x-bmp', 'image/xbm', 'image/tiff',
-			'image/jp2', 'image/jpeg2000', 'image/iff',
-			'image/xbm', 'image/x-xbitmap',
-			'image/vnd.wap.wbmp', 'image/vnd.xiff',
-			'image/x-photoshop',
-			'application/x-shockwave-flash',
-		];
-
-		return in_array( $mime, $types );
-	}
-
-	/**
 	 * Returns true if the extension represents a type which can
 	 * be reliably detected from its content. Use this to determine
 	 * whether strict content checks should be applied to reject
@@ -422,25 +488,7 @@ class MimeAnalyzer implements LoggerAwareInterface {
 	 * @return bool
 	 */
 	public function isRecognizableExtension( string $extension ): bool {
-		static $types = [
-			// Types recognized by getimagesize()
-			'gif', 'jpeg', 'jpg', 'png', 'swf', 'psd',
-			'bmp', 'tiff', 'tif', 'jpc', 'jp2',
-			'jpx', 'jb2', 'swc', 'iff', 'wbmp',
-			'xbm',
-
-			// Formats we recognize magic numbers for
-			'djvu', 'ogx', 'ogg', 'ogv', 'oga', 'spx', 'opus',
-			'mid', 'pdf', 'wmf', 'xcf', 'webm', 'mkv', 'mka',
-			'webp', 'mp3',
-
-			// XML formats we sure hope we recognize reliably
-			'svg',
-
-			// 3D formats
-			'stl', 'glb',
-		];
-		return in_array( strtolower( $extension ), $types );
+		return isset( self::RECOGNIZABLE_EXTENSIONS[strtolower( $extension )] );
 	}
 
 	/**
@@ -466,9 +514,7 @@ class MimeAnalyzer implements LoggerAwareInterface {
 				// trust the file extension
 				$mime = $this->getMimeTypeFromExtensionOrNull( $ext );
 			}
-		} elseif ( $mime === 'application/x-opc+zip'
-			|| $mime === 'application/vnd.oasis.opendocument'
-		) {
+		} elseif ( $mime === 'application/x-opc+zip' ) {
 			if ( $this->isMatchingExtension( $ext, $mime ) ) {
 				// A known file extension for an OPC/ODF file,
 				// find the proper MIME type for that file extension
@@ -485,6 +531,13 @@ class MimeAnalyzer implements LoggerAwareInterface {
 			// improve to the extension's type. For example, csv and json are often
 			// misdetected as text/plain.
 			$mime = $this->getMimeTypeFromExtensionOrNull( $ext );
+		} elseif ( $mime === 'application/json' ) {
+			// JSON is commonly used for specific file formats (e.g. glTF).
+			// These formats have MIME types that end in '+json'.
+			$improvedMime = $this->getMimeTypeFromExtensionOrNull( $ext );
+			if ( $improvedMime && str_ends_with( $improvedMime, '+json' ) ) {
+				$mime = $improvedMime;
+			}
 		}
 
 		# Media handling extensions can improve the MIME detected
@@ -546,9 +599,8 @@ class MimeAnalyzer implements LoggerAwareInterface {
 	 */
 	private function doGuessMimeType( string $file ) {
 		// Read a chunk of the file
-		AtEase::suppressWarnings();
-		$f = fopen( $file, 'rb' );
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$f = @fopen( $file, 'rb' );
 
 		if ( !$f ) {
 			return 'unknown/unknown';
@@ -572,32 +624,7 @@ class MimeAnalyzer implements LoggerAwareInterface {
 			": analyzing head and tail of $file for magic numbers." );
 
 		// Hardcode a few magic number checks...
-		$headers = [
-			// Multimedia...
-			'MThd'             => 'audio/midi',
-			'OggS'             => 'application/ogg',
-			'ID3'              => 'audio/mpeg',
-			"\xff\xfb"         => 'audio/mpeg', // MPEG-1 layer 3
-			"\xff\xf3"         => 'audio/mpeg', // MPEG-2 layer 3 (lower sample rates)
-			"\xff\xe3"         => 'audio/mpeg', // MPEG-2.5 layer 3 (very low sample rates)
-
-			// Image formats...
-			// Note that WMF may have a bare header, no magic number.
-			"\x01\x00\x09\x00" => 'application/x-msmetafile', // Possibly prone to false positives?
-			"\xd7\xcd\xc6\x9a" => 'application/x-msmetafile',
-			'%PDF'             => 'application/pdf',
-			'gimp xcf'         => 'image/x-xcf',
-
-			// 3D
-			"glTF"             => 'model/gltf-binary',
-
-			// Some forbidden fruit...
-			'MZ'               => 'application/octet-stream', // DOS/Windows executable
-			"\xca\xfe\xba\xbe" => 'application/octet-stream', // Mach-O binary
-			"\x7fELF"          => 'application/octet-stream', // ELF binary
-		];
-
-		foreach ( $headers as $magic => $candidate ) {
+		foreach ( self::MAGIC_NUMBERS as $magic => $candidate ) {
 			if ( str_starts_with( $head, $magic ) ) {
 				$this->logger->info( __METHOD__ .
 					": magic header in $file recognized as $candidate" );
@@ -606,7 +633,7 @@ class MimeAnalyzer implements LoggerAwareInterface {
 		}
 
 		/* Look for WebM and Matroska files */
-		if ( str_starts_with( $head16k, pack( "C4", 0x1a, 0x45, 0xdf, 0xa3 ) ) ) {
+		if ( str_starts_with( $head16k, "\x1a\x45\xdf\xa3" ) ) {
 			$doctype = strpos( $head16k, "\x42\x82" );
 			if ( $doctype ) {
 				// Next byte is datasize, then data (sizes larger than 1 byte are stupid muxers)
@@ -684,12 +711,12 @@ class MimeAnalyzer implements LoggerAwareInterface {
 		 * 16583).  The heuristic has been cut down to exclude three-character
 		 * strings like "<? ", but should it be axed completely?
 		 */
-		if ( ( strpos( $head, '<?php' ) !== false ) ||
-			( strpos( $head, "<\x00?\x00p\x00h\x00p" ) !== false ) ||
-			( strpos( $head, "<\x00?\x00 " ) !== false ) ||
-			( strpos( $head, "<\x00?\x00\n" ) !== false ) ||
-			( strpos( $head, "<\x00?\x00\t" ) !== false ) ||
-			( strpos( $head, "<\x00?\x00=" ) !== false )
+		if ( str_contains( $head, '<?php' ) ||
+			str_contains( $head, "<\x00?\x00p\x00h\x00p" ) ||
+			str_contains( $head, "<\x00?\x00 " ) ||
+			str_contains( $head, "<\x00?\x00\n" ) ||
+			str_contains( $head, "<\x00?\x00\t" ) ||
+			str_contains( $head, "<\x00?\x00=" )
 		) {
 			$this->logger->info( __METHOD__ . ": recognized $file as application/x-php" );
 			return 'application/x-php';
@@ -698,9 +725,8 @@ class MimeAnalyzer implements LoggerAwareInterface {
 		/**
 		 * look for XML formats (XHTML and SVG)
 		 */
-		AtEase::suppressWarnings();
-		$xml = new XmlTypeCheck( $file );
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$xml = @new XmlTypeCheck( $file );
 		if ( $xml->wellFormed ) {
 			$xmlTypes = $this->xmlTypes;
 			// @phan-suppress-next-line PhanTypeMismatchDimFetch False positive
@@ -726,8 +752,7 @@ class MimeAnalyzer implements LoggerAwareInterface {
 		if ( $script_type ) {
 			if ( $script_type !== "UTF-8" && $script_type !== "ASCII" ) {
 				// Quick and dirty fold down to ASCII!
-				$pack = [ 'UTF-16BE' => 'n*', 'UTF-16LE' => 'v*' ];
-				$chars = unpack( $pack[$script_type], substr( $head, 2 ) );
+				$chars = unpack( self::PACK_MASKS[$script_type], substr( $head, 2 ) );
 				$head = '';
 				foreach ( $chars as $codepoint ) {
 					if ( $codepoint < 128 ) {
@@ -777,9 +802,8 @@ class MimeAnalyzer implements LoggerAwareInterface {
 			}
 		}
 
-		AtEase::suppressWarnings();
-		$gis = getimagesize( $file );
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$gis = @getimagesize( $file );
 
 		if ( $gis && isset( $gis['mime'] ) ) {
 			$mime = $gis['mime'];
@@ -809,33 +833,43 @@ class MimeAnalyzer implements LoggerAwareInterface {
 	 * @return string
 	 */
 	public function detectZipTypeFromFile( $handle ) {
-		$types = [];
+		$entries = [];
+		$mimeFromMimetype = null;
+		$mimetypeOffset = null;
 		$status = ZipDirectoryReader::readHandle(
 			$handle,
-			static function ( $entry ) use ( &$types ) {
-				$name = $entry['name'];
-				$names = [ $name ];
+			static function ( $entry ) use ( &$entries, $handle, &$mimeFromMimetype, &$mimetypeOffset ) {
+				$entries[] = $entry;
 
-				// If there is a null character, cut off the name at it, because JDK's
-				// ZIP_GetEntry() uses strcmp() if the name hashes match. If a file name
-				// were constructed which had ".class\0" followed by a string chosen to
-				// make the hash collide with the truncated name, that file could be
-				// returned in response to a request for the .class file.
-				$nullPos = strpos( $entry['name'], "\000" );
-				if ( $nullPos !== false ) {
-					$names[] = substr( $entry['name'], 0, $nullPos );
-				}
-
-				// If there is a trailing slash in the file name, we have to strip it,
-				// because that's what ZIP_GetEntry() does.
-				if ( preg_grep( '!\.class/?$!', $names ) ) {
-					$types[] = 'application/java';
-				}
-
-				if ( $name === '[Content_Types].xml' ) {
-					$types[] = 'application/x-opc+zip';
-				} elseif ( $name === 'mimetype' ) {
-					$types[] = 'application/vnd.oasis.opendocument';
+				// EPUB (OCF 3.0 §3.4) and ODF (part 3 §3.2) require the first,
+				// uncompressed (stored) entry to be named "mimetype" whose content is
+				// the container's MIME type string. Read it directly from the archive
+				// (the handle is still open here) and trust it only for known container
+				// types. Pick the earliest (smallest local header offset) such entry.
+				// The value becomes a Content-Type (also in backend requests), so it must
+				// be one well-formed type with no line breaks or parameters. Entries larger
+				// than any such type are not read, which also bounds the work for archives
+				// with many "mimetype" entries.
+				$isSmallEnough = $entry['compressed_size'] > 0
+					&& $entry['compressed_size'] <= self::MAX_ZIP_MIMETYPE_LENGTH;
+				if ( $entry['name'] === 'mimetype' && $entry['compression'] === 0
+					&& $isSmallEnough
+					&& ( $mimetypeOffset === null
+						|| $entry['local_header_offset'] < $mimetypeOffset )
+				) {
+					$content = self::readZipEntryContent( $handle, $entry );
+					if ( $content !== null ) {
+						$content = trim( $content );
+						$isEpub = $content === 'application/epub+zip';
+						$isOpenDocument = preg_match(
+							'/^application\/vnd\.oasis\.opendocument\.[a-z]+(?:-[a-z]+)*\z/',
+							$content
+						) === 1;
+						if ( $isEpub || $isOpenDocument ) {
+							$mimeFromMimetype = $content;
+							$mimetypeOffset = $entry['local_header_offset'];
+						}
+					}
 				}
 			}
 		);
@@ -844,14 +878,74 @@ class MimeAnalyzer implements LoggerAwareInterface {
 			// This could be unknown/unknown but we have some weird phpunit test cases
 			return 'application/zip';
 		}
-		if ( in_array( 'application/java', $types ) ) {
-			// For security, java detection takes precedence
-			return 'application/java';
-		} elseif ( count( $types ) ) {
-			return $types[0];
-		} else {
-			return 'application/zip';
+
+		// Security: any .class entry (the GIFAR vulnerability) takes precedence
+		// over everything else, so it is checked first.
+		foreach ( $entries as $entry ) {
+			$names = [ $entry['name'] ];
+
+			// If there is a null character, cut off the name at it, because JDK's
+			// ZIP_GetEntry() uses strcmp() if the name hashes match. If a file name
+			// were constructed which had ".class\0" followed by a string chosen to
+			// make the hash collide with the truncated name, that file could be
+			// returned in response to a request for the .class file.
+			$nullPos = strpos( $entry['name'], "\000" );
+			if ( $nullPos !== false ) {
+				$names[] = substr( $entry['name'], 0, $nullPos );
+			}
+
+			if ( preg_grep( '!\.class/?$!', $names ) ) {
+				return 'application/java';
+			}
 		}
+
+		// The spec-defined container mimetype is authoritative when present.
+		if ( $mimeFromMimetype !== null ) {
+			return $mimeFromMimetype;
+		}
+
+		// OPC / Office Open XML packages are identified by [Content_Types].xml
+		// (they carry no "mimetype" entry).
+		foreach ( $entries as $entry ) {
+			if ( $entry['name'] === '[Content_Types].xml' ) {
+				return 'application/x-opc+zip';
+			}
+		}
+
+		return 'application/zip';
+	}
+
+	/**
+	 * Read the (uncompressed) content of a stored ZIP entry from an open handle.
+	 *
+	 * Seeks to the entry's local file header, skips the 30-byte fixed header
+	 * plus the variable name and extra fields, and reads the entry data. For
+	 * stored (compression method 0) entries this yields the raw content. The
+	 * handle's position is restored afterwards so the caller (the
+	 * ZipDirectoryReader callback) is unaffected.
+	 *
+	 * @param resource $handle An opened seekable file handle
+	 * @param array $entry An entry as produced by ZipDirectoryReader
+	 * @return string|null The entry content, or null on read failure.
+	 */
+	private static function readZipEntryContent( $handle, array $entry ) {
+		$savedPos = ftell( $handle );
+		fseek( $handle, $entry['local_header_offset'] );
+		$header = fread( $handle, 30 );
+		if ( strlen( $header ) < 30 || substr( $header, 0, 4 ) !== "PK\x03\x04" ) {
+			fseek( $handle, $savedPos );
+			return null;
+		}
+		$nameLength = unpack( 'v', substr( $header, 26, 2 ) )[1];
+		$extraLength = unpack( 'v', substr( $header, 28, 2 ) )[1];
+		$dataOffset = $entry['local_header_offset'] + 30 + $nameLength + $extraLength;
+		fseek( $handle, $dataOffset );
+		$content = fread( $handle, $entry['compressed_size'] );
+		fseek( $handle, $savedPos );
+		if ( $content === false || strlen( $content ) < $entry['compressed_size'] ) {
+			return null;
+		}
+		return $content;
 	}
 
 	/**
@@ -980,15 +1074,15 @@ class MimeAnalyzer implements LoggerAwareInterface {
 			$head = str_replace( 'ffmpeg2theora', '', strtolower( $head ) );
 
 			// This is an UGLY HACK, file should be parsed correctly
-			if ( strpos( $head, 'theora' ) !== false ) {
+			if ( str_contains( $head, 'theora' ) ) {
 				return MEDIATYPE_VIDEO;
-			} elseif ( strpos( $head, 'vorbis' ) !== false ) {
+			} elseif ( str_contains( $head, 'vorbis' ) ) {
 				return MEDIATYPE_AUDIO;
-			} elseif ( strpos( $head, 'flac' ) !== false ) {
+			} elseif ( str_contains( $head, 'flac' ) ) {
 				return MEDIATYPE_AUDIO;
-			} elseif ( strpos( $head, 'speex' ) !== false ) {
+			} elseif ( str_contains( $head, 'speex' ) ) {
 				return MEDIATYPE_AUDIO;
-			} elseif ( strpos( $head, 'opus' ) !== false ) {
+			} elseif ( str_contains( $head, 'opus' ) ) {
 				return MEDIATYPE_AUDIO;
 			} else {
 				return MEDIATYPE_MULTIMEDIA;
@@ -1045,7 +1139,7 @@ class MimeAnalyzer implements LoggerAwareInterface {
 	 * @return int|string
 	 */
 	private function findMediaType( string $extMime ) {
-		if ( strpos( $extMime, '.' ) === 0 ) {
+		if ( str_starts_with( $extMime, '.' ) ) {
 			// If it's an extension, look up the MIME types
 			$m = $this->getMimeTypesFromExtension( substr( $extMime, 1 ) );
 			if ( !$m ) {
@@ -1089,21 +1183,7 @@ class MimeAnalyzer implements LoggerAwareInterface {
 	 * @return bool
 	 */
 	public function isValidMajorMimeType( string $type ): bool {
-		// From maintenance/tables-generated.sql => img_major_mime
-		$types = [
-			'unknown',
-			'application',
-			'audio',
-			'image',
-			'text',
-			'video',
-			'message',
-			'model',
-			'multipart',
-			'chemical',
-		];
-
-		return in_array( $type, $types );
+		return isset( self::MAJOR_MIME_TYPES[$type] );
 	}
 }
 

@@ -5,9 +5,6 @@ namespace Wikimedia\Rdbms;
 use InvalidArgumentException;
 use UnexpectedValueException;
 
-// Very long type annotations :(
-// phpcs:disable Generic.Files.LineLength
-
 /**
  * Build UPDATE queries with a fluent interface.
  *
@@ -21,7 +18,7 @@ use UnexpectedValueException;
  * @stable to extend
  * @ingroup Database
  */
-class UpdateQueryBuilder {
+class UpdateQueryBuilder implements IWriteQueryBuilder {
 	/**
 	 * @var string The table name to be passed to IDatabase::update()
 	 */
@@ -47,25 +44,18 @@ class UpdateQueryBuilder {
 	 */
 	protected $options = [];
 
-	/** @var IDatabase */
-	protected $db;
+	protected IDatabase $db;
 
 	/**
 	 * Only for use in subclasses. To create a UpdateQueryBuilder instance,
 	 * use `$db->newUpdateQueryBuilder()` instead.
-	 *
-	 * @param IDatabase $db
 	 */
 	public function __construct( IDatabase $db ) {
 		$this->db = $db;
 	}
 
 	/**
-	 * Change the IDatabase object the query builder is bound to. The specified
-	 * IDatabase will subsequently be used to execute the query.
-	 *
-	 * @param IDatabase $db
-	 * @return $this
+	 * @inheritDoc
 	 */
 	public function connection( IDatabase $db ) {
 		if ( $this->db->getType() !== $db->getType() ) {
@@ -78,20 +68,7 @@ class UpdateQueryBuilder {
 	}
 
 	/**
-	 * Set the query parameters to the given values, appending to the values
-	 * which were already set. This can be used to interface with legacy code.
-	 * If a key is omitted, the previous value will be retained.
-	 *
-	 * The parameters must be formatted as required by Database::update.
-	 *
-	 * @param array $info Associative array of query info, with keys:
-	 *   - table: The table name to be passed to Database::update()
-	 *   - set: The set conditions
-	 *   - conds: The conditions
-	 *   - options: The query options
-	 *   - caller: The caller signature.
-	 *
-	 * @return $this
+	 * @inheritDoc
 	 */
 	public function queryInfo( $info ) {
 		if ( isset( $info['table'] ) ) {
@@ -168,8 +145,8 @@ class UpdateQueryBuilder {
 	 * Add conditions to the query. The supplied conditions will be appended
 	 * to the existing conditions, separated by AND.
 	 *
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
-	 * @param-taint $conds exec_sql_numkey
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar|Blob>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 *
 	 * May be either a string containing a single condition, or an array of
 	 * conditions. If an array is given, the conditions constructed from each
@@ -177,28 +154,29 @@ class UpdateQueryBuilder {
 	 *
 	 * Array elements may take one of two forms:
 	 *
-	 *   - Elements with a numeric key are interpreted as raw SQL fragments.
-	 *   - Elements with a string key are interpreted as equality conditions,
-	 *     where the key is the field name.
-	 *     - If the value of such an array element is a scalar (such as a
-	 *       string), it will be treated as data and thus quoted appropriately.
-	 *       If it is null, an IS NULL clause will be added.
-	 *     - If the value is an array, an IN (...) clause will be constructed
-	 *       from its non-null elements, and an IS NULL clause will be added
-	 *       if null is present, such that the field may match any of the
-	 *       elements in the array. The non-null elements will be quoted.
+	 * - Elements with a numeric key are interpreted as raw SQL fragments.
+	 * - Elements with a string key are interpreted as equality conditions,
+	 *   where the key is the field name.
+	 *   - If the value of such an array element is a scalar (such as a
+	 *     string), it will be treated as data and thus quoted appropriately.
+	 *     If it is null, an IS NULL clause will be added.
+	 *   - If the value is an array, an IN (...) clause will be constructed
+	 *     from its non-null elements, and an IS NULL clause will be added
+	 *     if null is present, such that the field may match any of the
+	 *     elements in the array. The non-null elements will be quoted.
 	 *
 	 * Note that expressions are often DBMS-dependent in their syntax.
 	 * DBMS-independent wrappers are provided for constructing several types of
 	 * expression commonly used in condition queries. See:
-	 *    - IDatabase::buildLike()
-	 *    - IDatabase::conditional()
+	 * - {@link ISQLPlatform::buildLike()}
+	 * - {@link ISQLPlatform::conditional()}
 	 *
 	 * Untrusted user input is safe in the values of string keys, however untrusted
 	 * input must not be used in the array key names or in the values of numeric keys.
 	 * Escaping of untrusted input used in values of numeric keys should be done via
-	 * IDatabase::addQuotes()
+	 * {@link IDatabase::addQuotes()}.
 	 *
+	 * @param-taint $conds exec_sql_numkey
 	 * @return $this
 	 */
 	public function where( $conds ) {
@@ -224,7 +202,8 @@ class UpdateQueryBuilder {
 	/**
 	 * Add conditions to the query. Alias for where().
 	 *
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar|Blob>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 * @param-taint $conds exec_sql_numkey
 	 * @return $this
 	 */
@@ -235,7 +214,8 @@ class UpdateQueryBuilder {
 	/**
 	 * Add conditions to the query. Alias for where().
 	 *
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar|Blob>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 * @param-taint $conds exec_sql_numkey
 	 * @return $this
 	 */
@@ -247,7 +227,7 @@ class UpdateQueryBuilder {
 	 * Add SET part to the query. It takes an array containing arrays of column names map to
 	 * the set values.
 	 *
-	 * @param string|array<string,?scalar|RawSQLValue>|array<int,string> $set
+	 * @param string|array<string,?scalar|RawSQLValue|Blob>|array<int,string> $set
 	 * @param-taint $set exec_sql_numkey
 	 *
 	 * Combination map/list where each string-keyed entry maps a column
@@ -283,7 +263,7 @@ class UpdateQueryBuilder {
 	/**
 	 * Add set values to the query. Alias for set().
 	 *
-	 * @param string|array<string,?scalar|RawSQLValue>|array<int,string> $set
+	 * @param string|array<string,?scalar|RawSQLValue|Blob>|array<int,string> $set
 	 * @param-taint $set exec_sql_numkey
 	 * @return $this
 	 */
@@ -305,11 +285,7 @@ class UpdateQueryBuilder {
 	}
 
 	/**
-	 * Set the method name to be included in an SQL comment.
-	 *
-	 * @param string $fname
-	 * @param-taint $fname exec_sql
-	 * @return $this
+	 * @inheritDoc
 	 */
 	public function caller( $fname ) {
 		$this->caller = $fname;
@@ -317,7 +293,7 @@ class UpdateQueryBuilder {
 	}
 
 	/**
-	 * Run the constructed UPDATE query.
+	 * @inheritDoc
 	 */
 	public function execute(): void {
 		if ( !$this->conds ) {
@@ -336,15 +312,7 @@ class UpdateQueryBuilder {
 	}
 
 	/**
-	 * Get an associative array describing the query in terms of its raw parameters to
-	 * Database::update(). This can be used to interface with legacy code.
-	 *
-	 * @return array The query info array, with keys:
-	 *   - table: The table name
-	 *   - set: The set array
-	 *   - conds: The conditions
-	 *   - options: The query options
-	 *   - caller: The caller signature
+	 * @inheritDoc
 	 */
 	public function getQueryInfo() {
 		$info = [

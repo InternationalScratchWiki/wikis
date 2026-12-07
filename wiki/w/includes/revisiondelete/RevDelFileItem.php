@@ -1,31 +1,23 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup RevisionDelete
  */
 
+namespace MediaWiki\RevisionDelete;
+
 use MediaWiki\Api\ApiResult;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\File\OldLocalFile;
 use MediaWiki\Html\Html;
 use MediaWiki\Linker\Linker;
+use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\RevisionList\RevisionListBase;
 use MediaWiki\SpecialPage\SpecialPage;
 use Wikimedia\Rdbms\IConnectionProvider;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Item class for an oldimage table row
@@ -37,6 +29,7 @@ class RevDelFileItem extends RevDelItem {
 	protected $file;
 	protected IConnectionProvider $dbProvider;
 
+	/** @inheritDoc */
 	public function __construct( RevisionListBase $list, $row ) {
 		parent::__construct( $list, $row );
 		$this->file = static::initFile( $list, $row );
@@ -55,44 +48,54 @@ class RevDelFileItem extends RevDelItem {
 			->newFileFromRow( $row );
 	}
 
+	/** @inheritDoc */
 	public function getIdField() {
 		return 'oi_archive_name';
 	}
 
+	/** @inheritDoc */
 	public function getTimestampField() {
 		return 'oi_timestamp';
 	}
 
+	/** @inheritDoc */
 	public function getAuthorIdField() {
 		return 'oi_user';
 	}
 
+	/** @inheritDoc */
 	public function getAuthorNameField() {
 		return 'oi_user_text';
 	}
 
+	/** @inheritDoc */
 	public function getAuthorActorField() {
 		return 'oi_actor';
 	}
 
+	/** @inheritDoc */
 	public function getId() {
 		$parts = explode( '!', $this->row->oi_archive_name );
 
 		return $parts[0];
 	}
 
+	/** @inheritDoc */
 	public function canView() {
 		return $this->file->userCan( File::DELETED_RESTRICTED, $this->list->getAuthority() );
 	}
 
+	/** @inheritDoc */
 	public function canViewContent() {
 		return $this->file->userCan( File::DELETED_FILE, $this->list->getAuthority() );
 	}
 
-	public function getBits() {
+	/** @inheritDoc */
+	public function getBits(): int {
 		return $this->file->getVisibility();
 	}
 
+	/** @inheritDoc */
 	public function setBits( $bits ) {
 		# Queue the file op
 		# @todo FIXME: Move to LocalFile.php
@@ -117,21 +120,40 @@ class RevDelFileItem extends RevDelItem {
 			$this->list->deleteBatch[] = [ $this->file->getRel(), $dstRel ];
 		}
 
-		# Do the database operations
+		// Do the database operations
 		$dbw = $this->dbProvider->getPrimaryDatabase();
-		$dbw->newUpdateQueryBuilder()
-			->update( 'oldimage' )
-			->set( [ 'oi_deleted' => $bits ] )
-			->where( [
-				'oi_name' => $this->row->oi_name,
-				'oi_timestamp' => $this->row->oi_timestamp,
-				'oi_deleted' => $this->getBits()
-			] )
+		$migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::FileSchemaMigrationStage
+		);
+		if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+			$dbw->newUpdateQueryBuilder()
+				->update( 'oldimage' )
+				->set( [ 'oi_deleted' => $bits ] )
+				->where( [
+					'oi_name' => $this->row->oi_name,
+					'oi_timestamp' => $this->row->oi_timestamp,
+					'oi_deleted' => $this->getBits()
+				] )
 			->caller( __METHOD__ )->execute();
+		}
+		if ( $migrationStage & SCHEMA_COMPAT_WRITE_NEW ) {
+			$dbw->newUpdateQueryBuilder()
+				->update( 'filerevision' )
+				->set( [ 'fr_deleted' => $bits ] )
+				->where( [
+					'fr_file' => $this->file->getFileIdFromName(),
+					'fr_timestamp' => $this->row->oi_timestamp,
+					'fr_deleted' => $this->getBits()
+				] )
+				->caller( __METHOD__ )->execute();
+		}
 
 		return (bool)$dbw->affectedRows();
 	}
 
+	/**
+	 * @return bool
+	 */
 	public function isDeleted() {
 		return $this->file->isDeleted( File::DELETED_FILE );
 	}
@@ -209,6 +231,7 @@ class RevDelFileItem extends RevDelItem {
 		return $block;
 	}
 
+	/** @inheritDoc */
 	public function getHTML() {
 		$data =
 			$this->list->msg( 'widthheight' )->numParams(
@@ -221,13 +244,14 @@ class RevDelFileItem extends RevDelItem {
 			$data . ' ' . $this->getComment() . '</li>';
 	}
 
+	/** @inheritDoc */
 	public function getApiData( ApiResult $result ) {
 		$file = $this->file;
 		$user = $this->list->getUser();
 		$ret = [
 			'title' => $this->list->getPageName(),
 			'archivename' => $file->getArchiveName(),
-			'timestamp' => wfTimestamp( TS_ISO_8601, $file->getTimestamp() ),
+			'timestamp' => wfTimestamp( TS::ISO_8601, $file->getTimestamp() ),
 			'width' => $file->getWidth(),
 			'height' => $file->getHeight(),
 			'size' => $file->getSize(),
@@ -267,11 +291,16 @@ class RevDelFileItem extends RevDelItem {
 		return $ret;
 	}
 
+	/** @inheritDoc */
 	public function lock() {
 		return $this->file->acquireFileLock();
 	}
 
+	/** @inheritDoc */
 	public function unlock() {
 		return $this->file->releaseFileLock();
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( RevDelFileItem::class, 'RevDelFileItem' );

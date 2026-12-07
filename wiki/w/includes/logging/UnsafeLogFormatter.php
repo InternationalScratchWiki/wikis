@@ -2,8 +2,6 @@
 
 namespace MediaWiki\Logging;
 
-use LogEntry;
-use LogFormatter;
 use MediaWiki\Logger\LoggerFactory;
 
 class UnsafeLogFormatter extends LogFormatter {

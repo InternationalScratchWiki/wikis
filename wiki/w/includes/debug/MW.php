@@ -1,6 +1,11 @@
 <?php
 
+namespace MediaWiki\Debug;
+
+use DomainException;
+use MediaWiki\FileRepo\File\File;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\WikiPage;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Title\Title;
 use MediaWiki\User\User;
@@ -54,3 +59,9 @@ class MW {
 	}
 
 }
+
+/**
+ * Non-namespaced class alias used to provide a shorter syntax
+ * (e.g. `MW::srv()` instead of `\MediaWiki\Debug\MW::srv()`)
+ */
+class_alias( MW::class, 'MW' );

@@ -2,16 +2,17 @@
 
 namespace MediaWiki\Content;
 
-use ChangeTags;
-use LogFormatterFactory;
-use ManualLogEntry;
+use MediaWiki\ChangeTags\ChangeTags;
 use MediaWiki\Context\DerivativeContext;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
+use MediaWiki\Logging\LogFormatterFactory;
+use MediaWiki\Logging\ManualLogEntry;
 use MediaWiki\Message\Message;
 use MediaWiki\Page\PageIdentity;
+use MediaWiki\Page\WikiPage;
 use MediaWiki\Page\WikiPageFactory;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Permissions\PermissionStatus;
@@ -19,8 +20,6 @@ use MediaWiki\Revision\RevisionLookup;
 use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Status\Status;
 use MediaWiki\User\UserFactory;
-use MWException;
-use WikiPage;
 
 /**
  * Backend logic for changing the content model of a page.
@@ -32,68 +31,35 @@ use WikiPage;
  * @author DannyS712
  */
 class ContentModelChange {
-	/** @var IContentHandlerFactory */
-	private $contentHandlerFactory;
-	/** @var HookRunner */
-	private $hookRunner;
-	/** @var RevisionLookup */
-	private $revLookup;
-	/** @var UserFactory */
-	private $userFactory;
-	private LogFormatterFactory $logFormatterFactory;
-	/** @var Authority making the change */
-	private $performer;
-	/** @var WikiPage */
-	private $page;
-	/** @var PageIdentity */
-	private $pageIdentity;
-	/** @var string */
-	private $newModel;
+	private readonly HookRunner $hookRunner;
+	private readonly WikiPage $page;
 	/** @var string[] tags to add */
-	private $tags;
-	/** @var Content */
-	private $newContent;
+	private array $tags;
+	private Content $newContent;
 	/** @var int|false latest revision id, or false if creating */
 	private $latestRevId;
 	/** @var string 'new' or 'change' */
-	private $logAction;
+	private string $logAction;
 	/** @var string 'apierror-' or empty string, for status messages */
-	private $msgPrefix;
+	private string $msgPrefix;
 
 	/**
 	 * @internal Create via the ContentModelChangeFactory service.
-	 *
-	 * @param IContentHandlerFactory $contentHandlerFactory
-	 * @param HookContainer $hookContainer
-	 * @param RevisionLookup $revLookup
-	 * @param UserFactory $userFactory
-	 * @param WikiPageFactory $wikiPageFactory
-	 * @param LogFormatterFactory $logFormatterFactory
-	 * @param Authority $performer
-	 * @param PageIdentity $page
-	 * @param string $newModel
 	 */
 	public function __construct(
-		IContentHandlerFactory $contentHandlerFactory,
+		private readonly IContentHandlerFactory $contentHandlerFactory,
 		HookContainer $hookContainer,
-		RevisionLookup $revLookup,
-		UserFactory $userFactory,
+		private readonly RevisionLookup $revLookup,
+		private readonly UserFactory $userFactory,
 		WikiPageFactory $wikiPageFactory,
-		LogFormatterFactory $logFormatterFactory,
-		Authority $performer,
-		PageIdentity $page,
-		string $newModel
+		private readonly LogFormatterFactory $logFormatterFactory,
+		private readonly Authority $performer,
+		private readonly PageIdentity $pageIdentity,
+		private readonly string $newModel,
 	) {
-		$this->contentHandlerFactory = $contentHandlerFactory;
 		$this->hookRunner = new HookRunner( $hookContainer );
-		$this->revLookup = $revLookup;
-		$this->userFactory = $userFactory;
-		$this->logFormatterFactory = $logFormatterFactory;
 
-		$this->performer = $performer;
-		$this->page = $wikiPageFactory->newFromTitle( $page );
-		$this->pageIdentity = $page;
-		$this->newModel = $newModel;
+		$this->page = $wikiPageFactory->newFromTitle( $pageIdentity );
 
 		// SpecialChangeContentModel doesn't support tags
 		// api can specify tags via ::setTags, which also checks if user can add
@@ -125,9 +91,10 @@ class ContentModelChange {
 		$titleWithNewContentModel->setContentModel( $this->newModel );
 
 		$status = PermissionStatus::newEmpty();
-		$authorizer( 'editcontentmodel', $this->pageIdentity, $status );
+		$perm = $this->page->exists() ? 'editcontentmodel' : 'createwithcontentmodel';
+		$authorizer( $perm, $this->pageIdentity, $status );
 		$authorizer( 'edit', $this->pageIdentity, $status );
-		$authorizer( 'editcontentmodel', $titleWithNewContentModel, $status );
+		$authorizer( $perm, $titleWithNewContentModel, $status );
 		$authorizer( 'edit', $titleWithNewContentModel, $status );
 
 		return $status;
@@ -165,21 +132,6 @@ class ContentModelChange {
 				return $this->performer->authorizeWrite( $action, $target, $status );
 			}
 		);
-	}
-
-	/**
-	 * Check user can edit and editcontentmodel before and after
-	 *
-	 * @deprecated since 1.36. Use ::probablyCanChange or ::authorizeChange instead.
-	 * @return array Errors in legacy error array format
-	 */
-	public function checkPermissions() {
-		wfDeprecated( __METHOD__, '1.36' );
-		$status = $this->authorizeInternal(
-			function ( string $action, PageIdentity $target, PermissionStatus $status ) {
-				return $this->performer->definitelyCan( $action, $target, $status );
-			} );
-		return $status->toLegacyErrorArray();
 	}
 
 	/**
@@ -240,7 +192,7 @@ class ContentModelChange {
 				$newContent = $newHandler->unserializeContent(
 					$latestContent->serialize()
 				);
-			} catch ( MWException $e ) {
+			} catch ( ContentSerializationException ) {
 				// Messages: changecontentmodel-cannot-convert,
 				// apierror-changecontentmodel-cannot-convert
 				return Status::newFatal(
@@ -288,26 +240,33 @@ class ContentModelChange {
 		$page = $this->page;
 		$title = $page->getTitle();
 		$user = $this->userFactory->newFromAuthority( $this->performer );
+		// Check if this is a new page with the default content model
+		$isDefaultModelNewPage = (
+			$this->logAction === 'new' && $this->newModel === $title->getContentModel()
+		);
+		if ( !$isDefaultModelNewPage ) {
+			// Create log entry
+			$log = new ManualLogEntry( 'contentmodel', $this->logAction );
+			$log->setPerformer( $this->performer->getUser() );
+			$log->setTarget( $title );
+			$log->setComment( $comment );
+			$log->setParameters( [
+				'4::oldmodel' => $title->getContentModel(),
+				'5::newmodel' => $this->newModel
+			] );
+			$log->addTags( $this->tags );
 
-		// Create log entry
-		$log = new ManualLogEntry( 'contentmodel', $this->logAction );
-		$log->setPerformer( $this->performer->getUser() );
-		$log->setTarget( $title );
-		$log->setComment( $comment );
-		$log->setParameters( [
-			'4::oldmodel' => $title->getContentModel(),
-			'5::newmodel' => $this->newModel
-		] );
-		$log->addTags( $this->tags );
-
-		$formatter = $this->logFormatterFactory->newFromEntry( $log );
-		$formatter->setContext( RequestContext::newExtraneousContext( $title ) );
-		$reason = $formatter->getPlainActionText();
-
+			$formatter = $this->logFormatterFactory->newFromEntry( $log );
+			$formatter->setContext( RequestContext::newExtraneousContext( $title ) );
+			$reason = $formatter->getPlainActionText();
+		} else {
+			$log = null;
+			$reason = wfMessage( 'autosumm-newblank' )
+				->inContentLanguage()->text();
+		}
 		if ( $comment !== '' ) {
 			$reason .= wfMessage( 'colon-separator' )->inContentLanguage()->text() . $comment;
 		}
-
 		// Run edit filters
 		$derivativeContext = new DerivativeContext( $context );
 		$derivativeContext->setTitle( $title );
@@ -353,15 +312,14 @@ class ContentModelChange {
 		if ( !$status->isOK() ) {
 			return $status;
 		}
-
-		$logid = $log->insert();
-		$log->publish( $logid );
-
-		$values = [
-			'logid' => $logid
-		];
-
-		return Status::newGood( $values );
+		if ( $log !== null ) {
+			$logid = $log->insert();
+			$log->publish( $logid );
+			$status->value['logid'] = $logid;
+		} else {
+			$status->value['logid'] = 0;
+		}
+		return $status;
 	}
 
 }

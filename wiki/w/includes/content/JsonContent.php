@@ -1,11 +1,7 @@
 <?php
 /**
- * JSON Content Model
- *
+ * @license GPL-2.0-or-later
  * @file
- *
- * @author Ori Livneh <ori@wikimedia.org>
- * @author Kunal Mehta <legoktm@gmail.com>
  */
 
 namespace MediaWiki\Content;
@@ -17,10 +13,12 @@ use MediaWiki\Status\Status;
 /**
  * JSON text content that can be viewed and edit directly by users.
  *
- * @since 1.24
  * @newable
  * @stable to extend
+ * @since 1.24
  * @ingroup Content
+ * @author Ori Livneh <ori@wikimedia.org>
+ * @author Kunal Mehta <legoktm@gmail.com>
  */
 class JsonContent extends TextContent {
 
@@ -88,7 +86,7 @@ class JsonContent extends TextContent {
 			$table = $this->arrayTable( [ $val ] );
 
 		} else {
-			$table = Html::rawElement( 'table', [ 'class' => 'mw-json mw-json-single-value' ],
+			$table = Html::rawElement( 'table', [ 'class' => [ 'mw-json', 'mw-json-single-value' ] ],
 				Html::rawElement( 'tbody', [],
 					Html::rawElement( 'tr', [],
 						Html::element( 'td', [], $this->primitiveValue( $val ) )

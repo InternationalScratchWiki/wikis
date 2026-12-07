@@ -2,59 +2,50 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
+use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\Interwiki\InterwikiLookup;
 use MediaWiki\Language\Language;
 use MediaWiki\Language\LanguageCode;
 use MediaWiki\Language\LanguageConverter;
-use MediaWiki\Languages\LanguageConverterFactory;
-use MediaWiki\Languages\LanguageFactory;
-use MediaWiki\Languages\LanguageNameUtils;
+use MediaWiki\Language\LanguageConverterFactory;
+use MediaWiki\Language\LanguageFactory;
+use MediaWiki\Language\LanguageNameUtils;
 use MediaWiki\MainConfigNames;
-use MediaWiki\MediaWikiServices;
 use MediaWiki\Parser\MagicWordFactory;
 use MediaWiki\Parser\ParserFactory;
+use MediaWiki\Permissions\GroupPermissionsLookup;
 use MediaWiki\Registration\ExtensionRegistry;
 use MediaWiki\ResourceLoader\SkinModule;
 use MediaWiki\SiteStats\SiteStats;
+use MediaWiki\Skin\Skin;
+use MediaWiki\Skin\SkinFactory;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\SpecialPage\SpecialPageFactory;
 use MediaWiki\Specials\SpecialVersion;
 use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
+use MediaWiki\Upload\UploadBase;
+use MediaWiki\Upload\UploadFromUrl;
 use MediaWiki\User\Options\UserOptionsLookup;
 use MediaWiki\User\TempUser\TempUserConfig;
 use MediaWiki\User\UserGroupManager;
+use MediaWiki\User\UserIdentityUtils;
+use MediaWiki\User\UserRequirementsConditionChecker;
 use MediaWiki\Utils\ExtensionInfo;
 use MediaWiki\Utils\GitInfo;
+use MediaWiki\Utils\SBOMGenerator;
 use MediaWiki\Utils\UrlUtils;
 use MediaWiki\WikiMap\WikiMap;
-use Skin;
-use SkinFactory;
-use UploadBase;
-use Wikimedia\Composer\ComposerInstalled;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\Rdbms\ILoadBalancer;
 use Wikimedia\Rdbms\ReadOnlyMode;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * A query action to return meta information about the wiki site.
@@ -63,154 +54,73 @@ use Wikimedia\Rdbms\ReadOnlyMode;
  */
 class ApiQuerySiteinfo extends ApiQueryBase {
 
-	private UserOptionsLookup $userOptionsLookup;
-	private UserGroupManager $userGroupManager;
-	private LanguageConverterFactory $languageConverterFactory;
-	private LanguageFactory $languageFactory;
-	private LanguageNameUtils $languageNameUtils;
-	private Language $contentLanguage;
-	private NamespaceInfo $namespaceInfo;
-	private InterwikiLookup $interwikiLookup;
-	private ParserFactory $parserFactory;
-	private MagicWordFactory $magicWordFactory;
-	private SpecialPageFactory $specialPageFactory;
-	private SkinFactory $skinFactory;
-	private ILoadBalancer $loadBalancer;
-	private ReadOnlyMode $readOnlyMode;
-	private UrlUtils $urlUtils;
-	private TempUserConfig $tempUserConfig;
-
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
-		UserOptionsLookup $userOptionsLookup,
-		UserGroupManager $userGroupManager,
-		LanguageConverterFactory $languageConverterFactory,
-		LanguageFactory $languageFactory,
-		LanguageNameUtils $languageNameUtils,
-		Language $contentLanguage,
-		NamespaceInfo $namespaceInfo,
-		InterwikiLookup $interwikiLookup,
-		ParserFactory $parserFactory,
-		MagicWordFactory $magicWordFactory,
-		SpecialPageFactory $specialPageFactory,
-		SkinFactory $skinFactory,
-		ILoadBalancer $loadBalancer,
-		ReadOnlyMode $readOnlyMode,
-		UrlUtils $urlUtils,
-		TempUserConfig $tempUserConfig
+		private readonly UserOptionsLookup $userOptionsLookup,
+		private readonly UserGroupManager $userGroupManager,
+		private readonly HookContainer $hookContainer,
+		private readonly LanguageConverterFactory $languageConverterFactory,
+		private readonly LanguageFactory $languageFactory,
+		private readonly LanguageNameUtils $languageNameUtils,
+		private readonly Language $contentLanguage,
+		private readonly NamespaceInfo $namespaceInfo,
+		private readonly InterwikiLookup $interwikiLookup,
+		private readonly ParserFactory $parserFactory,
+		private readonly MagicWordFactory $magicWordFactory,
+		private readonly SpecialPageFactory $specialPageFactory,
+		private readonly SkinFactory $skinFactory,
+		private readonly ILoadBalancer $loadBalancer,
+		private readonly ReadOnlyMode $readOnlyMode,
+		private readonly UrlUtils $urlUtils,
+		private readonly TempUserConfig $tempUserConfig,
+		private readonly GroupPermissionsLookup $groupPermissionsLookup,
+		private readonly SBOMGenerator $sbomGenerator,
+		private readonly UserIdentityUtils $userIdentityUtils,
 	) {
 		parent::__construct( $query, $moduleName, 'si' );
-		$this->userOptionsLookup = $userOptionsLookup;
-		$this->userGroupManager = $userGroupManager;
-		$this->languageConverterFactory = $languageConverterFactory;
-		$this->languageFactory = $languageFactory;
-		$this->languageNameUtils = $languageNameUtils;
-		$this->contentLanguage = $contentLanguage;
-		$this->namespaceInfo = $namespaceInfo;
-		$this->interwikiLookup = $interwikiLookup;
-		$this->parserFactory = $parserFactory;
-		$this->magicWordFactory = $magicWordFactory;
-		$this->specialPageFactory = $specialPageFactory;
-		$this->skinFactory = $skinFactory;
-		$this->loadBalancer = $loadBalancer;
-		$this->readOnlyMode = $readOnlyMode;
-		$this->urlUtils = $urlUtils;
-		$this->tempUserConfig = $tempUserConfig;
 	}
 
 	public function execute() {
 		$params = $this->extractRequestParams();
 		$done = [];
 		foreach ( $params['prop'] as $p ) {
-			switch ( $p ) {
-				case 'general':
-					$fit = $this->appendGeneralInfo( $p );
-					break;
-				case 'namespaces':
-					$fit = $this->appendNamespaces( $p );
-					break;
-				case 'namespacealiases':
-					$fit = $this->appendNamespaceAliases( $p );
-					break;
-				case 'specialpagealiases':
-					$fit = $this->appendSpecialPageAliases( $p );
-					break;
-				case 'magicwords':
-					$fit = $this->appendMagicWords( $p );
-					break;
-				case 'interwikimap':
-					$fit = $this->appendInterwikiMap( $p, $params['filteriw'] );
-					break;
-				case 'dbrepllag':
-					$fit = $this->appendDbReplLagInfo( $p, $params['showalldb'] );
-					break;
-				case 'statistics':
-					$fit = $this->appendStatistics( $p );
-					break;
-				case 'usergroups':
-					$fit = $this->appendUserGroups( $p, $params['numberingroup'] );
-					break;
-				case 'autocreatetempuser':
-					$fit = $this->appendAutoCreateTempUser( $p );
-					break;
-				case 'clientlibraries':
-					$fit = $this->appendInstalledClientLibraries( $p );
-					break;
-				case 'libraries':
-					$fit = $this->appendInstalledLibraries( $p );
-					break;
-				case 'extensions':
-					$fit = $this->appendExtensions( $p );
-					break;
-				case 'fileextensions':
-					$fit = $this->appendFileExtensions( $p );
-					break;
-				case 'rightsinfo':
-					$fit = $this->appendRightsInfo( $p );
-					break;
-				case 'restrictions':
-					$fit = $this->appendRestrictions( $p );
-					break;
-				case 'languages':
-					$fit = $this->appendLanguages( $p );
-					break;
-				case 'languagevariants':
-					$fit = $this->appendLanguageVariants( $p );
-					break;
-				case 'skins':
-					$fit = $this->appendSkins( $p );
-					break;
-				case 'extensiontags':
-					$fit = $this->appendExtensionTags( $p );
-					break;
-				case 'functionhooks':
-					$fit = $this->appendFunctionHooks( $p );
-					break;
-				case 'showhooks':
-					$fit = $this->appendSubscribedHooks( $p );
-					break;
-				case 'variables':
-					$fit = $this->appendVariables( $p );
-					break;
-				case 'protocols':
-					$fit = $this->appendProtocols( $p );
-					break;
-				case 'defaultoptions':
-					$fit = $this->appendDefaultOptions( $p );
-					break;
-				case 'uploaddialog':
-					$fit = $this->appendUploadDialog( $p );
-					break;
-				case 'autopromote':
-					$fit = $this->appendAutoPromote( $p );
-					break;
-				case 'autopromoteonce':
-					$fit = $this->appendAutoPromoteOnce( $p );
-					break;
-				default:
-					ApiBase::dieDebug( __METHOD__, "Unknown prop=$p" ); // @codeCoverageIgnore
-			}
+			$fit = match ( $p ) {
+				'general' => $this->appendGeneralInfo( $p ),
+				'namespaces' => $this->appendNamespaces( $p ),
+				'namespacealiases' => $this->appendNamespaceAliases( $p ),
+				'specialpagealiases' => $this->appendSpecialPageAliases( $p ),
+				'magicwords' => $this->appendMagicWords( $p ),
+				'interwikimap' => $this->appendInterwikiMap( $p, $params['filteriw'] ),
+				'dbrepllag' => $this->appendDbReplLagInfo( $p, $params['showalldb'] ),
+				'statistics' => $this->appendStatistics( $p ),
+				'usergroups' => $this->appendUserGroups( $p, $params['numberingroup'] ),
+				'autocreatetempuser' => $this->appendAutoCreateTempUser( $p ),
+				'clientlibraries' => $this->appendInstalledClientLibraries( $p ),
+				'libraries' => $this->appendInstalledLibraries( $p ),
+				'extensions' => $this->appendExtensions( $p ),
+				'fileextensions' => $this->appendFileExtensions( $p ),
+				'rightsinfo' => $this->appendRightsInfo( $p ),
+				'restrictions' => $this->appendRestrictions( $p ),
+				'languages' => $this->appendLanguages( $p ),
+				'languagevariants' => $this->appendLanguageVariants( $p ),
+				'skins' => $this->appendSkins( $p ),
+				'extensiontags' => $this->appendExtensionTags( $p ),
+				'functionhooks' => $this->appendFunctionHooks( $p ),
+				'showhooks' => $this->appendSubscribedHooks( $p ),
+				'variables' => $this->appendVariables( $p ),
+				'doubleunderscores' => $this->appendDoubleUnderscores( $p ),
+				'protocols' => $this->appendProtocols( $p ),
+				'defaultoptions' => $this->appendDefaultOptions( $p ),
+				'uploaddialog' => $this->appendUploadDialog( $p ),
+				'autopromote' => $this->appendAutoPromote( $p ),
+				'autopromoteonce' => $this->appendAutoPromoteOnce( $p ),
+				'copyuploaddomains' => $this->appendCopyUploadDomains( $p ),
+				'crosssiteajaxdomains' => $this->appendCrossSiteAJAXdomains( $p ),
+				'sbom' => $this->appendSBOM( $p ),
+				// @phan-suppress-next-line PhanUseReturnValueOfNever
+				default => ApiBase::dieDebug( __METHOD__, "Unknown prop=$p" ) // @codeCoverageIgnore
+			};
 			if ( !$fit ) {
 				// Abuse siprop as a query-continue parameter
 				// and set it to all unprocessed props
@@ -222,7 +132,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		}
 	}
 
-	protected function appendGeneralInfo( $property ) {
+	protected function appendGeneralInfo( string $property ): bool {
 		$config = $this->getConfig();
 		$mainPage = Title::newMainPage();
 		$logo = SkinModule::getAvailableLogos( $config, $this->getLanguage()->getCode() );
@@ -278,10 +188,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 
 		$data['legaltitlechars'] = Title::legalChars();
 		$data['invalidusernamechars'] = $config->get( MainConfigNames::InvalidUsernameCharacters );
-
 		$data['allunicodefixes'] = (bool)$config->get( MainConfigNames::AllUnicodeFixes );
-		$data['fixarabicunicode'] = true; // Config removed in 1.35, always true
-		$data['fixmalayalamunicode'] = true; // Config removed in 1.35, always true
 
 		$git = GitInfo::repo()->getHeadSHA1();
 		if ( $git ) {
@@ -332,7 +239,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		$data['server'] = $config->get( MainConfigNames::Server );
 		$data['servername'] = $config->get( MainConfigNames::ServerName );
 		$data['wikiid'] = WikiMap::getCurrentWikiId();
-		$data['time'] = wfTimestamp( TS_ISO_8601, time() );
+		$data['time'] = wfTimestamp( TS::ISO_8601, time() );
 
 		$data['misermode'] = (bool)$config->get( MainConfigNames::MiserMode );
 
@@ -342,7 +249,12 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 
 		$data['galleryoptions'] = $config->get( MainConfigNames::GalleryOptions );
 
-		$data['thumblimits'] = $config->get( MainConfigNames::ThumbLimits );
+		/* T427066: return thumblimits as a compact array, even if it is
+		 * actually sparse; the thumbsize defaults are adjusted to match in
+		 * ::appendDefaultOptions() below. */
+		$data['thumblimits'] = array_values(
+			$config->get( MainConfigNames::ThumbLimits )
+		);
 		ApiResult::setArrayType( $data['thumblimits'], 'BCassoc' );
 		ApiResult::setIndexedTagName( $data['thumblimits'], 'limit' );
 		$data['imagelimits'] = [];
@@ -377,10 +289,10 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	protected function appendNamespaces( $property ) {
+	protected function appendNamespaces( string $property ): bool {
 		$nsProtection = $this->getConfig()->get( MainConfigNames::NamespaceProtection );
 
-		$data = [ ApiResult::META_TYPE => 'assoc' ];
+		$data = [];
 		foreach ( $this->contentLanguage->getFormattedNamespaces() as $ns => $title ) {
 			$data[$ns] = [
 				'id' => (int)$ns,
@@ -418,7 +330,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	protected function appendNamespaceAliases( $property ) {
+	protected function appendNamespaceAliases( string $property ): bool {
 		$aliases = $this->contentLanguage->getNamespaceAliases();
 		$namespaces = $this->contentLanguage->getNamespaces();
 		$data = [];
@@ -439,7 +351,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	protected function appendSpecialPageAliases( $property ) {
+	protected function appendSpecialPageAliases( string $property ): bool {
 		$data = [];
 		$aliases = $this->contentLanguage->getSpecialPageAliases();
 		foreach ( $this->specialPageFactory->getNames() as $specialpage ) {
@@ -454,7 +366,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	protected function appendMagicWords( $property ) {
+	protected function appendMagicWords( string $property ): bool {
 		$data = [];
 		foreach ( $this->contentLanguage->getMagicWords() as $name => $aliases ) {
 			$caseSensitive = (bool)array_shift( $aliases );
@@ -471,7 +383,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	protected function appendInterwikiMap( $property, $filter ) {
+	protected function appendInterwikiMap( string $property, ?string $filter ): bool {
 		$local = $filter ? $filter === 'local' : null;
 
 		$params = $this->extractRequestParams();
@@ -544,7 +456,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	protected function appendDbReplLagInfo( $property, $includeAll ) {
+	protected function appendDbReplLagInfo( string $property, bool $includeAll ): bool {
 		$data = [];
 		$showHostnames = $this->getConfig()->get( MainConfigNames::ShowHostnames );
 		if ( $includeAll ) {
@@ -571,7 +483,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	protected function appendStatistics( $property ) {
+	protected function appendStatistics( string $property ): bool {
 		$data = [
 			'pages' => SiteStats::pages(),
 			'articles' => SiteStats::articles(),
@@ -588,16 +500,18 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	protected function appendUserGroups( $property, $numberInGroup ) {
+	protected function appendUserGroups( string $property, bool $numberInGroup ): bool {
 		$config = $this->getConfig();
 
 		$data = [];
 		$result = $this->getResult();
-		$allGroups = array_values( $this->userGroupManager->listAllGroups() );
-		foreach ( $config->get( MainConfigNames::GroupPermissions ) as $group => $permissions ) {
+		$allGroups = $this->userGroupManager->listAllGroups();
+		$allImplicitGroups = $this->userGroupManager->listAllImplicitGroups();
+		foreach ( array_merge( $allImplicitGroups, $allGroups ) as $group ) {
 			$arr = [
 				'name' => $group,
-				'rights' => array_keys( $permissions, true ),
+				'rights' => $this->groupPermissionsLookup->getGrantedPermissions( $group ),
+				// TODO: Also expose the list of revoked permissions somehow.
 			];
 
 			if ( $numberInGroup ) {
@@ -611,25 +525,14 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 				}
 			}
 
-			$groupArr = [
-				'add' => $config->get( MainConfigNames::AddGroups ),
-				'remove' => $config->get( MainConfigNames::RemoveGroups ),
-				'add-self' => $config->get( MainConfigNames::GroupsAddToSelf ),
-				'remove-self' => $config->get( MainConfigNames::GroupsRemoveFromSelf )
-			];
+			$groupArr = $this->userGroupManager->getGroupsChangeableByGroup( $group );
 
-			foreach ( $groupArr as $type => $rights ) {
-				if ( isset( $rights[$group] ) ) {
-					if ( $rights[$group] === true ) {
-						$groups = $allGroups;
-					} else {
-						$groups = array_intersect( $rights[$group], $allGroups );
-					}
-					if ( $groups ) {
-						$arr[$type] = $groups;
-						ApiResult::setArrayType( $arr[$type], 'BCarray' );
-						ApiResult::setIndexedTagName( $arr[$type], 'group' );
-					}
+			foreach ( $groupArr as $type => $groups ) {
+				$groups = array_values( array_intersect( $groups, $allGroups ) );
+				if ( $groups ) {
+					$arr[$type] = $groups;
+					ApiResult::setArrayType( $arr[$type], 'BCarray' );
+					ApiResult::setIndexedTagName( $arr[$type], 'group' );
 				}
 			}
 
@@ -642,7 +545,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $result->addValue( 'query', $property, $data );
 	}
 
-	protected function appendAutoCreateTempUser( $property ) {
+	protected function appendAutoCreateTempUser( string $property ): bool {
 		$data = [ 'enabled' => $this->tempUserConfig->isEnabled() ];
 		if ( $this->tempUserConfig->isKnown() ) {
 			$data['matchPatterns'] = $this->tempUserConfig->getMatchPatterns();
@@ -650,7 +553,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	protected function appendFileExtensions( $property ) {
+	protected function appendFileExtensions( string $property ): bool {
 		$data = [];
 		foreach (
 			array_unique( $this->getConfig()->get( MainConfigNames::FileExtensions ) ) as $ext
@@ -662,7 +565,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	protected function appendInstalledClientLibraries( $property ) {
+	protected function appendInstalledClientLibraries( string $property ): bool {
 		$data = [];
 		foreach ( SpecialVersion::parseForeignResources() as $name => $info ) {
 			$data[] = [
@@ -676,15 +579,13 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	protected function appendInstalledLibraries( $property ) {
-		$path = MW_INSTALL_PATH . '/vendor/composer/installed.json';
-		if ( !file_exists( $path ) ) {
-			return true;
-		}
-
+	protected function appendInstalledLibraries( string $property ): bool {
+		$credits = SpecialVersion::getCredits(
+			ExtensionRegistry::getInstance(),
+			$this->getConfig()
+		);
 		$data = [];
-		$installed = new ComposerInstalled( $path );
-		foreach ( $installed->getInstalledDependencies() as $name => $info ) {
+		foreach ( SpecialVersion::parseComposerInstalled( $credits ) as $name => $info ) {
 			if ( str_starts_with( $info['type'], 'mediawiki-' ) ) {
 				// Skip any extensions or skins since they'll be listed
 				// in their proper section
@@ -700,7 +601,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	protected function appendExtensions( $property ) {
+	protected function appendExtensions( string $property ): bool {
 		$data = [];
 		$credits = SpecialVersion::getCredits(
 			ExtensionRegistry::getInstance(),
@@ -748,7 +649,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 						$ret['vcs-url'] = $gitInfo->getHeadViewUrl();
 						$vcsDate = $gitInfo->getHeadCommitDate();
 						if ( $vcsDate !== false ) {
-							$ret['vcs-date'] = wfTimestamp( TS_ISO_8601, $vcsDate );
+							$ret['vcs-date'] = wfTimestamp( TS::ISO_8601, $vcsDate );
 						}
 					}
 
@@ -776,7 +677,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	protected function appendRightsInfo( $property ) {
+	protected function appendRightsInfo( string $property ): bool {
 		$config = $this->getConfig();
 		$title = Title::newFromText( $config->get( MainConfigNames::RightsPage ) );
 		if ( $title ) {
@@ -797,7 +698,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	protected function appendRestrictions( $property ) {
+	protected function appendRestrictions( string $property ): bool {
 		$config = $this->getConfig();
 		$data = [
 			'types' => $config->get( MainConfigNames::RestrictionTypes ),
@@ -819,7 +720,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	public function appendLanguages( $property ) {
+	public function appendLanguages( string $property ): bool {
 		$params = $this->extractRequestParams();
 		$langCode = $params['inlanguagecode'] ?? '';
 		$langNames = $this->languageNameUtils->getLanguageNames( $langCode );
@@ -841,7 +742,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 
 	// Export information about which page languages will trigger
 	// language conversion. (T153341)
-	public function appendLanguageVariants( $property ) {
+	public function appendLanguageVariants( string $property ): bool {
 		$langNames = $this->languageConverterFactory->isConversionDisabled() ? [] :
 			LanguageConverter::$languagesWithVariants;
 		sort( $langNames );
@@ -875,7 +776,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	public function appendSkins( $property ) {
+	public function appendSkins( string $property ): bool {
 		$data = [];
 		$allowed = $this->skinFactory->getAllowedSkins();
 		$default = Skin::normalizeKey( 'default' );
@@ -906,11 +807,9 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
-	public function appendExtensionTags( $property ) {
+	public function appendExtensionTags( string $property ): bool {
 		$tags = array_map(
-			static function ( $item ) {
-				return "<$item>";
-			},
+			static fn ( $item ) => "<$item>",
 			$this->parserFactory->getMainInstance()->getTags()
 		);
 		ApiResult::setArrayType( $tags, 'BCarray' );
@@ -919,7 +818,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $tags );
 	}
 
-	public function appendFunctionHooks( $property ) {
+	public function appendFunctionHooks( string $property ): bool {
 		$hooks = $this->parserFactory->getMainInstance()->getFunctionHooks();
 		ApiResult::setArrayType( $hooks, 'BCarray' );
 		ApiResult::setIndexedTagName( $hooks, 'h' );
@@ -927,7 +826,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $hooks );
 	}
 
-	public function appendVariables( $property ) {
+	public function appendVariables( string $property ): bool {
 		$variables = $this->magicWordFactory->getVariableIDs();
 		ApiResult::setArrayType( $variables, 'BCarray' );
 		ApiResult::setIndexedTagName( $variables, 'v' );
@@ -935,7 +834,15 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $variables );
 	}
 
-	public function appendProtocols( $property ) {
+	public function appendDoubleUnderscores( string $property ): bool {
+		$ids = $this->magicWordFactory->getDoubleUnderscoreArray()->getNames();
+		ApiResult::setArrayType( $ids, 'BCarray' );
+		ApiResult::setIndexedTagName( $ids, 'v' );
+
+		return $this->getResult()->addValue( 'query', $property, $ids );
+	}
+
+	public function appendProtocols( string $property ): bool {
 		// Make a copy of the global so we don't try to set the _element key of it - T47130
 		$protocols = array_values( $this->getConfig()->get( MainConfigNames::UrlProtocols ) );
 		ApiResult::setArrayType( $protocols, 'BCarray' );
@@ -944,28 +851,35 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $protocols );
 	}
 
-	public function appendDefaultOptions( $property ) {
+	public function appendDefaultOptions( string $property ): bool {
 		$options = $this->userOptionsLookup->getDefaultOptions( null );
 		$options[ApiResult::META_BC_BOOLS] = array_keys( $options );
+		// Adjust thumbsize option, since for API purposes we're returning
+		// thumblimits as a non-sparse array. (T427066)
+		$options['thumbsize'] = array_search(
+			$options['thumbsize'],
+			array_keys( $this->getConfig()->get( MainConfigNames::ThumbLimits ) ),
+			true
+		);
 		return $this->getResult()->addValue( 'query', $property, $options );
 	}
 
-	public function appendUploadDialog( $property ) {
+	public function appendUploadDialog( string $property ): bool {
 		$config = $this->getConfig()->get( MainConfigNames::UploadDialog );
 		return $this->getResult()->addValue( 'query', $property, $config );
 	}
 
-	private function getAutoPromoteConds() {
+	private function getAutoPromoteConds(): array {
 		$allowedConditions = [];
 		foreach ( get_defined_constants() as $constantName => $constantValue ) {
-			if ( strpos( $constantName, 'APCOND_' ) !== false ) {
+			if ( str_contains( $constantName, 'APCOND_' ) ) {
 				$allowedConditions[$constantName] = $constantValue;
 			}
 		}
 		return $allowedConditions;
 	}
 
-	private function processAutoPromote( $input, $allowedConditions ) {
+	private function processAutoPromote( array $input, array $allowedConditions ): array {
 		$data = [];
 		foreach ( $input as $groupName => $conditions ) {
 			$row = $this->recAutopromote( $conditions, $allowedConditions );
@@ -977,7 +891,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $data;
 	}
 
-	private function appendAutoPromote( $property ) {
+	private function appendAutoPromote( string $property ): bool {
 		return $this->getResult()->addValue(
 			'query',
 			$property,
@@ -988,12 +902,37 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		);
 	}
 
-	private function appendAutoPromoteOnce( $property ) {
+	private function appendAutoPromoteOnce( string $property ): bool {
 		$allowedConditions = $this->getAutoPromoteConds();
 		$data = [];
 		foreach ( $this->getConfig()->get( MainConfigNames::AutopromoteOnce ) as $key => $value ) {
 			$data[$key] = $this->processAutoPromote( $value, $allowedConditions );
 		}
+		return $this->getResult()->addValue( 'query', $property, $data );
+	}
+
+	private function appendCopyUploadDomains( string $property ): bool {
+		$allowedHosts = UploadFromUrl::getAllowedHosts();
+		ApiResult::setIndexedTagName( $allowedHosts, 'domain' );
+		return $this->getResult()->addValue(
+			'query',
+			$property,
+			$allowedHosts
+		);
+	}
+
+	private function appendCrossSiteAJAXdomains( string $property ): bool {
+		$allowedDomains = $this->getConfig()->get( MainConfigNames::CrossSiteAJAXdomains );
+		ApiResult::setArrayType( $allowedDomains, 'array' );
+		ApiResult::setIndexedTagName( $allowedDomains, 'domain' );
+		return $this->getResult()->addValue( 'query', $property, $allowedDomains );
+	}
+
+	protected function appendSBOM( string $property ): bool {
+		if ( !$this->userIdentityUtils->isNamed( $this->getUser() ) ) {
+			$this->dieWithError( 'apierror-mustbeloggedin-sbom' );
+		}
+		$data = $this->sbomGenerator->generateCdxSBOM( $this->getContext() );
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
@@ -1007,7 +946,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		// First, checks if $cond is an array
 		if ( is_array( $cond ) ) {
 			// Checks if $cond[0] is a valid operand
-			if ( in_array( $cond[0], UserGroupManager::VALID_OPS, true ) ) {
+			if ( in_array( $cond[0], UserRequirementsConditionChecker::VALID_OPS, true ) ) {
 				$config['operand'] = $cond[0];
 				// Traversal checks conditions
 				foreach ( array_slice( $cond, 1 ) as $value ) {
@@ -1048,16 +987,15 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $config;
 	}
 
-	public function appendSubscribedHooks( $property ) {
-		$hookContainer = MediaWikiServices::getInstance()->getHookContainer();
-		$hookNames = $hookContainer->getHookNames();
+	public function appendSubscribedHooks( string $property ): bool {
+		$hookNames = $this->hookContainer->getHookNames();
 		sort( $hookNames );
 
 		$data = [];
 		foreach ( $hookNames as $name ) {
 			$arr = [
 				'name' => $name,
-				'subscribers' => $hookContainer->getHandlerDescriptions( $name ),
+				'subscribers' => $this->hookContainer->getHandlerDescriptions( $name ),
 			];
 
 			ApiResult::setArrayType( $arr['subscribers'], 'array' );
@@ -1070,6 +1008,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return $this->getResult()->addValue( 'query', $property, $data );
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		// Messages for $wgExtraInterlanguageLinkPrefixes depend on user language
 		if ( $this->getConfig()->get( MainConfigNames::ExtraInterlanguageLinkPrefixes ) &&
@@ -1081,6 +1020,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		return 'public';
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'prop' => [
@@ -1110,11 +1050,15 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 					'functionhooks',
 					'showhooks',
 					'variables',
+					'doubleunderscores',
 					'protocols',
 					'defaultoptions',
 					'uploaddialog',
 					'autopromote',
 					'autopromoteonce',
+					'copyuploaddomains',
+					'crosssiteajaxdomains',
+					'sbom',
 				],
 				ApiBase::PARAM_HELP_MSG_PER_VALUE => [],
 			],
@@ -1130,6 +1074,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&meta=siteinfo&siprop=general|namespaces|namespacealiases|statistics'
@@ -1141,6 +1086,7 @@ class ApiQuerySiteinfo extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Siteinfo';
 	}

@@ -1,28 +1,12 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Config;
 
-use DnsSrvDiscoverer;
-use Psr\Log\LoggerAwareInterface;
-use Psr\Log\LoggerInterface;
+use Wikimedia\DnsSrvDiscoverer;
 use Wikimedia\Http\MultiHttpClient;
 use Wikimedia\IPUtils;
 use Wikimedia\ObjectCache\BagOStuff;
@@ -36,18 +20,14 @@ use function array_key_exists;
  *
  * @since 1.29
  */
-class EtcdConfig implements Config, LoggerAwareInterface {
-	/** @var MultiHttpClient */
-	private $http;
-	/** @var BagOStuff */
-	private $srvCache;
+class EtcdConfig implements Config {
+	private readonly MultiHttpClient $http;
+	private readonly BagOStuff $srvCache;
 	/** @var array */
 	private $procCache;
 	/** @var DnsSrvDiscoverer */
 	private $dsd;
 
-	/** @var string */
-	private $service;
 	/** @var string */
 	private $host;
 	/** @var ?int */
@@ -86,7 +66,7 @@ class EtcdConfig implements Config, LoggerAwareInterface {
 			'timeout' => 2
 		];
 
-		$this->service = $params['service'];
+		$service = $params['service'];
 		$this->host = $params['host'];
 		$this->port = $params['port'];
 		$this->protocol = $params['protocol'];
@@ -109,7 +89,7 @@ class EtcdConfig implements Config, LoggerAwareInterface {
 		// Also for backwards compatibility, check for a host in the format of
 		// an SRV record and use the service specified therein
 		if ( preg_match( '/^_([^\.]+)\._tcp\.(.+)$/', $this->host, $m ) ) {
-			$this->service = $m[1];
+			$service = $m[1];
 			$this->host = $m[2];
 		}
 
@@ -125,22 +105,17 @@ class EtcdConfig implements Config, LoggerAwareInterface {
 			'connTimeout' => $this->timeout,
 			'reqTimeout' => $this->timeout,
 		] );
-		$this->dsd = new DnsSrvDiscoverer( $this->service, 'tcp', $this->host );
+		$this->dsd = new DnsSrvDiscoverer( $service, 'tcp', $this->host );
 	}
 
-	/**
-	 * @deprecated since 1.41 No longer used and did not work in practice
-	 */
-	public function setLogger( LoggerInterface $logger ) {
-		trigger_error( __METHOD__ . ' is deprecated since 1.41', E_USER_DEPRECATED );
-	}
-
+	/** @inheritDoc */
 	public function has( $name ) {
 		$this->load();
 
 		return array_key_exists( $name, $this->procCache['config'] );
 	}
 
+	/** @inheritDoc */
 	public function get( $name ) {
 		$this->load();
 
@@ -151,9 +126,9 @@ class EtcdConfig implements Config, LoggerAwareInterface {
 		return $this->procCache['config'][$name];
 	}
 
-	public function getModifiedIndex() {
+	public function getModifiedIndex(): int {
 		$this->load();
-		return $this->procCache['modifiedIndex'];
+		return (int)$this->procCache['modifiedIndex'];
 	}
 
 	/**
@@ -296,6 +271,7 @@ class EtcdConfig implements Config, LoggerAwareInterface {
 	 *
 	 * @param string $rbody
 	 * @return array
+	 * @throws EtcdConfigParseError
 	 */
 	protected function parseResponse( $rbody ) {
 		$info = json_decode( $rbody, true );
@@ -319,6 +295,7 @@ class EtcdConfig implements Config, LoggerAwareInterface {
 	 * @param array $dirNode The decoded directory node
 	 * @param array &$config The output array
 	 * @return int lastModifiedIndex The maximum last modified index across all keys in the directory
+	 * @throws EtcdConfigParseError
 	 */
 	protected function parseDirectory( $dirName, $dirNode, &$config ) {
 		$lastModifiedIndex = 0;

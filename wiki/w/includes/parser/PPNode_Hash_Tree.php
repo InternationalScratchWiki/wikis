@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Parser
  */
@@ -218,7 +204,7 @@ class PPNode_Hash_Tree implements Stringable, PPNode {
 	 *  - index         String index
 	 *  - value         PPNode value
 	 *
-	 * @return array
+	 * @return array{name:self,index:string|int,value:self}
 	 */
 	public function splitArg() {
 		return self::splitRawArg( $this->rawChildren );
@@ -227,7 +213,7 @@ class PPNode_Hash_Tree implements Stringable, PPNode {
 	/**
 	 * Like splitArg() but for a raw child array. For internal use only.
 	 * @param array $children
-	 * @return array
+	 * @return array{name:self,index:string|int,value:self}
 	 */
 	public static function splitRawArg( array $children ) {
 		$bits = [];
@@ -260,7 +246,7 @@ class PPNode_Hash_Tree implements Stringable, PPNode {
 	 * Split an "<ext>" node into an associative array containing name, attr, inner and close
 	 * All values in the resulting array are PPNodes. Inner and close are optional.
 	 *
-	 * @return array
+	 * @return array{name:self,attr?:self,inner?:self,close?:self}
 	 */
 	public function splitExt() {
 		return self::splitRawExt( $this->rawChildren );
@@ -269,7 +255,7 @@ class PPNode_Hash_Tree implements Stringable, PPNode {
 	/**
 	 * Like splitExt() but for a raw child array. For internal use only.
 	 * @param array $children
-	 * @return array
+	 * @return array{name:self,attr?:self,inner?:self,close?:self}
 	 */
 	public static function splitRawExt( array $children ) {
 		$bits = [];
@@ -301,7 +287,7 @@ class PPNode_Hash_Tree implements Stringable, PPNode {
 	/**
 	 * Split an "<h>" node
 	 *
-	 * @return array
+	 * @return array{i:int,level:int}
 	 */
 	public function splitHeading() {
 		if ( $this->name !== 'h' ) {
@@ -313,7 +299,7 @@ class PPNode_Hash_Tree implements Stringable, PPNode {
 	/**
 	 * Like splitHeading() but for a raw child array. For internal use only.
 	 * @param array $children
-	 * @return array
+	 * @return array{i:int,level:int}
 	 */
 	public static function splitRawHeading( array $children ) {
 		$bits = [];

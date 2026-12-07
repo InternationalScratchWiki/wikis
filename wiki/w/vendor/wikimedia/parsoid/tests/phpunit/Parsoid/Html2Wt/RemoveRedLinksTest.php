@@ -1,12 +1,14 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Html2Wt;
 
 use PHPUnit\Framework\TestCase;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Html2Wt\RemoveRedLinks;
-use Wikimedia\Parsoid\Mocks\MockEnv;
+use Wikimedia\Parsoid\Mocks\MockSiteConfig;
 use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
+use Wikimedia\Parsoid\Utils\DOMTraverser;
 
 /**
  * @coversDefaultClass \Wikimedia\Parsoid\Html2Wt\RemoveRedLinks
@@ -14,20 +16,21 @@ use Wikimedia\Parsoid\Utils\DOMCompat;
 class RemoveRedLinksTest extends TestCase {
 
 	/**
-	 * @covers ::run
+	 * @covers ::handler
 	 * @dataProvider provideRedLinks
 	 */
 	public function testRun( string $html, string $expected, string $message ) {
-		$doc = ContentUtils::createAndLoadDocument( $html, [ 'markNew' => true ] );
+		$siteConfig = new MockSiteConfig( [] );
+		$doc = ContentUtils::createAndLoadDocument( $html, siteConfig: $siteConfig );
 		$body = DOMCompat::getBody( $doc );
-		$env = new MockEnv( [] );
-		$removeRedLinks = new RemoveRedLinks( $env );
-		$removeRedLinks->run( $body );
+		$redLinkRemover = new DOMTraverser( false, true );
+		$redLinkRemover->addHandler( 'a', [ RemoveRedLinks::class, 'handler' ] );
+		$redLinkRemover->traverse( $siteConfig, $body, null );
 		$actual = ContentUtils::ppToXML( $body, [ 'discardDataParsoid' => true, 'innerXML' => true ] );
 		$this->assertEquals( $expected, $actual, $message );
 	}
 
-	public function provideRedLinks(): array {
+	public static function provideRedLinks(): array {
 		return [
 			[
 				'<a href="./Hello" rel="mw:WikiLink">Hello</a>',
@@ -80,13 +83,6 @@ class RemoveRedLinksTest extends TestCase {
 				'<a href="./Hello#fragment?" rel="mw:WikiLink" class="new">Hello</a>',
 				'<a href="./Hello#fragment?" rel="mw:WikiLink" class="new">Hello</a>',
 				'Not a redlink, with fragment with a question mark'
-			],
-			// The code that allows for the creation of such an URL should be fixed; in the
-			// meantime we still want to avoid breaking links that may still cached.
-			[
-				'<a href="./Hello#fragment?action=edit&redlink=1" rel="mw:WikiLink" class="new">Hello</a>',
-				'<a href="./Hello#fragment" rel="mw:WikiLink" class="new">Hello</a>',
-				'Redlink with buggy fragment'
 			],
 			[
 				'<a href="./Hello?action=edit&redlink=1#fragment?action=edit&redlink=1" ' .

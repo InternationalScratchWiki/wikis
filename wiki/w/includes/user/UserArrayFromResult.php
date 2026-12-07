@@ -1,65 +1,36 @@
 <?php
 /**
- * Class to walk into a list of User objects.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\User;
 
-use Countable;
 use stdClass;
 use Wikimedia\Rdbms\IResultWrapper;
 
-class UserArrayFromResult extends UserArray implements Countable {
-	/** @var IResultWrapper */
-	public $res;
+/**
+ * @internal Call and type against UserArray instead.
+ */
+class UserArrayFromResult extends UserArray {
 
-	/** @var int */
-	public $key;
+	private int $key = 0;
+	private ?User $current = null;
 
-	/** @var User|false */
-	public $current;
-
-	/**
-	 * @param IResultWrapper $res
-	 */
-	public function __construct( $res ) {
-		$this->res = $res;
-		$this->key = 0;
-		$this->setCurrent( $this->res->current() );
+	public function __construct(
+		private readonly IResultWrapper $res,
+	) {
+		$this->rewind();
 	}
 
 	/**
-	 * @param stdClass|false $row
+	 * @param stdClass|null|false $row
 	 * @return void
 	 */
 	protected function setCurrent( $row ) {
-		if ( $row === false ) {
-			$this->current = false;
-		} else {
-			$this->current = User::newFromRow( $row );
-		}
+		$this->current = $row instanceof stdClass ? User::newFromRow( $row ) : null;
 	}
 
-	/**
-	 * @return int
-	 */
 	public function count(): int {
 		return $this->res->numRows();
 	}
@@ -73,8 +44,7 @@ class UserArrayFromResult extends UserArray implements Countable {
 	}
 
 	public function next(): void {
-		$row = $this->res->fetchObject();
-		$this->setCurrent( $row );
+		$this->setCurrent( $this->res->fetchObject() );
 		$this->key++;
 	}
 
@@ -84,11 +54,8 @@ class UserArrayFromResult extends UserArray implements Countable {
 		$this->setCurrent( $this->res->current() );
 	}
 
-	/**
-	 * @return bool
-	 */
 	public function valid(): bool {
-		return $this->current !== false;
+		return (bool)$this->current;
 	}
 }
 

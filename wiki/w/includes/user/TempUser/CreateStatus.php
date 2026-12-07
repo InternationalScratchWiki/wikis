@@ -10,11 +10,10 @@ use MediaWiki\User\User;
  *
  * @since 1.39
  * @internal
+ * @extends Status<User>
  */
 class CreateStatus extends Status {
-	/**
-	 * @return User
-	 */
+
 	public function getUser(): User {
 		return $this->value;
 	}

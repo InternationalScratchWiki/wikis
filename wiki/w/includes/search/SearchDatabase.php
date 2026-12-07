@@ -2,25 +2,14 @@
 /**
  * Database search engine
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Search
  */
 
+namespace MediaWiki\Search;
+
+use MediaWiki\MediaWikiServices;
 use MediaWiki\Status\Status;
 use Wikimedia\Rdbms\DBQueryError;
 use Wikimedia\Rdbms\IConnectionProvider;
@@ -38,9 +27,6 @@ abstract class SearchDatabase extends SearchEngine {
 	protected $searchTerms = [];
 	protected IConnectionProvider $dbProvider;
 
-	/**
-	 * @param IConnectionProvider $dbProvider
-	 */
 	public function __construct( IConnectionProvider $dbProvider ) {
 		$this->dbProvider = $dbProvider;
 	}
@@ -119,4 +105,24 @@ abstract class SearchDatabase extends SearchEngine {
 		$this->namespaces = $queryAndNs[1];
 		return $queryAndNs[0];
 	}
+
+	protected function regexTerm( string $string, ?string $wildcard = null ): string {
+		$regex = preg_quote( $string, '/' );
+		if ( MediaWikiServices::getInstance()->getContentLanguage()->hasWordBreaks() ) {
+			if ( $wildcard ) {
+				// Don't cut off the final bit!
+				$regex = "\b$regex";
+			} else {
+				$regex = "\b$regex\b";
+			}
+		} else {
+			// For Chinese, words may legitimately abut other words in the text literal.
+			// Don't add \b boundary checks... note this could cause false positives
+			// for Latin chars.
+		}
+		return $regex;
+	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( SearchDatabase::class, 'SearchDatabase' );

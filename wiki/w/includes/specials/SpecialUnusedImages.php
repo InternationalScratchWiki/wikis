@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -31,58 +17,79 @@ use Wikimedia\Rdbms\IConnectionProvider;
  */
 class SpecialUnusedImages extends ImageQueryPage {
 
-	/**
-	 * @param IConnectionProvider $dbProvider
-	 */
 	public function __construct( IConnectionProvider $dbProvider ) {
 		parent::__construct( 'Unusedimages' );
 		$this->setDatabaseProvider( $dbProvider );
 	}
 
+	/** @inheritDoc */
 	public function isExpensive() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	protected function sortDescending() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function isSyndicated() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function getQueryInfo() {
+		$config = $this->getConfig();
+		if ( $config->get( MainConfigNames::FileSchemaMigrationStage ) & SCHEMA_COMPAT_READ_OLD ) {
+			$imageTables = [ 'image' ];
+			$nameField = 'img_name';
+			$timestampField = 'img_timestamp';
+			$fileConds = [];
+			$fileJoins = [];
+		} else {
+			$imageTables = [ 'file', 'filerevision' ];
+			$nameField = 'file_name';
+			$timestampField = 'fr_timestamp';
+			$fileConds = [ 'file_deleted' => 0 ];
+			$fileJoins = [ 'filerevision' => [ 'JOIN', 'file_latest = fr_id' ] ];
+		}
+
 		$retval = [
-			'tables' => [ 'image', 'imagelinks' ],
+			'tables' => [ ...$imageTables, 'linktarget', 'imagelinks' ],
 			'fields' => [
 				'namespace' => NS_FILE,
-				'title' => 'img_name',
-				'value' => 'img_timestamp',
+				'title' => $nameField,
+				'value' => $timestampField,
 			],
-			'conds' => [ 'il_to' => null ],
-			'join_conds' => [ 'imagelinks' => [ 'LEFT JOIN', 'il_to = img_name' ] ]
+			'conds' => [
+				'il_target_id' => null,
+				...$fileConds
+			],
+			'join_conds' => [
+				...$fileJoins,
+				'linktarget' => [ 'LEFT JOIN', [ 'lt_title = ' . $nameField, 'lt_namespace' => NS_FILE ] ],
+				'imagelinks' => [ 'LEFT JOIN', 'il_target_id = lt_id' ]
+			],
 		];
 
-		if ( $this->getConfig()->get( MainConfigNames::CountCategorizedImagesAsUsed ) ) {
+		if ( $config->get( MainConfigNames::CountCategorizedImagesAsUsed ) ) {
 			// Order is significant
-			$retval['tables'] = [ 'image', 'page', 'categorylinks',
-				'imagelinks' ];
+			$retval['tables'] = [ ...$imageTables, 'page', 'categorylinks', 'linktarget', 'imagelinks' ];
 			$retval['conds']['page_namespace'] = NS_FILE;
 			$retval['conds']['cl_from'] = null;
-			$retval['conds'][] = 'img_name = page_title';
-			$retval['join_conds']['categorylinks'] = [
-				'LEFT JOIN', 'cl_from = page_id' ];
-			$retval['join_conds']['imagelinks'] = [
-				'LEFT JOIN', 'il_to = page_title' ];
+			$retval['join_conds']['page'] = [ 'JOIN', $nameField . ' = page_title' ];
+			$retval['join_conds']['categorylinks'] = [ 'LEFT JOIN', 'cl_from = page_id' ];
 		}
 
 		return $retval;
 	}
 
+	/** @inheritDoc */
 	public function usesTimestamps() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	protected function getPageHeader() {
 		if ( $this->getConfig()->get( MainConfigNames::CountCategorizedImagesAsUsed ) ) {
 			return $this->msg(
@@ -92,13 +99,16 @@ class SpecialUnusedImages extends ImageQueryPage {
 		return $this->msg( 'unusedimagestext' )->parseAsBlock();
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'maintenance';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialUnusedImages::class, 'SpecialUnusedImages' );
+// @codeCoverageIgnoreEnd

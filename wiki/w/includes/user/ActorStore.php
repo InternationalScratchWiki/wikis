@@ -1,29 +1,15 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\User;
 
-use CannotCreateActorException;
 use InvalidArgumentException;
 use MediaWiki\Block\HideUserUtils;
 use MediaWiki\DAO\WikiAwareEntity;
+use MediaWiki\Exception\CannotCreateActorException;
 use MediaWiki\User\TempUser\TempUserConfig;
 use Psr\Log\LoggerInterface;
 use stdClass;
@@ -36,10 +22,10 @@ use Wikimedia\Rdbms\ILoadBalancer;
 use Wikimedia\Rdbms\IReadableDatabase;
 
 /**
- * Service for interacting with the actor table.
+ * Service to read or write data in the actor table.
  *
- * @package MediaWiki\User
  * @since 1.36
+ * @ingroup User
  */
 class ActorStore implements UserIdentityLookup, ActorNormalization {
 
@@ -47,16 +33,7 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 
 	private const LOCAL_CACHE_SIZE = 100;
 
-	private ILoadBalancer $loadBalancer;
-	private UserNameUtils $userNameUtils;
-	private TempUserConfig $tempUserConfig;
-	private LoggerInterface $logger;
-	private HideUserUtils $hideUserUtils;
-
-	/** @var string|false */
-	private $wikiId;
-
-	private ActorCache $cache;
+	private readonly ActorCache $cache;
 
 	private bool $allowCreateIpActors;
 
@@ -69,20 +46,15 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 	 * @param string|false $wikiId
 	 */
 	public function __construct(
-		ILoadBalancer $loadBalancer,
-		UserNameUtils $userNameUtils,
-		TempUserConfig $tempUserConfig,
-		LoggerInterface $logger,
-		HideUserUtils $hideUserUtils,
-		$wikiId = WikiAwareEntity::LOCAL
+		private readonly ILoadBalancer $loadBalancer,
+		private readonly UserNameUtils $userNameUtils,
+		private readonly TempUserConfig $tempUserConfig,
+		private readonly LoggerInterface $logger,
+		private readonly HideUserUtils $hideUserUtils,
+		private $wikiId = WikiAwareEntity::LOCAL
 	) {
 		Assert::parameterType( [ 'string', 'false' ], $wikiId, '$wikiId' );
 
-		$this->loadBalancer = $loadBalancer;
-		$this->userNameUtils = $userNameUtils;
-		$this->tempUserConfig = $tempUserConfig;
-		$this->logger = $logger;
-		$this->hideUserUtils = $hideUserUtils;
 		$this->wikiId = $wikiId;
 
 		$this->cache = new ActorCache( self::LOCAL_CACHE_SIZE );
@@ -188,7 +160,6 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 	}
 
 	/**
-	 * @param UserIdentity $actor
 	 * @internal for use in User object only
 	 */
 	public function deleteUserIdentityFromCache( UserIdentity $actor ) {
@@ -216,21 +187,15 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 				->conds( [ 'actor_id' => $actorId ] )
 				->fetchUserIdentity() ??
 			// The actor ID mostly comes from DB, so if we can't find an actor by ID,
-			// it's most likely due to lagged replica and not cause it doesn't actually exist.
-			// Probably we just inserted it? Try primary database.
+			// it's most likely due to lagged DB replica and not because it doesn't exist.
+			// Probably we just inserted it? Try the primary database.
 			$this->newSelectQueryBuilder( IDBAccessObject::READ_LATEST )
 				->caller( __METHOD__ )
 				->conds( [ 'actor_id' => $actorId ] )
 				->fetchUserIdentity();
 	}
 
-	/**
-	 * Find an actor by $name
-	 *
-	 * @param string $name
-	 * @param int $queryFlags one of IDBAccessObject constants
-	 * @return UserIdentity|null
-	 */
+	/** @inheritDoc */
 	public function getUserIdentityByName(
 		string $name,
 		int $queryFlags = IDBAccessObject::READ_NORMAL
@@ -247,13 +212,7 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 				->fetchUserIdentity();
 	}
 
-	/**
-	 * Find an actor by $userId
-	 *
-	 * @param int $userId
-	 * @param int $queryFlags one of IDBAccessObject constants
-	 * @return UserIdentity|null
-	 */
+	/** @inheritDoc */
 	public function getUserIdentityByUserId(
 		int $userId,
 		int $queryFlags = IDBAccessObject::READ_NORMAL
@@ -291,8 +250,6 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 	 * Detach the actor ID from $user for backwards compatibility.
 	 *
 	 * @todo remove this method when no longer needed (T273974).
-	 *
-	 * @param UserIdentity $user
 	 */
 	private function detachActorId( UserIdentity $user ) {
 		if ( $user instanceof User ) {
@@ -401,13 +358,13 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 	 * return the existing ID.
 	 *
 	 * @note If called within a transaction, the returned ID might become invalid
-	 * if the transaction is rolled back, so it should not be passed outside of the
+	 * if the transaction is rolled back, so it should not be passed outside the
 	 * transaction context.
 	 *
 	 * @param UserIdentity $user
 	 * @param IDatabase $dbw The database connection to acquire the ID from.
 	 *        The database must correspond to ActorStore's wiki ID.
-	 * @return int actor ID greater then 0
+	 * @return int actor ID greater than 0
 	 * @throws CannotCreateActorException if no actor ID has been assigned to this $user
 	 */
 	public function acquireActorId( UserIdentity $user, IDatabase $dbw ): int {
@@ -435,8 +392,9 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 			$actorId = $this->findActorIdInternal( $userName, $dbw, true );
 			if ( !$actorId ) {
 				throw new CannotCreateActorException(
-					"Failed to create actor ID for " .
-					"user_id={$userId} user_name=\"{$userName}\""
+					'Failed to create actor ID for ' .
+						'user_id={userId} user_name="{userName}"',
+					[ 'userId' => $userId, 'userName' => $userName ]
 				);
 			}
 		}
@@ -453,13 +411,13 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 	 * this method throws.
 	 *
 	 * @note If called within a transaction, the returned ID might become invalid
-	 * if the transaction is rolled back, so it should not be passed outside of the
+	 * if the transaction is rolled back, so it should not be passed outside the
 	 * transaction context.
 	 *
 	 * @param UserIdentity $user
 	 * @param IDatabase $dbw
-	 * @return int actor ID greater then 0
-	 * @throws CannotCreateActorException if an actor with this name already exist.
+	 * @return int actor ID greater than 0
+	 * @throws CannotCreateActorException if an actor with this name already exists.
 	 * @internal for use in user account creation only.
 	 */
 	public function createNewActor( UserIdentity $user, IDatabase $dbw ): int {
@@ -489,17 +447,17 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 	 * Attempt to assign an ID to an actor for a system user. If an actor ID already
 	 * exists, return it.
 	 *
-	 * @note For reserved user names this method will overwrite the user ID of the
+	 * @note For reserved usernames this method will overwrite the user ID of the
 	 * existing anon actor.
 	 *
 	 * @note If called within a transaction, the returned ID might become invalid
-	 * if the transaction is rolled back, so it should not be passed outside of the
+	 * if the transaction is rolled back, so it should not be passed outside the
 	 * transaction context.
 	 *
 	 * @param UserIdentity $user
 	 * @param IDatabase $dbw
-	 * @return int actor ID greater then zero
-	 * @throws CannotCreateActorException if the existing actor is associated with registered user.
+	 * @return int actor ID greater than zero
+	 * @throws CannotCreateActorException if the existing actor is associated with the registered user.
 	 * @internal for use in user account creation only.
 	 */
 	public function acquireSystemActorId( UserIdentity $user, IDatabase $dbw ): int {
@@ -521,7 +479,8 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 			if ( $this->userNameUtils->isUsable( $userName ) || $existingActor->isRegistered() ) {
 				throw new CannotCreateActorException(
 					'Cannot replace user for existing actor: ' .
-					"actor_id=$existingActorId, new user_id=$userId"
+						'actor_id={existingActorId}, new user_id={userId}',
+					[ 'existingActorId' => $existingActorId, 'userId' => $userId ]
 				);
 			}
 		}
@@ -535,7 +494,8 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 		if ( !$dbw->affectedRows() ) {
 			throw new CannotCreateActorException(
 				'Failed to replace user for actor: ' .
-				"actor_id=$existingActorId, new user_id=$userId"
+					'actor_id={existingActorId}, new user_id={userId}',
+				[ 'existingActorId' => $existingActorId, 'userId' => $userId ]
 			);
 		}
 		$actorId = $dbw->insertId() ?: $existingActorId;
@@ -582,7 +542,7 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 	}
 
 	/**
-	 * Returns a canonical form of user name suitable for storage.
+	 * Returns a canonical form of username suitable for storage.
 	 *
 	 * @internal
 	 * @param string $name
@@ -622,7 +582,8 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 			$userIdForErrorMessage = $user->getId( $this->wikiId );
 			throw new CannotCreateActorException(
 				'Cannot create an actor for a user with no name: ' .
-				"user_id={$userIdForErrorMessage} user_name=\"{$user->getName()}\""
+					'user_id={userId} user_name="{userName}"',
+				[ 'userId' => $userIdForErrorMessage, 'userName' => $user->getName() ]
 			);
 		}
 
@@ -630,7 +591,8 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 		if ( $userId === null && $this->userNameUtils->isUsable( $user->getName() ) ) {
 			throw new CannotCreateActorException(
 				'Cannot create an actor for a usable name that is not an existing user: ' .
-				"user_name=\"{$user->getName()}\""
+					'user_name="{userName}"',
+				[ 'userName' => $user->getName() ]
 			);
 		}
 
@@ -643,11 +605,7 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 	}
 
 	/**
-	 * Clear in-process caches if transaction gets rolled back.
-	 *
-	 * @param IDatabase $dbw
-	 * @param UserIdentity $cachedActor
-	 * @param UserIdentity $originalActor
+	 * Clear in-process caches if the transaction gets rolled back.
 	 */
 	private function setUpRollbackHandler(
 		IDatabase $dbw,
@@ -672,8 +630,6 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 	/**
 	 * Throws an exception if the given database connection does not belong to the wiki this
 	 * ActorStore is bound to.
-	 *
-	 * @param IReadableDatabase $db
 	 */
 	private function checkDatabaseDomain( IReadableDatabase $db ) {
 		$dbDomain = $db->getDomainID();
@@ -688,8 +644,6 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 	/**
 	 * In case all reasonable attempts of initializing a proper actor from the
 	 * database have failed, entities can be attributed to special 'Unknown user' actor.
-	 *
-	 * @return UserIdentity
 	 */
 	public function getUnknownActor(): UserIdentity {
 		$actor = $this->getUserIdentityByName( self::UNKNOWN_USER_NAME );
@@ -704,18 +658,14 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 	}
 
 	/**
-	 * Returns a specialized SelectQueryBuilder for querying the UserIdentity objects.
-	 *
-	 * @param IReadableDatabase|int $dbOrQueryFlags The database connection to perform the query on,
-	 *   or one of IDBAccessObject::READ_* constants.
-	 * @return UserSelectQueryBuilder
+	 * @inheritDoc
 	 */
 	public function newSelectQueryBuilder( $dbOrQueryFlags = IDBAccessObject::READ_NORMAL ): UserSelectQueryBuilder {
 		if ( $dbOrQueryFlags instanceof IReadableDatabase ) {
 			[ $db, $flags ] = [ $dbOrQueryFlags, IDBAccessObject::READ_NORMAL ];
 			$this->checkDatabaseDomain( $db );
 		} else {
-			if ( ( $dbOrQueryFlags & IDBAccessObject::READ_LATEST ) == IDBAccessObject::READ_LATEST ) {
+			if ( ( $dbOrQueryFlags & IDBAccessObject::READ_LATEST ) === IDBAccessObject::READ_LATEST ) {
 				$db = $this->loadBalancer->getConnection( DB_PRIMARY, [], $this->wikiId );
 			} else {
 				$db = $this->loadBalancer->getConnection( DB_REPLICA, [], $this->wikiId );
@@ -743,8 +693,6 @@ class ActorStore implements UserIdentityLookup, ActorNormalization {
 	/**
 	 * Emits a deprecation warning if $user does not belong to the
 	 * same wiki this store belongs to.
-	 *
-	 * @param UserIdentity $user
 	 */
 	private function deprecateInvalidCrossWikiParam( UserIdentity $user ) {
 		if ( $user->getWikiId() !== $this->wikiId ) {

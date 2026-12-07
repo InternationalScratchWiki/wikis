@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms;
@@ -44,7 +30,6 @@ interface ILoadBalancerForOwner extends ILoadBalancer {
 	 *     Each server configuration map has the same format as the Database::factory() $params
 	 *     argument, with the following additional optional fields:
 	 *      - type: the DB type (sqlite, mysql, postgres,...)
-	 *      - groupLoads: map of (group => weight for this server) [optional]
 	 *      - max lag: per-server override of the "max lag" [optional]
 	 *      - is static: whether the dataset is static *and* this server has a copy [optional]
 	 *  - localDomain: A DatabaseDomain or domain ID string
@@ -68,6 +53,7 @@ interface ILoadBalancerForOwner extends ILoadBalancer {
 	 *     managing the dataset, regardless of 'servers' excluding replicas and
 	 *     multi-masters from remote datacenter [optional]
 	 *  - criticalSectionProvider: CriticalSectionProvider instance [optional]
+	 *  - statsFactory: StatsFactory instance [optional]
 	 */
 	public function __construct( array $params );
 
@@ -84,7 +70,6 @@ interface ILoadBalancerForOwner extends ILoadBalancer {
 	 * Close all open connections
 	 *
 	 * @param string $fname Caller name @phan-mandatory-param
-	 *
 	 */
 	public function closeAll( $fname = __METHOD__ );
 
@@ -213,10 +198,10 @@ interface ILoadBalancerForOwner extends ILoadBalancer {
 	 *
 	 * @since 1.39
 	 *
-	 * @param array $conf A configuration array, using the same structure as
+	 * @param array $params A configuration array, using the same structure as
 	 *        the one passed to the LoadBalancer's constructor.
 	 */
-	public function reconfigure( array $conf );
+	public function reconfigure( array $params );
 
 	/**
 	 * Close all connection and redefine the local domain for testing or schema creation
@@ -233,22 +218,11 @@ interface ILoadBalancerForOwner extends ILoadBalancer {
 	public function hasPrimaryConnection();
 
 	/**
-	 * Convert certain index names to alternative names before querying the DB
+	 * Get the last time that a tracked connection was used to commit a write
 	 *
-	 * Note that this applies to indexes regardless of the table they belong to.
+	 * @internal Should only be called from the rdbms library.
 	 *
-	 * This can be employed when an index was renamed X => Y in code, but the new Y-named
-	 * indexes were not yet built on all DBs. After all the Y-named ones are added by the DBA,
-	 * the aliases can be removed, and then the old X-named indexes dropped.
-	 *
-	 * @param string[] $aliases
-	 * @since 1.31
-	 */
-	public function setIndexAliases( array $aliases );
-
-	/**
-	 * Get the timestamp of the latest write query done by this thread
-	 * @return float|false UNIX timestamp or false
+	 * @return float|null UNIX timestamp, or, false (if no writes were committed)
 	 * @since 1.37
 	 */
 	public function lastPrimaryChangeTimestamp();
@@ -272,4 +246,12 @@ interface ILoadBalancerForOwner extends ILoadBalancer {
 	 * @return bool
 	 */
 	public function laggedReplicaUsed();
+
+	/**
+	 * Set the default group name for all load balancers
+	 *
+	 * @param string $defaultGroup
+	 * @since 1.45
+	 */
+	public function setDefaultGroupName( string $defaultGroup ): void;
 }

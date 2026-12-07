@@ -15,21 +15,10 @@ use Wikimedia\UUID\GlobalIdGenerator;
  * @since 1.38
  */
 class ContentRenderer {
-	/** @var IContentHandlerFactory */
-	private $contentHandlerFactory;
-
-	private GlobalIdGenerator $globalIdGenerator;
-
-	/**
-	 * @param IContentHandlerFactory $contentHandlerFactory
-	 * @param GlobalIdGenerator $globalIdGenerator
-	 */
 	public function __construct(
-		IContentHandlerFactory $contentHandlerFactory,
-		GlobalIdGenerator $globalIdGenerator
+		private readonly IContentHandlerFactory $contentHandlerFactory,
+		private readonly GlobalIdGenerator $globalIdGenerator,
 	) {
-		$this->contentHandlerFactory = $contentHandlerFactory;
-		$this->globalIdGenerator = $globalIdGenerator;
 	}
 
 	/**
@@ -49,19 +38,13 @@ class ContentRenderer {
 	public function getParserOutput(
 		Content $content,
 		PageReference $page,
-		$revision = null,
+		?RevisionRecord $revision = null,
 		?ParserOptions $parserOptions = null,
 		$hints = []
 	): ParserOutput {
-		$revId = null;
-		$revTimestamp = null;
-		if ( is_int( $revision ) ) {
-			wfDeprecated( __METHOD__ . ' with integer revision id', '1.42' );
-			$revId = $revision;
-		} elseif ( $revision !== null ) {
-			$revId = $revision->getId();
-			$revTimestamp = $revision->getTimestamp();
-		}
+		$revId = $revision?->getId();
+		$revTimestamp = $revision?->getTimestamp();
+
 		if ( is_bool( $hints ) ) {
 			// For backward compatibility.
 			$hints = [ 'generate-html' => $hints ];
@@ -70,7 +53,7 @@ class ContentRenderer {
 		$contentHandler = $this->contentHandlerFactory->getContentHandler( $content->getModel() );
 		$cpoParams = new ContentParseParams(
 			$page,
-			$revId,
+			$revision,
 			$parserOptions,
 			$hints['generate-html'] ?? true,
 			$hints['previous-output'] ?? null

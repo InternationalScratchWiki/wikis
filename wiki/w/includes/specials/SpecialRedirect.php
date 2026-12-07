@@ -1,33 +1,19 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
+use MediaWiki\Exception\PermissionsError;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\SpecialPage\FormSpecialPage;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\MalformedTitleException;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserFactory;
-use PermissionsError;
-use RepoGroup;
 
 /**
  * Redirect dispatcher for user IDs, thumbnails, and various permalinks.
@@ -38,6 +24,7 @@ use RepoGroup;
  * - page: permalink for page by numeric page ID.
  * - logid: permalink for any log entry.
  *
+ * @internal
  * @ingroup SpecialPage
  * @since 1.22
  */
@@ -61,23 +48,13 @@ class SpecialRedirect extends FormSpecialPage {
 	 */
 	protected $mValue;
 
-	private RepoGroup $repoGroup;
-	private UserFactory $userFactory;
-
-	/**
-	 * @param RepoGroup $repoGroup
-	 * @param UserFactory $userFactory
-	 */
 	public function __construct(
-		RepoGroup $repoGroup,
-		UserFactory $userFactory
+		private readonly RepoGroup $repoGroup,
+		private readonly UserFactory $userFactory
 	) {
 		parent::__construct( 'Redirect' );
 		$this->mType = null;
 		$this->mValue = null;
-
-		$this->repoGroup = $repoGroup;
-		$this->userFactory = $userFactory;
 	}
 
 	/**
@@ -117,6 +94,7 @@ class SpecialRedirect extends FormSpecialPage {
 	/**
 	 * Handle Special:Redirect/file/xxxx
 	 *
+	 * @see SpecialFilepath
 	 * @return Status A good status contains the url to redirect to
 	 */
 	public function dispatchFile() {
@@ -129,7 +107,6 @@ class SpecialRedirect extends FormSpecialPage {
 		} catch ( MalformedTitleException $e ) {
 			return Status::newFatal( $e->getMessageObject() );
 		}
-		// @phan-suppress-next-line PhanTypeMismatchArgumentNullable False positive
 		$file = $this->repoGroup->findFile( $title );
 
 		if ( !$file || !$file->exists() ) {
@@ -158,8 +135,8 @@ class SpecialRedirect extends FormSpecialPage {
 
 	/**
 	 * Handle Special:Redirect/revision/xxx
-	 * (by redirecting to index.php?oldid=xxx)
 	 *
+	 * @see SpecialPermanentLink
 	 * @return Status A good status contains the url to redirect to
 	 */
 	public function dispatchRevision() {
@@ -178,7 +155,7 @@ class SpecialRedirect extends FormSpecialPage {
 	}
 
 	/**
-	 * Handle Special:Redirect/page/xxx (by redirecting to index.php?curid=xxx)
+	 * Handle Special:Redirect/page/xxx
 	 *
 	 * @return Status A good status contains the url to redirect to
 	 */
@@ -191,15 +168,20 @@ class SpecialRedirect extends FormSpecialPage {
 		if ( $curid === 0 ) {
 			return Status::newFatal( 'redirect-not-exists' );
 		}
+		$title = Title::newFromID( $curid );
+		if ( !$title ) {
+			return Status::newFatal( 'redirect-not-exists' );
+		}
 
-		return Status::newGood( wfAppendQuery( wfScript( 'index' ), [
-			'curid' => $curid
-		] ) );
+		// Optimization: Prefer canonical URL over `?curid=` because
+		// * Let search engines follow and carry pagerank (avoid robots.txt disallow, T428296)
+		// * Faster response to user by leveraging CDN cache
+		// * Reduce CDN cache misses (T432488)
+		return Status::newGood( $title->getFullURL() );
 	}
 
 	/**
 	 * Handle Special:Redirect/logid/xxx
-	 * (by redirecting to index.php?title=Special:Log&logid=xxx)
 	 *
 	 * @since 1.27
 	 * @return Status A good status contains the url to redirect to
@@ -225,28 +207,16 @@ class SpecialRedirect extends FormSpecialPage {
 	 *
 	 * @return Status|bool True if a redirect was successfully handled.
 	 */
-	private function dispatch() {
+	public function dispatch() {
 		// the various namespaces supported by Special:Redirect
-		switch ( $this->mType ) {
-			case 'user':
-				$status = $this->dispatchUser();
-				break;
-			case 'file':
-				$status = $this->dispatchFile();
-				break;
-			case 'revision':
-				$status = $this->dispatchRevision();
-				break;
-			case 'page':
-				$status = $this->dispatchPage();
-				break;
-			case 'logid':
-				$status = $this->dispatchLog();
-				break;
-			default:
-				$status = null;
-				break;
-		}
+		$status = match ( $this->mType ) {
+			'user' => $this->dispatchUser(),
+			'file' => $this->dispatchFile(),
+			'revision' => $this->dispatchRevision(),
+			'page' => $this->dispatchPage(),
+			'logid' => $this->dispatchLog(),
+			default => null
+		};
 		if ( $status && $status->isGood() ) {
 			// These urls can sometimes be linked from prominent places,
 			// so varnish cache.
@@ -276,6 +246,7 @@ class SpecialRedirect extends FormSpecialPage {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function getFormFields() {
 		return [
 			'type' => [
@@ -299,6 +270,7 @@ class SpecialRedirect extends FormSpecialPage {
 		];
 	}
 
+	/** @inheritDoc */
 	public function onSubmit( array $data ) {
 		if ( !empty( $data['type'] ) && !empty( $data['value'] ) ) {
 			$this->setParameter( $data['type'] . '/' . $data['value'] );
@@ -317,6 +289,7 @@ class SpecialRedirect extends FormSpecialPage {
 		$form->setSubmitTextMsg( 'redirect-submit' );
 	}
 
+	/** @inheritDoc */
 	protected function getDisplayFormat() {
 		return 'ooui';
 	}
@@ -343,13 +316,16 @@ class SpecialRedirect extends FormSpecialPage {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'redirects';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialRedirect::class, 'SpecialRedirect' );
+// @codeCoverageIgnoreEnd

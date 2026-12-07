@@ -1,21 +1,6 @@
 <?php
-
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -31,10 +16,13 @@ use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Utils\MWTimestamp;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\ReadOnlyMode;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Manages user talk page notifications
+ *
  * @since 1.35
+ * @ingroup User
  */
 class TalkPageNotificationManager {
 
@@ -46,36 +34,20 @@ class TalkPageNotificationManager {
 	];
 
 	private array $userMessagesCache = [];
-	private bool $disableAnonTalk;
-	private IConnectionProvider $dbProvider;
-	private ReadOnlyMode $readOnlyMode;
-	private RevisionLookup $revisionLookup;
-	private HookRunner $hookRunner;
-	private UserFactory $userFactory;
+	private readonly bool $disableAnonTalk;
+	private readonly HookRunner $hookRunner;
 
-	/**
-	 * @param ServiceOptions $serviceOptions
-	 * @param IConnectionProvider $dbProvider
-	 * @param ReadOnlyMode $readOnlyMode
-	 * @param RevisionLookup $revisionLookup
-	 * @param HookContainer $hookContainer
-	 * @param UserFactory $userFactory
-	 */
 	public function __construct(
 		ServiceOptions $serviceOptions,
-		IConnectionProvider $dbProvider,
-		ReadOnlyMode $readOnlyMode,
-		RevisionLookup $revisionLookup,
+		private readonly IConnectionProvider $dbProvider,
+		private readonly ReadOnlyMode $readOnlyMode,
+		private readonly RevisionLookup $revisionLookup,
 		HookContainer $hookContainer,
-		UserFactory $userFactory
+		private readonly UserFactory $userFactory,
 	) {
 		$serviceOptions->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
 		$this->disableAnonTalk = $serviceOptions->get( MainConfigNames::DisableAnonTalk );
-		$this->dbProvider = $dbProvider;
-		$this->readOnlyMode = $readOnlyMode;
-		$this->revisionLookup = $revisionLookup;
 		$this->hookRunner = new HookRunner( $hookContainer );
-		$this->userFactory = $userFactory;
 	}
 
 	/**
@@ -104,7 +76,7 @@ class TalkPageNotificationManager {
 	 *
 	 * @param UserIdentity $user
 	 * @param RevisionRecord|null $oldRev If it is an old revision view, the
-	 *   old revision. If it is a current revision view, this should be null.
+	 *   old revision. If it is a latest revision view, this should be null.
 	 */
 	public function clearForPageView(
 		UserIdentity $user,
@@ -180,7 +152,6 @@ class TalkPageNotificationManager {
 
 	/**
 	 * Remove the new messages status
-	 * @param UserIdentity $user
 	 */
 	public function removeUserHasNewMessages( UserIdentity $user ): void {
 		if ( $this->isTalkDisabled( $user ) ) {
@@ -195,7 +166,7 @@ class TalkPageNotificationManager {
 
 	/**
 	 * Returns the timestamp of the latest revision of the user talkpage
-	 * that the user has already seen in TS_MW format.
+	 * that the user has already seen in TS::MW format.
 	 * If the user has no new messages, returns null
 	 *
 	 * @param UserIdentity $user
@@ -223,13 +194,12 @@ class TalkPageNotificationManager {
 			// cache *not* having a new message as well (if $timestamp is null).
 			$this->userMessagesCache[$userKey] = true;
 		}
-		return $timestamp !== null ? MWTimestamp::convert( TS_MW, $timestamp ) : null;
+		return $timestamp !== null ? MWTimestamp::convert( TS::MW, $timestamp ) : null;
 	}
 
 	/**
 	 * Remove the cached newtalk status for the given user
 	 * @internal There should be no need to call this other than from User::clearInstanceCache
-	 * @param UserIdentity $user
 	 */
 	public function clearInstanceCache( UserIdentity $user ): void {
 		$userKey = $this->getCacheKey( $user );
@@ -238,8 +208,6 @@ class TalkPageNotificationManager {
 
 	/**
 	 * Check whether the talk page is disabled for a user
-	 * @param UserIdentity $user
-	 * @return bool
 	 */
 	private function isTalkDisabled( UserIdentity $user ): bool {
 		return !$user->isRegistered() && $this->disableAnonTalk;
@@ -277,7 +245,7 @@ class TalkPageNotificationManager {
 
 		if ( $curRev ) {
 			$prevRev = $this->revisionLookup->getPreviousRevision( $curRev );
-			$ts = $prevRev ? $prevRev->getTimestamp() : null;
+			$ts = $prevRev?->getTimestamp();
 		} else {
 			$ts = null;
 		}
@@ -329,8 +297,6 @@ class TalkPageNotificationManager {
 
 	/**
 	 * Gets a unique key for various caches.
-	 * @param UserIdentity $user
-	 * @return string
 	 */
 	private function getCacheKey( UserIdentity $user ): string {
 		return $user->isRegistered() ? "u:{$user->getId()}" : "anon:{$user->getName()}";
@@ -338,7 +304,6 @@ class TalkPageNotificationManager {
 
 	/**
 	 * Update the user touched timestamp
-	 * @param UserIdentity $user
 	 */
 	private function touchUser( UserIdentity $user ) {
 		// Ideally this would not be in User, it would be in its own service

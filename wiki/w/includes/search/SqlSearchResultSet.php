@@ -1,5 +1,7 @@
 <?php
 
+namespace MediaWiki\Search;
+
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Title\Title;
 use Wikimedia\Rdbms\IResultWrapper;
@@ -38,6 +40,7 @@ class SqlSearchResultSet extends SearchResultSet {
 		return $this->terms;
 	}
 
+	/** @inheritDoc */
 	public function numRows() {
 		if ( $this->resultSet === false ) {
 			return 0;
@@ -46,6 +49,7 @@ class SqlSearchResultSet extends SearchResultSet {
 		return $this->resultSet->numRows();
 	}
 
+	/** @inheritDoc */
 	public function extractResults() {
 		if ( $this->resultSet === false ) {
 			return [];
@@ -68,6 +72,7 @@ class SqlSearchResultSet extends SearchResultSet {
 		return $this->results;
 	}
 
+	/** @inheritDoc */
 	public function getTotalHits() {
 		if ( $this->totalHits !== null ) {
 			return $this->totalHits;
@@ -77,3 +82,6 @@ class SqlSearchResultSet extends SearchResultSet {
 		}
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( SqlSearchResultSet::class, 'SqlSearchResultSet' );

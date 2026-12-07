@@ -2,27 +2,13 @@
 /**
  * Copyright © 2009
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use ChangeTags;
+use MediaWiki\ChangeTags\ChangeTagsFormatter;
 use MediaWiki\ChangeTags\ChangeTagsStore;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
@@ -34,11 +20,13 @@ use Wikimedia\ParamValidator\TypeDef\IntegerDef;
  */
 class ApiQueryTags extends ApiQueryBase {
 
-	private ChangeTagsStore $changeTagsStore;
-
-	public function __construct( ApiQuery $query, string $moduleName, ChangeTagsStore $changeTagsStore ) {
+	public function __construct(
+		ApiQuery $query,
+		string $moduleName,
+		private readonly ChangeTagsStore $changeTagsStore,
+		private readonly ChangeTagsFormatter $changeTagsFormatter,
+	) {
 		parent::__construct( $query, $moduleName, 'tg' );
-		$this->changeTagsStore = $changeTagsStore;
 	}
 
 	public function execute() {
@@ -66,6 +54,7 @@ class ApiQueryTags extends ApiQueryBase {
 			$this->changeTagsStore->tagUsageStatistics()
 		);
 		$tags = array_keys( $tagHitcounts );
+		$tags = $this->changeTagsStore->filterViewableTags( $tags, $this->getAuthority() );
 
 		# Fetch defined tags that aren't past the continuation
 		if ( $params['continue'] !== null ) {
@@ -89,7 +78,7 @@ class ApiQueryTags extends ApiQueryBase {
 			$tag['name'] = $tagName;
 
 			if ( $fld_displayname ) {
-				$tag['displayname'] = ChangeTags::tagDescription( $tagName, $this );
+				$tag['displayname'] = $this->changeTagsFormatter->getTagDescription( $tagName, $this );
 			}
 
 			if ( $fld_description ) {
@@ -112,8 +101,6 @@ class ApiQueryTags extends ApiQueryBase {
 				$tag['source'] = [];
 				if ( $isSoftware ) {
 					$tag['source'][] = 'software';
-					// @TODO: remove backwards compatibility entry (T247552)
-					$tag['source'][] = 'extension';
 				}
 				if ( $isExplicit ) {
 					$tag['source'][] = 'manual';
@@ -134,10 +121,17 @@ class ApiQueryTags extends ApiQueryBase {
 		$result->addIndexedTagName( [ 'query', $this->getModuleName() ], 'tag' );
 	}
 
+	/**
+	 * Using 'anon-public-user-private' as additional tags may be visible to users with
+	 * specific rights, while anon users are likely to always see the same list of tags.
+	 *
+	 * @inheritDoc
+	 */
 	public function getCacheMode( $params ) {
-		return 'public';
+		return 'anon-public-user-private';
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'continue' => [
@@ -166,6 +160,7 @@ class ApiQueryTags extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&list=tags&tgprop=displayname|description|hitcount|defined'
@@ -173,6 +168,7 @@ class ApiQueryTags extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Tags';
 	}

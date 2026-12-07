@@ -1,25 +1,15 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\RecentChanges;
+
+use InvalidArgumentException;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Html\FormOptions;
+use MediaWiki\RecentChanges\ChangesListQuery\ChangesListQuery;
 
 /**
  * Represents a filter (used on ChangesListSpecialPage and descendants)
@@ -49,7 +39,7 @@ abstract class ChangesListFilter {
 	/**
 	 * Callable that returns true if and only if a row is attributed to this filter
 	 *
-	 * @var callable
+	 * @var callable|null
 	 */
 	protected $isRowApplicableCallable;
 
@@ -109,6 +99,11 @@ abstract class ChangesListFilter {
 	 */
 	protected $defaultHighlightColor;
 
+	/** @var array|null */
+	private $action = null;
+	/** @var array|null */
+	private $highlight = null;
+
 	private const RESERVED_NAME_CHAR = '_';
 
 	/**
@@ -132,6 +127,13 @@ abstract class ChangesListFilter {
 	 *     IContextSource, and the RecentChange object for the row, and returning true if
 	 *     the row is attributed to this filter.  The above CSS class will then be
 	 *     automatically added (optional, required if cssClassSuffix is used).
+	 * * $filterDefinition['action'] array Array of parameters to pass to
+	 *     ChangesListQuery::filter(). The first element is the verb "require" or "exclude", the
+	 *     second element is the module name, and the optional third element is the value.
+	 *     Or an array of such actions. This supersedes isRowApplicableCallable.
+	 * * $filterDefinition['highlight'] array An action in the same format as
+	 *    $filterDefinition['action'] to be used for highlighting. Falls back to 'action'
+	 *    if not set.
 	 * * $filterDefinition['group'] ChangesListFilterGroup Group.  Filter group this
 	 *     belongs to.
 	 * * $filterDefinition['label'] string i18n key of label for structured UI.
@@ -150,7 +152,7 @@ abstract class ChangesListFilter {
 				'ChangesListFilterGroup this filter belongs to' );
 		}
 
-		if ( strpos( $filterDefinition['name'], self::RESERVED_NAME_CHAR ) !== false ) {
+		if ( str_contains( $filterDefinition['name'], self::RESERVED_NAME_CHAR ) ) {
 			throw new InvalidArgumentException( 'Filter names may not contain \'' .
 				self::RESERVED_NAME_CHAR .
 				'\'.  Use the naming convention: \'lowercase\''
@@ -166,8 +168,7 @@ abstract class ChangesListFilter {
 
 		if ( isset( $filterDefinition['cssClassSuffix'] ) ) {
 			$this->cssClassSuffix = $filterDefinition['cssClassSuffix'];
-			// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Documented as required
-			$this->isRowApplicableCallable = $filterDefinition['isRowApplicableCallable'];
+			$this->isRowApplicableCallable = $filterDefinition['isRowApplicableCallable'] ?? null;
 		}
 
 		if ( isset( $filterDefinition['label'] ) ) {
@@ -176,6 +177,8 @@ abstract class ChangesListFilter {
 		}
 
 		$this->priority = $filterDefinition['priority'];
+		$this->action = $filterDefinition['action'] ?? null;
+		$this->highlight = $filterDefinition['highlight'] ?? null;
 
 		$this->group->registerFilter( $this );
 	}
@@ -332,7 +335,7 @@ abstract class ChangesListFilter {
 	 *
 	 * @return string|null CSS class, or null if not defined
 	 */
-	protected function getCssClass() {
+	public function getCssClass() {
 		if ( $this->cssClassSuffix !== null ) {
 			return ChangesList::CSS_CLASS_PREFIX . $this->cssClassSuffix;
 		} else {
@@ -352,7 +355,7 @@ abstract class ChangesListFilter {
 			return;
 		}
 
-		if ( call_user_func( $this->isRowApplicableCallable, $ctx, $rc ) ) {
+		if ( ( $this->isRowApplicableCallable )( $ctx, $rc ) ) {
 			$classes[] = $this->getCssClass();
 		}
 	}
@@ -409,6 +412,34 @@ abstract class ChangesListFilter {
 	abstract public function isSelected( FormOptions $opts );
 
 	/**
+	 * @param FormOptions $opts Query parameters merged with defaults
+	 * @param bool $isStructuredUI Whether the structured UI is currently enabled
+	 * @return bool Whether this filter should be considered active
+	 */
+	abstract public function isActive( FormOptions $opts, $isStructuredUI );
+
+	/**
+	 * Get the action to apply to the ChangesListQuery for filtering. This may
+	 * also return an array of actions.
+	 *
+	 * @see ChangesListQuery::applyAction
+	 *
+	 * @return array|null
+	 */
+	public function getAction(): ?array {
+		return $this->action;
+	}
+
+	/**
+	 * Get the action to apply to the ChangesListQuery for highlighting.
+	 *
+	 * @return array|null
+	 */
+	public function getHighlightAction(): ?array {
+		return $this->highlight ?? $this->action;
+	}
+
+	/**
 	 * Get groups conflicting with this filter
 	 *
 	 * @return ChangesListFilterGroup[]
@@ -446,7 +477,7 @@ abstract class ChangesListFilter {
 		return false;
 	}
 
-	private function hasConflictWithGroup( ChangesListFilterGroup $group ) {
+	private function hasConflictWithGroup( ChangesListFilterGroup $group ): bool {
 		return in_array( $group, $this->getConflictingGroups() );
 	}
 
@@ -473,7 +504,7 @@ abstract class ChangesListFilter {
 		return false;
 	}
 
-	private function hasConflictWithFilter( ChangesListFilter $filter ) {
+	private function hasConflictWithFilter( ChangesListFilter $filter ): bool {
 		return in_array( $filter, $this->getConflictingFilters() );
 	}
 
@@ -498,3 +529,6 @@ abstract class ChangesListFilter {
 		$this->defaultHighlightColor = $defaultHighlightColor;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ChangesListFilter::class, 'ChangesListFilter' );

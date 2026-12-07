@@ -1,40 +1,21 @@
 <?php
 /**
- * DBMS-specific updater helper.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Installer
  */
 
 namespace MediaWiki\Installer;
 
-use AutoLoader;
 use CleanupEmptyCategories;
+use CleanupWatchlistLabelMember;
 use DeleteDefaultMessages;
 use LogicException;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
-use MediaWiki\HookContainer\StaticHookRegistry;
-use MediaWiki\MainConfigNames;
 use MediaWiki\Maintenance\FakeMaintenance;
+use MediaWiki\Maintenance\LoggedUpdateMaintenance;
 use MediaWiki\Maintenance\Maintenance;
 use MediaWiki\MediaWikiServices;
-use MediaWiki\Registration\ExtensionRegistry;
 use MediaWiki\ResourceLoader\MessageBlobStore;
 use MediaWiki\SiteStats\SiteStatsInit;
 use MigrateLinksTable;
@@ -45,12 +26,13 @@ use UnexpectedValueException;
 use UpdateCollation;
 use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\Rdbms\IMaintainableDatabase;
+use Wikimedia\Rdbms\LBFactory;
 use Wikimedia\Rdbms\Platform\ISQLPlatform;
 
 require_once __DIR__ . '/../../maintenance/Maintenance.php';
 
 /**
- * Class for handling database updates.
+ * Apply database changes after updating MediaWiki.
  *
  * @ingroup Installer
  * @since 1.17
@@ -103,7 +85,7 @@ abstract class DatabaseUpdater {
 	protected $autoExtensionHookContainer;
 
 	/**
-	 * @var string[] Scripts to run after database update
+	 * @var class-string<Maintenance>[] Scripts to run after database update
 	 * Should be a subclass of LoggedUpdateMaintenance
 	 */
 	protected $postDatabaseUpdateMaintenance = [
@@ -124,6 +106,31 @@ abstract class DatabaseUpdater {
 	 * @var bool
 	 */
 	protected $skipSchema = false;
+
+	/**
+	 * @var bool Flag specifying whether to skip alter schema updates
+	 */
+	protected bool $skipSchemaAlters = false;
+
+	/**
+	 * The virtual domain currently being acted on
+	 * @var string|null
+	 */
+	private $currentVirtualDomain = null;
+
+	/**
+	 * Flag specifying whether to output notes about updates that were already applied.
+	 *
+	 * @var bool
+	 */
+	public $logApplied = false;
+
+	/**
+	 * When not outputting notes about already applied updates, their number if stored here.
+	 *
+	 * @var int
+	 */
+	public $appliedUpdateCount = 0;
 
 	/**
 	 * @param IMaintainableDatabase &$db To perform updates on
@@ -174,50 +181,10 @@ abstract class DatabaseUpdater {
 			// Running under update.php: use the global locator
 			return MediaWikiServices::getInstance()->getHookContainer();
 		}
-		$vars = Installer::getExistingLocalSettings();
-
-		$registry = ExtensionRegistry::getInstance();
-		$queue = $registry->getQueue();
-		// Don't accidentally load extensions in the future
-		$registry->clearQueue();
-
-		// Read extension.json files
-		$extInfo = $registry->readFromQueue( $queue );
-
-		// Merge extension attribute hooks with hooks defined by a .php
-		// registration file included from LocalSettings.php
-		$legacySchemaHooks = $extInfo['globals']['wgHooks']['LoadExtensionSchemaUpdates'] ?? [];
-		if ( $vars && isset( $vars['wgHooks']['LoadExtensionSchemaUpdates'] ) ) {
-			$legacySchemaHooks = array_merge( $legacySchemaHooks, $vars['wgHooks']['LoadExtensionSchemaUpdates'] );
-		}
-
-		// Register classes defined by extensions that are loaded by including of a file that
-		// updates global variables, rather than having an extension.json manifest.
-		if ( $vars && isset( $vars['wgAutoloadClasses'] ) ) {
-			AutoLoader::registerClasses( $vars['wgAutoloadClasses'] );
-		}
-
-		// Register class definitions from extension.json files
-		if ( !isset( $extInfo['autoloaderPaths'] )
-			|| !isset( $extInfo['autoloaderClasses'] )
-			|| !isset( $extInfo['autoloaderNS'] )
-		) {
-			// NOTE: protect against changes to the structure of $extInfo.
-			// It's volatile, and this usage is easy to miss.
-			throw new LogicException( 'Missing autoloader keys from extracted extension info' );
-		}
-		AutoLoader::loadFiles( $extInfo['autoloaderPaths'] );
-		AutoLoader::registerClasses( $extInfo['autoloaderClasses'] );
-		AutoLoader::registerNamespaces( $extInfo['autoloaderNS'] );
-
-		return new HookContainer(
-			new StaticHookRegistry(
-				[ 'LoadExtensionSchemaUpdates' => $legacySchemaHooks ],
-				$extInfo['attributes']['Hooks'] ?? [],
-				$extInfo['attributes']['DeprecatedHooks'] ?? []
-			),
-			MediaWikiServices::getInstance()->getObjectFactory()
-		);
+		// Web upgrade used to load extensions here, but it now injects a hook
+		// container like install
+		throw new LogicException( __METHOD__ .
+			' an extension hook container needs to be injected' );
 	}
 
 	/**
@@ -259,6 +226,30 @@ abstract class DatabaseUpdater {
 	 */
 	public function getDB() {
 		return $this->db;
+	}
+
+	/**
+	 * Output a note about an update that has already been applied.
+	 * These updates may instead be silenced and merely counted.
+	 *
+	 * @param string $str Text to output
+	 */
+	public function outputApplied( string $str ): void {
+		if ( $this->logApplied ) {
+			$this->output( $str );
+		} else {
+			$this->appliedUpdateCount++;
+		}
+	}
+
+	/**
+	 * If notes about updates that have already been applied are silenced,
+	 * output a message with the count of skipped updates.
+	 */
+	public function outputAppliedSummary(): void {
+		if ( $this->appliedUpdateCount ) {
+			$this->output( "Skipped {$this->appliedUpdateCount} updates that were already applied.\n" );
+		}
 	}
 
 	/**
@@ -472,25 +463,16 @@ abstract class DatabaseUpdater {
 	 *
 	 * @since 1.19
 	 *
-	 * @param string $class Name of a Maintenance subclass
+	 * @param class-string<Maintenance> $class Name of a Maintenance subclass
 	 */
 	public function addPostDatabaseUpdateMaintenance( $class ) {
 		$this->postDatabaseUpdateMaintenance[] = $class;
 	}
 
 	/**
-	 * Get the list of extension-defined updates
-	 *
-	 * @return array
-	 */
-	protected function getExtensionUpdates() {
-		return $this->extensionUpdates;
-	}
-
-	/**
 	 * @since 1.17
 	 *
-	 * @return string[]
+	 * @return class-string<Maintenance>[]
 	 */
 	public function getPostDatabaseUpdateMaintenance() {
 		return $this->postDatabaseUpdateMaintenance;
@@ -506,7 +488,6 @@ abstract class DatabaseUpdater {
 		$this->updatesSkipped = [];
 
 		foreach ( $updates as [ $func, $args, $origParams ] ) {
-			// @phan-suppress-next-line PhanUndeclaredInvokeInCallable
 			$func( ...$args );
 			flush();
 			$this->updatesSkipped[] = $origParams;
@@ -530,13 +511,23 @@ abstract class DatabaseUpdater {
 	/**
 	 * Do all the updates
 	 *
-	 * @param array $what What updates to perform
+	 * @param array $what What updates to perform. Supports:
+	 *   * 'core' - Run updates for MediaWiki core
+	 *   * 'extensions' - Run updates for extensions and skins
+	 *   * 'stats' - Check that the site_stats table is populated correctly
+	 *   * 'initial' - Inserts the initial update keys from MediaWiki core
+	 *   * 'noschema' - Skips all schema updates
+	 *   * 'noschema-alters' - Skips all schema updates that involve an ALTER TABLE command,
+	 *       intended for use during install.php where the application of schema updates is
+	 *       not necessary and may cause permission errors when executing the statements in
+	 *       the database
 	 */
 	public function doUpdates( array $what = [ 'core', 'extensions', 'stats' ] ) {
 		$this->db->setSchemaVars( $this->getSchemaVars() );
 
 		$what = array_fill_keys( $what, true );
 		$this->skipSchema = isset( $what['noschema'] ) || $this->fileHandle !== null;
+		$this->skipSchemaAlters = isset( $what['noschema-alters'] ) || $this->skipSchema;
 
 		if ( isset( $what['initial'] ) ) {
 			$this->output( 'Inserting initial update keys...' );
@@ -544,12 +535,12 @@ abstract class DatabaseUpdater {
 			$this->output( "done.\n" );
 		}
 		if ( isset( $what['core'] ) ) {
-			$this->doCollationUpdate();
 			$this->runUpdates( $this->getCoreUpdateList(), false );
+			$this->doCollationUpdate();
 		}
 		if ( isset( $what['extensions'] ) ) {
 			$this->loadExtensionSchemaUpdates();
-			$this->runUpdates( $this->getExtensionUpdates(), true );
+			$this->runUpdates( $this->extensionUpdates, true );
 			$this->runUpdates( $this->extensionUpdatesWithVirtualDomains, true, true );
 		}
 
@@ -571,23 +562,23 @@ abstract class DatabaseUpdater {
 	 * @param bool $hasVirtualDomain Whether the updates' array include virtual domains
 	 */
 	private function runUpdates( array $updates, $passSelf, $hasVirtualDomain = false ) {
-		$lbFactory = MediaWikiServices::getInstance()->getDBLoadBalancerFactory();
+		$lbFactory = $this->getLBFactory();
 		$updatesDone = [];
 		$updatesSkipped = [];
 		foreach ( $updates as $params ) {
 			$origParams = $params;
 			$oldDb = null;
-			$virtualDomain = null;
+			$this->currentVirtualDomain = null;
 			if ( $hasVirtualDomain === true ) {
-				$virtualDomain = array_shift( $params );
+				$this->currentVirtualDomain = array_shift( $params );
 				$oldDb = $this->db;
-				$virtualDb = $lbFactory->getPrimaryDatabase( $virtualDomain );
+				$virtualDb = $lbFactory->getPrimaryDatabase( $this->currentVirtualDomain );
 				'@phan-var IMaintainableDatabase $virtualDb';
 				$this->maintenance->setDB( $virtualDb );
 				$this->db = $virtualDb;
 			}
 			$func = array_shift( $params );
-			if ( !is_array( $func ) && method_exists( $this, $func ) ) {
+			if ( is_string( $func ) && method_exists( $this, $func ) ) {
 				$func = [ $this, $func ];
 			} elseif ( $passSelf ) {
 				array_unshift( $params, $this );
@@ -596,6 +587,7 @@ abstract class DatabaseUpdater {
 			if ( $hasVirtualDomain === true && $oldDb ) {
 				$this->db = $oldDb;
 				$this->maintenance->setDB( $oldDb );
+				$this->currentVirtualDomain = null;
 			}
 
 			flush();
@@ -612,6 +604,10 @@ abstract class DatabaseUpdater {
 		}
 		$this->updatesSkipped = array_merge( $this->updatesSkipped, $updatesSkipped );
 		$this->updates = array_merge( $this->updates, $updatesDone );
+	}
+
+	private function getLBFactory(): LBFactory {
+		return MediaWikiServices::getInstance()->getDBLoadBalancerFactory();
 	}
 
 	/**
@@ -693,17 +689,37 @@ abstract class DatabaseUpdater {
 	protected function doTable( $name ) {
 		global $wgSharedDB, $wgSharedTables;
 
-		// Don't bother to check $wgSharedTables if there isn't a shared database
-		// or the user actually also wants to do updates on the shared database.
-		if ( $wgSharedDB === null || $this->shared ) {
+		if ( $this->shared ) {
+			// Shared updates are enabled
 			return true;
 		}
-
-		if ( in_array( $name, $wgSharedTables ) ) {
+		if ( $this->currentVirtualDomain
+			&& $this->getLBFactory()->isSharedVirtualDomain( $this->currentVirtualDomain )
+		) {
+			$this->output( "...skipping update to table $name in shared virtual domain.\n" );
+			return false;
+		}
+		if ( $wgSharedDB !== null && in_array( $name, $wgSharedTables ) ) {
 			$this->output( "...skipping update to shared table $name.\n" );
 			return false;
 		}
 
+		return true;
+	}
+
+	/**
+	 * Checks whether the DatabaseUpdater is allowed to attempt to apply
+	 * ALTER TABLE commands on the database. If not, then a message
+	 * is printed to say that the schema update is skipped.
+	 *
+	 * @param string $schemaAlterMessage A string describing what the ALTER TABLE command is doing
+	 * @return bool Whether to continue with the ALTER TABLE command
+	 */
+	protected function checkSchemaAltersAllowed( string $schemaAlterMessage ): bool {
+		if ( $this->skipSchemaAlters ) {
+			$this->output( "...skipping schema change ($schemaAlterMessage).\n" );
+			return false;
+		}
 		return true;
 	}
 
@@ -741,9 +757,7 @@ abstract class DatabaseUpdater {
 			null,
 			null,
 			__METHOD__,
-			function ( $line ) {
-				return $this->appendLine( $line );
-			}
+			$this->appendLine( ... )
 		);
 	}
 
@@ -802,22 +816,23 @@ abstract class DatabaseUpdater {
 	}
 
 	/**
-	 * Get the full path of a patch file. Keep in mind this always returns a patch, as
-	 * it fails back to MySQL if no DB-specific patch can be found
+	 * Get the full path to a patch file.
 	 *
 	 * @param IDatabase $db
-	 * @param string $patch The name of the patch, like patch-something.sql
-	 * @return string Full path to patch file
+	 * @param string $patch The basename of the patch, like patch-something.sql
+	 * @return string Full path to patch file. It fails back to MySQL
+	 *  if no DB-specific patch exists.
 	 */
 	public function patchPath( IDatabase $db, $patch ) {
-		$baseDir = MediaWikiServices::getInstance()->getMainConfig()->get( MainConfigNames::BaseDirectory );
+		$baseDir = MW_INSTALL_PATH;
 
 		$dbType = $db->getType();
-		if ( file_exists( "$baseDir/maintenance/$dbType/archives/$patch" ) ) {
-			return "$baseDir/maintenance/$dbType/archives/$patch";
+		if ( file_exists( "$baseDir/sql/$dbType/$patch" ) ) {
+			return "$baseDir/sql/$dbType/$patch";
 		}
 
-		return "$baseDir/maintenance/archives/$patch";
+		// TODO: Is the fallback still needed after the changes from T382030?
+		return "$baseDir/sql/mysql/$patch";
 	}
 
 	/**
@@ -837,7 +852,7 @@ abstract class DatabaseUpdater {
 		}
 
 		if ( $this->db->tableExists( $name, __METHOD__ ) ) {
-			$this->output( "...$name table already exists.\n" );
+			$this->outputApplied( "...$name table already exists.\n" );
 			return true;
 		}
 
@@ -861,12 +876,17 @@ abstract class DatabaseUpdater {
 			return true;
 		}
 
+		$updateMsg = "Adding $field field to table $table";
+		if ( !$this->checkSchemaAltersAllowed( $updateMsg ) ) {
+			return false;
+		}
+
 		if ( !$this->db->tableExists( $table, __METHOD__ ) ) {
-			$this->output( "...$table table does not exist, skipping new field patch.\n" );
+			$this->outputApplied( "...$table table does not exist, skipping new field patch.\n" );
 		} elseif ( $this->db->fieldExists( $table, $field, __METHOD__ ) ) {
-			$this->output( "...have $field field in $table table.\n" );
+			$this->outputApplied( "...have $field field in $table table.\n" );
 		} else {
-			return $this->applyPatch( $patch, $fullpath, "Adding $field field to table $table" );
+			return $this->applyPatch( $patch, $fullpath, $updateMsg );
 		}
 
 		return true;
@@ -889,12 +909,17 @@ abstract class DatabaseUpdater {
 			return true;
 		}
 
+		$updateMsg = "Adding index $index to table $table";
+		if ( !$this->checkSchemaAltersAllowed( $updateMsg ) ) {
+			return false;
+		}
+
 		if ( !$this->db->tableExists( $table, __METHOD__ ) ) {
 			$this->output( "...skipping: '$table' table doesn't exist yet.\n" );
 		} elseif ( $this->db->indexExists( $table, $index, __METHOD__ ) ) {
-			$this->output( "...index $index already set on $table table.\n" );
+			$this->outputApplied( "...index $index already set on $table table.\n" );
 		} else {
-			return $this->applyPatch( $patch, $fullpath, "Adding index $index to table $table" );
+			return $this->applyPatch( $patch, $fullpath, $updateMsg );
 		}
 
 		return true;
@@ -917,8 +942,12 @@ abstract class DatabaseUpdater {
 			return true;
 		}
 
+		if ( !$this->checkSchemaAltersAllowed( "Dropping $field from table $table" ) ) {
+			return false;
+		}
+
 		if ( !$this->db->tableExists( $table, __METHOD__ ) ) {
-			$this->output( "...skipping: '$table' table doesn't exist yet.\n" );
+			$this->outputApplied( "...skipping: '$table' table doesn't exist yet.\n" );
 
 			return true;
 		}
@@ -927,7 +956,7 @@ abstract class DatabaseUpdater {
 			return $this->applyPatch( $patch, $fullpath, "Table $table contains $field field. Dropping" );
 		}
 
-		$this->output( "...$table table does not contain $field field.\n" );
+		$this->outputApplied( "...$table table does not contain $field field.\n" );
 		return true;
 	}
 
@@ -948,17 +977,22 @@ abstract class DatabaseUpdater {
 			return true;
 		}
 
+		$updateMsg = "Dropping $index index from table $table";
+		if ( !$this->checkSchemaAltersAllowed( $updateMsg ) ) {
+			return false;
+		}
+
 		if ( !$this->db->tableExists( $table, __METHOD__ ) ) {
-			$this->output( "...skipping: '$table' table doesn't exist yet.\n" );
+			$this->outputApplied( "...skipping: '$table' table doesn't exist yet.\n" );
 
 			return true;
 		}
 
 		if ( $this->db->indexExists( $table, $index, __METHOD__ ) ) {
-			return $this->applyPatch( $patch, $fullpath, "Dropping $index index from table $table" );
+			return $this->applyPatch( $patch, $fullpath, $updateMsg );
 		}
 
-		$this->output( "...$index key doesn't exist.\n" );
+		$this->outputApplied( "...$index key doesn't exist.\n" );
 		return true;
 	}
 
@@ -983,16 +1017,21 @@ abstract class DatabaseUpdater {
 			return true;
 		}
 
+		$updateMsg = "Renaming index $oldIndex to $newIndex in table $table";
+		if ( !$this->checkSchemaAltersAllowed( $updateMsg ) ) {
+			return false;
+		}
+
 		// First requirement: the table must exist
 		if ( !$this->db->tableExists( $table, __METHOD__ ) ) {
-			$this->output( "...skipping: '$table' table doesn't exist yet.\n" );
+			$this->outputApplied( "...skipping: '$table' table doesn't exist yet.\n" );
 
 			return true;
 		}
 
 		// Second requirement: the new index must be missing
 		if ( $this->db->indexExists( $table, $newIndex, __METHOD__ ) ) {
-			$this->output( "...index $newIndex already set on $table table.\n" );
+			$this->outputApplied( "...index $newIndex already set on $table table.\n" );
 			if ( !$skipBothIndexExistWarning &&
 				$this->db->indexExists( $table, $oldIndex, __METHOD__ )
 			) {
@@ -1006,7 +1045,7 @@ abstract class DatabaseUpdater {
 
 		// Third requirement: the old index must exist
 		if ( !$this->db->indexExists( $table, $oldIndex, __METHOD__ ) ) {
-			$this->output( "...skipping: index $oldIndex doesn't exist.\n" );
+			$this->outputApplied( "...skipping: index $oldIndex doesn't exist.\n" );
 
 			return true;
 		}
@@ -1015,7 +1054,7 @@ abstract class DatabaseUpdater {
 		return $this->applyPatch(
 			$patch,
 			$fullpath,
-			"Renaming index $oldIndex into $newIndex to table $table"
+			$updateMsg
 		);
 	}
 
@@ -1049,7 +1088,7 @@ abstract class DatabaseUpdater {
 				return $this->applyPatch( $patch, $fullpath, $msg );
 			}
 		} else {
-			$this->output( "...$table doesn't exist.\n" );
+			$this->outputApplied( "...$table doesn't exist.\n" );
 		}
 
 		return true;
@@ -1070,26 +1109,49 @@ abstract class DatabaseUpdater {
 	 * @return bool False if this was skipped because schema changes are skipped
 	 */
 	protected function modifyField( $table, $field, $patch, $fullpath = false ) {
+		return $this->modifyFieldWithCondition(
+			$table, $field,
+			static fn () => true,
+			$patch, $fullpath
+		);
+	}
+
+	/**
+	 * Modify or set a PRIMARY KEY on a table.
+	 *
+	 * This checks the current table schema via the database layer to determine the existing
+	 * PRIMARY KEY columns. If they already match the requested set, the patch is skipped;
+	 * otherwise the supplied patch is applied.
+	 *
+	 * @param string $table Table name
+	 * @param string[] $columns Desired PRIMARY KEY columns in order
+	 * @param string $patch SQL patch path
+	 * @param bool $fullpath Whether $patch is a full path
+	 * @return bool False if the patch was skipped because schema changes are skipped
+	 */
+	protected function modifyPrimaryKey( $table, array $columns, $patch, $fullpath = false ) {
 		if ( !$this->doTable( $table ) ) {
 			return true;
 		}
 
-		$updateKey = "$table-$field-$patch";
-		if ( !$this->db->tableExists( $table, __METHOD__ ) ) {
-			$this->output( "...$table table does not exist, skipping modify field patch.\n" );
-		} elseif ( !$this->db->fieldExists( $table, $field, __METHOD__ ) ) {
-			$this->output( "...$field field does not exist in $table table, " .
-				"skipping modify field patch.\n" );
-		} elseif ( $this->updateRowExists( $updateKey ) ) {
-			$this->output( "...$field in table $table already modified by patch $patch.\n" );
-		} else {
-			$apply = $this->applyPatch( $patch, $fullpath, "Modifying $field field of table $table" );
-			if ( $apply ) {
-				$this->insertUpdateRow( $updateKey );
-			}
-			return $apply;
+		$updateMsg = "Modifying primary key on table $table";
+		if ( !$this->checkSchemaAltersAllowed( $updateMsg ) ) {
+			return false;
 		}
-		return true;
+
+		if ( !$this->db->tableExists( $table, __METHOD__ ) ) {
+			$this->outputApplied( "...skipping: '$table' table doesn't exist yet.\n" );
+			return true;
+		}
+
+		// Compare desired PK to current PK columns from the DB layer
+		$current = $this->db->getPrimaryKeyColumns( $table, __METHOD__ );
+		if ( $current === array_values( $columns ) ) {
+			$this->outputApplied( "...primary key already set on $table table.\n" );
+			return true;
+		}
+
+		return $this->applyPatch( $patch, $fullpath, $updateMsg );
 	}
 
 	/**
@@ -1111,19 +1173,154 @@ abstract class DatabaseUpdater {
 			return true;
 		}
 
+		$updateMsg = "Modifying table $table with patch $patch";
+		if ( !$this->checkSchemaAltersAllowed( $updateMsg ) ) {
+			return false;
+		}
+
 		$updateKey = "$table-$patch";
 		if ( !$this->db->tableExists( $table, __METHOD__ ) ) {
-			$this->output( "...$table table does not exist, skipping modify table patch.\n" );
+			$this->outputApplied( "...$table table does not exist, skipping modify table patch.\n" );
 		} elseif ( $this->updateRowExists( $updateKey ) ) {
-			$this->output( "...table $table already modified by patch $patch.\n" );
+			$this->outputApplied( "...table $table already modified by patch $patch.\n" );
 		} else {
-			$apply = $this->applyPatch( $patch, $fullpath, "Modifying table $table" );
+			$apply = $this->applyPatch( $patch, $fullpath, $updateMsg );
 			if ( $apply ) {
 				$this->insertUpdateRow( $updateKey );
 			}
 			return $apply;
 		}
 		return true;
+	}
+
+	/**
+	 * Modify a table if a field doesn't exist. This helps extensions to avoid
+	 * running updates on SQLite that are destructive because they don't copy
+	 * new fields.
+	 *
+	 * @since 1.44
+	 * @param string $table Name of the table to which the field belongs
+	 * @param string $field Name of the field to check
+	 * @param string $patch Path to the patch file
+	 * @param bool $fullpath Whether to treat $patch path as a relative or not
+	 * @param string|null $fieldBeingModified The field being modified. If this
+	 *   is specified, the updatelog key will match that used by modifyField(),
+	 *   so if the patch was previously applied via modifyField(), it won't be
+	 *   applied again. Also, if the field doesn't exist, the patch will not be
+	 *   applied. If this is null, the updatelog key will match that used by
+	 *   modifyTable().
+	 * @return bool False if this was skipped because schema changes are skipped
+	 */
+	protected function modifyTableIfFieldNotExists( $table, $field, $patch, $fullpath = false,
+		$fieldBeingModified = null
+	) {
+		if ( !$this->doTable( $table ) ) {
+			return true;
+		}
+
+		if ( $fieldBeingModified === null ) {
+			$updateKey = "$table-$patch";
+		} else {
+			$updateKey = "$table-$fieldBeingModified-$patch";
+		}
+
+		if ( !$this->checkSchemaAltersAllowed( "Modifying table $table with patch $patch" ) ) {
+			return false;
+		}
+
+		if ( !$this->db->tableExists( $table, __METHOD__ ) ) {
+			$this->outputApplied( "...$table table does not exist, skipping patch $patch.\n" );
+		} elseif ( $this->db->fieldExists( $table, $field, __METHOD__ ) ) {
+			$this->outputApplied( "...$field field exists in $table table, skipping obsolete patch $patch.\n" );
+		} elseif ( $fieldBeingModified !== null
+			&& !$this->db->fieldExists( $table, $fieldBeingModified, __METHOD__ )
+		) {
+			$this->outputApplied( "...$fieldBeingModified field does not exist in $table table, " .
+				"skipping patch $patch.\n" );
+		} elseif ( $this->updateRowExists( $updateKey ) ) {
+			$this->outputApplied( "...table $table already modified by patch $patch.\n" );
+		} else {
+			$apply = $this->applyPatch( $patch, $fullpath, "Modifying table $table with patch $patch" );
+			if ( $apply ) {
+				$this->insertUpdateRow( $updateKey );
+			}
+			return $apply;
+		}
+		return true;
+	}
+
+	/**
+	 * Modify a field if the field exists and is nullable
+	 *
+	 * @since 1.44
+	 * @param string $table Name of the table to which the field belongs
+	 * @param string $field Name of the field to modify
+	 * @param string $patch Path to the patch file
+	 * @param bool $fullpath Whether to treat $patch path as a relative or not
+	 * @return bool False if this was skipped because schema changes are skipped
+	 */
+	protected function modifyFieldIfNullable( $table, $field, $patch, $fullpath = false ) {
+		return $this->modifyFieldWithCondition(
+			$table, $field,
+			static function ( $fieldInfo ) {
+				return $fieldInfo->isNullable();
+			},
+			$patch,
+			$fullpath
+		);
+	}
+
+	/**
+	 * Modify a field if a field exists and a callback returns true. The callback
+	 * is called with the FieldInfo of the field in question.
+	 *
+	 * @internal
+	 * @param string $table Name of the table to modify
+	 * @param string $field Name of the field to modify
+	 * @param callable $condCallback A callback which will be called with the
+	 *   \Wikimedia\Rdbms\Field object for the specified field. If the callback returns
+	 *   true, the update will proceed.
+	 * @param string $patch Name of the patch file to apply
+	 * @param string|bool $fullpath Whether to treat $patch path as relative or not, defaults to false
+	 * @return bool False if this was skipped because of schema changes being skipped
+	 */
+	private function modifyFieldWithCondition(
+		$table, $field, $condCallback, $patch, $fullpath = false
+	) {
+		if ( !$this->doTable( $table ) ) {
+			return true;
+		}
+
+		$updateMsg = "Modifying $field field of table $table";
+		if ( !$this->checkSchemaAltersAllowed( $updateMsg ) ) {
+			return false;
+		}
+
+		$updateKey = "$table-$field-$patch";
+		if ( !$this->db->tableExists( $table, __METHOD__ ) ) {
+			$this->outputApplied( "...$table table does not exist, skipping modify field patch.\n" );
+			return true;
+		}
+		$fieldInfo = $this->db->fieldInfo( $table, $field );
+		if ( !$fieldInfo ) {
+			$this->outputApplied( "...$field field does not exist in $table table, " .
+				"skipping modify field patch.\n" );
+			return true;
+		}
+		if ( $this->updateRowExists( $updateKey ) ) {
+			$this->outputApplied( "...$field in table $table already modified by patch $patch.\n" );
+			return true;
+		}
+		if ( !$condCallback( $fieldInfo ) ) {
+			$this->outputApplied( "...$field in table $table already has the required properties.\n" );
+			return true;
+		}
+
+		$apply = $this->applyPatch( $patch, $fullpath, $updateMsg );
+		if ( $apply ) {
+			$this->insertUpdateRow( $updateKey );
+		}
+		return $apply;
 	}
 
 	/**
@@ -1143,12 +1340,16 @@ abstract class DatabaseUpdater {
 	 * @note protected since 1.35
 	 *
 	 * @since 1.32
-	 * @param string $class Maintenance subclass
+	 * @param class-string<Maintenance> $class Maintenance subclass
 	 * @param string $unused Unused, kept for compatibility
 	 */
 	protected function runMaintenance( $class, $unused = '' ) {
+		$task = $this->maintenance->createChild( $class );
+		if ( $task instanceof LoggedUpdateMaintenance && $task->isAlreadyCompleted() ) {
+			$this->outputApplied( "..." . $task->updateSkippedMessage() . "\n" );
+			return;
+		}
 		$this->output( "Running $class...\n" );
-		$task = $this->maintenance->runChild( $class );
 		$ok = $task->execute();
 		if ( !$ok ) {
 			throw new RuntimeException( "Execution of $class did not complete successfully." );
@@ -1205,36 +1406,27 @@ abstract class DatabaseUpdater {
 		MessageBlobStore::clearGlobalCacheEntry(
 			$services->getMainWANObjectCache()
 		);
-
-		// ResourceLoader: File-dependency cache
-		$this->db->newDeleteQueryBuilder()
-			->deleteFrom( 'module_deps' )
-			->where( ISQLPlatform::ALL_ROWS )
-			->caller( __METHOD__ )
-			->execute();
-		$this->output( "done.\n" );
 	}
 
 	/**
 	 * Check the site_stats table is not properly populated.
 	 */
 	protected function checkStats() {
-		$this->output( "...site_stats is populated..." );
 		$row = $this->db->newSelectQueryBuilder()
 			->select( '*' )
 			->from( 'site_stats' )
 			->where( [ 'ss_row_id' => 1 ] )
 			->caller( __METHOD__ )->fetchRow();
 		if ( $row === false ) {
-			$this->output( "data is missing! rebuilding...\n" );
+			$this->output( "...site_stats is populated...data is missing! rebuilding..." );
 		} elseif ( isset( $row->site_stats ) && $row->ss_total_pages == -1 ) {
-			$this->output( "missing ss_total_pages, rebuilding...\n" );
+			$this->output( "...site_stats is populated...missing ss_total_pages, rebuilding..." );
 		} else {
-			$this->output( "done.\n" );
-
+			$this->outputApplied( "...site_stats is populated.\n" );
 			return;
 		}
 		SiteStatsInit::doAllAndCommit( $this->db );
+		$this->output( "done.\n" );
 	}
 
 	# Common updater functions
@@ -1245,11 +1437,11 @@ abstract class DatabaseUpdater {
 	protected function doCollationUpdate() {
 		global $wgCategoryCollation;
 		if ( $this->updateRowExists( 'UpdateCollation::' . $wgCategoryCollation ) ) {
-			$this->output( "...collations up-to-date.\n" );
+			$this->outputApplied( "...collations up-to-date.\n" );
 			return;
 		}
 		$this->output( "Updating category collations...\n" );
-		$task = $this->maintenance->runChild( UpdateCollation::class );
+		$task = $this->maintenance->createChild( UpdateCollation::class );
 		$ok = $task->execute();
 		if ( $ok !== false ) {
 			$this->output( "...done.\n" );
@@ -1262,7 +1454,7 @@ abstract class DatabaseUpdater {
 			return;
 		}
 		$this->output( "Converting djvu metadata..." );
-		$task = $this->maintenance->runChild( RefreshImageMetadata::class );
+		$task = $this->maintenance->createChild( RefreshImageMetadata::class );
 		'@phan-var RefreshImageMetadata $task';
 		$task->loadParamsAndArgs( RefreshImageMetadata::class, [
 			'force' => true,
@@ -1285,7 +1477,7 @@ abstract class DatabaseUpdater {
 		/**
 		 * @var RebuildLocalisationCache $cl
 		 */
-		$cl = $this->maintenance->runChild(
+		$cl = $this->maintenance->createChild(
 			RebuildLocalisationCache::class, 'rebuildLocalisationCache.php'
 		);
 		'@phan-var RebuildLocalisationCache $cl';
@@ -1295,36 +1487,15 @@ abstract class DatabaseUpdater {
 		$this->output( "done.\n" );
 	}
 
-	protected function migrateTemplatelinks() {
-		if ( $this->updateRowExists( MigrateLinksTable::class . 'templatelinks' ) ) {
-			$this->output( "...templatelinks table has already been migrated.\n" );
-			return;
-		}
-		/**
-		 * @var MigrateLinksTable $task
-		 */
-		$task = $this->maintenance->runChild(
-			MigrateLinksTable::class, 'migrateLinksTable.php'
-		);
-		'@phan-var MigrateLinksTable $task';
-		$task->loadParamsAndArgs( MigrateLinksTable::class, [
-			'force' => true,
-			'table' => 'templatelinks'
-		] );
-		$this->output( "Running migrateLinksTable.php on templatelinks...\n" );
-		$task->execute();
-		$this->output( "done.\n" );
-	}
-
 	protected function migratePagelinks() {
 		if ( $this->updateRowExists( MigrateLinksTable::class . 'pagelinks' ) ) {
-			$this->output( "...pagelinks table has already been migrated.\n" );
+			$this->outputApplied( "...pagelinks table has already been migrated.\n" );
 			return;
 		}
 		/**
 		 * @var MigrateLinksTable $task
 		 */
-		$task = $this->maintenance->runChild(
+		$task = $this->maintenance->createChild(
 			MigrateLinksTable::class, 'migrateLinksTable.php'
 		);
 		'@phan-var MigrateLinksTable $task';
@@ -1333,6 +1504,81 @@ abstract class DatabaseUpdater {
 			'table' => 'pagelinks'
 		] );
 		$this->output( "Running migrateLinksTable.php on pagelinks...\n" );
+		$task->execute();
+		$this->output( "done.\n" );
+	}
+
+	protected function migrateCategorylinks() {
+		if ( $this->updateRowExists( MigrateLinksTable::class . 'categorylinks' ) ) {
+			$this->outputApplied( "...categorylinks table has already been migrated.\n" );
+			return;
+		}
+		/**
+		 * @var MigrateLinksTable $task
+		 */
+		$task = $this->maintenance->createChild(
+			MigrateLinksTable::class, 'migrateLinksTable.php'
+		);
+		'@phan-var MigrateLinksTable $task';
+		$task->loadParamsAndArgs( MigrateLinksTable::class, [
+			'force' => true,
+			'table' => 'categorylinks'
+		] );
+		$this->output( "Running migrateLinksTable.php on categorylinks...\n" );
+		$task->execute();
+		$this->output( "done.\n" );
+	}
+
+	protected function normalizeCollation() {
+		if ( $this->updateRowExists( 'normalizeCollation' ) ) {
+			$this->outputApplied( "...collation table has already been normalized.\n" );
+			return;
+		}
+		/**
+		 * @var UpdateCollation $task
+		 */
+		$task = $this->maintenance->createChild(
+			UpdateCollation::class, 'updateCollation.php'
+		);
+		'@phan-var UpdateCollation $task';
+		$task->loadParamsAndArgs( UpdateCollation::class, [
+			'only-migrate-normalization' => true,
+		] );
+		$this->output( "Running updateCollation.php --only-migrate-normalization...\n" );
+		$task->execute();
+		$this->insertUpdateRow( 'normalizeCollation' );
+		$this->output( "done.\n" );
+	}
+
+	protected function migrateImagelinks() {
+		if ( $this->updateRowExists( MigrateLinksTable::class . 'imagelinks' ) ) {
+			$this->outputApplied( "...imagelinks table has already been migrated.\n" );
+			return;
+		}
+		/**
+		 * @var MigrateLinksTable $task
+		 */
+		$task = $this->maintenance->createChild(
+			MigrateLinksTable::class, 'migrateLinksTable.php'
+		);
+		'@phan-var MigrateLinksTable $task';
+		$task->loadParamsAndArgs( MigrateLinksTable::class, [
+			'force' => true,
+			'table' => 'imagelinks'
+		] );
+		$this->output( "Running migrateLinksTable.php on imagelinks...\n" );
+		$task->execute();
+		$this->output( "done.\n" );
+	}
+
+	protected function addMissingTalkPageWatchlistLabels(): void {
+		if ( $this->updateRowExists( CleanupWatchlistLabelMember::class ) ) {
+			$this->outputApplied( "...watchlist_label_member table has already been fixed.\n" );
+			return;
+		}
+		$task = $this->maintenance->createChild( CleanupWatchlistLabelMember::class );
+		$task->loadParamsAndArgs( CleanupWatchlistLabelMember::class, [ 'force' => true ] );
+		$this->output( "Running cleanupWatchlistLabelMember.php on watchlist_label_member...\n" );
 		$task->execute();
 		$this->output( "done.\n" );
 	}
@@ -1369,7 +1615,6 @@ abstract class DatabaseUpdater {
 			array_unshift( $params, $this );
 		}
 
-		// @phan-suppress-next-line PhanUndeclaredInvokeInCallable Phan is confused
 		return $func( ...$params );
 	}
 
@@ -1409,7 +1654,6 @@ abstract class DatabaseUpdater {
 			array_unshift( $params, $this );
 		}
 
-		// @phan-suppress-next-line PhanUndeclaredInvokeInCallable Phan is confused
 		return $func( ...$params );
 	}
 

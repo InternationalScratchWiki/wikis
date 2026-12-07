@@ -1,22 +1,12 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\Language\Converters;
+
+use MediaWiki\Language\LanguageConverterIcu;
 
 /**
  * Balinese specific code.
@@ -53,6 +43,7 @@ class BanConverter extends LanguageConverterIcu {
 		return array_merge( parent::getVariantNames(), $names );
 	}
 
+	/** @inheritDoc */
 	protected function getIcuRules() {
 		$rules = [];
 
@@ -242,7 +233,7 @@ $om=\uE050; # OM
 $lm = \uE055;#  Telugu Length Mark
 $ailm=\uE056;#  AI Length Mark
 $aulm=\uE057;#  AU Length Mark
-#urdu compatibity forms
+#urdu compatibility forms
 $uka=\uE058;
 $ukha=\uE059;
 $ugha=\uE05A;
@@ -560,7 +551,7 @@ $wse} $x → ĕ;
 $wso} $x → o;
 $om} $x → oṁ;
 
-# independent vowels when preceeded by vowels
+# independent vowels when preceded by vowels
 $vowels{$waa  → ''ā;
 $vowels{$wai  → ''ai;
 $vowels{$wau  → ''au;
@@ -1013,6 +1004,7 @@ EOF;
 		return $rules;
 	}
 
+	/** @inheritDoc */
 	protected function getTransliteratorAliases() {
 		return [
 			'ban' => 'ban-x-pku',
@@ -1022,7 +1014,6 @@ EOF;
 
 	/**
 	 * Guess if a text is written in Balinese or Latin.
-	 * Overrides LanguageConverter::guessVariant()
 	 *
 	 * @param string $text The text to be checked
 	 * @param string $variant Language code of the variant to be checked for
@@ -1034,3 +1025,6 @@ EOF;
 	}
 
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( BanConverter::class, 'BanConverter' );

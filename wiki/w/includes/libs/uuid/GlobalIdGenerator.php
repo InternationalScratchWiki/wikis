@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -23,8 +9,8 @@ namespace Wikimedia\UUID;
 use InvalidArgumentException;
 use RuntimeException;
 use Wikimedia\Assert\Assert;
-use Wikimedia\AtEase\AtEase;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Class for getting statistically unique IDs without a central coordinator
@@ -90,7 +76,7 @@ class GlobalIdGenerator {
 			);
 			$shellCallback = func_get_arg( 2 );
 		}
-		if ( !strlen( $tempDirectory ) ) {
+		if ( $tempDirectory === false || $tempDirectory === '' ) {
 			throw new InvalidArgumentException( "No temp directory provided" );
 		}
 		$this->tmpDir = $tempDirectory;
@@ -340,10 +326,10 @@ class GlobalIdGenerator {
 	 * Get timestamp in a specified format from UUIDv1
 	 *
 	 * @param string $uuid the UUID to get the timestamp from
-	 * @param int $format the format to convert the timestamp to. Default: TS_MW
+	 * @param int|TS $format the format to convert the timestamp to. Default: TS::MW
 	 * @return string|false timestamp in requested format or false
 	 */
-	public function getTimestampFromUUIDv1( string $uuid, int $format = TS_MW ) {
+	public function getTimestampFromUUIDv1( string $uuid, int|TS $format = TS::MW ) {
 		$components = [];
 		if ( !preg_match(
 			'/^([0-9a-f]{8})-([0-9a-f]{4})-(1[0-9a-f]{3})-([89ab][0-9a-f]{3})-([0-9a-f]{12})$/',
@@ -575,7 +561,7 @@ class GlobalIdGenerator {
 	 * @return int|bool Timestamp or false
 	 */
 	protected function timeWaitUntil( $time ) {
-		$start = microtime( true );
+		$hrStart = hrtime( true );
 		do {
 			$ct = time();
 			// https://www.php.net/manual/en/language.operators.comparison.php
@@ -584,7 +570,7 @@ class GlobalIdGenerator {
 				return $ct;
 			}
 			// up to 10ms
-		} while ( ( microtime( true ) - $start ) <= 0.010 );
+		} while ( ( hrtime( true ) - $hrStart ) <= 0.010e9 );
 
 		return false;
 	}
@@ -606,7 +592,7 @@ class GlobalIdGenerator {
 	}
 
 	/**
-	 * @param array $time Array of second and millisecond integers
+	 * @param array{0:int,1:int} $time Array of second and millisecond integers
 	 * @param int $delta Number of intervals to add on to the timestamp
 	 * @return string 60 bits of "100ns intervals since 15 October 1582" (rolls over in 3400)
 	 * @throws RuntimeException
@@ -630,7 +616,7 @@ class GlobalIdGenerator {
 			$id_bin = str_pad( gmp_strval( $ts, 2 ), 60, '0', STR_PAD_LEFT );
 		} elseif ( extension_loaded( 'bcmath' ) ) {
 			// ms
-			$ts = bcadd( bcmul( $sec, '1000' ), $msec );
+			$ts = bcadd( bcmul( (string)$sec, '1000' ), (string)$msec );
 			// 100ns intervals
 			$ts = bcadd( bcmul( $ts, '10000' ), $offset );
 			$ts = bcadd( $ts, (string)$delta );
@@ -657,7 +643,6 @@ class GlobalIdGenerator {
 		$nodeId = @file_get_contents( $this->nodeIdFile ) ?: '';
 		// Try to get some ID that uniquely identifies this machine (RFC 4122)...
 		if ( !preg_match( '/^[0-9a-f]{12}$/i', $nodeId ) ) {
-			AtEase::suppressWarnings();
 			if ( PHP_OS_FAMILY === 'Windows' ) {
 				// https://technet.microsoft.com/en-us/library/bb490913.aspx
 				$csv = trim( ( $this->shellCallback )( 'getmac /NH /FO CSV' ) );
@@ -665,7 +650,8 @@ class GlobalIdGenerator {
 				$info = str_getcsv( $line, ",", "\"", "\\" );
 				// @phan-suppress-next-line PhanTypeMismatchArgumentNullableInternal False positive
 				$nodeId = isset( $info[0] ) ? str_replace( '-', '', $info[0] ) : '';
-			} elseif ( is_executable( '/sbin/ifconfig' ) ) {
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			} elseif ( @is_executable( '/sbin/ifconfig' ) ) {
 				// Linux/BSD/Solaris/OS X
 				// See https://linux.die.net/man/8/ifconfig
 				$m = [];
@@ -673,7 +659,6 @@ class GlobalIdGenerator {
 					( $this->shellCallback )( '/sbin/ifconfig -a' ), $m );
 				$nodeId = isset( $m[1] ) ? str_replace( ':', '', $m[1] ) : '';
 			}
-			AtEase::restoreWarnings();
 			if ( !preg_match( '/^[0-9a-f]{12}$/i', $nodeId ) ) {
 				$nodeId = bin2hex( random_bytes( 12 / 2 ) );
 				// set multicast bit

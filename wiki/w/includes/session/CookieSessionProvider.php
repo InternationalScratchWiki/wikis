@@ -1,39 +1,28 @@
 <?php
 /**
- * MediaWiki cookie-based session provider interface
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Session
  */
 
 namespace MediaWiki\Session;
 
 use InvalidArgumentException;
+use MediaWiki\Json\JwtCodec;
+use MediaWiki\Json\JwtException;
 use MediaWiki\MainConfigNames;
+use MediaWiki\MediaWikiServices;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\User\User;
 use MediaWiki\User\UserRigorOptions;
+use MediaWiki\Utils\UrlUtils;
+use Wikimedia\Message\MessageValue;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
 
 /**
- * A CookieSessionProvider persists sessions using cookies
+ * The default session provider for MediaWiki which persists sessions using cookies.
  *
- * @ingroup Session
  * @since 1.27
+ * @ingroup Session
  */
 class CookieSessionProvider extends SessionProvider {
 
@@ -43,7 +32,11 @@ class CookieSessionProvider extends SessionProvider {
 	/** @var mixed[] */
 	protected $cookieOptions = [];
 
+	protected JwtSessionCookieHelper $jwtSessionCookieHelper;
+
 	/**
+	 * @param JwtCodec $jwtCodec
+	 * @param UrlUtils $urlUtils
 	 * @param array $params Keys include:
 	 *  - priority: (required) Priority of the returned sessions
 	 *  - sessionName: Session cookie name. Doesn't honor 'prefix'. Defaults to
@@ -56,7 +49,11 @@ class CookieSessionProvider extends SessionProvider {
 	 *    - httpOnly: Cookie httpOnly flag, defaults to $wgCookieHttpOnly
 	 *    - sameSite: Cookie SameSite attribute, defaults to $wgCookieSameSite
 	 */
-	public function __construct( $params = [] ) {
+	public function __construct(
+		private JwtCodec $jwtCodec,
+		private UrlUtils $urlUtils,
+		$params = []
+	) {
 		parent::__construct();
 
 		$params += [
@@ -105,8 +102,20 @@ class CookieSessionProvider extends SessionProvider {
 			'httpOnly' => $this->getConfig()->get( MainConfigNames::CookieHttpOnly ),
 			'sameSite' => $sameSite,
 		];
+
+		$services = MediaWikiServices::getInstance();
+		$this->jwtSessionCookieHelper = new JwtSessionCookieHelper(
+			$this->urlUtils,
+			$this->getConfig(),
+			$this->jwtCodec,
+			$this->manager,
+			get_class( $this ),
+			$services->getCentralIdLookup(),
+			$services->getUserFactory(),
+		);
 	}
 
+	/** @inheritDoc */
 	public function provideSessionInfo( WebRequest $request ) {
 		$sessionId = $this->getCookie( $request, $this->params['sessionName'], '' );
 		$info = [
@@ -122,7 +131,7 @@ class CookieSessionProvider extends SessionProvider {
 		if ( $userId !== null ) {
 			try {
 				$userInfo = UserInfo::newFromId( $userId );
-			} catch ( InvalidArgumentException $ex ) {
+			} catch ( InvalidArgumentException ) {
 				return null;
 			}
 
@@ -178,13 +187,32 @@ class CookieSessionProvider extends SessionProvider {
 			return null;
 		}
 
-		return new SessionInfo( $this->priority, $info );
+		$sessionInfo = new SessionInfo( $this->priority, $info );
+
+		if ( $this->jwtSessionCookieHelper->useJwtCookie() ) {
+			try {
+				$this->jwtSessionCookieHelper->verifyJwtCookie(
+					$request,
+					$sessionInfo,
+					$this->getJwtCookieOptions(),
+					$this->getJwtClaimOverrides( $this->jwtSessionCookieHelper->getJwtCookieSessionExpiration() )
+				);
+			} catch ( JwtException $e ) {
+				$this->logger->info( 'JWT validation failed: ' . $e->getNormalizedMessage(),
+					$e->getMessageContext() + [ 'exception' => $e ] );
+				return null;
+			}
+		}
+
+		return $sessionInfo;
 	}
 
+	/** @inheritDoc */
 	public function persistsSessionId() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function canChangeUser() {
 		return true;
 	}
@@ -219,13 +247,20 @@ class CookieSessionProvider extends SessionProvider {
 				$response->clearCookie( $key, $options );
 			} else {
 				$expirationDuration = $this->getLoginCookieExpiration( $key, $session->shouldRememberUser() );
-				$expiration = $expirationDuration ? $expirationDuration + time() : null;
+				$expiration = $expirationDuration ? $expirationDuration + ConvertibleTimestamp::time() : null;
 				$response->setCookie( $key, (string)$value, $expiration, $options );
 			}
 		}
 
 		$this->setForceHTTPSCookie( $forceHTTPS, $session, $request );
-		$this->setLoggedOutCookie( $session->getLoggedOutTimestamp(), $request );
+		if ( $this->jwtSessionCookieHelper->useJwtCookie() ) {
+			$this->jwtSessionCookieHelper->setJwtCookie(
+				$session->getUser(),
+				$request,
+				$this->getJwtCookieOptions(),
+				$this->getJwtClaimOverrides( $this->jwtSessionCookieHelper->getJwtCookieSessionExpiration() )
+			);
+		}
 
 		if ( $sessionData ) {
 			$session->addData( $sessionData );
@@ -240,6 +275,9 @@ class CookieSessionProvider extends SessionProvider {
 			return;
 		}
 
+		// This intentionally does not clear the "UserName" cookie,
+		// because it powers SessionProvider::suggestLoginUsername.
+		// See also self::getExtendedLoginCookies, and self::cookieDataToExport.
 		$cookies = [
 			'UserID' => false,
 			'Token' => false,
@@ -251,6 +289,10 @@ class CookieSessionProvider extends SessionProvider {
 
 		foreach ( $cookies as $key => $value ) {
 			$response->clearCookie( $key, $this->cookieOptions );
+		}
+
+		if ( $this->jwtSessionCookieHelper->useJwtCookie() ) {
+			$response->clearCookie( $this->jwtSessionCookieHelper::JWT_COOKIE_NAME, $this->getJwtCookieOptions() );
 		}
 
 		$this->setForceHTTPSCookie( false, null, $request );
@@ -275,7 +317,7 @@ class CookieSessionProvider extends SessionProvider {
 					'forceHTTPS',
 					true
 				);
-				$expiration = $expirationDuration ? $expirationDuration + time() : null;
+				$expiration = $expirationDuration ? $expirationDuration + ConvertibleTimestamp::time() : null;
 			} else {
 				$expiration = null;
 			}
@@ -287,30 +329,46 @@ class CookieSessionProvider extends SessionProvider {
 		}
 	}
 
-	/**
-	 * @param int $loggedOut timestamp
-	 * @param WebRequest $request
-	 */
-	protected function setLoggedOutCookie( $loggedOut, WebRequest $request ) {
-		if ( $loggedOut + 86400 > time() &&
-			$loggedOut !== (int)$this->getCookie( $request, 'LoggedOut', $this->cookieOptions['prefix'] )
-		) {
-			$request->response()->setCookie( 'LoggedOut', (string)$loggedOut, $loggedOut + 86400,
-				$this->cookieOptions );
-		}
-	}
-
+	/** @inheritDoc */
 	public function getVaryCookies() {
-		return [
+		$cookies = [
 			// Vary on token and session because those are the real authn
 			// determiners. UserID and UserName don't matter without those.
 			$this->cookieOptions['prefix'] . 'Token',
-			$this->cookieOptions['prefix'] . 'LoggedOut',
 			$this->params['sessionName'],
 			'forceHTTPS',
 		];
+		if ( $this->jwtSessionCookieHelper->useJwtCookie() ) {
+			$cookies[] = $this->getJwtCookieOptions()['prefix'] . $this->jwtSessionCookieHelper::JWT_COOKIE_NAME;
+		}
+		return $cookies;
 	}
 
+	/** @inheritDoc */
+	public function getOpenApiSecuritySchemes(): array {
+		return [
+			'Session' => [
+				'type' => 'apiKey',
+				'in' => 'cookie',
+				'name' => $this->params['sessionName'],
+				'description' => new MessageValue( 'sessionprovider-cookie-openapi-description-session' ),
+			],
+			'UserID' => [
+				'type' => 'apiKey',
+				'in' => 'cookie',
+				'name' => $this->cookieOptions['prefix'] . 'UserID',
+				'description' => new MessageValue( 'sessionprovider-cookie-openapi-description-userid' ),
+			],
+			'Token' => [
+				'type' => 'apiKey',
+				'in' => 'cookie',
+				'name' => $this->cookieOptions['prefix'] . 'Token',
+				'description' => new MessageValue( 'sessionprovider-cookie-openapi-description-token' ),
+			],
+		];
+	}
+
+	/** @inheritDoc */
 	public function suggestLoginUsername( WebRequest $request ) {
 		$name = $this->getCookie( $request, 'UserName', $this->cookieOptions['prefix'] );
 		if ( $name !== null ) {
@@ -388,10 +446,12 @@ class CookieSessionProvider extends SessionProvider {
 		return [];
 	}
 
+	/** @inheritDoc */
 	public function whyNoSession() {
 		return wfMessage( 'sessionprovider-nocookies' );
 	}
 
+	/** @inheritDoc */
 	public function getRememberUserDuration() {
 		return min( $this->getLoginCookieExpiration( 'UserID', true ),
 			$this->getLoginCookieExpiration( 'Token', true ) ) ?: null;
@@ -429,4 +489,23 @@ class CookieSessionProvider extends SessionProvider {
 			return (int)$normalExpiration;
 		}
 	}
+
+	/**
+	 * @see JwtSessionCookieHelper::getJwtClaimOverrides()
+	 * @param int $expirationDuration Session lifetime in seconds.
+	 */
+	protected function getJwtClaimOverrides( int $expirationDuration ): array {
+		return array_merge( [
+			'iss' => $this->jwtSessionCookieHelper->getJwtIssuer(),
+		], $this->jwtSessionCookieHelper->getJwtClaimOverrides( $expirationDuration ) );
+	}
+
+	/**
+	 * Helper method to make it easy for subclasses to alter JWT cookie options (as multiple wikis
+	 * are expected to share the same cookie for some providers).
+	 */
+	protected function getJwtCookieOptions(): array {
+		return [ 'prefix' => '' ] + $this->cookieOptions;
+	}
+
 }

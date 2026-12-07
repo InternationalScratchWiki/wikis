@@ -1,11 +1,11 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\RecentChanges\Hook;
 
-use ChangesList;
-use ChangesListFilterGroup;
+use MediaWiki\RecentChanges\ChangesList;
+use MediaWiki\RecentChanges\ChangesListFilterGroupContainer;
+use MediaWiki\Skin\Skin;
 use MediaWiki\User\User;
-use Skin;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -24,9 +24,12 @@ interface FetchChangesListHook {
 	 * @param Skin $skin Skin object to be used with the list
 	 * @param ChangesList|null &$list Defaults to NULL. Change it to an object instance and
 	 *   return false to override the list derivative used.
-	 * @param ChangesListFilterGroup[] $groups Added in 1.34
+	 * @param ChangesListFilterGroupContainer $groups Added in 1.34, was an array until 1.45
 	 * @return bool|void True or no return value to continue, or false to override the list
 	 *   derivative used
 	 */
 	public function onFetchChangesList( $user, $skin, &$list, $groups );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( FetchChangesListHook::class, 'MediaWiki\\Hook\\FetchChangesListHook' );

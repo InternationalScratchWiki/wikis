@@ -2,21 +2,7 @@
 /**
  * OpenStack Swift based file backend.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup FileBackend
  * @author Russ Nelson
@@ -25,23 +11,20 @@
 namespace Wikimedia\FileBackend;
 
 use Exception;
-use LockManager;
-use MapCacheLRU;
-use MediaWiki\Json\FormatJson;
-use MediaWiki\Utils\MWTimestamp;
 use Psr\Log\LoggerInterface;
 use Shellbox\Command\BoxedCommand;
 use StatusValue;
 use stdClass;
-use Wikimedia\AtEase\AtEase;
 use Wikimedia\FileBackend\FileIteration\SwiftFileBackendDirList;
 use Wikimedia\FileBackend\FileIteration\SwiftFileBackendFileList;
 use Wikimedia\FileBackend\FileOpHandle\SwiftFileOpHandle;
+use Wikimedia\FileBackend\FSFile\TempFSFile;
 use Wikimedia\Http\MultiHttpClient;
-use Wikimedia\ObjectCache\BagOStuff;
-use Wikimedia\ObjectCache\EmptyBagOStuff;
-use Wikimedia\ObjectCache\WANObjectCache;
+use Wikimedia\LockManager\LockManager;
+use Wikimedia\ObjectCache\MapCacheLRU;
 use Wikimedia\RequestTimeout\TimeoutException;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * @brief Class for an OpenStack Swift (or Ceph RGW) based file backend.
@@ -54,16 +37,9 @@ use Wikimedia\RequestTimeout\TimeoutException;
  */
 class SwiftFileBackend extends FileBackendStore {
 	private const DEFAULT_HTTP_OPTIONS = [ 'httpVersion' => 'v1.1' ];
-	private const AUTH_FAILURE_ERROR = 'Could not connect due to prior authentication failure';
 
 	/** @var MultiHttpClient */
 	protected $http;
-	/** @var int TTL in seconds */
-	protected $authTTL;
-	/** @var string Authentication base URL (without version) */
-	protected $swiftAuthUrl;
-	/** @var string Override of storage base URL */
-	protected $swiftStorageUrl;
 	/** @var string Swift user (account:user) to authenticate as */
 	protected $swiftUser;
 	/** @var string Secret key for user */
@@ -87,19 +63,9 @@ class SwiftFileBackend extends FileBackendStore {
 	/** @var array Additional users (account:user) with write permissions on private containers */
 	protected $secureWriteUsers;
 
-	/** @var BagOStuff */
-	protected $srvCache;
-
 	/** @var MapCacheLRU Container stat cache */
 	protected $containerStatCache;
-
-	/** @var array|null */
-	protected $authCreds;
-	/** @var int|null UNIX timestamp */
-	protected $authErrorTimestamp = null;
-
-	/** @var bool Whether the server is an Ceph RGW */
-	protected $isRGW = false;
+	private SwiftAuthProvider $swiftAuthProvider;
 
 	/**
 	 * @see FileBackendStore::__construct()
@@ -143,19 +109,20 @@ class SwiftFileBackend extends FileBackendStore {
 	 *                           seconds.
 	 *   - reqTimeout          : The HTTP request timeout to use when communicating with Swift, in
 	 *                           seconds.
+	 *   - telemetry           : Wikimedia\Http\TelemetryHeadersInterface instance to propagate distributed
+	 *                           trace context (e.g. traceparent/tracestate/X-Request-Id) on all
+	 *                           outbound HTTP requests. Swift is an internal service, so this is safe.
 	 */
 	public function __construct( array $config ) {
 		parent::__construct( $config );
 		// Required settings
-		$this->swiftAuthUrl = $config['swiftAuthUrl'];
 		$this->swiftUser = $config['swiftUser'];
 		$this->swiftKey = $config['swiftKey'];
 		// Optional settings
-		$this->authTTL = $config['swiftAuthTTL'] ?? 15 * 60; // some sensible number
 		$this->swiftTempUrlKey = $config['swiftTempUrlKey'] ?? '';
 		$this->canShellboxGetTempUrl = $config['canShellboxGetTempUrl'] ?? false;
 		$this->shellboxIpRange = $config['shellboxIpRange'] ?? null;
-		$this->swiftStorageUrl = $config['swiftStorageUrl'] ?? null;
+
 		$this->shardViaHashLevels = $config['shardViaHashLevels'] ?? '';
 		$this->rgwS3AccessKey = $config['rgwS3AccessKey'] ?? '';
 		$this->rgwS3SecretKey = $config['rgwS3SecretKey'] ?? '';
@@ -167,21 +134,16 @@ class SwiftFileBackend extends FileBackendStore {
 				$httpOptions[$optionName] = $config[$optionName];
 			}
 		}
+		if ( isset( $config['telemetry'] ) ) {
+			$httpOptions['telemetry'] = $config['telemetry'];
+		}
 		$this->http = new MultiHttpClient( $httpOptions );
 		$this->http->setLogger( $this->logger );
 
 		// Cache container information to mask latency
-		if ( isset( $config['wanCache'] ) && $config['wanCache'] instanceof WANObjectCache ) {
-			$this->memCache = $config['wanCache'];
-		}
+		$this->wanStatCache = $this->wanCache;
 		// Process cache for container info
 		$this->containerStatCache = new MapCacheLRU( 300 );
-		// Cache auth token information to avoid RTTs
-		if ( !empty( $config['cacheAuthInfo'] ) && isset( $config['srvCache'] ) ) {
-			$this->srvCache = $config['srvCache'];
-		} else {
-			$this->srvCache = new EmptyBagOStuff();
-		}
 		$this->readUsers = $config['readUsers'] ?? [];
 		$this->writeUsers = $config['writeUsers'] ?? [];
 		$this->secureReadUsers = $config['secureReadUsers'] ?? [];
@@ -191,13 +153,17 @@ class SwiftFileBackend extends FileBackendStore {
 		// splitting objects has not yet been implemented by this class
 		// so limit max file size to 5GiB.
 		$this->maxFileSize = 5 * 1024 * 1024 * 1024;
+
+		$this->swiftAuthProvider = new SwiftAuthProvider( $config, $this->http, $this->logger );
 	}
 
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		parent::setLogger( $logger );
 		$this->http->setLogger( $logger );
+		$this->swiftAuthProvider->setLogger( $logger );
 	}
 
+	/** @inheritDoc */
 	public function getFeatures() {
 		return (
 			self::ATTR_UNICODE_PATHS |
@@ -206,6 +172,7 @@ class SwiftFileBackend extends FileBackendStore {
 		);
 	}
 
+	/** @inheritDoc */
 	protected function resolveContainerPath( $container, $relStoragePath ) {
 		if ( !mb_check_encoding( $relStoragePath, 'UTF-8' ) ) {
 			return null; // not UTF-8, makes it hard to use CF and the swift HTTP API
@@ -216,6 +183,7 @@ class SwiftFileBackend extends FileBackendStore {
 		return $relStoragePath;
 	}
 
+	/** @inheritDoc */
 	public function isPathUsableInternal( $storagePath ) {
 		[ $container, $rel ] = $this->resolveStoragePathReal( $storagePath );
 		if ( $rel === null ) {
@@ -248,7 +216,7 @@ class SwiftFileBackend extends FileBackendStore {
 			} elseif ( preg_match( '/^(x-)?content-(?!length$)/', $name ) ) {
 				// Only allow content-* and x-content-* headers (but not content-length)
 				$contentHeaders[$name] = $value;
-			} elseif ( $name === 'content-type' && strlen( $value ) ) {
+			} elseif ( $name === 'content-type' && $value !== '' ) {
 				// This header can be set to a value but not unset
 				$contentHeaders[$name] = $value;
 			}
@@ -278,7 +246,7 @@ class SwiftFileBackend extends FileBackendStore {
 		$metadataHeaders = [];
 		foreach ( $headers as $name => $value ) {
 			$name = strtolower( $name );
-			if ( strpos( $name, 'x-object-meta-' ) === 0 ) {
+			if ( str_starts_with( $name, 'x-object-meta-' ) ) {
 				$metadataHeaders[$name] = $value;
 			}
 		}
@@ -302,6 +270,7 @@ class SwiftFileBackend extends FileBackendStore {
 		return $metadata;
 	}
 
+	/** @inheritDoc */
 	protected function doCreateInternal( array $params ) {
 		$status = $this->newStatus();
 
@@ -358,6 +327,7 @@ class SwiftFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doStoreInternal( array $params ) {
 		$status = $this->newStatus();
 
@@ -371,9 +341,8 @@ class SwiftFileBackend extends FileBackendStore {
 		// Open a handle to the source file so that it can be streamed. The size and hash
 		// will be computed using the handle. In the off chance that the source file changes
 		// during this operation, the PUT will fail due to an ETag mismatch and be aborted.
-		AtEase::suppressWarnings();
-		$srcHandle = fopen( $params['src'], 'rb' );
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$srcHandle = @fopen( $params['src'], 'rb' );
 		if ( $srcHandle === false ) { // source doesn't exist?
 			$status->fatal( 'backend-fail-notexists', $params['src'] );
 
@@ -448,6 +417,7 @@ class SwiftFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doCopyInternal( array $params ) {
 		$status = $this->newStatus();
 
@@ -504,6 +474,7 @@ class SwiftFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doMoveInternal( array $params ) {
 		$status = $this->newStatus();
 
@@ -573,6 +544,7 @@ class SwiftFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doDeleteInternal( array $params ) {
 		$status = $this->newStatus();
 
@@ -616,6 +588,7 @@ class SwiftFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doDescribeInternal( array $params ) {
 		$status = $this->newStatus();
 
@@ -679,7 +652,7 @@ class SwiftFileBackend extends FileBackendStore {
 	/**
 	 * @inheritDoc
 	 */
-	protected function doPrepareInternal( $fullCont, $dir, array $params ) {
+	protected function doPrepareInternal( $fullCont, $dirRel, array $params ) {
 		$status = $this->newStatus();
 
 		// (a) Check if container already exists
@@ -698,7 +671,8 @@ class SwiftFileBackend extends FileBackendStore {
 		return $status;
 	}
 
-	protected function doSecureInternal( $fullCont, $dir, array $params ) {
+	/** @inheritDoc */
+	protected function doSecureInternal( $fullCont, $dirRel, array $params ) {
 		$status = $this->newStatus();
 		if ( empty( $params['noAccess'] ) ) {
 			return $status; // nothing to do
@@ -724,7 +698,8 @@ class SwiftFileBackend extends FileBackendStore {
 		return $status;
 	}
 
-	protected function doPublishInternal( $fullCont, $dir, array $params ) {
+	/** @inheritDoc */
+	protected function doPublishInternal( $fullCont, $dirRel, array $params ) {
 		$status = $this->newStatus();
 		if ( empty( $params['access'] ) ) {
 			return $status; // nothing to do
@@ -734,7 +709,7 @@ class SwiftFileBackend extends FileBackendStore {
 		if ( is_array( $stat ) ) {
 			$readUsers = array_merge( $this->readUsers, [ $this->swiftUser, '.r:*' ] );
 			if ( !empty( $params['listing'] ) ) {
-				array_push( $readUsers, '.rlistings' );
+				$readUsers[] = '.rlistings';
 			}
 			$writeUsers = array_merge( $this->writeUsers, [ $this->swiftUser ] );
 
@@ -754,11 +729,12 @@ class SwiftFileBackend extends FileBackendStore {
 		return $status;
 	}
 
-	protected function doCleanInternal( $fullCont, $dir, array $params ) {
+	/** @inheritDoc */
+	protected function doCleanInternal( $fullCont, $dirRel, array $params ) {
 		$status = $this->newStatus();
 
 		// Only containers themselves can be removed, all else is virtual
-		if ( $dir != '' ) {
+		if ( $dirRel != '' ) {
 			return $status; // nothing to do
 		}
 
@@ -778,6 +754,7 @@ class SwiftFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doGetFileStat( array $params ) {
 		$params = [ 'srcs' => [ $params['src'] ], 'concurrency' => 1 ] + $params;
 		unset( $params['src'] );
@@ -792,13 +769,13 @@ class SwiftFileBackend extends FileBackendStore {
 	 * missing the timezone suffix (though Ceph RGW does not appear to have this bug).
 	 *
 	 * @param string $ts
-	 * @param int $format Output format (TS_* constant)
+	 * @param int|TS $format Output format (TS::* constant)
 	 * @return string
 	 * @throws FileBackendError
 	 */
-	protected function convertSwiftDate( $ts, $format = TS_MW ) {
+	protected function convertSwiftDate( $ts, $format = TS::MW ) {
 		try {
-			$timestamp = new MWTimestamp( $ts );
+			$timestamp = new ConvertibleTimestamp( $ts );
 
 			return $timestamp->getTimestamp( $format );
 		} catch ( TimeoutException $e ) {
@@ -820,8 +797,6 @@ class SwiftFileBackend extends FileBackendStore {
 			return $objHdrs; // nothing to do
 		}
 
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
 		$this->logger->error( __METHOD__ . ": {path} was not stored with SHA-1 metadata.",
 			[ 'path' => $path ] );
 
@@ -865,6 +840,7 @@ class SwiftFileBackend extends FileBackendStore {
 		return $objHdrs; // failed
 	}
 
+	/** @inheritDoc */
 	protected function doGetFileContentsMulti( array $params ) {
 		$ep = array_diff_key( $params, [ 'srcs' => 1 ] ); // for error logging
 		// Blindly create tmp files and stream to them, catching any exception
@@ -923,8 +899,9 @@ class SwiftFileBackend extends FileBackendStore {
 		return $contents;
 	}
 
-	protected function doDirectoryExists( $fullCont, $dir, array $params ) {
-		$prefix = ( $dir == '' ) ? null : "{$dir}/";
+	/** @inheritDoc */
+	protected function doDirectoryExists( $fullCont, $dirRel, array $params ) {
+		$prefix = ( $dirRel == '' ) ? null : "{$dirRel}/";
 		$status = $this->objectListing( $fullCont, 'names', 1, null, $prefix );
 		if ( $status->isOK() ) {
 			return ( count( $status->value ) ) > 0;
@@ -936,23 +913,23 @@ class SwiftFileBackend extends FileBackendStore {
 	/**
 	 * @see FileBackendStore::getDirectoryListInternal()
 	 * @param string $fullCont
-	 * @param string $dir
+	 * @param string $dirRel
 	 * @param array $params
 	 * @return SwiftFileBackendDirList
 	 */
-	public function getDirectoryListInternal( $fullCont, $dir, array $params ) {
-		return new SwiftFileBackendDirList( $this, $fullCont, $dir, $params );
+	public function getDirectoryListInternal( $fullCont, $dirRel, array $params ) {
+		return new SwiftFileBackendDirList( $this, $fullCont, $dirRel, $params );
 	}
 
 	/**
 	 * @see FileBackendStore::getFileListInternal()
 	 * @param string $fullCont
-	 * @param string $dir
+	 * @param string $dirRel
 	 * @param array $params
 	 * @return SwiftFileBackendFileList
 	 */
-	public function getFileListInternal( $fullCont, $dir, array $params ) {
-		return new SwiftFileBackendFileList( $this, $fullCont, $dir, $params );
+	public function getFileListInternal( $fullCont, $dirRel, array $params ) {
+		return new SwiftFileBackendFileList( $this, $fullCont, $dirRel, $params );
 	}
 
 	/**
@@ -972,9 +949,6 @@ class SwiftFileBackend extends FileBackendStore {
 			return $dirs; // nothing more
 		}
 
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$prefix = ( $dir == '' ) ? null : "{$dir}/";
 		// Non-recursive: only list dirs right under $dir
 		if ( !empty( $params['topOnly'] ) ) {
@@ -983,16 +957,15 @@ class SwiftFileBackend extends FileBackendStore {
 				throw new FileBackendError( "Iterator page I/O error." );
 			}
 			$objects = $status->value;
-			// @phan-suppress-next-line PhanTypeSuspiciousNonTraversableForeach
 			foreach ( $objects as $object ) { // files and directories
-				if ( substr( $object, -1 ) === '/' ) {
+				if ( str_ends_with( $object, '/' ) ) {
 					$dirs[] = $object; // directories end in '/'
 				}
 			}
 		} else {
 			// Recursive: list all dirs under $dir and its subdirs
 			$getParentDir = static function ( $path ) {
-				return ( $path !== null && strpos( $path, '/' ) !== false ) ? dirname( $path ) : false;
+				return ( $path !== null && str_contains( $path, '/' ) ) ? dirname( $path ) : false;
 			};
 
 			// Get directory from last item of prior page
@@ -1005,7 +978,6 @@ class SwiftFileBackend extends FileBackendStore {
 
 			$objects = $status->value;
 
-			// @phan-suppress-next-line PhanTypeSuspiciousNonTraversableForeach
 			foreach ( $objects as $object ) { // files
 				$objectDir = $getParentDir( $object ); // directory of object
 
@@ -1054,9 +1026,6 @@ class SwiftFileBackend extends FileBackendStore {
 		if ( $after === INF ) {
 			return $files; // nothing more
 		}
-
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
 
 		$prefix = ( $dir == '' ) ? null : "{$dir}/";
 		// $objects will contain a list of unfiltered names or stdClass items
@@ -1110,8 +1079,8 @@ class SwiftFileBackend extends FileBackendStore {
 					continue; // virtual directory entry; ignore
 				}
 				$stat = [
-					// Convert various random Swift dates to TS_MW
-					'mtime'  => $this->convertSwiftDate( $object->last_modified, TS_MW ),
+					// Convert various random Swift dates to TS::MW
+					'mtime'  => $this->convertSwiftDate( $object->last_modified, TS::MW ),
 					'size'   => (int)$object->bytes,
 					'sha1'   => null,
 					// Note: manifest ETags are not an MD5 of the file
@@ -1119,7 +1088,7 @@ class SwiftFileBackend extends FileBackendStore {
 					'latest' => false // eventually consistent
 				];
 				$names[] = [ $object->name, $stat ];
-			} elseif ( substr( $object, -1 ) !== '/' ) {
+			} elseif ( !str_ends_with( $object, '/' ) ) {
 				// Omit directories, which end in '/' in listings
 				$names[] = [ $object, null ];
 			}
@@ -1135,9 +1104,10 @@ class SwiftFileBackend extends FileBackendStore {
 	 * @param array $val Stat value
 	 */
 	public function loadListingStatInternal( $path, array $val ) {
-		$this->cheapCache->setField( $path, 'stat', $val );
+		$this->procFileStatCache->setField( $path, 'stat', $val );
 	}
 
+	/** @inheritDoc */
 	protected function doGetFileXAttributes( array $params ) {
 		$stat = $this->getFileStat( $params );
 		// Stat entries filled by file listings don't include metadata/headers
@@ -1153,7 +1123,8 @@ class SwiftFileBackend extends FileBackendStore {
 		return $stat === self::RES_ERROR ? self::RES_ERROR : self::RES_ABSENT;
 	}
 
-	protected function doGetFileSha1base36( array $params ) {
+	/** @inheritDoc */
+	protected function doGetFileSha1Base36( array $params ) {
 		// Avoid using stat entries from file listings, which never include the SHA-1 hash.
 		// Also, recompute the hash if it's not part of the metadata headers for some reason.
 		$params['requireSHA1'] = true;
@@ -1166,6 +1137,7 @@ class SwiftFileBackend extends FileBackendStore {
 		return $stat === self::RES_ERROR ? self::RES_ERROR : self::RES_ABSENT;
 	}
 
+	/** @inheritDoc */
 	protected function doStreamFile( array $params ) {
 		$status = $this->newStatus();
 
@@ -1233,6 +1205,7 @@ class SwiftFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doGetLocalCopyMulti( array $params ) {
 		$ep = array_diff_key( $params, [ 'srcs' => 1 ] ); // for error logging
 		// Blindly create tmp files and stream to them, catching any exception
@@ -1263,8 +1236,8 @@ class SwiftFileBackend extends FileBackendStore {
 			}
 		}
 
-		// Ceph RADOS Gateway is in use (strong consistency) or X-Newest will be used
-		$latest = ( $this->isRGW || !empty( $params['latest'] ) );
+		// X-Newest will be used
+		$latest = !empty( $params['latest'] );
 
 		$reqs = $this->requestMultiWithAuth(
 			$reqs,
@@ -1287,10 +1260,10 @@ class SwiftFileBackend extends FileBackendStore {
 				// Set the file stat process cache in passing
 				$stat = $this->getStatFromHeaders( $rhdrs );
 				$stat['latest'] = $latest;
-				$this->cheapCache->setField( $path, 'stat', $stat );
+				$this->procFileStatCache->setField( $path, 'stat', $stat );
 			} elseif ( $rcode === 404 ) {
 				$tmpFiles[$path] = self::RES_ABSENT;
-				$this->cheapCache->setField(
+				$this->procFileStatCache->setField(
 					$path,
 					'stat',
 					$latest ? self::ABSENT_LATEST : self::ABSENT_NORMAL
@@ -1305,6 +1278,7 @@ class SwiftFileBackend extends FileBackendStore {
 		return $tmpFiles;
 	}
 
+	/** @inheritDoc */
 	public function addShellboxInputFile( BoxedCommand $command, string $boxedName,
 		array $params
 	) {
@@ -1322,6 +1296,7 @@ class SwiftFileBackend extends FileBackendStore {
 		return parent::addShellboxInputFile( $command, $boxedName, $params );
 	}
 
+	/** @inheritDoc */
 	public function getFileHttpUrl( array $params ) {
 		if ( $this->swiftTempUrlKey == '' &&
 			( $this->rgwS3AccessKey == '' || $this->rgwS3SecretKey != '' )
@@ -1336,7 +1311,7 @@ class SwiftFileBackend extends FileBackendStore {
 			return self::TEMPURL_ERROR; // invalid path
 		}
 
-		$auth = $this->getAuthentication();
+		$auth = $this->swiftAuthProvider->getAuthentication();
 		if ( !$auth ) {
 			$this->logger->debug( "Can't get Swift file URL: authentication failed" );
 			return self::TEMPURL_ERROR;
@@ -1394,6 +1369,7 @@ class SwiftFileBackend extends FileBackendStore {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function directoriesAreVirtual() {
 		return true;
 	}
@@ -1415,6 +1391,7 @@ class SwiftFileBackend extends FileBackendStore {
 		return $hdrs;
 	}
 
+	/** @inheritDoc */
 	protected function doExecuteOpHandlesInternal( array $fileOpHandles ) {
 		/** @var SwiftFileOpHandle[] $fileOpHandles */
 		'@phan-var SwiftFileOpHandle[] $fileOpHandles';
@@ -1504,16 +1481,13 @@ class SwiftFileBackend extends FileBackendStore {
 
 	/**
 	 * Get a Swift container stat map, possibly from process cache.
-	 * Use $reCache if the file count or byte count is needed.
+	 * Use $bypassCache if the file count or byte count is needed.
 	 *
 	 * @param string $container Container name
 	 * @param bool $bypassCache Bypass all caches and load from Swift
 	 * @return array|false|null False on 404, null on failure
 	 */
 	protected function getContainerStat( $container, $bypassCache = false ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		if ( $bypassCache ) { // purge cache
 			$this->containerStatCache->clear( $container );
 		} elseif ( !$this->containerStatCache->hasField( $container, 'stat' ) ) {
@@ -1564,7 +1538,7 @@ class SwiftFileBackend extends FileBackendStore {
 			// public
 			$readUsers = array_merge( $this->readUsers, [ '.r:*', $this->swiftUser ] );
 			if ( empty( $params['noListing'] ) ) {
-				array_push( $readUsers, '.rlistings' );
+				$readUsers[] = '.rlistings';
 			}
 			$writeUsers = array_merge( $this->writeUsers, [ $this->swiftUser ] );
 		} else {
@@ -1661,7 +1635,7 @@ class SwiftFileBackend extends FileBackendStore {
 		$params = [ 'cont' => $fullCont, 'prefix' => $prefix, 'delim' => $delim ];
 		if ( $rcode === 200 ) { // good
 			if ( $type === 'info' ) {
-				$status->value = FormatJson::decode( trim( $rbody ) );
+				$status->value = json_decode( trim( $rbody ) );
 			} else {
 				$status->value = explode( "\n", trim( $rbody ) );
 			}
@@ -1676,12 +1650,14 @@ class SwiftFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doPrimeContainerCache( array $containerInfo ) {
 		foreach ( $containerInfo as $container => $info ) {
 			$this->containerStatCache->setField( $container, 'stat', $info );
 		}
 	}
 
+	/** @inheritDoc */
 	protected function doGetFileStatMulti( array $params ) {
 		$stats = [];
 
@@ -1726,9 +1702,6 @@ class SwiftFileBackend extends FileBackendStore {
 				}
 				// Load the stat map from the headers
 				$stat = $this->getStatFromHeaders( $rhdrs );
-				if ( $this->isRGW ) {
-					$stat['latest'] = true; // strong consistency
-				}
 			} elseif ( $rcode === 404 ) {
 				$stat = self::RES_ABSENT;
 			} else {
@@ -1752,8 +1725,8 @@ class SwiftFileBackend extends FileBackendStore {
 		$headers = $this->extractMutableContentHeaders( $rhdrs );
 
 		return [
-			// Convert various random Swift dates to TS_MW
-			'mtime' => $this->convertSwiftDate( $rhdrs['last-modified'], TS_MW ),
+			// Convert various random Swift dates to TS::MW
+			'mtime' => $this->convertSwiftDate( $rhdrs['last-modified'], TS::MW ),
 			// Empty objects actually return no content-length header in Ceph
 			'size'  => isset( $rhdrs['content-length'] ) ? (int)$rhdrs['content-length'] : 0,
 			'sha1'  => $metadata['sha1base36'] ?? null,
@@ -1764,136 +1737,21 @@ class SwiftFileBackend extends FileBackendStore {
 	}
 
 	/**
-	 * Get the cached auth token.
-	 *
-	 * @return array|null Credential map
-	 */
-	protected function getAuthentication() {
-		if ( $this->authErrorTimestamp !== null ) {
-			$interval = time() - $this->authErrorTimestamp;
-			if ( $interval < 60 ) {
-				$this->logger->debug(
-					'rejecting request since auth failure occurred {interval} seconds ago',
-					[ 'interval' => $interval ]
-				);
-				return null;
-			} else { // actually retry this time
-				$this->authErrorTimestamp = null;
-			}
-		}
-		// Authenticate with proxy and get a session key...
-		if ( !$this->authCreds ) {
-			$cacheKey = $this->getCredsCacheKey( $this->swiftUser );
-			$creds = $this->srvCache->get( $cacheKey ); // credentials
-			// Try to use the credential cache
-			if ( isset( $creds['auth_token'] )
-				&& isset( $creds['storage_url'] )
-				&& isset( $creds['expiry_time'] )
-				&& $creds['expiry_time'] > time()
-			) {
-				$this->setAuthCreds( $creds );
-			} else { // cache miss
-				$this->refreshAuthentication();
-			}
-		}
-
-		return $this->authCreds;
-	}
-
-	/**
-	 * Update the auth credentials
-	 *
-	 * @param array|null $creds
-	 */
-	private function setAuthCreds( ?array $creds ) {
-		$this->logger->debug( 'Using auth token with expiry_time={expiry_time}',
-			[
-				'expiry_time' => isset( $creds['expiry_time'] )
-					? gmdate( 'c', $creds['expiry_time'] ) : 'null'
-			]
-		);
-		$this->authCreds = $creds;
-		// Ceph RGW does not use <account> in URLs (OpenStack Swift uses "/v1/<account>")
-		if ( $creds && str_ends_with( $creds['storage_url'], '/v1' ) ) {
-			$this->isRGW = true; // take advantage of strong consistency in Ceph
-		}
-	}
-
-	/**
-	 * Fetch the auth token from the server, without caching.
-	 *
-	 * @return array|null Credential map
-	 */
-	private function refreshAuthentication() {
-		[ $rcode, , $rhdrs, $rbody, ] = $this->http->run( [
-			'method' => 'GET',
-			'url' => "{$this->swiftAuthUrl}/v1.0",
-			'headers' => [
-				'x-auth-user' => $this->swiftUser,
-				'x-auth-key' => $this->swiftKey
-			]
-		], self::DEFAULT_HTTP_OPTIONS );
-
-		if ( $rcode >= 200 && $rcode <= 299 ) { // OK
-			if ( isset( $rhdrs['x-auth-token-expires'] ) ) {
-				$ttl = intval( $rhdrs['x-auth-token-expires'] );
-			} else {
-				$ttl = $this->authTTL;
-			}
-			$expiryTime = time() + $ttl;
-			$creds = [
-				'auth_token' => $rhdrs['x-auth-token'],
-				'storage_url' => $this->swiftStorageUrl ?? $rhdrs['x-storage-url'],
-				'expiry_time' => $expiryTime,
-			];
-			$this->srvCache->set( $this->getCredsCacheKey( $this->swiftUser ), $creds, $expiryTime );
-		} elseif ( $rcode === 401 ) {
-			$this->onError( null, __METHOD__, [], "Authentication failed.", $rcode );
-			$this->authErrorTimestamp = time();
-			$creds = null;
-		} else {
-			$this->onError( null, __METHOD__, [], "HTTP return code: $rcode", $rcode, $rbody );
-			$this->authErrorTimestamp = time();
-			$creds = null;
-		}
-		$this->setAuthCreds( $creds );
-		return $creds;
-	}
-
-	/**
-	 * @param array $creds From getAuthentication()
+	 * @param array $creds From SwiftAuthProvider::getAuthentication()
 	 * @param string|null $container
 	 * @param string|null $object
 	 * @return string
 	 */
 	protected function storageUrl( array $creds, $container = null, $object = null ) {
 		$parts = [ $creds['storage_url'] ];
-		if ( strlen( $container ?? '' ) ) {
+		if ( ( $container ?? '' ) !== '' ) {
 			$parts[] = rawurlencode( $container );
 		}
-		if ( strlen( $object ?? '' ) ) {
+		if ( ( $object ?? '' ) !== '' ) {
 			$parts[] = str_replace( "%2F", "/", rawurlencode( $object ) );
 		}
 
 		return implode( '/', $parts );
-	}
-
-	/**
-	 * @param array $creds From getAuthentication()
-	 * @return array
-	 */
-	protected function authTokenHeaders( array $creds ) {
-		return [ 'x-auth-token' => $creds['auth_token'] ];
-	}
-
-	/**
-	 * Get the cache key for a container
-	 *
-	 * @param string $username
-	 * @return string
-	 */
-	private function getCredsCacheKey( $username ) {
-		return 'swiftcredentials:' . md5( $username . ':' . $this->swiftAuthUrl );
 	}
 
 	/**
@@ -1906,12 +1764,10 @@ class SwiftFileBackend extends FileBackendStore {
 	 *   - headers: An array of request headers to send, in addition to the
 	 *     auth headers.
 	 *   - Other keys to be passed through to MultiHttpClient::run()
-	 * @param array $options Options to pass through to MultiHttpClient, in
-	 *   addition to the default options DEFAULT_HTTP_OPTIONS
 	 * @return array The response array from MultiHttpClient::run()
 	 */
-	private function requestWithAuth( array $req, array $options = [] ) {
-		return $this->requestMultiWithAuth( [ $req ], $options )[0]['response'];
+	private function requestWithAuth( array $req ) {
+		return $this->requestMultiWithAuth( [ $req ] )[0]['response'];
 	}
 
 	/**
@@ -1925,12 +1781,12 @@ class SwiftFileBackend extends FileBackendStore {
 	 */
 	private function requestMultiWithAuth( array $reqs, $options = [] ) {
 		$remainingTries = 2;
-		$auth = $this->getAuthentication();
+		$auth = $this->swiftAuthProvider->getAuthentication();
 		while ( true ) {
 			if ( !$auth ) {
 				foreach ( $reqs as &$req ) {
 					if ( !isset( $req['response'] ) ) {
-						$req['response'] = $this->getAuthFailureResponse();
+						$req['response'] = $this->swiftAuthProvider->getAuthFailureResponse();
 					}
 				}
 				break;
@@ -1944,7 +1800,7 @@ class SwiftFileBackend extends FileBackendStore {
 						continue;
 					}
 				}
-				$req['headers'] = $this->authTokenHeaders( $auth ) + ( $req['headers'] ?? [] );
+				$req['headers'] = $this->swiftAuthProvider->authTokenHeaders( $auth ) + ( $req['headers'] ?? [] );
 				$req['url'] = $this->storageUrl( $auth, $req['container'], $req['relPath'] ?? null );
 			}
 			unset( $req );
@@ -1953,7 +1809,8 @@ class SwiftFileBackend extends FileBackendStore {
 				// Retry if any request failed with 401 "not authorized"
 				foreach ( $reqs as $req ) {
 					if ( $req['response']['code'] === 401 ) {
-						$auth = $this->refreshAuthentication();
+						$this->rewindHandles( $req );
+						$auth = $this->swiftAuthProvider->refreshAuthentication();
 						continue 2;
 					}
 				}
@@ -1964,37 +1821,19 @@ class SwiftFileBackend extends FileBackendStore {
 	}
 
 	/**
-	 * Get a synthetic response to return from requestWithAuth() or requestMultiWithAuth()
-	 * if the request could not be issued due to failure of a prior authentication request.
-	 * This failure should not be logged as an HTTP error since the original failure would
-	 * have been logged.
+	 * Rewind any stream handle in the request array so that the request can be retried
 	 *
-	 * @return array
+	 * @param array &$req
 	 */
-	private function getAuthFailureResponse() {
-		return [
-			'code' => 0,
-			0 => 0,
-			'reason' => '',
-			1 => '',
-			'headers' => [],
-			2 => [],
-			'body' => '',
-			3 => '',
-			'error' => self::AUTH_FAILURE_ERROR,
-			4 => self::AUTH_FAILURE_ERROR
-		];
-	}
-
-	/**
-	 * Determine whether an HTTP response was generated by getAuthFailureResponse()
-	 *
-	 * @param int $code
-	 * @param string $error
-	 * @return bool
-	 */
-	private function isAuthFailureResponse( $code, $error ) {
-		return $code === 0 && $error === self::AUTH_FAILURE_ERROR;
+	private function rewindHandles( &$req ) {
+		// phpcs:ignore MediaWiki.Usage.ForbiddenFunctions.is_resource
+		if ( isset( $req['body'] ) && is_resource( $req['body'] ) ) {
+			rewind( $req['body'] );
+		}
+		if ( isset( $req['stream'] ) ) {
+			rewind( $req['stream'] );
+			ftruncate( $req['stream'], 0 );
+		}
 	}
 
 	/**
@@ -2010,7 +1849,7 @@ class SwiftFileBackend extends FileBackendStore {
 	 * @param string $body HTTP body
 	 */
 	public function onError( $status, $func, array $params, $err = '', $code = 0, $desc = '', $body = '' ) {
-		if ( $this->isAuthFailureResponse( $code, $err ) ) {
+		if ( $code === 0 && $err === SwiftAuthProvider::AUTH_FAILURE_ERROR ) {
 			if ( $status instanceof StatusValue ) {
 				$status->fatal( 'backend-fail-connect', $this->name );
 			}
@@ -2020,12 +1859,12 @@ class SwiftFileBackend extends FileBackendStore {
 		if ( $status instanceof StatusValue ) {
 			$status->fatal( 'backend-fail-internal', $this->name );
 		}
-		$msg = "HTTP {code} ({desc}) in '{func}' (given '{req_params}')";
+		$msg = "HTTP {code} ({desc}) in '{func}'";
 		$msgParams = [
 			'code'   => $code,
 			'desc'   => $desc,
 			'func'   => $func,
-			'req_params' => FormatJson::encode( $params ),
+			'req_params' => $params,
 		];
 		if ( $err ) {
 			$msg .= ': {err}';

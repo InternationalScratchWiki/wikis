@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms;
@@ -174,7 +160,7 @@ interface ILoadBalancer {
 	 * @return string Value of $domain if it is foreign or the local domain otherwise
 	 * @since 1.32
 	 */
-	public function resolveDomainID( $domain ): string;
+	public function resolveDomainID( DatabaseDomain|string|false $domain ): string;
 
 	/**
 	 * Indicate whether the tables on this domain are only temporary tables for testing
@@ -198,7 +184,7 @@ interface ILoadBalancer {
 	 * Subsequent calls with the same $group will not need to make new connection attempts
 	 * since the acquired connection for each group is preserved.
 	 *
-	 * @param string|false $group Query group or false for the generic group
+	 * @param string|false|string[] $group Query group or false for the generic group
 	 * @return int|false Specific server index, or false if no DB handle can be obtained
 	 */
 	public function getReaderIndex( $group = false );
@@ -247,7 +233,7 @@ interface ILoadBalancer {
 	 * @param int $flags Bitfield of CONN_* class constants
 	 * @return IDatabase|false This returns false on failure if CONN_SILENCE_ERRORS is set
 	 */
-	public function getConnection( $i, $groups = [], $domain = false, $flags = 0 );
+	public function getConnection( $i, $groups = [], string|false $domain = false, $flags = 0 );
 
 	/**
 	 * Get a DB handle for a specific server index
@@ -270,16 +256,6 @@ interface ILoadBalancer {
 	 * @throws DBError If no DB handle could be obtained and CONN_SILENCE_ERRORS is not set
 	 */
 	public function getServerConnection( $i, $domain, $flags = 0 );
-
-	/**
-	 * @deprecated since 1.39, use ILoadBalancer::getConnection() instead.
-	 * @param int $i Specific or virtual (DB_PRIMARY/DB_REPLICA) server index
-	 * @param string[]|string $groups Query group(s) in preference order; [] for the default group
-	 * @param string|false $domain DB domain ID or false for the local domain
-	 * @param int $flags Bitfield of CONN_* class constants (e.g. CONN_TRX_AUTOCOMMIT)
-	 * @return DBConnRef
-	 */
-	public function getConnectionRef( $i, $groups = [], $domain = false, $flags = 0 ): DBConnRef;
 
 	/**
 	 * @internal Only to be used by DBConnRef
@@ -471,6 +447,7 @@ interface ILoadBalancer {
 	 *
 	 * @param string $name Callback name
 	 * @param callable|null $callback
+	 * @deprecated Since 1.44
 	 */
 	public function setTransactionListener( $name, ?callable $callback = null );
 

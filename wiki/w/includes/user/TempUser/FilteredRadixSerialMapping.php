@@ -2,7 +2,7 @@
 
 namespace MediaWiki\User\TempUser;
 
-use ArrayUtils;
+use Wikimedia\ArrayUtils\ArrayUtils;
 
 /**
  * Since "base" is an overused term in class names and mostly means something
@@ -15,19 +15,17 @@ use ArrayUtils;
  * @since 1.39
  */
 class FilteredRadixSerialMapping implements SerialMapping {
-	/** @var int */
-	private $radix;
+	private readonly int $radix;
 
 	/** @var int[] */
-	private $badIndexes;
+	private readonly array $badIndexes;
 
-	/** @var bool */
-	private $uppercase;
+	private readonly bool $uppercase;
 
 	/**
 	 * @param array $config See MainConfigSchema::AutoCreateTempUser
 	 */
-	public function __construct( $config ) {
+	public function __construct( array $config ) {
 		$this->radix = $config['radix'] ?? 10;
 		$this->badIndexes = $config['badIndexes'] ?? [];
 		$this->uppercase = $config['uppercase'] ?? false;
@@ -47,13 +45,9 @@ class FilteredRadixSerialMapping implements SerialMapping {
 	 */
 	private function adjustID( int $id ): int {
 		$pos = ArrayUtils::findLowerBound(
-			function ( $i ) {
-				return $this->badIndexes[$i];
-			},
+			fn ( $i ) => $this->badIndexes[$i],
 			count( $this->badIndexes ),
-			static function ( $a, $b ) {
-				return $a <=> $b;
-			},
+			static fn ( $a, $b ) => $a <=> $b,
 			$id
 		);
 		return $pos === false ? $id : $id + $pos + 1;

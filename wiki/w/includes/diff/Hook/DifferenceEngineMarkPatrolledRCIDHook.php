@@ -2,9 +2,9 @@
 
 namespace MediaWiki\Diff\Hook;
 
-use DifferenceEngine;
+use MediaWiki\Diff\DifferenceEngine;
+use MediaWiki\RecentChanges\RecentChange;
 use MediaWiki\User\User;
-use RecentChange;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.

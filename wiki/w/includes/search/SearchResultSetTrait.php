@@ -1,5 +1,11 @@
 <?php
 
+namespace MediaWiki\Search;
+
+use ArrayIterator;
+
+// @phan-file-suppress PhanUndeclaredMethod
+
 /**
  * Trait useful for SearchResultSet implementations.
  * It holds the functions that are rarely needed to be overridden.
@@ -7,7 +13,6 @@
  * This trait can be used directly by extensions providing a SearchEngine.
  *
  * @ingroup Search
- * @phan-file-suppress PhanUndeclaredMethod
  */
 trait SearchResultSetTrait {
 	/**
@@ -32,7 +37,6 @@ trait SearchResultSetTrait {
 
 	/**
 	 * Returns extra data for specific result and store it in SearchResult object.
-	 * @param SearchResult $result
 	 */
 	public function augmentResult( SearchResult $result ) {
 		$id = $result->getTitle()->getArticleID();
@@ -58,3 +62,6 @@ trait SearchResultSetTrait {
 		return new ArrayIterator( $this->extractResults() );
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( SearchResultSetTrait::class, 'SearchResultSetTrait' );

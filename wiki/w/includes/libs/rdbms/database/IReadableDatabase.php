@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms;
@@ -24,9 +10,6 @@ use Stringable;
 use Wikimedia\Rdbms\Database\DbQuoter;
 use Wikimedia\Rdbms\Database\IDatabaseFlags;
 use Wikimedia\Rdbms\Platform\ISQLPlatform;
-
-// Very long type annotations :(
-// phpcs:disable Generic.Files.LineLength
 
 /**
  * A database connection without write operations.
@@ -174,7 +157,8 @@ interface IReadableDatabase extends Stringable, ISQLPlatform, DbQuoter, IDatabas
 	 *  use unvalidated user input. Can be an array, but must contain exactly 1 element then.
 	 *  {@see select} for details.
 	 * @param-taint $var exec_sql
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $cond
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue|Blob>|array<int,string|IExpression> $cond
 	 *  The condition array. {@see select} for details.
 	 * @param-taint $cond exec_sql_numkey
 	 * @param string $fname The function name of the caller. @phan-mandatory-param
@@ -207,7 +191,8 @@ interface IReadableDatabase extends Stringable, ISQLPlatform, DbQuoter, IDatabas
 	 * @param string $var The field name to select. This must be a valid SQL
 	 *   fragment: do not use unvalidated user input.
 	 * @param-taint $var exec_sql
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $cond
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue|Blob>|array<int,string|IExpression> $cond
 	 *   The condition array. {@see select} for details.
 	 * @param-taint $cond exec_sql_numkey
 	 * @param string $fname The function name of the caller. @phan-mandatory-param
@@ -238,7 +223,7 @@ interface IReadableDatabase extends Stringable, ISQLPlatform, DbQuoter, IDatabas
 	 *
 	 * Each table reference assigns a table name to a specified collection of rows
 	 * for the context of the query (e.g. field expressions, WHERE clause, GROUP BY
-	 * clause, HAVING clause, ect...). Use of multiple table references implies a JOIN.
+	 * clause, HAVING clause, etc...). Use of multiple table references implies a JOIN.
 	 *
 	 * If a string is given, it must hold the name of the table having the specified
 	 * collection of rows. If an array is given, each entry must be one of the following:
@@ -299,7 +284,8 @@ interface IReadableDatabase extends Stringable, ISQLPlatform, DbQuoter, IDatabas
 	 *
 	 * Untrusted user input must not be passed to this parameter.
 	 *
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 * @param-taint $conds exec_sql_numkey
 	 *
 	 * May be either a string containing a single condition, or an array of
@@ -457,7 +443,8 @@ interface IReadableDatabase extends Stringable, ISQLPlatform, DbQuoter, IDatabas
 	 * @param-taint $tables exec_sql
 	 * @param string|array $vars Field names
 	 * @param-taint $vars exec_sql
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 *   Conditions
 	 * @param-taint $conds exec_sql_numkey
 	 * @param string $fname Caller function name @phan-mandatory-param
@@ -499,7 +486,8 @@ interface IReadableDatabase extends Stringable, ISQLPlatform, DbQuoter, IDatabas
 	 * @param string|string[] $tables Table reference(s), using the unqualified name of tables
 	 *   or of the form "information_schema.<identifier>". {@see select} for details.
 	 * @param string $var Column for which NULL values are not counted [default "*"]
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 *   Filters on the table
 	 * @param string $fname Function name for profiling @phan-mandatory-param
 	 * @param array $options Options for select
@@ -529,7 +517,8 @@ interface IReadableDatabase extends Stringable, ISQLPlatform, DbQuoter, IDatabas
 	 * @param-taint $tables exec_sql
 	 * @param string $var Column for which NULL values are not counted [default "*"]
 	 * @param-taint $var exec_sql
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 *   Filters on the table
 	 * @param-taint $conds exec_sql_numkey
 	 * @param string $fname Function name for profiling @phan-mandatory-param
@@ -663,30 +652,32 @@ interface IReadableDatabase extends Stringable, ISQLPlatform, DbQuoter, IDatabas
 	 * @param ?scalar|RawSQLValue|Blob|LikeValue|non-empty-list<scalar|Blob> $value
 	 * @param-taint $value escapes_sql
 	 * @return Expression
-	 * @phan-side-effect-free
 	 */
+	#[\NoDiscard]
 	public function expr( string $field, string $op, $value ): Expression;
 
 	/**
 	 * See Expression::__construct()
 	 *
 	 * @since 1.43
+	 * @phpcs:ignore Generic.Files.LineLength
 	 * @param non-empty-array<string,?scalar|RawSQLValue|Blob|LikeValue|non-empty-list<scalar|Blob>>|non-empty-array<int,IExpression> $conds
 	 * @param-taint $conds exec_sql_numkey
 	 * @return AndExpressionGroup
-	 * @phan-side-effect-free
 	 */
+	#[\NoDiscard]
 	public function andExpr( array $conds ): AndExpressionGroup;
 
 	/**
 	 * See Expression::__construct()
 	 *
 	 * @since 1.43
+	 * @phpcs:ignore Generic.Files.LineLength
 	 * @param non-empty-array<string,?scalar|RawSQLValue|Blob|LikeValue|non-empty-list<scalar|Blob>>|non-empty-array<int,IExpression> $conds
 	 * @param-taint $conds exec_sql_numkey
 	 * @return OrExpressionGroup
-	 * @phan-side-effect-free
 	 */
+	#[\NoDiscard]
 	public function orExpr( array $conds ): OrExpressionGroup;
 
 	/**

@@ -7,7 +7,14 @@
  * @details
  */
 
+namespace MediaWiki\FileRepo;
+
+use InvalidArgumentException;
+use LogicException;
 use MediaWiki\Context\RequestContext;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\File\LocalFile;
+use MediaWiki\FileRepo\File\UnregisteredLocalFile;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
@@ -15,10 +22,11 @@ use MediaWiki\Page\PageIdentity;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
-use MediaWiki\User\UserIdentity;
+use MediaWiki\Utils\MWFileProps;
 use MediaWiki\Utils\MWTimestamp;
+use RuntimeException;
 use Shellbox\Command\BoxedCommand;
-use Wikimedia\AtEase\AtEase;
+use StatusValue;
 use Wikimedia\FileBackend\FileBackend;
 use Wikimedia\FileBackend\FSFile\FSFile;
 use Wikimedia\FileBackend\FSFile\TempFSFile;
@@ -28,21 +36,7 @@ use Wikimedia\Rdbms\IDBAccessObject;
 /**
  * Base code for file repositories.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup FileRepo
  */
@@ -58,6 +52,7 @@ class FileRepo {
 	public const DELETE_SOURCE = 1;
 	public const OVERWRITE = 2;
 	public const OVERWRITE_SAME = 4;
+	/** @deprecated Since 1.47; unused */
 	public const SKIP_LOCKING = 8;
 
 	public const NAME_AND_TIME_ONLY = 1;
@@ -90,17 +85,17 @@ class FileRepo {
 	 */
 	protected $transformVia404;
 
-	/** @var string URL of image description pages, e.g.
+	/** @var string|null URL of image description pages, e.g.
 	 *    https://en.wikipedia.org/wiki/File:
 	 */
 	protected $descBaseUrl;
 
-	/** @var string URL of the MediaWiki installation, equivalent to
+	/** @var string|null URL of the MediaWiki installation, equivalent to
 	 *    $wgScriptPath, e.g. https://en.wikipedia.org/w
 	 */
 	protected $scriptDirUrl;
 
-	/** @var string Equivalent to $wgArticlePath, e.g. https://en.wikipedia.org/wiki/$1 */
+	/** @var string|null Equivalent to $wgArticlePath, e.g. https://en.wikipedia.org/wiki/$1 */
 	protected $articleUrl;
 
 	/** @var bool Equivalent to $wgCapitalLinks (or $wgCapitalLinkOverrides[NS_FILE],
@@ -225,8 +220,7 @@ class FileRepo {
 		}
 
 		$this->url = $info['url'] ?? false; // a subclass may set the URL (e.g. ForeignAPIRepo)
-		$defaultThumbUrl = $this->url ? $this->url . '/thumb' : false;
-		$this->thumbUrl = $info['thumbUrl'] ?? $defaultThumbUrl;
+		$this->thumbUrl = $info['thumbUrl'] ?? ( $this->url ? $this->url . '/thumb' : false );
 		$this->hashLevels = $info['hashLevels'] ?? 2;
 		$this->deletedHashLevels = $info['deletedHashLevels'] ?? $this->hashLevels;
 		$this->transformVia404 = !empty( $info['transformVia404'] );
@@ -261,9 +255,19 @@ class FileRepo {
 	}
 
 	/**
-	 * Get an explanatory message if this repo is read-only.
-	 * This checks if an administrator disabled writes to the backend.
+	 * FileRepo is responsible for locking since there can be both file objects and metadata
 	 *
+	 * @since 1.47
+	 * @return array<string,mixed> Options for {@link FileBackend::doOperations()}
+	 */
+	protected function getBackendOperationOptions(): array {
+		return [];
+	}
+
+	/**
+	 * Get an explanatory message if this repo is read-only.
+	 *
+	 * @see FileBackend::getReadOnlyReason
 	 * @return string|false Returns false if the repo is not read-only
 	 */
 	public function getReadOnlyReason() {
@@ -431,12 +435,12 @@ class FileRepo {
 		}
 		if ( $time ) {
 			if ( $this->oldFileFactory ) {
-				return call_user_func( $this->oldFileFactory, $title, $this, $time );
+				return ( $this->oldFileFactory )( $title, $this, $time );
 			} else {
 				return null;
 			}
 		} else {
-			return call_user_func( $this->fileFactory, $title, $this );
+			return ( $this->fileFactory )( $title, $this );
 		}
 	}
 
@@ -529,17 +533,17 @@ class FileRepo {
 	 * Find many files at once.
 	 *
 	 * @param array $items An array of titles, or an array of findFile() options with
-	 *    the "title" option giving the title. Example:
-	 *
-	 *     $findItem = [ 'title' => $title, 'private' => true ];
-	 *     $findBatch = [ $findItem ];
-	 *     $repo->findFiles( $findBatch );
-	 *
-	 *    No title should appear in $items twice, as the result use titles as keys
+	 *   the "title" option giving the title. Example:
+	 *   ```
+	 *   $findItem = [ 'title' => $title, 'private' => true ];
+	 *   $findBatch = [ $findItem ];
+	 *   $repo->findFiles( $findBatch );
+	 *   ```
+	 *   No title should appear in $items twice, as the result use titles as keys
 	 * @param int $flags Supports:
-	 *     - FileRepo::NAME_AND_TIME_ONLY : return a (search title => (title,timestamp)) map.
-	 *       The search title uses the input titles; the other is the final post-redirect title.
-	 *       All titles are returned as string DB keys and the inner array is associative.
+	 *   - FileRepo::NAME_AND_TIME_ONLY : return a (search title => (title,timestamp)) map.
+	 *     The search title uses the input titles; the other is the final post-redirect title.
+	 *     All titles are returned as string DB keys and the inner array is associative.
 	 * @return array Map of (file name => File objects) for matches or (search title => (title,timestamp))
 	 */
 	public function findFiles( array $items, $flags = 0 ) {
@@ -600,13 +604,13 @@ class FileRepo {
 		if ( !$this->fileFactoryKey ) {
 			return false; // find-by-sha1 not supported
 		}
-		$img = call_user_func( $this->fileFactoryKey, $sha1, $this, $time );
+		$img = ( $this->fileFactoryKey )( $sha1, $this, $time );
 		if ( $img && $img->exists() ) {
 			return $img;
 		}
 		# Now try to find a matching old version of a file...
 		if ( $time !== false && $this->oldFileFactoryKey ) { // find-by-sha1 supported?
-			$img = call_user_func( $this->oldFileFactoryKey, $sha1, $this, $time );
+			$img = ( $this->oldFileFactoryKey )( $sha1, $this, $time );
 			if ( $img && $img->exists() ) {
 				if ( !$img->isDeleted( File::DELETED_FILE ) ) {
 					return $img; // always OK
@@ -678,7 +682,7 @@ class FileRepo {
 	/**
 	 * Get the URL thumb.php requests are being proxied to
 	 *
-	 * @return string
+	 * @return string|null
 	 */
 	public function getThumbProxyUrl() {
 		return $this->thumbProxyUrl;
@@ -687,7 +691,7 @@ class FileRepo {
 	/**
 	 * Get the secret key for the proxied thumb service
 	 *
-	 * @return string
+	 * @return string|null
 	 */
 	public function getThumbProxySecret() {
 		return $this->thumbProxySecret;
@@ -812,7 +816,7 @@ class FileRepo {
 	 * @return string|false False on failure
 	 */
 	public function makeUrl( $query = '', $entry = 'index' ) {
-		if ( isset( $this->scriptDirUrl ) ) {
+		if ( $this->scriptDirUrl !== null ) {
 			return wfAppendQuery( "{$this->scriptDirUrl}/{$entry}.php", $query );
 		}
 
@@ -870,7 +874,7 @@ class FileRepo {
 		if ( $lang !== null ) {
 			$query .= '&uselang=' . urlencode( $lang );
 		}
-		if ( isset( $this->scriptDirUrl ) ) {
+		if ( $this->scriptDirUrl !== null ) {
 			return $this->makeUrl(
 				'title=' .
 				wfUrlencode( 'Image:' . $name ) .
@@ -891,7 +895,7 @@ class FileRepo {
 	 * @return string|false False on failure
 	 */
 	public function getDescriptionStylesheetUrl() {
-		if ( isset( $this->scriptDirUrl ) ) {
+		if ( $this->scriptDirUrl !== null ) {
 			// Must match canonical query parameter order for optimum caching
 			// See HTMLCacheUpdater::getUrls
 			return $this->makeUrl( 'title=MediaWiki:Filepage.css&action=raw&ctype=text/css' );
@@ -914,7 +918,6 @@ class FileRepo {
 	 *   self::OVERWRITE         Overwrite an existing destination file instead of failing
 	 *   self::OVERWRITE_SAME    Overwrite the file if the destination exists and has the
 	 *                           same contents as the source
-	 *   self::SKIP_LOCKING      Skip any file locking when doing the store
 	 * @return Status
 	 */
 	public function store( $srcPath, $dstZone, $dstRel, $flags = 0 ) {
@@ -938,7 +941,6 @@ class FileRepo {
 	 *   self::OVERWRITE         Overwrite an existing destination file instead of failing
 	 *   self::OVERWRITE_SAME    Overwrite the file if the destination exists and has the
 	 *                           same contents as the source
-	 *   self::SKIP_LOCKING      Skip any file locking when doing the store
 	 * @return Status
 	 */
 	public function storeBatch( array $triplets, $flags = 0 ) {
@@ -991,10 +993,9 @@ class FileRepo {
 		}
 
 		// Execute the store operation for each triplet
-		$opts = [ 'force' => true ];
-		if ( $flags & self::SKIP_LOCKING ) {
-			$opts['nonLocking'] = true;
-		}
+		$opts = $this->getBackendOperationOptions();
+		// Attempt each operation regardless of others failing
+		$opts['force'] = true;
 
 		return $status->merge( $backend->doOperations( $operations, $opts ) );
 	}
@@ -1006,7 +1007,6 @@ class FileRepo {
 	 *
 	 * @param string[] $files List of files to delete
 	 * @param int $flags Bitwise combination of the following flags:
-	 *   self::SKIP_LOCKING      Skip any file locking when doing the deletions
 	 * @return Status
 	 */
 	public function cleanupBatch( array $files, $flags = 0 ) {
@@ -1026,11 +1026,10 @@ class FileRepo {
 			}
 			$operations[] = [ 'op' => 'delete', 'src' => $path ];
 		}
-		// Actually delete files from storage...
-		$opts = [ 'force' => true ];
-		if ( $flags & self::SKIP_LOCKING ) {
-			$opts['nonLocking'] = true;
-		}
+
+		$opts = $this->getBackendOperationOptions();
+		// Attempt each operation regardless of others failing
+		$opts['force'] = true;
 
 		return $status->merge( $this->backend->doOperations( $operations, $opts ) );
 	}
@@ -1367,7 +1366,8 @@ class FileRepo {
 		}
 
 		// Execute the operations for each triplet
-		$status->merge( $backend->doOperations( $operations ) );
+		$opts = $this->getBackendOperationOptions();
+		$status->merge( $backend->doOperations( $operations, $opts ) );
 		// Find out which files were archived...
 		foreach ( $ntuples as $i => $ntuple ) {
 			[ , , $archiveRel ] = $ntuple;
@@ -1380,9 +1380,8 @@ class FileRepo {
 		}
 		// Cleanup for disk source files...
 		foreach ( $sourceFSFilesToDelete as $file ) {
-			AtEase::suppressWarnings();
-			unlink( $file ); // FS cleanup
-			AtEase::restoreWarnings();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			@unlink( $file ); // FS cleanup
 		}
 
 		return $status;
@@ -1448,7 +1447,7 @@ class FileRepo {
 	 *   or null in case of I/O errors
 	 */
 	public function fileExistsBatch( array $files ) {
-		$paths = array_map( [ $this, 'resolveToStoragePathIfVirtual' ], $files );
+		$paths = array_map( $this->resolveToStoragePathIfVirtual( ... ), $files );
 		$this->backend->preloadFileStat( [ 'srcs' => $paths ] );
 
 		$result = [];
@@ -1531,10 +1530,12 @@ class FileRepo {
 			];
 		}
 
-		// Move the files by execute the operations for each pair.
+		$opts = $this->getBackendOperationOptions();
+		// Move the files by executing the operations for each pair.
 		// We're now committed to returning an OK result, which will
 		// lead to the files being moved in the DB also.
-		$opts = [ 'force' => true ];
+		$opts['force'] = true;
+
 		return $status->merge( $backend->doOperations( $operations, $opts ) );
 	}
 
@@ -1745,7 +1746,7 @@ class FileRepo {
 			}
 			foreach ( $iterator as $name ) {
 				// Each item returned is a public file
-				call_user_func( $callback, "{$path}/{$name}" );
+				$callback( "{$path}/{$name}" );
 			}
 		}
 	}
@@ -1773,10 +1774,10 @@ class FileRepo {
 		switch ( $this->pathDisclosureProtection ) {
 			case 'none':
 			case 'simple': // b/c
-				$callback = [ $this, 'passThrough' ];
+				$callback = $this->passThrough( ... );
 				break;
 			default: // 'paranoid'
-				$callback = [ $this, 'paranoidClean' ];
+				$callback = $this->paranoidClean( ... );
 		}
 		return $callback;
 	}
@@ -1963,16 +1964,6 @@ class FileRepo {
 	}
 
 	/**
-	 * Get an UploadStash associated with this repo.
-	 *
-	 * @param UserIdentity|null $user
-	 * @return UploadStash
-	 */
-	public function getUploadStash( ?UserIdentity $user = null ) {
-		return new UploadStash( $this, $user );
-	}
-
-	/**
 	 * Throw an exception if this repo is read-only by design.
 	 * This does not and should not check getReadOnlyReason().
 	 *
@@ -2006,11 +1997,11 @@ class FileRepo {
 			'descriptionCacheExpiry',
 		];
 		foreach ( $optionalSettings as $k ) {
-			if ( isset( $this->$k ) ) {
+			if ( $this->$k !== null ) {
 				$ret[$k] = $this->$k;
 			}
 		}
-		if ( isset( $this->favicon ) ) {
+		if ( $this->favicon !== null ) {
 			// Expand any local path to full URL to improve API usability (T77093).
 			$ret['favicon'] = MediaWikiServices::getInstance()->getUrlUtils()
 				->expand( $this->favicon );
@@ -2035,3 +2026,6 @@ class FileRepo {
 		return $this->supportsSha1URLs;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( FileRepo::class, 'FileRepo' );

@@ -2,38 +2,24 @@
 /**
  * Methods to make links and related items.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Linker;
 
-use File;
-use HtmlArmor;
-use MediaTransformError;
-use MediaTransformOutput;
 use MediaWiki\Context\ContextSource;
 use MediaWiki\Context\DerivativeContext;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Context\RequestContext;
+use MediaWiki\FileRepo\File\File;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Html\Html;
 use MediaWiki\Html\HtmlHelper;
+use MediaWiki\Language\MessageLocalizer;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Media\MediaTransformError;
+use MediaWiki\Media\MediaTransformOutput;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
 use MediaWiki\Parser\Parser;
@@ -44,10 +30,9 @@ use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleValue;
 use MediaWiki\User\ExternalUserNames;
 use MediaWiki\User\UserIdentityValue;
-use MediaWiki\Xml\Xml;
-use MessageLocalizer;
 use Wikimedia\Assert\Assert;
-use Wikimedia\IPUtils;
+use Wikimedia\HtmlArmor\HtmlArmor;
+use Wikimedia\Parsoid\Core\LinkTarget as ParsoidLinkTarget;
 use Wikimedia\Rdbms\SelectQueryBuilder;
 use Wikimedia\RemexHtml\Serializer\SerializerNode;
 
@@ -116,15 +101,8 @@ class Linker {
 			return "<!-- ERROR -->$html";
 		}
 
-		$services = MediaWikiServices::getInstance();
 		$options = (array)$options;
-		if ( $options ) {
-			// Custom options, create new LinkRenderer
-			$linkRenderer = $services->getLinkRendererFactory()
-				->createFromLegacyOptions( $options );
-		} else {
-			$linkRenderer = $services->getLinkRenderer();
-		}
+		$linkRenderer = self::getLinkRenderer( $options );
 
 		if ( $html !== null ) {
 			$text = new HtmlArmor( $html );
@@ -167,10 +145,10 @@ class Linker {
 	 * @return-taint escaped
 	 */
 	public static function linkKnown(
-		$target, $html = null, $customAttribs = [],
-		$query = [], $options = [ 'known' ]
+		$target, $html = null, $customAttribs = [], $query = [], $options = [ 'known' ]
 	) {
-		return self::link( $target, $html, $customAttribs, $query, $options );
+		wfDeprecated( __METHOD__, '1.28' ); // since 1.47
+		return self::getLinkRenderer( $options )->makeKnownLink( $target, $html, $customAttribs, $query );
 	}
 
 	/**
@@ -359,11 +337,11 @@ class Linker {
 
 		$services = MediaWikiServices::getInstance();
 		$config = $services->getMainConfig();
-		$enableLegacyMediaDOM = $config->get( MainConfigNames::ParserEnableLegacyMediaDOM );
 
 		$classes = [];
 		if (
 			!isset( $handlerParams['width'] ) &&
+			!isset( $handlerParams['height'] ) &&
 			!isset( $frameParams['manualthumb'] ) &&
 			!isset( $frameParams['framed'] )
 		) {
@@ -371,14 +349,6 @@ class Linker {
 		}
 
 		$prefix = $postfix = '';
-
-		if ( $enableLegacyMediaDOM ) {
-			if ( $frameParams['align'] == 'center' ) {
-				$prefix = '<div class="center">';
-				$postfix = '</div>';
-				$frameParams['align'] = 'none';
-			}
-		}
 
 		if ( $file && !isset( $handlerParams['width'] ) ) {
 			if ( isset( $handlerParams['height'] ) && $file->isVectorized() ) {
@@ -430,20 +400,6 @@ class Linker {
 			isset( $frameParams['framed'] );
 
 		if ( $hasVisibleCaption ) {
-			if ( $enableLegacyMediaDOM ) {
-				// This is no longer needed in our new media output, since the
-				// default styling in content.media-common.less takes care of it;
-				// see T269704.
-
-				# Create a thumbnail. Alignment depends on the writing direction of
-				# the page content language (right-aligned for LTR languages,
-				# left-aligned for RTL languages)
-				# If a thumbnail width has not been provided, it is set
-				# to the default user option as specified in Language*.php
-				if ( $frameParams['align'] == '' ) {
-					$frameParams['align'] = $parser->getTargetLanguage()->alignEnd();
-				}
-			}
 			return $prefix . self::makeThumbLink2(
 				$title, $file, $frameParams, $handlerParams, $time, $query,
 				$classes, $parser
@@ -475,23 +431,19 @@ class Linker {
 		$isBadFile = $file && $thumb &&
 			$parser->getBadFileLookup()->isBadFile( $title->getDBkey(), $parser->getTitle() );
 
-		if ( !$thumb || ( !$enableLegacyMediaDOM && $thumb->isError() ) || $isBadFile ) {
+		if ( !$thumb || $thumb->isError() || $isBadFile ) {
 			$rdfaType = 'mw:Error ' . $rdfaType;
 			$currentExists = $file && $file->exists();
-			if ( $enableLegacyMediaDOM ) {
-				$label = $frameParams['title'];
+			if ( $currentExists && !$thumb ) {
+				$label = wfMessage( 'thumbnail_error', '' )->text();
+			} elseif ( $thumb && $thumb->isError() ) {
+				Assert::invariant(
+					$thumb instanceof MediaTransformError,
+					'Unknown MediaTransformOutput: ' . get_class( $thumb )
+				);
+				$label = $thumb->toText();
 			} else {
-				if ( $currentExists && !$thumb ) {
-					$label = wfMessage( 'thumbnail_error', '' )->text();
-				} elseif ( $thumb && $thumb->isError() ) {
-					Assert::invariant(
-						$thumb instanceof MediaTransformError,
-						'Unknown MediaTransformOutput: ' . get_class( $thumb )
-					);
-					$label = $thumb->toText();
-				} else {
-					$label = $frameParams['alt'] ?? '';
-				}
+				$label = $frameParams['alt'] ?? '';
 			}
 			$s = self::makeBrokenImageLinkObj(
 				$title, $label, '', '', '', (bool)$time, $handlerParams, $currentExists
@@ -506,32 +458,19 @@ class Linker {
 				$params['alt'] = $frameParams['alt'];
 			}
 			$params['title'] = $frameParams['title'];
-			if ( $enableLegacyMediaDOM ) {
-				$params += [
-					'valign' => $frameParams['valign'] ?? false,
-					'img-class' => $frameParams['class'],
-				];
-				if ( isset( $frameParams['border'] ) ) {
-					$params['img-class'] .= ( $params['img-class'] !== '' ? ' ' : '' ) . 'thumbborder';
-				}
-			} else {
-				$params += [
-					'img-class' => 'mw-file-element',
-				];
+			$params += [
+				'img-class' => 'mw-file-element',
+			];
+			if (
+				isset( $frameParams['upright'] ) &&
+				in_array( 'mw-default-size', $classes, true ) &&
+				isset( $frameParams['frameless'] )
+			) {
+				$params['img-class'] .= ' mw-file-upright';
+				$params['style'] = '--mw-file-upright: ' . $frameParams['upright'];
 			}
 			$params = self::getImageLinkMTOParams( $frameParams, $query, $parser ) + $params;
 			$s = $thumb->toHtml( $params );
-		}
-
-		if ( $enableLegacyMediaDOM ) {
-			if ( $frameParams['align'] != '' ) {
-				$s = Html::rawElement(
-					'div',
-					[ 'class' => 'float' . $frameParams['align'] ],
-					$s
-				);
-			}
-			return str_replace( "\n", ' ', $prefix . $s . $postfix );
 		}
 
 		$wrapper = 'span';
@@ -592,9 +531,8 @@ class Linker {
 				}
 			}
 		} elseif ( isset( $frameParams['link-title'] ) && $frameParams['link-title'] !== '' ) {
-			$linkRenderer = MediaWikiServices::getInstance()->getLinkRenderer();
 			$mtoParams['custom-title-link'] = Title::newFromLinkTarget(
-				$linkRenderer->normalizeTarget( $frameParams['link-title'] )
+				self::getLinkRenderer()->normalizeTarget( $frameParams['link-title'] )
 			);
 			if ( isset( $frameParams['link-title-query'] ) ) {
 				$mtoParams['custom-title-link-query'] = $frameParams['link-title-query'];
@@ -634,7 +572,7 @@ class Linker {
 			$frameParams['manualthumb'] = $manualthumb;
 		} elseif ( $framed ) {
 			$frameParams['framed'] = true;
-		} elseif ( !isset( $params['width'] ) ) {
+		} elseif ( !isset( $params['width'] ) && !isset( $params['height'] ) ) {
 			$classes[] = 'mw-default-size';
 		}
 		return self::makeThumbLink2(
@@ -658,18 +596,13 @@ class Linker {
 		$time = false, $query = '', array $classes = [], ?Parser $parser = null
 	) {
 		$exists = $file && $file->exists();
-
 		$services = MediaWikiServices::getInstance();
-		$enableLegacyMediaDOM = $services->getMainConfig()->get( MainConfigNames::ParserEnableLegacyMediaDOM );
 
 		$page = $handlerParams['page'] ?? false;
 		$lang = $handlerParams['lang'] ?? false;
 
 		if ( !isset( $frameParams['align'] ) ) {
 			$frameParams['align'] = '';
-			if ( $enableLegacyMediaDOM ) {
-				$frameParams['align'] = 'right';
-			}
 		}
 		if ( !isset( $frameParams['caption'] ) ) {
 			$frameParams['caption'] = '';
@@ -736,7 +669,7 @@ class Linker {
 			}
 		}
 
-		if ( !$enableLegacyMediaDOM && $parser && $rdfaType === 'mw:File/Thumb' ) {
+		if ( $parser && $rdfaType === 'mw:File/Thumb' ) {
 			$parser->getOutput()->addModules( [ 'mediawiki.page.media' ] );
 		}
 
@@ -774,53 +707,35 @@ class Linker {
 
 		$s = '';
 
-		if ( $enableLegacyMediaDOM ) {
-			$s .= "<div class=\"thumb t{$frameParams['align']}\">"
-				. "<div class=\"thumbinner\" style=\"width:{$outerWidth}px;\">";
-		}
-
 		$isBadFile = $exists && $thumb && $parser &&
 			$parser->getBadFileLookup()->isBadFile(
-				$manualthumb ? $manual_title : $title->getDBkey(),
+				$manualthumb ? $manual_title->getDBkey() : $title->getDBkey(),
 				$parser->getTitle()
 			);
 
 		if ( !$exists ) {
 			$rdfaType = 'mw:Error ' . $rdfaType;
-			$label = '';
-			if ( !$enableLegacyMediaDOM ) {
-				$label = $frameParams['alt'] ?? '';
-			}
+			$label = $frameParams['alt'] ?? '';
 			$s .= self::makeBrokenImageLinkObj(
 				$title, $label, '', '', '', (bool)$time, $handlerParams, false
 			);
 			$zoomIcon = '';
-		} elseif ( !$thumb || ( !$enableLegacyMediaDOM && $thumb->isError() ) || $isBadFile ) {
+		} elseif ( !$thumb || $thumb->isError() || $isBadFile ) {
 			$rdfaType = 'mw:Error ' . $rdfaType;
-			if ( $enableLegacyMediaDOM ) {
-				if ( !$thumb ) {
-					$s .= wfMessage( 'thumbnail_error', '' )->escaped();
-				} else {
-					$s .= self::makeBrokenImageLinkObj(
-						$title, '', '', '', '', (bool)$time, $handlerParams, true
-					);
-				}
-			} else {
-				if ( $thumb && $thumb->isError() ) {
-					Assert::invariant(
-						$thumb instanceof MediaTransformError,
-						'Unknown MediaTransformOutput: ' . get_class( $thumb )
-					);
-					$label = $thumb->toText();
-				} elseif ( !$thumb ) {
-					$label = wfMessage( 'thumbnail_error', '' )->text();
-				} else {
-					$label = '';
-				}
-				$s .= self::makeBrokenImageLinkObj(
-					$title, $label, '', '', '', (bool)$time, $handlerParams, true
+			if ( $thumb && $thumb->isError() ) {
+				Assert::invariant(
+					$thumb instanceof MediaTransformError,
+					'Unknown MediaTransformOutput: ' . get_class( $thumb )
 				);
+				$label = $thumb->toText();
+			} elseif ( !$thumb ) {
+				$label = wfMessage( 'thumbnail_error', '' )->text();
+			} else {
+				$label = '';
 			}
+			$s .= self::makeBrokenImageLinkObj(
+				$title, $label, '', '', '', (bool)$time, $handlerParams, true
+			);
 			$zoomIcon = '';
 		} else {
 			if ( !$noscale && !$manualthumb ) {
@@ -833,20 +748,19 @@ class Linker {
 			if ( isset( $frameParams['alt'] ) ) {
 				$params['alt'] = $frameParams['alt'];
 			}
-			if ( $enableLegacyMediaDOM ) {
-				$params += [
-					'img-class' => ( isset( $frameParams['class'] ) && $frameParams['class'] !== ''
-						? $frameParams['class'] . ' '
-						: '' ) . 'thumbimage'
-				];
-			} else {
-				$params += [
-					'img-class' => 'mw-file-element',
-				];
-				// Only thumbs gets the magnify link
-				if ( $rdfaType === 'mw:File/Thumb' ) {
-					$params['magnify-resource'] = $url;
-				}
+			$params += [
+				'img-class' => 'mw-file-element',
+			];
+			if (
+				isset( $frameParams['upright'] ) &&
+				in_array( 'mw-default-size', $classes, true )
+			) {
+				$params['img-class'] .= ' mw-file-upright';
+				$params['style'] = '--mw-file-upright: ' . $frameParams['upright'];
+			}
+			// Only thumbs gets the magnify link
+			if ( $rdfaType === 'mw:File/Thumb' ) {
+				$params['magnify-resource'] = $url;
 			}
 			$params = self::getImageLinkMTOParams( $frameParams, $query, $parser ) + $params;
 			$s .= $thumb->toHtml( $params );
@@ -861,11 +775,6 @@ class Linker {
 					] )
 				);
 			}
-		}
-
-		if ( $enableLegacyMediaDOM ) {
-			$s .= '  <div class="thumbcaption">' . $zoomIcon . $frameParams['caption'] . '</div></div></div>';
-			return str_replace( "\n", ' ', $s );
 		}
 
 		$s .= Html::rawElement(
@@ -883,9 +792,9 @@ class Linker {
 	}
 
 	/**
-	 * Process responsive images: add 1.5x and 2x subimages to the thumbnail, where
-	 * applicable.
+	 * Add 2x variant for srcset, if $wgResponsiveImages is enabled.
 	 *
+	 * @see $wgResponsiveImages
 	 * @param File $file
 	 * @param MediaTransformOutput|null $thumb
 	 * @param array $hp Image parameters
@@ -893,20 +802,12 @@ class Linker {
 	public static function processResponsiveImages( $file, $thumb, $hp ) {
 		$responsiveImages = MediaWikiServices::getInstance()->getMainConfig()->get( MainConfigNames::ResponsiveImages );
 		if ( $responsiveImages && $thumb && !$thumb->isError() ) {
-			$hp15 = $hp;
-			$hp15['width'] = round( $hp['width'] * 1.5 );
 			$hp20 = $hp;
 			$hp20['width'] = $hp['width'] * 2;
 			if ( isset( $hp['height'] ) ) {
-				$hp15['height'] = round( $hp['height'] * 1.5 );
 				$hp20['height'] = $hp['height'] * 2;
 			}
-
-			$thumb15 = $file->transform( $hp15 );
 			$thumb20 = $file->transform( $hp20 );
-			if ( $thumb15 && !$thumb15->isError() && $thumb15->getUrl() !== $thumb->getUrl() ) {
-				$thumb->responsiveUrls['1.5'] = $thumb15->getUrl();
-			}
 			if ( $thumb20 && !$thumb20->isError() && $thumb20->getUrl() !== $thumb->getUrl() ) {
 				$thumb->responsiveUrls['2'] = $thumb20->getUrl();
 			}
@@ -917,9 +818,12 @@ class Linker {
 	 * Make a "broken" link to an image
 	 *
 	 * @since 1.16.3
-	 * @param LinkTarget $title
+	 * @param ParsoidLinkTarget $title
 	 * @param string $label Link label (plain text)
 	 * @param string $query Query string
+	 *   This parameter was deprecated in 1.47 and will be ignored in
+	 *   a future release. For forward compatibility pass an empty string
+	 *   if needed.
 	 * @param string $unused1 Unused parameter kept for b/c
 	 * @param string $unused2 Unused parameter kept for b/c
 	 * @param bool $time A file of a certain timestamp was requested
@@ -931,9 +835,12 @@ class Linker {
 		$title, $label = '', $query = '', $unused1 = '', $unused2 = '',
 		$time = false, array $handlerParams = [], bool $currentExists = false
 	) {
-		if ( !$title instanceof LinkTarget ) {
-			wfWarn( __METHOD__ . ': Requires $title to be a LinkTarget object.' );
+		if ( !$title instanceof ParsoidLinkTarget ) {
+			wfDeprecatedMsg( __METHOD__ . ': Requires $title to be a LinkTarget object', '1.47' );
 			return "<!-- ERROR -->" . htmlspecialchars( $label );
+		}
+		if ( $query !== '' ) {
+			wfDeprecated( __METHOD__ . ' with non-empty query parameter', '1.47' );
 		}
 
 		$title = Title::newFromLinkTarget( $title );
@@ -952,10 +859,6 @@ class Linker {
 			'data-width' => $handlerParams['width'] ?? null,
 			'data-height' => $handlerParams['height'] ?? null,
 		], $label );
-
-		if ( $mainConfig->get( MainConfigNames::ParserEnableLegacyMediaDOM ) ) {
-			$html = htmlspecialchars( $label, ENT_COMPAT );
-		}
 
 		$repoGroup = $services->getRepoGroup();
 		$currentExists = $currentExists ||
@@ -996,16 +899,20 @@ class Linker {
 	 * Get the URL to upload a certain file
 	 *
 	 * @since 1.16.3
-	 * @param LinkTarget $destFile LinkTarget object of the file to upload
+	 * @param ParsoidLinkTarget $destFile LinkTarget object of the file to upload
 	 * @param string $query Urlencoded query string to prepend
+	 *   (deprecated since 1.47)
+	 * @param bool $prefixedURL Return a prefixed URL instead of a local URL
+	 *   (since 1.47)
 	 * @return string Urlencoded URL
 	 */
-	public static function getUploadUrl( $destFile, $query = '' ) {
+	public static function getUploadUrl( ParsoidLinkTarget $destFile, string $query = '', bool $prefixedURL = false ) {
 		$mainConfig = MediaWikiServices::getInstance()->getMainConfig();
 		$uploadMissingFileUrl = $mainConfig->get( MainConfigNames::UploadMissingFileUrl );
 		$uploadNavigationUrl = $mainConfig->get( MainConfigNames::UploadNavigationUrl );
 		$q = 'wpDestFile=' . Title::newFromLinkTarget( $destFile )->getPartialURL();
 		if ( $query != '' ) {
+			wfDeprecated( __METHOD__ . ' with $query parameter', '1.47' );
 			$q .= '&' . $query;
 		}
 
@@ -1019,6 +926,9 @@ class Linker {
 
 		$upload = SpecialPage::getTitleFor( 'Upload' );
 
+		if ( $prefixedURL ) {
+			return './' . $upload->getPrefixedURL( $q );
+		}
 		return $upload->getLocalURL( $q );
 	}
 
@@ -1113,9 +1023,9 @@ class Linker {
 			$key = strtolower( $name );
 		}
 
-		return self::linkKnown(
+		return self::getLinkRenderer()->makeKnownLink(
 			SpecialPage::getTitleFor( $name, $subpage ),
-			wfMessage( $key )->escaped(),
+			wfMessage( $key )->plain(),
 			[],
 			$getParams
 		);
@@ -1146,8 +1056,7 @@ class Linker {
 	) {
 		// phpcs:ignore MediaWiki.Usage.DeprecatedGlobalVariables.Deprecated$wgTitle
 		global $wgTitle;
-		$linkRenderer = MediaWikiServices::getInstance()->getLinkRenderer();
-		return $linkRenderer->makeExternalLink(
+		return self::getLinkRenderer()->makeExternalLink(
 			$url,
 			$escape ? $text : new HtmlArmor( $text ),
 			$title ?? $wgTitle ?? SpecialPage::getTitleFor( 'Badtitle' ),
@@ -1167,6 +1076,8 @@ class Linker {
 	 * @param string[] $attributes Extra HTML attributes. See Linker::link.
 	 * @return string HTML fragment
 	 * @since 1.16.3. $altUserName was added in 1.19. $attributes was added in 1.40.
+	 *
+	 * @deprecated since 1.44, use {@link LinkRenderer::makeUserLink()} instead.
 	 */
 	public static function userLink(
 		$userId,
@@ -1180,36 +1091,12 @@ class Linker {
 			return wfMessage( 'empty-username' )->parse();
 		}
 
-		$classes = 'mw-userlink';
-		if ( MediaWikiServices::getInstance()->getTempUserConfig()->isTempName( $userName ) ) {
-			$classes .= ' mw-tempuserlink';
-			$page = SpecialPage::getTitleValueFor( 'Contributions', $userName );
-		} elseif ( $userId == 0 ) {
-			$page = ExternalUserNames::getUserLinkTitle( $userName );
-
-			if ( ExternalUserNames::isExternal( $userName ) ) {
-				$classes .= ' mw-extuserlink';
-			} elseif ( $altUserName === false ) {
-				$altUserName = IPUtils::prettifyIP( $userName );
-			}
-			$classes .= ' mw-anonuserlink'; // Separate link class for anons (T45179)
-		} else {
-			$page = TitleValue::tryNew( NS_USER, strtr( $userName, ' ', '_' ) );
-		}
-
-		// Wrap the output with <bdi> tags for directionality isolation
-		$linkText =
-			'<bdi>' . htmlspecialchars( $altUserName !== false ? $altUserName : $userName ) . '</bdi>';
-
-		if ( isset( $attributes['class'] ) ) {
-			$attributes['class'] .= ' ' . $classes;
-		} else {
-			$attributes['class'] = $classes;
-		}
-
-		return $page
-			? self::link( $page, $linkText, $attributes )
-			: Html::rawElement( 'span', $attributes, $linkText );
+		return self::getLinkRenderer()->makeUserLink(
+			new UserIdentityValue( $userId, (string)$userName ),
+			RequestContext::getMain(),
+			$altUserName === false ? null : (string)$altUserName,
+			$attributes
+		);
 	}
 
 	/**
@@ -1248,10 +1135,15 @@ class Linker {
 		if ( $talkable ) {
 			$items[] = self::userTalkLink( $userId, $userText );
 		}
-		if ( $userId ) {
-			// check if the user has an edit
+
+		// (T412013) Do not link to Special:Contributions for temp accounts
+		// since the target for the link in the username itself already links to
+		// Special:Contributions.
+		if ( $userId && !$services->getTempUserConfig()->isTempName( $userText ) ) {
 			$attribs = [];
 			$attribs['class'] = 'mw-usertoollinks-contribs';
+
+			// check if the user has edits
 			if ( $redContribsWhenNoEdits ) {
 				if ( $edits === null ) {
 					$user = UserIdentityValue::newRegistered( $userId, $userText );
@@ -1295,16 +1187,15 @@ class Linker {
 	 * @return string
 	 */
 	public static function renderUserToolLinksArray( array $items, bool $useParentheses ): string {
-		global $wgLang;
-
 		if ( !$items ) {
 			return '';
 		}
 
 		if ( $useParentheses ) {
+			$lang = RequestContext::getMain()->getLanguage();
 			return wfMessage( 'word-separator' )->escaped()
 				. '<span class="mw-usertoollinks">'
-				. wfMessage( 'parentheses' )->rawParams( $wgLang->pipeList( $items ) )->escaped()
+				. wfMessage( 'parentheses' )->rawParams( $lang->pipeList( $items ) )->escaped()
 				. '</span>';
 		}
 
@@ -1538,8 +1429,10 @@ class Linker {
 			},
 			static function ( SerializerNode $node ): SerializerNode {
 				$urlUtils = MediaWikiServices::getInstance()->getUrlUtils();
-				$node->attrs['href'] =
-					$urlUtils->expand( $node->attrs['href'], PROTO_RELATIVE ) ?? false;
+				$href = $urlUtils->expand( $node->attrs['href'], PROTO_RELATIVE );
+				if ( $href !== null ) {
+					$node->attrs['href'] = $href;
+				}
 				return $node;
 			}
 		);
@@ -1672,7 +1565,7 @@ class Linker {
 	 * This function will return the link only in case the revision can be reverted
 	 * (not all revisions are by the same user, and the last revision by a different
 	 * user is visible). Please note that due to performance limitations it might be
-	 * assumed that a user isn't the only contributor of a page while (s)he is, which
+	 * assumed that a user isn't the only contributor of a page while they are, which
 	 * will lead to useless rollback links. Furthermore this won't work if
 	 * $wgShowRollbackEditCount is disabled, so this can only function as an
 	 * additional check.
@@ -1717,10 +1610,6 @@ class Linker {
 		if ( $services->getUserOptionsLookup()
 			->getBoolOption( $context->getUser(), 'showrollbackconfirmation' )
 		) {
-			$services->getStatsFactory()
-				->getCounter( 'rollbackconfirmation_event_load_total' )
-				->copyToStatsdAt( 'rollbackconfirmation.event.load' )
-				->increment();
 			$context->getOutput()->addModules( 'mediawiki.misc-authed-curate' );
 		}
 
@@ -1835,7 +1724,7 @@ class Linker {
 		];
 
 		$attrs = [
-			'data-mw' => 'interface',
+			'data-mw-interface' => '',
 			'title' => $context->msg( 'tooltip-rollback' )->text()
 		];
 
@@ -1906,6 +1795,7 @@ class Linker {
 	 */
 	private static function getContextFromMain() {
 		$context = RequestContext::getMain();
+		// TODO: Why is this here?
 		$context = new DerivativeContext( $context );
 		return $context;
 	}
@@ -1967,7 +1857,10 @@ class Linker {
 		return $tooltip;
 	}
 
-	/** @var (string|false)[] */
+	/**
+	 * @internal For Linker::accesskey, exposed for MediaWikiIntegrationTestCase
+	 * @var (string|false)[]
+	 */
 	public static $accesskeycache;
 
 	/**
@@ -1983,13 +1876,16 @@ class Linker {
 	 *   escape), or false for no accesskey attribute
 	 */
 	public static function accesskey( $name, $localizer = null ) {
+		// Optimization: Reduce from 79 to 35 fetches
+		// Vector fetches most accesskeys 2x and "search" 6x (April 2026).
+		// This cache was added in 2010 (r78995), and worthwhile even with message preload (r52503).
+		//
+		// NOTE: This assumes calls won't differ by context (i.e. wiki database, and user language).
 		if ( !isset( self::$accesskeycache[$name] ) ) {
-			if ( !$localizer ) {
-				$localizer = self::getContextFromMain();
-			}
+			$localizer ??= RequestContext::getMain();
 			$msg = $localizer->msg( "accesskey-$name" );
-			// Set a default accesskey for subject namespace tabs if an
-			// accesskey has not been defined. See T22126
+			// T22126: For custom namespaces, ensure a default
+			// Talk pages have their default in SkinTemplate::buildContentNavigationUrlsInternal.
 			if ( !$msg->exists() && str_starts_with( $name, 'ca-nstab-' ) ) {
 				$msg = $localizer->msg( 'accesskey-ca-nstab' );
 			}
@@ -2070,7 +1966,7 @@ class Linker {
 		$html = wfMessage( $msgKey )->escaped();
 		$tag = $restricted ? 'strong' : 'span';
 		$link = self::link( $sp, $html, [], $query, [ 'known', 'noclasses' ] );
-		return Xml::tags(
+		return Html::rawElement(
 			$tag,
 			[ 'class' => 'mw-revdelundel-link' ],
 			wfMessage( 'parentheses' )->rawParams( $link )->escaped()
@@ -2092,7 +1988,7 @@ class Linker {
 		$msgKey = $delete ? 'rev-delundel' : 'rev-showdeleted';
 		$html = wfMessage( $msgKey )->escaped();
 		$htmlParentheses = wfMessage( 'parentheses' )->rawParams( $html )->escaped();
-		return Xml::tags( 'span', [ 'class' => 'mw-revdelundel-link' ], $htmlParentheses );
+		return Html::rawElement( 'span', [ 'class' => 'mw-revdelundel-link' ], $htmlParentheses );
 	}
 
 	/**
@@ -2147,12 +2043,27 @@ class Linker {
 		if ( $tooltip === false ) {
 			return '';
 		}
-		return Xml::expandAttributes( [
+		return Html::expandAttributes( [
 			'title' => $tooltip
 		] );
 	}
 
-}
+	/**
+	 * @param array $legacyOptions
+	 * @return LinkRenderer
+	 */
+	private static function getLinkRenderer(
+		array $legacyOptions = []
+	): LinkRenderer {
+		$services = MediaWikiServices::getInstance();
 
-/** @deprecated class alias since 1.40 */
-class_alias( Linker::class, 'Linker' );
+		if ( count( $legacyOptions ) > 0 ) {
+			return $services->getLinkRendererFactory()->createFromLegacyOptions(
+				$legacyOptions
+			);
+		}
+
+		return $services->getLinkRenderer();
+	}
+
+}

@@ -3,21 +3,7 @@
 /**
  * Observer to detect parser behaviors such as duplicate parses
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @since 1.38
  *
  * @file
@@ -28,32 +14,22 @@
 
 namespace MediaWiki\Parser;
 
-use MapCacheLRU;
-use MediaWiki\Cache\CacheKeyHelper;
 use MediaWiki\Content\Content;
+use MediaWiki\Page\CacheKeyHelper;
 use MediaWiki\Page\PageReference;
 use MediaWiki\Title\Title;
 use Psr\Log\LoggerInterface;
 use RuntimeException;
+use Wikimedia\ObjectCache\MapCacheLRU;
 
 /**
  * For observing and detecting parser behaviors, such as duplicate parses
  * @internal
- * @package MediaWiki\Parser
  */
 class ParserObserver {
-	/**
-	 * @var LoggerInterface
-	 */
-	private $logger;
+	private readonly MapCacheLRU $previousParseStackTraces;
 
-	private MapCacheLRU $previousParseStackTraces;
-
-	/**
-	 * @param LoggerInterface $logger
-	 */
-	public function __construct( LoggerInterface $logger ) {
-		$this->logger = $logger;
+	public function __construct( private readonly LoggerInterface $logger ) {
 		$this->previousParseStackTraces = new MapCacheLRU( 10 );
 	}
 

@@ -1,23 +1,8 @@
 <?php
-
 /**
  * Extraction of SVG image metadata.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  * @author "Derk-Jan Hartman <hartman _at_ videolan d0t org>"
@@ -25,11 +10,12 @@
  * @copyright Copyright © 2010-2010 Brooke Vibber, Derk-Jan Hartman
  * @license GPL-2.0-or-later
  */
+namespace MediaWiki\Media;
 
 use MediaWiki\Language\LanguageCode;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
-use Wikimedia\AtEase\AtEase;
+use XMLReader;
 
 /**
  * @ingroup Media
@@ -108,14 +94,14 @@ class SVGReader {
 		// Because we cut off the end of the svg making an invalid one. Complicated
 		// try catch thing to make sure warnings get restored. Seems like there should
 		// be a better way.
-		AtEase::suppressWarnings();
 		try {
 			// Note: if this throws, the width/height will be taken to be 0x0.
 			// Should we consider it the default 512x512 instead?
-			$this->read();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			@$this->read();
 		} finally {
-			libxml_disable_entity_loader( $oldDisable );
-			AtEase::restoreWarnings();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			@libxml_disable_entity_loader( $oldDisable );
 		}
 	}
 
@@ -314,7 +300,7 @@ class SVGReader {
 		}
 	}
 
-	private function debug( $data ) {
+	private function debug( string $data ) {
 		if ( $this->mDebug ) {
 			wfDebug( "SVGReader: $data" );
 		}
@@ -353,12 +339,12 @@ class SVGReader {
 			$this->metadata['originalHeight'] = $this->reader->getAttribute( 'height' );
 		}
 
-		if ( !isset( $width ) && !isset( $height ) ) {
+		if ( $width === null && $height === null ) {
 			$width = $defaultWidth;
 			$height = $width / $aspect;
-		} elseif ( isset( $width ) && !isset( $height ) ) {
+		} elseif ( $width !== null && $height === null ) {
 			$height = $width / $aspect;
-		} elseif ( isset( $height ) && !isset( $width ) ) {
+		} elseif ( $height !== null && $width === null ) {
 			$width = $height * $aspect;
 		}
 
@@ -414,3 +400,6 @@ class SVGReader {
 		return (float)$length;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( SVGReader::class, 'SVGReader' );

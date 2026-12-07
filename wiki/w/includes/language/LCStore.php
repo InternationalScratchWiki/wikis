@@ -1,25 +1,13 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Language;
+
 /**
- * Interface for the persistence layer of LocalisationCache.
+ * Base class for the persistence layer of LocalisationCache.
  *
  * The persistence layer is a two-level hierarchical cache. The first level
  * is the language, the second level is the item or subitem.
@@ -28,7 +16,8 @@
  * to have a fast and atomic method for deleting or replacing all the
  * current data for a given language. The interface reflects this bulk update
  * operation. Callers writing to the cache must first call startWrite(), then
- * will call set() a couple of thousand times, then will call finishWrite()
+ * will call set() a couple of thousand times (or setMessages() once for all
+ * messages), then will call finishWrite()
  * to commit the operation. When finishWrite() is called, the cache is
  * expected to delete all data previously stored for that language.
  *
@@ -37,35 +26,71 @@
  *
  * @ingroup Language
  */
-interface LCStore {
+abstract class LCStore {
 
 	/**
 	 * Get a value.
 	 *
 	 * @param string $code Language code
 	 * @param string $key Cache key
+	 * @return mixed Returns a scalar, CacheDependency object or a (possibly deep) array of those.
 	 */
-	public function get( $code, $key );
+	abstract public function get( $code, $key );
 
 	/**
 	 * Start a cache write transaction.
 	 *
 	 * @param string $code Language code
 	 */
-	public function startWrite( $code );
+	abstract public function startWrite( $code );
 
 	/**
 	 * Finish a cache write transaction.
 	 */
-	public function finishWrite();
+	abstract public function finishWrite();
 
 	/**
 	 * Set a key to a given value. startWrite() must be called before this
 	 * is called, and finishWrite() must be called after.
 	 *
 	 * @param string $key
-	 * @param mixed $value
+	 * @param mixed $value A scalar, CacheDependency object or a (possibly deep) array of those.
 	 */
-	public function set( $key, $value );
+	abstract public function set( $key, $value );
 
+	/**
+	 * Can this cache type delay fallback lookups to read time?
+	 *
+	 * Returning true will cause the fallbacks to be skipped when
+	 * recaching data, and instead performed via multiple reads if
+	 * necessary at runtime.
+	 *
+	 * This is best when performing lookups is extremely low-cost,
+	 * such as LCStoreStaticArray with the `lateFallback` option.
+	 *
+	 * When reading from disk or network, trading off the space
+	 * for fewer lookups may still be a win. Returning false will
+	 * keep the classic behavior of pre-filling all the fallback
+	 * chains for each language.
+	 */
+	abstract public function lateFallback(): bool;
+
+	/**
+	 * Set all messages at once. startWrite() must be called before this
+	 * is called, and finishWrite() must be called after.
+	 *
+	 * This is equivalent to calling set( "messages:$key", $value ) for each
+	 * message. Subclasses can override this to avoid the per-message overhead.
+	 *
+	 * @since 1.48
+	 * @param array $messages Message values by message key
+	 */
+	public function setMessages( array $messages ): void {
+		foreach ( $messages as $key => $value ) {
+			$this->set( "messages:$key", $value );
+		}
+	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( LCStore::class, 'LCStore' );

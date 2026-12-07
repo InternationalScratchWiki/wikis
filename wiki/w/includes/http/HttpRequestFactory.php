@@ -1,47 +1,25 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace MediaWiki\Http;
 
 use GuzzleHttp\Client;
-use GuzzleHttpRequest;
 use InvalidArgumentException;
 use MediaWiki\Config\ServiceOptions;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Profiler\Profiler;
 use MediaWiki\Status\Status;
-use MWHttpRequest;
-use Profiler;
 use Psr\Log\LoggerInterface;
 use Wikimedia\Http\MultiHttpClient;
+use Wikimedia\Http\TelemetryHeadersInterface;
 
 /**
  * Factory creating MWHttpRequest objects.
  */
 class HttpRequestFactory {
-	/** @var ServiceOptions */
-	private $options;
-	/** @var LoggerInterface */
-	private $logger;
-	/** @var Telemetry|null */
-	private $telemetry;
-
 	/**
 	 * @internal For use by ServiceWiring
 	 */
@@ -56,47 +34,45 @@ class HttpRequestFactory {
 	];
 
 	public function __construct(
-		ServiceOptions $options,
-		LoggerInterface $logger,
-		?Telemetry $telemetry = null
+		private readonly ServiceOptions $options,
+		private readonly LoggerInterface $logger,
+		private readonly ?TelemetryHeadersInterface $telemetry = null,
 	) {
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
-		$this->options = $options;
-		$this->logger = $logger;
-		$this->telemetry = $telemetry;
 	}
 
 	/**
 	 * Generate a new MWHttpRequest object
 	 * @param string $url Url to use
 	 * @param array $options Possible keys for the array:
-	 *    - timeout             Timeout length in seconds or 'default'
-	 *    - connectTimeout      Timeout for connection, in seconds (curl only) or 'default'
-	 *    - maxTimeout          Override for the configured maximum timeout. This should not be
-	 *                          used in production code.
-	 *    - maxConnectTimeout   Override for the configured maximum connect timeout. This should
-	 *                          not be used in production code.
-	 *    - postData            An array of key-value pairs or a url-encoded form data
-	 *    - proxy               The proxy to use.
-	 *                          Otherwise it will use $wgHTTPProxy or $wgLocalHTTPProxy (if set)
-	 *                          Otherwise it will use the environment variable "http_proxy" (if set)
-	 *    - noProxy             Don't use any proxy at all. Takes precedence over proxy value(s).
-	 *    - sslVerifyHost       Verify hostname against certificate
-	 *    - sslVerifyCert       Verify SSL certificate
-	 *    - caInfo              Provide CA information
-	 *    - maxRedirects        Maximum number of redirects to follow (defaults to 5)
-	 *    - followRedirects     Whether to follow redirects (defaults to false).
-	 *                          Note: this should only be used when the target URL is trusted,
-	 *                          to avoid attacks on intranet services accessible by HTTP.
-	 *    - userAgent           A user agent, if you want to override the default
-	 *                          "MediaWiki/{MW_VERSION} ({CONTACT_URL})".
-	 *    - logger              A \Psr\Logger\LoggerInterface instance for debug logging
-	 *    - username            Username for HTTP Basic Authentication
-	 *    - password            Password for HTTP Basic Authentication
-	 *    - originalRequest     Information about the original request (as a WebRequest object or
-	 *                          an associative array with 'ip' and 'userAgent').
+	 *   - timeout             Timeout length in seconds or 'default'
+	 *   - connectTimeout      Timeout for connection, in seconds (curl only) or 'default'
+	 *   - maxTimeout          Override for the configured maximum timeout. This should not be
+	 *                         used in production code.
+	 *   - maxConnectTimeout   Override for the configured maximum connect timeout. This should
+	 *                         not be used in production code.
+	 *   - postData            An array of key-value pairs or a url-encoded form data
+	 *   - proxy               The proxy to use.
+	 *                         Otherwise it will use $wgHTTPProxy or $wgLocalHTTPProxy (if set)
+	 *   - noProxy             Don't use any proxy at all. Takes precedence over proxy value(s).
+	 *   - sslVerifyHost       Verify hostname against certificate
+	 *   - sslVerifyCert       Verify SSL certificate
+	 *   - caInfo              Provide CA information
+	 *   - maxRedirects        Maximum number of redirects to follow (defaults to 5)
+	 *   - followRedirects     Whether to follow redirects (defaults to false).
+	 *                         Note: this should only be used when the target URL is trusted,
+	 *                         and use with 'redirectValidator' to be safer.
+	 *   - redirectValidator   Callback invoked with the target URL before following a redirect,
+	 *                         return a non-good status to abort the request.
+	 *   - userAgent           A user agent, if you want to override the default
+	 *                         "MediaWiki/{MW_VERSION} ({CONTACT_URL})".
+	 *   - logger              A \Psr\Logger\LoggerInterface instance for debug logging
+	 *   - username            Username for HTTP Basic Authentication
+	 *   - password            Password for HTTP Basic Authentication
+	 *   - originalRequest     Information about the original request (as a WebRequest object or
+	 *                         an associative array with 'ip' and 'userAgent').
 	 * @phpcs:ignore Generic.Files.LineLength
-	 * @phan-param array{timeout?:int|string,connectTimeout?:int|string,postData?:string|array,proxy?:?string,noProxy?:bool,sslVerifyHost?:bool,sslVerifyCert?:bool,caInfo?:?string,maxRedirects?:int,followRedirects?:bool,userAgent?:string,method?:string,logger?:\Psr\Log\LoggerInterface,username?:string,password?:string,originalRequest?:\MediaWiki\Request\WebRequest|array{ip:string,userAgent:string}} $options
+	 * @phan-param array{timeout?:int|string,connectTimeout?:int|string,postData?:string|array,proxy?:?string,noProxy?:bool,sslVerifyHost?:bool,sslVerifyCert?:bool,caInfo?:?string,maxRedirects?:int,followRedirects?:bool,redirectValidator?:callable(string):\StatusValue,userAgent?:string,method?:string,logger?:\Psr\Log\LoggerInterface,username?:string,password?:string,originalRequest?:\MediaWiki\Request\WebRequest|array{ip:string,userAgent:string}} $options
 	 * @param string $caller The method making this request, for profiling @phan-mandatory-param
 	 * @return MWHttpRequest
 	 * @see MWHttpRequest::__construct
@@ -184,7 +160,7 @@ class HttpRequestFactory {
 		if ( $status->isOK() ) {
 			return $req->getContent();
 		} else {
-			$errors = array_map( fn ( $msg ) => $msg->getKey(), $status->getMessages( 'error' ) );
+			$errors = array_map( static fn ( $msg ) => $msg->getKey(), $status->getMessages( 'error' ) );
 			$logger->warning( Status::wrap( $status )->getWikiText( false, false, 'en' ),
 				[ 'error' => $errors, 'caller' => $caller, 'content' => $req->getContent() ] );
 			return null;

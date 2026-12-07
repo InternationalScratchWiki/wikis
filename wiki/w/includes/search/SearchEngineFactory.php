@@ -1,5 +1,7 @@
 <?php
 
+namespace MediaWiki\Search;
+
 use MediaWiki\HookContainer\HookContainer;
 use Wikimedia\ObjectFactory\ObjectFactory;
 use Wikimedia\Rdbms\IConnectionProvider;
@@ -9,22 +11,11 @@ use Wikimedia\Rdbms\IConnectionProvider;
  * Allows to create engine of the specific type.
  */
 class SearchEngineFactory {
-	/**
-	 * Configuration for SearchEngine classes.
-	 * @var SearchEngineConfig
-	 */
-	private $config;
 
-	/** @var HookContainer */
-	private $hookContainer;
-
+	private SearchEngineConfig $config;
+	private HookContainer $hookContainer;
 	private IConnectionProvider $dbProvider;
 
-	/**
-	 * @param SearchEngineConfig $config
-	 * @param HookContainer $hookContainer
-	 * @param IConnectionProvider $dbProvider
-	 */
 	public function __construct(
 		SearchEngineConfig $config,
 		HookContainer $hookContainer,
@@ -64,8 +55,6 @@ class SearchEngineFactory {
 			$args['extraArgs'][] = $this->dbProvider;
 		}
 
-		// ObjectFactory::getObjectFromSpec accepts an array, not just a callable (phan bug)
-		// @phan-suppress-next-line PhanTypeInvalidCallableArraySize
 		$engine = ObjectFactory::getObjectFromSpec( $spec, $args );
 		/** @var SearchEngine $engine */
 		$engine->setHookContainer( $this->hookContainer );
@@ -92,3 +81,6 @@ class SearchEngineFactory {
 		}
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( SearchEngineFactory::class, 'SearchEngineFactory' );

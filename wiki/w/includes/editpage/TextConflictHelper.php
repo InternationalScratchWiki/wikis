@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -23,12 +9,12 @@ namespace MediaWiki\EditPage;
 use MediaWiki\Content\Content;
 use MediaWiki\Content\ContentHandler;
 use MediaWiki\Content\IContentHandlerFactory;
+use MediaWiki\Content\UnknownContentModelException;
 use MediaWiki\Html\Html;
+use MediaWiki\MediaWikiServices;
 use MediaWiki\Output\OutputPage;
 use MediaWiki\Title\Title;
 use MediaWiki\User\User;
-use MWUnknownContentModelException;
-use Wikimedia\Stats\IBufferingStatsdDataFactory;
 use Wikimedia\Stats\StatsFactory;
 
 /**
@@ -39,107 +25,60 @@ use Wikimedia\Stats\StatsFactory;
  */
 class TextConflictHelper {
 
-	/**
-	 * @var Title
-	 */
-	protected $title;
+	public ?string $contentModel = null;
+	public ?string $contentFormat = null;
 
-	/**
-	 * @var null|string
-	 */
-	public $contentModel;
+	protected string $yourtext = '';
+	protected string $storedversion = '';
 
-	/**
-	 * @var null|string
-	 */
-	public $contentFormat;
-
-	/**
-	 * @var OutputPage
-	 */
-	protected $out;
-
-	/**
-	 * @var IBufferingStatsdDataFactory|StatsFactory
-	 */
-	protected $stats;
-
-	/**
-	 * @var string Message key for submit button's label
-	 */
-	protected $submitLabel;
-
-	/**
-	 * @var string
-	 */
-	protected $yourtext = '';
-
-	/**
-	 * @var string
-	 */
-	protected $storedversion = '';
-
-	/**
-	 * @var IContentHandlerFactory
-	 */
-	private $contentHandlerFactory;
+	private readonly TextboxBuilder $textboxBuilder;
 
 	/**
 	 * @param Title $title
 	 * @param OutputPage $out
-	 * @param IBufferingStatsdDataFactory|StatsFactory $stats
-	 * @param string $submitLabel
+	 * @param StatsFactory $stats
+	 * @param string $submitLabel Message key for the label of the submit button
 	 * @param IContentHandlerFactory $contentHandlerFactory Required param with legacy support
+	 * @param TextboxBuilder|null $textboxBuilder
 	 *
-	 * @throws MWUnknownContentModelException
+	 * @throws UnknownContentModelException
 	 */
 	public function __construct(
-		Title $title, OutputPage $out, $stats, $submitLabel,
-		IContentHandlerFactory $contentHandlerFactory
+		protected readonly Title $title,
+		protected readonly OutputPage $out,
+		protected readonly StatsFactory $stats,
+		protected readonly string $submitLabel,
+		private readonly IContentHandlerFactory $contentHandlerFactory,
+		?TextboxBuilder $textboxBuilder = null,
 	) {
-		$this->title = $title;
-		$this->out = $out;
-		$this->stats = $stats;
-		$this->submitLabel = $submitLabel;
 		$this->contentModel = $title->getContentModel();
-		$this->contentHandlerFactory = $contentHandlerFactory;
 
 		$this->contentFormat = $this->contentHandlerFactory
 			->getContentHandler( $this->contentModel )
 			->getDefaultFormat();
+
+		$this->textboxBuilder = $textboxBuilder ?? MediaWikiServices::getInstance()->getTextboxBuilder();
 	}
 
-	/**
-	 * @param string $yourtext
-	 * @param string $storedversion
-	 */
-	public function setTextboxes( $yourtext, $storedversion ) {
+	public function setTextboxes( string $yourtext, string $storedversion ): void {
 		$this->yourtext = $yourtext;
 		$this->storedversion = $storedversion;
 	}
 
-	/**
-	 * @param string $contentModel
-	 */
-	public function setContentModel( $contentModel ) {
+	public function setContentModel( string $contentModel ): void {
 		$this->contentModel = $contentModel;
 	}
 
-	/**
-	 * @param string $contentFormat
-	 */
-	public function setContentFormat( $contentFormat ) {
+	public function setContentFormat( string $contentFormat ): void {
 		$this->contentFormat = $contentFormat;
 	}
 
 	/**
 	 * Record a user encountering an edit conflict
-	 * @param User|null $user
 	 */
-	public function incrementConflictStats( ?User $user = null ) {
+	public function incrementConflictStats( ?User $user = null ): void {
 		$namespace = 'n/a';
 		$userBucket = 'n/a';
-		$statsdMetrics = [ 'edit.failures.conflict' ];
 
 		// Only include 'standard' namespaces to avoid creating unknown numbers of statsd metrics
 		if (
@@ -148,36 +87,23 @@ class TextConflictHelper {
 		) {
 			// getNsText() returns empty string if getNamespace() === NS_MAIN
 			$namespace = $this->title->getNsText() ?: 'Main';
-			$statsdMetrics[] = 'edit.failures.conflict.byNamespaceId.' . $this->title->getNamespace();
 		}
 		if ( $user ) {
 			$userBucket = $this->getUserBucket( $user->getEditCount() );
-			$statsdMetrics[] = 'edit.failures.conflict.byUserEdits.' . $userBucket;
 		}
-		if ( $this->stats instanceof StatsFactory ) {
-			$this->stats->getCounter( 'edit_failure_total' )
-				->setLabel( 'cause', 'conflict' )
-				->setLabel( 'namespace', $namespace )
-				->setLabel( 'user_bucket', $userBucket )
-				->copyToStatsdAt( $statsdMetrics )
-				->increment();
-		}
-
-		if ( $this->stats instanceof IBufferingStatsdDataFactory ) {
-			foreach ( $statsdMetrics as $metric ) {
-				$this->stats->increment( $metric );
-			}
-		}
+		$this->stats->getCounter( 'edit_failure_total' )
+			->setLabel( 'cause', 'conflict' )
+			->setLabel( 'namespace', $namespace )
+			->setLabel( 'user_bucket', $userBucket )
+			->increment();
 	}
 
 	/**
 	 * Record when a user has resolved an edit conflict
-	 * @param User|null $user
 	 */
-	public function incrementResolvedStats( ?User $user = null ) {
+	public function incrementResolvedStats( ?User $user = null ): void {
 		$namespace = 'n/a';
 		$userBucket = 'n/a';
-		$statsdMetrics = [ 'edit.failures.conflict.resolved' ];
 
 		// Only include 'standard' namespaces to avoid creating unknown numbers of statsd metrics
 		if (
@@ -186,49 +112,19 @@ class TextConflictHelper {
 		) {
 			// getNsText() returns empty string if getNamespace() === NS_MAIN
 			$namespace = $this->title->getNsText() ?: 'Main';
-			$statsdMetrics[] = 'edit.failures.conflict.resolved.byNamespaceId.' . $this->title->getNamespace();
 		}
 
 		if ( $user ) {
 			$userBucket = $this->getUserBucket( $user->getEditCount() );
-			$statsdMetrics[] = 'edit.failures.conflict.resolved.byUserEdits.' . $userBucket;
 		}
 
-		if ( $this->stats instanceof StatsFactory ) {
-			$this->stats->getCounter( 'edit_failure_resolved_total' )
-				->setLabel( 'cause', 'conflict' )
-				->setLabel( 'namespace', $namespace )
-				->setLabel( 'user_bucket', $userBucket )
-				->copyToStatsdAt( $statsdMetrics )
-				->increment();
-		}
-
-		if ( $this->stats instanceof IBufferingStatsdDataFactory ) {
-			foreach ( $statsdMetrics as $metric ) {
-				$this->stats->increment( $metric );
-			}
-		}
+		$this->stats->getCounter( 'edit_failure_resolved_total' )
+			->setLabel( 'cause', 'conflict' )
+			->setLabel( 'namespace', $namespace )
+			->setLabel( 'user_bucket', $userBucket )
+			->increment();
 	}
 
-	/**
-	 * Retained temporarily for backwards-compatibility.
-	 *
-	 * This action should be moved into incrementConflictStats, incrementResolvedStats.
-	 *
-	 * @deprecated since 1.42, do not use
-	 * @param int|null $userEdits
-	 * @param string $keyPrefixBase
-	 */
-	protected function incrementStatsByUserEdits( $userEdits, $keyPrefixBase ) {
-		if ( $this->stats instanceof IBufferingStatsdDataFactory ) {
-			$this->stats->increment( $keyPrefixBase . '.byUserEdits.' . $this->getUserBucket( $userEdits ) );
-		}
-	}
-
-	/**
-	 * @param int|null $userEdits
-	 * @return string
-	 */
 	protected function getUserBucket( ?int $userEdits ): string {
 		if ( $userEdits === null ) {
 			return 'anon';
@@ -246,33 +142,32 @@ class TextConflictHelper {
 	/**
 	 * @return string HTML
 	 */
-	public function getExplainHeader() {
+	public function getExplainHeader(): string {
 		return Html::rawElement(
 			'div',
 			[ 'class' => 'mw-explainconflict' ],
-			$this->out->msg( 'explainconflict', $this->out->msg( $this->submitLabel )->text() )->parse()
+			$this->out->msg( 'explainconflict', $this->out->msg( $this->submitLabel ) )->parse()
 		);
 	}
 
 	/**
 	 * HTML to build the textbox1 on edit conflicts
 	 *
-	 * @param array $customAttribs
 	 * @return string HTML
 	 */
-	public function getEditConflictMainTextBox( array $customAttribs = [] ) {
-		$builder = new TextboxBuilder();
-		$classes = $builder->getTextboxProtectionCSSClasses( $this->title );
+	public function getEditConflictMainTextBox( array $customAttribs = [] ): string {
+		$classes = $this->textboxBuilder->getTextboxProtectionCSSClasses( $this->title );
 
 		$attribs = [
 			'aria-label' => $this->out->msg( 'edit-textarea-aria-label' )->text(),
 			'tabindex' => 1,
 		];
 		$attribs += $customAttribs;
+		foreach ( $classes as $class ) {
+			Html::addClass( $attribs['class'], $class );
+		}
 
-		$attribs = $builder->mergeClassesIntoAttributes( $classes, $attribs );
-
-		$attribs = $builder->buildTextboxAttribs(
+		$attribs = $this->textboxBuilder->buildTextboxAttribs(
 			'wpTextbox1',
 			$attribs,
 			$this->out->getUser(),
@@ -281,7 +176,7 @@ class TextConflictHelper {
 
 		return Html::textarea(
 			'wpTextbox1',
-			$builder->addNewLineAtEnd( $this->storedversion ),
+			$this->textboxBuilder->addNewLineAtEnd( $this->storedversion ),
 			$attribs
 		);
 	}
@@ -292,7 +187,7 @@ class TextConflictHelper {
 	 * @see EditPage::$editFormTextBeforeContent
 	 * @return string HTML
 	 */
-	public function getEditFormHtmlBeforeContent() {
+	public function getEditFormHtmlBeforeContent(): string {
 		return '';
 	}
 
@@ -302,7 +197,7 @@ class TextConflictHelper {
 	 * @see EditPage::$editFormTextAfterContent
 	 * @return string HTML
 	 */
-	public function getEditFormHtmlAfterContent() {
+	public function getEditFormHtmlAfterContent(): string {
 		return '';
 	}
 
@@ -310,7 +205,7 @@ class TextConflictHelper {
 	 * Content to go in the edit form after the footers
 	 * (templates on this page, hidden categories, limit report)
 	 */
-	public function showEditFormTextAfterFooters() {
+	public function showEditFormTextAfterFooters(): void {
 		$this->out->wrapWikiMsg( '<h2>$1</h2>', "yourdiff" );
 
 		$yourContent = $this->toEditContent( $this->yourtext );
@@ -326,8 +221,7 @@ class TextConflictHelper {
 
 		$this->out->wrapWikiMsg( '<h2>$1</h2>', "yourtext" );
 
-		$builder = new TextboxBuilder();
-		$attribs = $builder->buildTextboxAttribs(
+		$attribs = $this->textboxBuilder->buildTextboxAttribs(
 			'wpTextbox2',
 			[ 'tabindex' => 6, 'readonly' ],
 			$this->out->getUser(),
@@ -335,15 +229,11 @@ class TextConflictHelper {
 		);
 
 		$this->out->addHTML(
-			Html::textarea( 'wpTextbox2', $builder->addNewLineAtEnd( $this->yourtext ), $attribs )
+			Html::textarea( 'wpTextbox2', $this->textboxBuilder->addNewLineAtEnd( $this->yourtext ), $attribs )
 		);
 	}
 
-	/**
-	 * @param string $text
-	 * @return Content
-	 */
-	private function toEditContent( $text ) {
+	private function toEditContent( string $text ): Content {
 		return ContentHandler::makeContent(
 			$text,
 			$this->title,

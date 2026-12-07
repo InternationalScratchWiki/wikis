@@ -2,21 +2,7 @@
 /**
  * Creation and parsing of MW-style timestamps.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @since 1.20
  * @author Tyler Romeo, 2012
@@ -25,6 +11,8 @@
 namespace MediaWiki\Utils;
 
 use DateInterval;
+use DateTime;
+use DateTimeZone;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Language\Language;
@@ -50,10 +38,24 @@ class MWTimestamp extends ConvertibleTimestamp {
 	 * Get a timestamp instance in GMT
 	 *
 	 * @param bool|string $ts Timestamp to set, or false for current time
-	 * @return MWTimestamp The instance
 	 */
-	public static function getInstance( $ts = false ) {
+	public static function getInstance( $ts = false ): static {
 		return new static( $ts );
+	}
+
+	/**
+	 * Convert a TS::MW format string, with optional time zone, to
+	 * a MWTimestamp.
+	 *
+	 * This is more efficient that using the general constructor,
+	 * which has a long list of string formats that it attempts to
+	 * match against.
+	 */
+	public static function fromMW( string $ts_mw, ?DateTimeZone $zone = null ): static {
+		$date = DateTime::createFromFormat(
+			'YmdHis', $ts_mw, $zone ?: new DateTimeZone( 'UTC' )
+		);
+		return new static( $date );
 	}
 
 	/**

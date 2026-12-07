@@ -2,35 +2,35 @@
 /**
  * Base classes for actions done on pages.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Actions;
+
 use MediaWiki\Context\IContextSource;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Exception\PermissionsError;
+use MediaWiki\Exception\ReadOnlyError;
+use MediaWiki\Exception\UserBlockedError;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Language\Language;
+use MediaWiki\Language\MessageLocalizer;
 use MediaWiki\Language\RawMessage;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
 use MediaWiki\Output\OutputPage;
+use MediaWiki\Page\Article;
+use MediaWiki\Page\CategoryPage;
+use MediaWiki\Page\ImagePage;
+use MediaWiki\Page\WikiPage;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Request\WebRequest;
+use MediaWiki\Skin\Skin;
 use MediaWiki\Title\Title;
 use MediaWiki\User\User;
+use Wikimedia\Message\MessageParam;
 use Wikimedia\Message\MessageSpecifier;
 
 /**
@@ -53,29 +53,13 @@ use Wikimedia\Message\MessageSpecifier;
 abstract class Action implements MessageLocalizer {
 
 	/**
-	 * @var Article
-	 * @since 1.35
-	 */
-	private $article;
-
-	/**
-	 * IContextSource if specified; otherwise we'll use the Context from the Page
-	 * @since 1.17
-	 * @var IContextSource|null
-	 */
-	protected $context;
-
-	/**
 	 * The fields used to create the HTMLForm
 	 * @since 1.17
-	 * @var array
 	 */
-	protected $fields;
+	protected array $fields;
 
-	/** @var HookContainer|null */
-	private $hookContainer;
-	/** @var HookRunner|null */
-	private $hookRunner;
+	private ?HookContainer $hookContainer = null;
+	private ?HookRunner $hookRunner = null;
 
 	/**
 	 * Get an appropriate Action subclass for the given action
@@ -106,7 +90,7 @@ abstract class Action implements MessageLocalizer {
 	 * @param IContextSource $context
 	 * @return string Action name
 	 */
-	final public static function getActionName( IContextSource $context ) {
+	final public static function getActionName( IContextSource $context ): string {
 		// Optimisation: Reuse/prime the cached value of RequestContext
 		return $context->getActionName();
 	}
@@ -114,14 +98,9 @@ abstract class Action implements MessageLocalizer {
 	/**
 	 * Get the IContextSource in use here
 	 * @since 1.17
-	 * @return IContextSource
 	 */
-	final public function getContext() {
-		if ( $this->context instanceof IContextSource ) {
-			return $this->context;
-		}
-		wfDebug( __METHOD__ . ": no context known, falling back to Article's context." );
-		return $this->getArticle()->getContext();
+	final public function getContext(): IContextSource {
+		return $this->context;
 	}
 
 	/**
@@ -196,11 +175,10 @@ abstract class Action implements MessageLocalizer {
 	/**
 	 * Get a Article object
 	 * @since 1.35
-	 * Overriding this method is deprecated since 1.35
 	 *
 	 * @return Article|ImagePage|CategoryPage
 	 */
-	public function getArticle() {
+	final public function getArticle() {
 		return $this->article;
 	}
 
@@ -219,17 +197,18 @@ abstract class Action implements MessageLocalizer {
 	 * Parameters are the same as wfMessage()
 	 *
 	 * @param string|string[]|MessageSpecifier $key
-	 * @param mixed ...$params
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param MessageParam|MessageSpecifier|string|int|float|list<MessageParam|MessageSpecifier|string|int|float> ...$params
+	 *   See Message::params()
 	 * @return Message
 	 */
-	final public function msg( $key, ...$params ) {
+	final public function msg( $key, ...$params ): Message {
 		return $this->getContext()->msg( $key, ...$params );
 	}
 
 	/**
 	 * @since 1.40
 	 * @internal For use by ActionFactory
-	 * @param HookContainer $hookContainer
 	 */
 	public function setHookContainer( HookContainer $hookContainer ) {
 		$this->hookContainer = $hookContainer;
@@ -239,9 +218,8 @@ abstract class Action implements MessageLocalizer {
 	/**
 	 * @since 1.35
 	 * @internal since 1.37
-	 * @return HookContainer
 	 */
-	protected function getHookContainer() {
+	protected function getHookContainer(): HookContainer {
 		if ( !$this->hookContainer ) {
 			$this->hookContainer = MediaWikiServices::getInstance()->getHookContainer();
 		}
@@ -252,9 +230,8 @@ abstract class Action implements MessageLocalizer {
 	 * @since 1.35
 	 * @internal This is for use by core only. Hook interfaces may be removed
 	 *   without notice.
-	 * @return HookRunner
 	 */
-	protected function getHookRunner() {
+	protected function getHookRunner(): HookRunner {
 		if ( !$this->hookRunner ) {
 			$this->hookRunner = new HookRunner( $this->getHookContainer() );
 		}
@@ -265,13 +242,11 @@ abstract class Action implements MessageLocalizer {
 	 * Only public since 1.21
 	 *
 	 * @stable to call
-	 *
-	 * @param Article $article
-	 * @param IContextSource $context
 	 */
-	public function __construct( Article $article, IContextSource $context ) {
-		$this->article = $article;
-		$this->context = $context;
+	public function __construct(
+		private readonly Article $article,
+		protected readonly IContextSource $context,
+	) {
 	}
 
 	/**
@@ -349,7 +324,7 @@ abstract class Action implements MessageLocalizer {
 		}
 
 		// This should be checked at the end so that the user won't think the
-		// error is only temporary when he also don't have the rights to execute
+		// error is only temporary when they also don't have the rights to execute
 		// this action
 		$readOnlyMode = MediaWikiServices::getInstance()->getReadOnlyMode();
 		if ( $this->requiresWrite() && $readOnlyMode->isReadOnly() ) {
@@ -405,13 +380,7 @@ abstract class Action implements MessageLocalizer {
 	protected function setHeaders() {
 		$out = $this->getOutput();
 		$out->setRobotPolicy( 'noindex,nofollow' );
-		$title = $this->getPageTitle();
-		if ( is_string( $title ) ) {
-			// T343849: deprecated
-			wfDeprecated( 'string return from Action::getPageTitle()', '1.41' );
-			$title = ( new RawMessage( '$1' ) )->rawParams( $title );
-		}
-		$out->setPageTitleMsg( $title );
+		$out->setPageTitleMsg( $this->getPageTitle() );
 		$out->setSubtitle( $this->getDescription() );
 		$out->setArticleRelated( true );
 	}
@@ -419,10 +388,10 @@ abstract class Action implements MessageLocalizer {
 	/**
 	 * Returns the name that goes in the `<h1>` page title.
 	 *
-	 * Since 1.41, returning a string from this method has been deprecated.
+	 * Since 1.45, returning a string from this method is no longer allowed.
 	 *
 	 * @stable to override
-	 * @return string|Message
+	 * @return Message
 	 */
 	protected function getPageTitle() {
 		return ( new RawMessage( '$1' ) )->plaintextParams( $this->getTitle()->getPrefixedText() );
@@ -505,3 +474,6 @@ abstract class Action implements MessageLocalizer {
 		return false;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( Action::class, 'Action' );

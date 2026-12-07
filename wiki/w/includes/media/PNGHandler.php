@@ -2,26 +2,16 @@
 /**
  * Handler for PNG images.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
 
+namespace MediaWiki\Media;
+
+use Exception;
 use MediaWiki\Context\IContextSource;
+use MediaWiki\FileRepo\File\File;
 use Wikimedia\RequestTimeout\TimeoutException;
 
 /**
@@ -63,7 +53,7 @@ class PNGHandler extends BitmapHandler {
 	/**
 	 * @param File $image
 	 * @param IContextSource|false $context
-	 * @return array[]|false
+	 * @return array<string,array[]>|false
 	 */
 	public function formatMetadata( $image, $context = false ) {
 		$meta = $this->getCommonMetaArray( $image );
@@ -83,7 +73,7 @@ class PNGHandler extends BitmapHandler {
 	public function getCommonMetaArray( File $image ) {
 		$meta = $image->getMetadataArray();
 
-		if ( !isset( $meta['metadata'] ) ) {
+		if ( !isset( $meta['metadata'] ) || !is_array( $meta['metadata'] ) ) {
 			return [];
 		}
 		unset( $meta['metadata']['_MW_PNG_VERSION'] );
@@ -109,10 +99,12 @@ class PNGHandler extends BitmapHandler {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function getMetadataType( $image ) {
 		return 'parsed-png';
 	}
 
+	/** @inheritDoc */
 	public function isFileMetadataValid( $image ) {
 		$data = $image->getMetadataArray();
 		if ( $data === [ '_error' => self::BROKEN_FILE ] ) {
@@ -142,7 +134,7 @@ class PNGHandler extends BitmapHandler {
 	 * @return string
 	 */
 	public function getLongDesc( $image ) {
-		global $wgLang;
+		$lang = $this->getLanguage();
 		$original = parent::getLongDesc( $image );
 
 		$metadata = $image->getMetadataArray();
@@ -157,21 +149,24 @@ class PNGHandler extends BitmapHandler {
 		$info = [];
 		$info[] = $original;
 
-		if ( $metadata['loopCount'] == 0 ) {
-			$info[] = wfMessage( 'file-info-png-looped' )->parse();
-		} elseif ( $metadata['loopCount'] > 1 ) {
-			$info[] = wfMessage( 'file-info-png-repeat' )->numParams( $metadata['loopCount'] )->parse();
+		$loopCount = (int)( $metadata['loopCount'] ?? 0 );
+		if ( !$loopCount ) {
+			$info[] = wfMessage( 'file-info-png-looped' )->inLanguage( $lang )->parse();
+		} elseif ( $loopCount > 1 ) {
+			$info[] = wfMessage( 'file-info-png-repeat' )->numParams( $loopCount )
+				->inLanguage( $lang )->parse();
 		}
 
 		if ( $metadata['frameCount'] > 0 ) {
-			$info[] = wfMessage( 'file-info-png-frames' )->numParams( $metadata['frameCount'] )->parse();
+			$info[] = wfMessage( 'file-info-png-frames' )->numParams( $metadata['frameCount'] )
+				->inLanguage( $lang )->parse();
 		}
 
 		if ( $metadata['duration'] ) {
-			$info[] = $wgLang->formatTimePeriod( $metadata['duration'] );
+			$info[] = htmlspecialchars( $lang->formatTimePeriod( $metadata['duration'] ), ENT_QUOTES );
 		}
 
-		return $wgLang->commaList( $info );
+		return $lang->commaList( $info );
 	}
 
 	/**
@@ -192,9 +187,15 @@ class PNGHandler extends BitmapHandler {
 		return (float)$metadata['duration'];
 	}
 
-	// PNGs should be easy to support, but it will need some sharpening applied
-	// and another user test to check if the perceived quality change is noticeable
+	/**
+	 * PNGs should be easy to support, but it will need some sharpening applied
+	 * and another user test to check if the perceived quality change is noticeable
+	 * @inheritDoc
+	 */
 	public function supportsBucketing() {
 		return false;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( PNGHandler::class, 'PNGHandler' );

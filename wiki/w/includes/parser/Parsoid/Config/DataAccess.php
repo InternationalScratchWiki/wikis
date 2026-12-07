@@ -1,48 +1,46 @@
 <?php
+declare( strict_types = 1 );
 /**
  * Copyright (C) 2011-2022 Wikimedia Foundation and others.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ * @license GPL-2.0-or-later
  */
 
 namespace MediaWiki\Parser\Parsoid\Config;
 
-use File;
-use MediaTransformError;
-use MediaWiki\Cache\LinkBatchFactory;
 use MediaWiki\Category\TrackingCategories;
 use MediaWiki\Config\ServiceOptions;
-use MediaWiki\Content\ContentHandler;
 use MediaWiki\Content\Transform\ContentTransformer;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
+use MediaWiki\Html\Html;
 use MediaWiki\Language\LanguageCode;
 use MediaWiki\Linker\Linker;
+use MediaWiki\Linker\LinkRenderer;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Media\MediaTransformError;
+use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\File\BadFileLookup;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\Parser\Parser;
 use MediaWiki\Parser\ParserFactory;
+use MediaWiki\Parser\ParserOptions;
+use MediaWiki\Parser\ParserOutput;
 use MediaWiki\Parser\PPFrame;
 use MediaWiki\Title\Title;
-use RepoGroup;
 use Wikimedia\Assert\UnreachableException;
 use Wikimedia\Parsoid\Config\DataAccess as IDataAccess;
 use Wikimedia\Parsoid\Config\PageConfig as IPageConfig;
 use Wikimedia\Parsoid\Config\PageContent as IPageContent;
+use Wikimedia\Parsoid\Config\SiteConfig as ISiteConfig;
 use Wikimedia\Parsoid\Core\ContentMetadataCollector;
 use Wikimedia\Parsoid\Core\LinkTarget as ParsoidLinkTarget;
+use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
+use Wikimedia\Parsoid\Fragments\ExtTagPFragment;
+use Wikimedia\Parsoid\Fragments\HtmlPFragment;
+use Wikimedia\Parsoid\Fragments\PFragment;
 use Wikimedia\Rdbms\ReadOnlyMode;
 
 /**
@@ -56,20 +54,12 @@ class DataAccess extends IDataAccess {
 		MainConfigNames::SVGMaxSize,
 	];
 
-	private RepoGroup $repoGroup;
-	private BadFileLookup $badFileLookup;
-	private HookContainer $hookContainer;
-	private HookRunner $hookRunner;
-	private ContentTransformer $contentTransformer;
-	private TrackingCategories $trackingCategories;
-	private ParserFactory $parserFactory;
+	private readonly HookRunner $hookRunner;
 	/** Lazy-created via self::prepareParser() */
 	private ?Parser $parser = null;
 	private PPFrame $ppFrame;
 	private ?PageConfig $previousPageConfig = null;
-	private ServiceOptions $config;
-	private ReadOnlyMode $readOnlyMode;
-	private LinkBatchFactory $linkBatchFactory;
+	private int $markerIndex = 0;
 
 	/**
 	 * @param ServiceOptions $config MediaWiki main configuration object
@@ -83,31 +73,23 @@ class DataAccess extends IDataAccess {
 	 * @param ParserFactory $parserFactory A legacy parser factory,
 	 *   for PST/preprocessing/extension handling
 	 * @param LinkBatchFactory $linkBatchFactory
+	 * @param LinkRenderer $linkRenderer
 	 */
 	public function __construct(
-		ServiceOptions $config,
-		RepoGroup $repoGroup,
-		BadFileLookup $badFileLookup,
-		HookContainer $hookContainer,
-		ContentTransformer $contentTransformer,
-		TrackingCategories $trackingCategories,
-		ReadOnlyMode $readOnlyMode,
-		ParserFactory $parserFactory,
-		LinkBatchFactory $linkBatchFactory
+		private readonly ServiceOptions $config,
+		private readonly RepoGroup $repoGroup,
+		private readonly BadFileLookup $badFileLookup,
+		private readonly HookContainer $hookContainer,
+		private readonly ContentTransformer $contentTransformer,
+		private readonly TrackingCategories $trackingCategories,
+		private readonly ReadOnlyMode $readOnlyMode,
+		private readonly ParserFactory $parserFactory,
+		private readonly LinkBatchFactory $linkBatchFactory,
+		private readonly LinkRenderer $linkRenderer,
 	) {
 		$config->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
-		$this->config = $config;
-		$this->repoGroup = $repoGroup;
-		$this->badFileLookup = $badFileLookup;
-		$this->hookContainer = $hookContainer;
-		$this->contentTransformer = $contentTransformer;
-		$this->trackingCategories = $trackingCategories;
-		$this->readOnlyMode = $readOnlyMode;
-		$this->linkBatchFactory = $linkBatchFactory;
-
 		$this->hookRunner = new HookRunner( $hookContainer );
 
-		$this->parserFactory = $parserFactory;
 		$this->previousPageConfig = null; // ensure we initialize parser options
 	}
 
@@ -118,6 +100,9 @@ class DataAccess extends IDataAccess {
 	 * @return array
 	 */
 	private function makeTransformOptions( IPageConfig $pageConfig, $file, array $hp ): array {
+		$isDefault = ( $hp['isDefault'] ?? false );
+		unset( $hp['isDefault'] );
+
 		// Validate the input parameters like Parser::makeImage()
 		$handler = $file->getHandler();
 		if ( !$handler ) {
@@ -132,18 +117,30 @@ class DataAccess extends IDataAccess {
 		// This part is similar to Linker::makeImageLink(). If there is no width,
 		// set one based on the source file size.
 		$page = $hp['page'] ?? 0;
+		$width = $file->getWidth( $page );
+
 		if ( !isset( $hp['width'] ) ) {
 			if ( isset( $hp['height'] ) && $file->isVectorized() ) {
 				// If it's a vector image, and user only specifies height
 				// we don't want it to be limited by its "normal" width.
 				$hp['width'] = $this->config->get( MainConfigNames::SVGMaxSize );
 			} else {
-				$hp['width'] = $file->getWidth( $page );
+				$hp['width'] = $width;
 			}
 
+			// The legacy implementation provides a default width here
+			// for dimensionless files, ie. !$hp['width'], but Parsoid handles
+			// that case after the fact.
+			//
 			// We don't need to fill in a default thumbnail width here, since
 			// that is done by Parsoid. Parsoid always sets the width parameter
 			// for thumbnails.
+		} else {
+			// If a default width is provided by Parsoid, use the width which is smaller:
+			// file width or default width, unless it's a scalable vector
+			if ( $isDefault && !$file->isVectorized() && ( $hp['width'] > $width ) ) {
+				$hp['width'] = $width;
+			}
 		}
 
 		// Parser::makeImage() always sets this
@@ -151,11 +148,13 @@ class DataAccess extends IDataAccess {
 			$pageConfig->getPageLanguageBcp47()
 		);
 
+		$hp['requestProvenance'] = 'parser';
+
 		return $hp;
 	}
 
 	/** @inheritDoc */
-	public function getPageInfo( $pageConfigOrTitle, array $titles ): array {
+	public function getPageInfo( $pageConfigOrTitle, array $titles, bool $defaultLinkCaption = false ): array {
 		if ( $pageConfigOrTitle instanceof IPageConfig ) {
 			$context_title = Title::newFromLinkTarget(
 				$pageConfigOrTitle->getLinkTarget()
@@ -192,14 +191,14 @@ class DataAccess extends IDataAccess {
 				$titleObjs[$name] = $t;
 			}
 		}
-		$linkBatch = $this->linkBatchFactory->newLinkBatch( $titleObjs );
-		$linkBatch->setCaller( __METHOD__ );
-		$linkBatch->execute();
+		$this->linkBatchFactory->newLinkBatch( $titleObjs )
+			->setCaller( __METHOD__ )
+			->execute();
 
 		foreach ( $titleObjs as $obj ) {
 			$pdbk = $obj->getPrefixedDBkey();
 			$pagemap[$obj->getArticleID()] = $pdbk;
-			$classes[$pdbk] = $obj->isRedirect() ? 'mw-redirect' : '';
+			$classes[$pdbk] = $this->linkRenderer->getLinkClasses( $obj, $defaultLinkCaption );
 		}
 		$this->hookRunner->onGetLinkColours(
 			# $classes is passed by reference and mutated
@@ -232,7 +231,14 @@ class DataAccess extends IDataAccess {
 		foreach ( $files as $f ) {
 			$keys[] = $f[0];
 		}
-		$fileObjs = $this->repoGroup->findFiles( $keys );
+		// Use findFile() for a single lookup to take advantage of the WAN cache.
+		if ( count( $keys ) === 1 ) {
+			$key = $keys[0];
+			$file = $this->repoGroup->findFile( $key );
+			$fileObjs = $file ? [ $key => $file ] : [];
+		} else {
+			$fileObjs = $this->repoGroup->findFiles( $keys );
+		}
 
 		$ret = [];
 		foreach ( $files as $f ) {
@@ -258,9 +264,11 @@ class DataAccess extends IDataAccess {
 				'mime' => $file->getMimeType(),
 				'url' => $file->getFullUrl(),
 				'mustRender' => $file->mustRender(),
-				'badFile' => $this->badFileLookup->isBadFile( $filename, $page ),
+				'isVectorized' => $file->isVectorized(),
+				'badFile' => $this->badFileLookup->isBadFile( $file, $page ),
 				'timestamp' => $file->getTimestamp(),
 				'sha1' => $file->getSha1(),
+				'canonicaltitle' => $file->getTitle(),
 			];
 
 			$length = $file->getLength();
@@ -269,7 +277,9 @@ class DataAccess extends IDataAccess {
 			}
 
 			if ( isset( $dims['seek'] ) ) {
-				$dims['thumbtime'] = $dims['seek'];
+				// Parsoid sets this as int|float but TMH's validateParam
+				// expects it as a string
+				$dims['thumbtime'] = (string)$dims['seek'];
 			}
 
 			$txopts = $this->makeTransformOptions( $pageConfig, $file, $dims );
@@ -294,13 +304,16 @@ class DataAccess extends IDataAccess {
 					// UrlUtils::expand(), which wouldn't respect the wiki's
 					// protocol preferences -- instead it would use the
 					// protocol used for the API request.
-					if ( is_callable( [ $mto, 'getAPIData' ] ) ) {
-						$result['thumbdata'] = $mto->getAPIData( [ 'withhash' ] );
+					$getAPIData = [ $mto, 'getAPIData' ];
+					if ( is_callable( $getAPIData ) ) {
+						$result['thumbdata'] = $getAPIData( [ 'withhash' ] );
 					}
 
 					$result['thumburl'] = $mto->getUrl();
 					$result['thumbwidth'] = $mto->getWidth();
 					$result['thumbheight'] = $mto->getHeight();
+
+					$result['thumbattribs'] = $mto->getAttribs();
 				}
 			} else {
 				$result['thumberror'] = "Presumably, invalid parameters, despite validation.";
@@ -313,96 +326,281 @@ class DataAccess extends IDataAccess {
 	}
 
 	/**
+	 * Return information about blocked/rewritten external URLs.
+	 *
+	 * @param ISiteConfig $siteConfig
+	 * @param list<string> $hrefList The external URLs to query.
+	 * @param ParsoidLinkTarget $contextTitle The context title, for
+	 *   wgNoFollowNsExceptions lookups.
+	 * @return list<array{originalHref:string,href:?string,class:?string,rel:?string,title:?string}>
+	 *   Information about the external URL: the href can be rewritten
+	 *   or blocked (null), and optional class, title, and rel attributes can
+	 *   be added (if non-null).  The results are in the same order as
+	 *   the input $hrefList.
+	 */
+	public function getExternalUrlInfo(
+		ISiteConfig $siteConfig,
+		array $hrefList,
+		ParsoidLinkTarget $contextTitle
+	): array {
+		return array_map( function ( $href ) use ( $contextTitle ) {
+			$originalHref = $href;
+			$linkText = 'modifying link text not supported';
+			$linkHtml = 'modifying link HTML not supported';
+			$attribs = [];
+			/* First obtain the rel information. */
+			$rel = $this->linkRenderer->getExternalLinkRel( $href, $contextTitle );
+			if ( $rel !== null ) {
+				$attribs['rel'] = $rel;
+			}
+			/* Now allow other modifications via hook. */
+			$result = $this->hookRunner->onLinkerMakeExternalLink(
+				$href, $linkText, $linkHtml, $attribs, 'text'
+			);
+			if ( !$result ) {
+				wfDeprecated( "Parsoid does not support modifying link html", "1.46" );
+			}
+			$this->hookRunner->onLinkerMakeExternalLinkWithContext(
+				$href, $linkText, $attribs, 'text', $contextTitle
+			);
+			// Allow either array or string form for $attribs, but normalize
+			// to a single string.
+			$class = Html::expandClassList( $attribs['class'] ?? '' );
+			$rel = Html::expandClassList( $attribs['rel'] ?? '' );
+			return [
+				'originalHref' => $originalHref,
+				'href' => $href,
+				// Setting class/rel to '' is the same as not setting them
+				'class' => $class ?: null,
+				'rel' => $rel ?: null,
+				// Setting `title` to '' might be useful to override a default
+				'title' => $attribs['title'] ?? null,
+			];
+		}, $hrefList );
+	}
+
+	/**
 	 * Prepare MediaWiki's parser for preprocessing or extension tag parsing,
 	 * clearing its state if necessary.
+	 *
+	 * @note The caller is expected to call Parser::resetOutput() and
+	 * reset the watcher if needed on $pageConfig->getParserOptions()
+	 * as needed.
 	 *
 	 * @param IPageConfig $pageConfig
 	 * @param int $outputType
 	 * @return Parser
 	 */
-	private function prepareParser( IPageConfig $pageConfig, int $outputType ) {
+	private function prepareParser(
+		IPageConfig $pageConfig,
+		int $outputType,
+	) {
 		'@phan-var PageConfig $pageConfig'; // @var PageConfig $pageConfig
 		// Clear the state only when the PageConfig changes, so that Parser's internal caches can
 		// be retained. This should also provide better compatibility with extension tags.
 		$clearState = $this->previousPageConfig !== $pageConfig;
 		$this->previousPageConfig = $pageConfig;
+		$parserOptions = $pageConfig->getParserOptions();
+		$oldWatcher = $parserOptions->registerWatcher( null );
 		// Use the same legacy parser object for all calls to extension tag
 		// processing, for greater compatibility.
 		$this->parser ??= $this->parserFactory->create();
+		$this->parser->setUseParsoidFragments( true );
 		$this->parser->startExternalParse(
 			Title::newFromLinkTarget( $pageConfig->getLinkTarget() ),
-			$pageConfig->getParserOptions(),
+			$parserOptions,
 			$outputType, $clearState, $pageConfig->getRevisionId() );
-		$this->parser->resetOutput();
 
 		// Retain a PPFrame object between preprocess requests since it contains
 		// some useful caches.
 		if ( $clearState ) {
 			$this->ppFrame = $this->parser->getPreprocessor()->newFrame();
+			// If $clearState is true, then we've reset the parser output and
+			// clobbered the watcher on the parser options; restore the old
+			// one.
+			$parserOptions->registerWatcher( $oldWatcher );
 		}
 		return $this->parser;
 	}
 
-	/** @inheritDoc */
-	public function doPst( IPageConfig $pageConfig, string $wikitext ): string {
-		'@phan-var PageConfig $pageConfig'; // @var PageConfig $pageConfig
-		// This could use prepareParser(), but it's only called once per page,
-		// so it's not essential.
-		$titleObj = Title::newFromLinkTarget( $pageConfig->getLinkTarget() );
-		$user = $pageConfig->getParserOptions()->getUserIdentity();
-		$content = ContentHandler::makeContent( $wikitext, $titleObj, CONTENT_MODEL_WIKITEXT );
-		return $this->contentTransformer->preSaveTransform(
-			$content,
-			$titleObj,
-			$user,
-			$pageConfig->getParserOptions()
-		)->serialize();
+	/** @internal */
+	public function makeLimitReport(
+		IPageConfig $pageConfig,
+		ParserOptions $parserOptions,
+		ParserOutput $parserOutput
+	) {
+		$parser = $this->prepareParser( $pageConfig, Parser::OT_HTML );
+		// This next call doesn't touch $parser::$mParserOutput so we
+		// don't need to call Parser::resetOutput() here.
+		$parser->makeLimitReport( $parserOptions, $parserOutput );
 	}
 
 	/** @inheritDoc */
-	public function parseWikitext(
+	public function parseWikitextWithTitle(
 		IPageConfig $pageConfig,
 		ContentMetadataCollector $metadata,
-		string $wikitext
+		string|PFragment $wikitext,
+		?ParsoidLinkTarget $titleOverride = null,
+		?ParsoidExtensionAPI $extApi = null,
 	): string {
+		'@phan-var PageConfig $pageConfig'; // @var PageConfig $pageConfig
 		$parser = $this->prepareParser( $pageConfig, Parser::OT_HTML );
-		$html = $parser->parseExtensionTagAsTopLevelDoc( $wikitext );
+
 		// XXX: Ideally we will eventually have the legacy parser use our
 		// ContentMetadataCollector instead of having a new ParserOutput
-		// created (implicitly in ::prepareParser()/Parser::resetOutput() )
-		// which we then have to manually merge.
+		// created (in Parser::resetOutput() here) which we then have to
+		// manually merge.  On the other hand, this will let us precisely
+		// identify metadata added by $wikitext.
+		$parserOptions = $pageConfig->getParserOptions();
+		$oldWatcher = $parserOptions->registerWatcher( null );
+		$parser->resetOutput();
+
+		$wikitext = $this->parsoidToStrip( $wikitext, $parser );
+		$frame = false;
+		if ( $titleOverride !== null ) {
+			$frame = $this->ppFrame->newChild(
+				false, Title::newFromLinkTarget( $titleOverride )
+			);
+		}
+		$html = $parser->parseExtensionTagAsTopLevelDoc( $wikitext, $frame );
+		$html = $parser->getStripState()->unstripParsoid( $html, $extApi );
+		$html = Parser::extractBody( $html );
+
 		$out = $parser->getOutput();
-		$out->setRawText( $html );
 		$out->collectMetadata( $metadata ); # merges $out into $metadata
-		return Parser::extractBody( $out->getRawText() );
+		$parserOptions->registerWatcher( $oldWatcher );
+
+		return $html;
 	}
 
 	/** @inheritDoc */
 	public function preprocessWikitext(
 		IPageConfig $pageConfig,
 		ContentMetadataCollector $metadata,
-		string $wikitext
-	): string {
+		$wikitext
+	) {
+		'@phan-var PageConfig $pageConfig'; // @var PageConfig $pageConfig
+
 		$parser = $this->prepareParser( $pageConfig, Parser::OT_PREPROCESS );
+
+		// XXX: Ideally we will eventually have the legacy parser use our
+		// ContentMetadataCollector instead of having a new ParserOutput
+		// created (in Parser::resetOutput() here) which we then have to
+		// manually merge.  On the other hand, this will let us precisely
+		// identify metadata added by $wikitext.
+		$parserOptions = $pageConfig->getParserOptions();
+		$oldWatcher = $parserOptions->registerWatcher( null );
+		$parser->resetOutput();
+
+		$wikitext = $this->parsoidToStrip( $wikitext, $parser );
 		$this->hookRunner->onParserBeforePreprocess(
 			# $wikitext is passed by reference and mutated
 			$parser, $wikitext, $parser->getStripState()
 		);
-		$wikitext = $parser->replaceVariables( $wikitext, $this->ppFrame );
-		// FIXME (T289545): StripState markers protect content that need to be protected from further
-		// "wikitext processing". So, where the result has strip state markers, we actually
-		// need to tunnel this content through rather than unwrap and let it go through the
-		// rest of the parsoid pipeline. For example, some parser functions might return HTML
-		// not wikitext, and where the content might contain wikitext characters, we are now
-		// going to potentially mangle that output.
-		$wikitext = $parser->getStripState()->unstripBoth( $wikitext );
+		// New PFragment-based support (T374616)
+		$wikitext = $parser->replaceVariables(
+			$wikitext, $this->ppFrame, false, [
+				'parsoidTopLevelCall' => true,
+			]
+		);
 
-		// XXX: Ideally we will eventually have the legacy parser use our
-		// ContentMetadataCollector instead of having a new ParserOutput
-		// created (implicitly in ::prepareParser()/Parser::resetOutput() )
-		// which we then have to manually merge.
 		$out = $parser->getOutput();
 		$out->collectMetadata( $metadata ); # merges $out into $metadata
+		$parserOptions->registerWatcher( $oldWatcher );
+
+		return self::unstripForParsoid( $wikitext, $parser );
+	}
+
+	/**
+	 * Convert Parsoid PFragments to strip markers.
+	 */
+	public function parsoidToStrip( PFragment|string $wikitext, Parser $parser ): string {
+		if ( $wikitext instanceof PFragment ) {
+			$result = [];
+			$index = 1;
+			foreach ( $wikitext->split() as $fragment ) {
+				if ( is_string( $fragment ) ) {
+					$result[] = $fragment;
+				} else {
+					$marker = Parser::MARKER_PREFIX . '-parsoid-' .
+						sprintf( '%08X', $this->markerIndex++ ) .
+						Parser::MARKER_SUFFIX;
+					$parser->getStripState()->addParsoidOpaque(
+						$marker, $fragment
+					);
+					$result[] = $marker;
+				}
+			}
+			$wikitext = implode( $result );
+		}
+		return $wikitext;
+	}
+
+	/**
+	 * Where the result has strip state markers, tunnel this content
+	 * through Parsoid as a PFragment type.
+	 */
+	public static function unstripForParsoid( string $wikitext, Parser $parser ): string|PFragment {
+		// Temporary config flag while we test this functionality
+		$useExtTagPFragments = in_array(
+			'ExtTagPFragment',
+			MediaWikiServices::getInstance()->getMainConfig()
+				->get( MainConfigNames::ReturnExperimentalPFragmentTypes ),
+			true
+		);
+
+		$pieces = $parser->getStripState()->split(
+			$wikitext,
+			keepExtTag: $useExtTagPFragments,
+		);
+		if ( count( $pieces ) > 1 || ( $pieces[0]['type'] ?? null ) !== 'string' ) {
+			for ( $i = 0; $i < count( $pieces ); $i++ ) {
+				[ 'type' => $type, 'content' => $content ] = $pieces[$i];
+				if ( $type === 'string' ) {
+					// wikitext (could include extension tag snippets like <tag..>...</tag>)
+					$pieces[$i] = $content;
+				} elseif ( $type === 'parsoid' ) {
+					// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset
+					$pieces[$i] = $pieces[$i]['extra']; // replace w/ fragment
+				} elseif ( $type === 'nowiki' ) {
+					$extra = $pieces[$i]['extra'] ?? null;
+					// T388819: If this is from an actual <nowiki>, we
+					// wrap <span typeof="mw:Nowiki"> around $contents.
+					if ( $extra !== null ) {
+						$content = Html::rawElement( 'span', [
+							'typeof' => 'mw:Nowiki',
+						], $parser->getStripState()->unstripNoWiki( $content ) );
+					}
+					$pieces[$i] = $content ? HtmlPFragment::newFromHtmlString( $content, null ) : '';
+				} elseif ( $type === 'exttag' && $useExtTagPFragments ) {
+					$frame = $pieces[$i]['extra'] ?? null;
+					$sub = self::unstripForParsoid( $content, $parser );
+					$pieces[$i] = new ExtTagPFragment( $sub, $frame->getTitle() );
+				} else {
+					// T381709: technically this fragment should
+					// be subject to language conversion and some
+					// additional processing
+					$pieces[$i] = $content ? HtmlPFragment::newFromHtmlString( $content, null ) : '';
+				}
+			}
+			// Concatenate wikitext strings generated by extension tags,
+			// so that PFragment doesn't try to add <nowiki>s between
+			// the pieces to prevent token-gluing.
+			$result = [];
+			$wt = '';
+			foreach ( $pieces as $p ) {
+				if ( is_string( $p ) ) {
+					$wt .= $p;
+				} else {
+					$result[] = $wt;
+					$result[] = $p;
+					$wt = '';
+				}
+			}
+			$result[] = $wt;
+			// result will be a PFragment, no longer a string.
+			$wikitext = PFragment::fromSplitWt( $result );
+		}
 		return $wikitext;
 	}
 
@@ -419,7 +617,7 @@ class DataAccess extends IDataAccess {
 
 		// Use the PageConfig to take advantage of custom template
 		// fetch hooks like FlaggedRevisions, etc.
-		$revRecord = $pageConfig->fetchRevisionRecordOfTemplate( $titleObj );
+		$revRecord = $pageConfig->fetchRevisionRecordOfTemplate( $titleObj, $this->parser );
 
 		return $revRecord ? new PageContent( $revRecord ) : null;
 	}
@@ -437,7 +635,7 @@ class DataAccess extends IDataAccess {
 			$ret # value returned by reference
 		);
 
-		// Cast value to array since the hook returns this as a stdclass
+		// Cast value to array since the hook returns this as a stdClass
 		$tplData = $ret[$title] ?? null;
 		if ( $tplData ) {
 			// Deep convert to associative array
@@ -471,16 +669,25 @@ class DataAccess extends IDataAccess {
 		}
 
 		$revId = $pageConfig->getRevisionId();
-		$title = Title::newFromLinkTarget(
-			$pageConfig->getLinkTarget()
-		)->getPrefixedText();
-		$pageInfo = $this->getPageInfo( $pageConfig, [ $title ] );
-		$latest = $pageInfo[$title]['revId'];
+		if ( $revId === null ) {
+			// The revision is not saved yet. Do not look up the page here,
+			// because the page row can be missing (T432762).
+			return;
+		}
+		// Do not use getPageInfo() here. It gets the Title from the
+		// Title::newFromText() cache, and it keeps page fields (for example
+		// the redirect flag) in that Title. During a save, these fields can
+		// be out of date. Other code then gets the incorrect values from
+		// the cache (T432762). Use a new Title object instead.
+		$titleObj = Title::newFromLinkTarget(
+			$pageConfig->getLinkTarget(), Title::NEW_CLONE
+		);
+		$latest = $titleObj->getLatestRevID();
 
 		// Only send the request if it the latest revision
-		if ( $revId !== null && $revId === $latest ) {
+		if ( $revId === $latest ) {
 			$this->hookRunner->onParserLogLinterData(
-				$title, $revId, $lints
+				$titleObj->getPrefixedText(), $revId, $lints
 			);
 		}
 	}

@@ -3,6 +3,7 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Utils;
 
+use UtfNormal\Validator as UtfNormalValidator;
 use Wikimedia\Assert\Assert;
 use Wikimedia\IPUtils;
 use Wikimedia\Parsoid\Config\SiteConfig;
@@ -24,7 +25,7 @@ class Title implements LinkTarget {
 	/** @var string */
 	private $dbkey;
 
-	/** @var string */
+	/** @var ?string */
 	private $fragment;
 
 	// cached values of prefixed title/key
@@ -36,7 +37,7 @@ class Title implements LinkTarget {
 	 * @param string $key Page DBkey (with underscores, not spaces)
 	 * @param int $namespaceId
 	 * @param string $namespaceName (with spaces, not underscores)
-	 * @param ?string $fragment
+	 * @param ?string $fragment (null for no fragment)
 	 */
 	private function __construct(
 		string $interwiki, string $key, int $namespaceId, string $namespaceName, ?string $fragment = null
@@ -45,7 +46,7 @@ class Title implements LinkTarget {
 		$this->dbkey = $key;
 		$this->namespaceId = $namespaceId;
 		$this->namespaceName = $namespaceName;
-		$this->fragment = $fragment ?? '';
+		$this->fragment = $fragment;
 	}
 
 	public static function newFromText(
@@ -56,9 +57,18 @@ class Title implements LinkTarget {
 		}
 		$origTitle = $title;
 
+		// Title::newFromText() calls ::newFromTextThrow() which calls
+		// Sanitizer::decodeCharReferencesAndNormalize($title) here.
+		// We appear to ban char references in the title, see below.
+
+		// This check appears to be Parsoid-specific, but mirrors a check
+		// below done in TitleParser::splitTitleString().
 		if ( !mb_check_encoding( $title, 'UTF-8' ) ) {
 			throw new TitleException( "Bad UTF-8 in title \"$origTitle\"", 'title-invalid-utf8', $origTitle );
 		}
+
+		// Title::secureAndSplit() calls TitleParser::splitTitleString(),
+		// which the following code is from:
 
 		// Strip Unicode bidi override characters.
 		$title = preg_replace( '/[\x{200E}\x{200F}\x{202A}-\x{202E}]+/u', '', $title );
@@ -80,7 +90,7 @@ class Title implements LinkTarget {
 
 		// Initial colon indicates main namespace rather than specified default
 		// but should not create invalid {ns,title} pairs such as {0,Project:Foo}
-		if ( $title !== '' && $title[0] === ':' ) {
+		if ( str_starts_with( $title, ':' ) ) {
 			$title = ltrim( substr( $title, 1 ), '_' );
 			$defaultNs = 0;
 		}
@@ -94,7 +104,7 @@ class Title implements LinkTarget {
 
 		# Namespace or interwiki prefix
 		$prefixRegexp = "/^(.+?)_*:_*(.*)$/S";
-		// MediaWikiTitleCodec::splitTitleString wraps a loop around the
+		// TitleParser::splitTitleString wraps a loop around the
 		// next section, to allow it to repeat this prefix processing if
 		// an interwiki prefix is found which points at the local wiki.
 		$m = [];
@@ -131,12 +141,12 @@ class Title implements LinkTarget {
 
 				# We don't check for a redundant interwiki prefix to the
 				# local wiki, like core does here in
-				# MediaWikiTitleCodec::splitTitleString;
+				# TitleParser::splitTitleString;
 				# core then does a `continue` to repeat the processing
 
 				// If there's an initial colon after the interwiki, that also
 				// resets the default namespace
-				if ( $title !== '' && $title[0] === ':' ) {
+				if ( str_starts_with( $title, ':' ) ) {
 					$title = trim( substr( $title, 1 ), '_' );
 					$ns = 0;
 				}
@@ -148,10 +158,11 @@ class Title implements LinkTarget {
 		$fragment = null;
 		$fragmentIndex = strpos( $title, '#' );
 		if ( $fragmentIndex !== false ) {
-			$fragment = substr( $title, $fragmentIndex + 1 );
+			$fragment = str_replace( '_', ' ', substr( $title, $fragmentIndex + 1 ) );
 			$title = rtrim( substr( $title, 0, $fragmentIndex ), '_' );
 		}
 
+		// This is from TitleParser::getTitleInvalidRegex()
 		$illegalCharsRe = '/[^' . $siteConfig->legalTitleChars() . ']'
 			// URL percent encoding sequences interfere with the ability
 			// to round-trip titles -- you can't link to them consistently.
@@ -195,8 +206,14 @@ class Title implements LinkTarget {
 			);
 		}
 
-		if ( $interwiki === null && $siteConfig->namespaceCase( $ns ) === 'first-letter' ) {
-			$title = $siteConfig->ucfirst( $title );
+		# Normally, all wiki links are forced to have an initial capital letter so [[foo]]
+		# and [[Foo]] point to the same place.  Don't force it for interwikis, since the
+		# other site might be case-sensitive.
+		if ( $interwiki === null ) {
+			$title = UtfNormalValidator::toNFC( $title );
+			if ( $siteConfig->namespaceCase( $ns ) === 'first-letter' ) {
+				$title = $siteConfig->ucfirst( $title );
+			}
 		}
 
 		# Can't make a link to a namespace alone... "empty" local links can only be
@@ -205,12 +222,19 @@ class Title implements LinkTarget {
 			throw new TitleException( 'Empty title', 'title-invalid-empty', $title );
 		}
 
-		// This is from MediaWikiTitleCodec::splitTitleString() in core
+		// Allow IPv6 usernames to start with '::' by canonicalizing IPv6 titles.
+		// IP names are not allowed for accounts, and can only be referring to
+		// edits from the IP. Given '::' abbreviations and caps/lowercaps,
+		// there are numerous ways to present the same IP. Having sp:contribs scan
+		// them all is silly and having some show the edits and others not is
+		// inconsistent. Same for talk/userpages. Keep them normalized instead.
 		if ( $title !== '' && ( # T329690
 			$ns === $siteConfig->canonicalNamespaceId( 'user' ) ||
 			$ns === $siteConfig->canonicalNamespaceId( 'user_talk' )
 		) ) {
 			$title = IPUtils::sanitizeIP( $title );
+			// IPUtils::sanitizeIP return null only for bad input
+			'@phan-var string $title';
 		}
 
 		// Any remaining initial :s are illegal.
@@ -220,7 +244,7 @@ class Title implements LinkTarget {
 			);
 		}
 
-		// This is not in core's splitTitleString but matches
+		// This is not in core's TitleParser::splitTitleString but matches
 		// mediawiki-title's newFromText.
 		if ( $ns === $siteConfig->canonicalNamespaceId( 'special' ) ) {
 			$title = self::fixSpecialName( $siteConfig, $title );
@@ -238,23 +262,6 @@ class Title implements LinkTarget {
 	 */
 	public function getInterwiki(): string {
 		return $this->interwiki;
-	}
-
-	/**
-	 * Get the DBkey, prefixed with interwiki prefix if any.
-	 * This is Parsoid's convention, which differs from core;
-	 * use ::getDBkey() for a method compatible with core's
-	 * convention.
-	 *
-	 * @return string
-	 * @see ::getDBkey()
-	 * @deprecated
-	 */
-	public function getKey(): string {
-		if ( $this->interwiki ) {
-			return $this->interwiki . ':' . $this->dbkey;
-		}
-		return $this->dbkey;
 	}
 
 	/**
@@ -315,6 +322,22 @@ class Title implements LinkTarget {
 	}
 
 	/**
+	 * Get the prefixed title with underscores, plus any fragment
+	 * (part beginning with '#')
+	 *
+	 * @return string The prefixed title, with underscores, and the fragment, including '#'
+	 * @note This method is Parsoid-only and doesn't exist in mediawiki-core's
+	 *  Title class.
+	 */
+	public function getFullDBKey(): string {
+		$dbkey = $this->getPrefixedDBKey();
+		if ( $this->hasFragment() ) {
+			$dbkey .= '#' . $this->getFragment();
+		}
+		return $dbkey;
+	}
+
+	/**
 	 * Get the namespace ID
 	 * @return int
 	 */
@@ -329,6 +352,15 @@ class Title implements LinkTarget {
 	 */
 	public function getNamespaceName(): string {
 		return $this->namespaceName;
+	}
+
+	/**
+	 * Whether the link target has a fragment.
+	 *
+	 * @return bool
+	 */
+	public function hasFragment(): bool {
+		return $this->fragment !== null;
 	}
 
 	/**
@@ -395,6 +427,15 @@ class Title implements LinkTarget {
 	}
 
 	/**
+	 * Improved version of ::createFragmentTarget() that doesn't conflate
+	 * "empty fragment" with "no fragment".
+	 */
+	public function removeFragmentTarget(): self {
+		return $this->fragment === null ? $this :
+			new self( $this->interwiki, $this->dbkey, $this->namespaceId, $this->namespaceName, null );
+	}
+
+	/**
 	 * Convert LinkTarget from core (or other implementation) into a
 	 * Parsoid Title.
 	 *
@@ -418,7 +459,7 @@ class Title implements LinkTarget {
 			$linkTarget->getDBkey(),
 			$linkTarget->getNamespace(),
 			$namespaceName,
-			$linkTarget->getFragment()
+			$linkTarget->hasFragment() ? $linkTarget->getFragment() : null,
 		);
 	}
 }

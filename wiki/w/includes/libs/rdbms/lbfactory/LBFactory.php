@@ -1,27 +1,12 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms;
 
 use Exception;
 use Generator;
-use Liuggio\StatsdClient\Factory\StatsdDataFactoryInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use RuntimeException;
@@ -31,7 +16,9 @@ use Wikimedia\ObjectCache\EmptyBagOStuff;
 use Wikimedia\ObjectCache\WANObjectCache;
 use Wikimedia\RequestTimeout\CriticalSectionProvider;
 use Wikimedia\ScopedCallback;
-use Wikimedia\Stats\NullStatsdDataFactory;
+use Wikimedia\Stats\StatsFactory;
+use Wikimedia\Telemetry\NoopTracer;
+use Wikimedia\Telemetry\TracerInterface;
 
 /**
  * @see ILBFactory
@@ -47,8 +34,10 @@ abstract class LBFactory implements ILBFactory {
 	private $profiler;
 	/** @var TransactionProfiler */
 	private $trxProfiler;
-	/** @var StatsdDataFactoryInterface */
-	private $statsd;
+	/** @var TracerInterface */
+	private $tracer;
+	/** @var StatsFactory */
+	private $statsFactory;
 	/** @var LoggerInterface */
 	private $logger;
 	/** @var callable Error logger */
@@ -72,21 +61,19 @@ abstract class LBFactory implements ILBFactory {
 
 	/** @var array[] $aliases Map of (table => (dbname, schema, prefix) map) */
 	private $tableAliases = [];
-	/** @var string[] Map of (index alias => index) */
-	private $indexAliases = [];
 	/** @var DatabaseDomain[]|string[] Map of (domain alias => DB domain) */
 	protected $domainAliases = [];
 	/** @var array[] Map of virtual domain to array of cluster and domain */
 	protected array $virtualDomainsMapping = [];
-	/** @var string[] List of registered virtual domains */
-	protected array $virtualDomains = [];
+	/** @var array[] Map of (wiki ID => virtual domain mapping) for remote wikis */
+	protected array $remoteVirtualDomainsMapping = [];
 	/** @var callable[] */
 	private $replicationWaitCallbacks = [];
 
 	/** @var int|null Ticket used to delegate transaction ownership */
 	private $ticket;
-	/** @var string|false String if a requested DBO_TRX transaction round is active */
-	private $trxRoundId = false;
+	/** @var string|null Active explicit transaction round owner or null if none */
+	private $trxRoundFname = null;
 	/** @var string One of the ROUND_* class constants */
 	private $trxRoundStage = self::ROUND_CURSORY;
 	/** @var int Default replication wait timeout */
@@ -97,6 +84,8 @@ abstract class LBFactory implements ILBFactory {
 
 	/** @var string|null */
 	private $defaultGroup = null;
+	private bool $shuffleSharding = false;
+	private ?string $uniqueIdentifier = null;
 
 	private const ROUND_CURSORY = 'cursory';
 	private const ROUND_BEGINNING = 'within-begin';
@@ -119,10 +108,6 @@ abstract class LBFactory implements ILBFactory {
 		}
 	}
 
-	/**
-	 * @param array $conf
-	 * @return void
-	 */
 	protected function configure( array $conf ): void {
 		$this->localDomain = isset( $conf['localDomain'] )
 			? DatabaseDomain::newFromId( $conf['localDomain'] )
@@ -146,16 +131,19 @@ abstract class LBFactory implements ILBFactory {
 
 		$this->profiler = $conf['profiler'] ?? null;
 		$this->trxProfiler = $conf['trxProfiler'] ?? new TransactionProfiler();
-		$this->statsd = $conf['statsdDataFactory'] ?? new NullStatsdDataFactory();
+		$this->statsFactory = $conf['statsFactory'] ?? StatsFactory::newNull();
+		$this->tracer = $conf['tracer'] ?? new NoopTracer();
 
 		$this->csProvider = $conf['criticalSectionProvider'] ?? null;
 
 		$this->cliMode = $conf['cliMode'] ?? ( PHP_SAPI === 'cli' || PHP_SAPI === 'phpdbg' );
 		$this->agent = $conf['agent'] ?? '';
-		$this->defaultGroup = $conf['defaultGroup'] ?? null;
 		$this->replicationWaitTimeout = $this->cliMode ? 60 : 1;
 		$this->virtualDomainsMapping = $conf['virtualDomainsMapping'] ?? [];
-		$this->virtualDomains = $conf['virtualDomains'] ?? [];
+		$this->remoteVirtualDomainsMapping = $conf['remoteVirtualDomainsMapping'] ?? [];
+
+		$this->shuffleSharding = $conf['shuffleSharding'] ?? false;
+		$this->uniqueIdentifier = $conf['uniqueIdentifier'] ?? null;
 
 		static $nextTicket;
 		$this->ticket = $nextTicket = ( is_int( $nextTicket ) ? $nextTicket++ : mt_rand() );
@@ -226,6 +214,7 @@ abstract class LBFactory implements ILBFactory {
 		return $this->localDomain->getId();
 	}
 
+	/** @inheritDoc */
 	public function shutdown(
 		$flags = self::SHUTDOWN_NORMAL,
 		?callable $workCallback = null,
@@ -253,6 +242,7 @@ abstract class LBFactory implements ILBFactory {
 		$this->logger->debug( 'LBFactory shutdown completed' );
 	}
 
+	/** @inheritDoc */
 	public function getAllLBs() {
 		foreach ( $this->getLBsForOwner() as $lb ) {
 			yield $lb;
@@ -266,10 +256,11 @@ abstract class LBFactory implements ILBFactory {
 	 */
 	abstract protected function getLBsForOwner();
 
+	/** @inheritDoc */
 	public function flushReplicaSnapshots( $fname = __METHOD__ ) {
-		if ( $this->trxRoundId !== false && $this->trxRoundId !== $fname ) {
+		if ( $this->trxRoundFname !== null && $this->trxRoundFname !== $fname ) {
 			$this->logger->warning(
-				"$fname: transaction round '{$this->trxRoundId}' still running",
+				"$fname: transaction round '{$this->trxRoundFname}' still running",
 				[ 'exception' => new RuntimeException() ]
 			);
 		}
@@ -278,6 +269,7 @@ abstract class LBFactory implements ILBFactory {
 		}
 	}
 
+	/** @inheritDoc */
 	final public function beginPrimaryChanges( $fname = __METHOD__ ) {
 		$this->assertTransactionRoundStage( self::ROUND_CURSORY );
 		/** @noinspection PhpUnusedLocalVariableInspection */
@@ -288,13 +280,13 @@ abstract class LBFactory implements ILBFactory {
 		}
 
 		$this->trxRoundStage = self::ROUND_BEGINNING;
-		if ( $this->trxRoundId !== false ) {
+		if ( $this->trxRoundFname !== null ) {
 			throw new DBTransactionError(
 				null,
-				"$fname: transaction round '{$this->trxRoundId}' already started"
+				"$fname: transaction round '{$this->trxRoundFname}' already started"
 			);
 		}
-		$this->trxRoundId = $fname;
+		$this->trxRoundFname = $fname;
 		// Flush snapshots and appropriately set DBO_TRX on primary connections
 		foreach ( $this->getLBsForOwner() as $lb ) {
 			$lb->beginPrimaryChanges( $fname );
@@ -302,16 +294,17 @@ abstract class LBFactory implements ILBFactory {
 		$this->trxRoundStage = self::ROUND_CURSORY;
 	}
 
+	/** @inheritDoc */
 	final public function commitPrimaryChanges( $fname = __METHOD__, int $maxWriteDuration = 0 ) {
 		$this->assertTransactionRoundStage( self::ROUND_CURSORY );
 		/** @noinspection PhpUnusedLocalVariableInspection */
 		$scope = ScopedCallback::newScopedIgnoreUserAbort();
 
 		$this->trxRoundStage = self::ROUND_COMMITTING;
-		if ( $this->trxRoundId !== false && $this->trxRoundId !== $fname ) {
+		if ( $this->trxRoundFname !== null && $this->trxRoundFname !== $fname ) {
 			throw new DBTransactionError(
 				null,
-				"$fname: transaction round '{$this->trxRoundId}' still running"
+				"$fname: transaction round '{$this->trxRoundFname}' still running"
 			);
 		}
 		// Run pre-commit callbacks and suppress post-commit callbacks, aborting on failure
@@ -321,7 +314,7 @@ abstract class LBFactory implements ILBFactory {
 				$count += $lb->finalizePrimaryChanges( $fname );
 			}
 		} while ( $count > 0 );
-		$this->trxRoundId = false;
+		$this->trxRoundFname = null;
 		// Perform pre-commit checks, aborting on failure
 		foreach ( $this->getLBsForOwner() as $lb ) {
 			$lb->approvePrimaryChanges( $maxWriteDuration, $fname );
@@ -338,6 +331,8 @@ abstract class LBFactory implements ILBFactory {
 		$this->trxRoundStage = self::ROUND_CURSORY;
 		// Throw any last post-commit callback error
 		if ( $e instanceof Exception ) {
+			// FIXME: The possible checked exception types should be better documented
+			// @phan-suppress-next-line PhanThrowTypeMismatch
 			throw $e;
 		}
 
@@ -346,12 +341,13 @@ abstract class LBFactory implements ILBFactory {
 		}
 	}
 
+	/** @inheritDoc */
 	final public function rollbackPrimaryChanges( $fname = __METHOD__ ) {
 		/** @noinspection PhpUnusedLocalVariableInspection */
 		$scope = ScopedCallback::newScopedIgnoreUserAbort();
 
 		$this->trxRoundStage = self::ROUND_ROLLING_BACK;
-		$this->trxRoundId = false;
+		$this->trxRoundFname = null;
 		// Actually perform the rollback on all primary DB connections and revert DBO_TRX
 		foreach ( $this->getLBsForOwner() as $lb ) {
 			$lb->rollbackPrimaryChanges( $fname );
@@ -366,6 +362,7 @@ abstract class LBFactory implements ILBFactory {
 		}
 	}
 
+	/** @inheritDoc */
 	final public function flushPrimarySessions( $fname = __METHOD__ ) {
 		/** @noinspection PhpUnusedLocalVariableInspection */
 		$scope = ScopedCallback::newScopedIgnoreUserAbort();
@@ -385,10 +382,19 @@ abstract class LBFactory implements ILBFactory {
 		$fname = __METHOD__;
 		// Run all post-commit callbacks until new ones stop getting added
 		$e = null; // first callback exception
+		$iterations = 0;
 		do {
+			// Run any callbacks on tracked load balancers
 			foreach ( $this->getLBsForOwner() as $lb ) {
 				$ex = $lb->runPrimaryTransactionIdleCallbacks( $fname );
 				$e = $e ?: $ex;
+			}
+			// T392913: log and break when this method seems to be in an obviously broken loop
+			if ( ++$iterations >= 32 ) {
+				throw new DBTransactionError(
+					null,
+					"Aborting likely infinite callback loop due to unresolvable pending writes"
+				);
 			}
 		} while ( $this->hasPrimaryChanges() );
 		// Run all listener callbacks once
@@ -400,10 +406,13 @@ abstract class LBFactory implements ILBFactory {
 		return $e;
 	}
 
+	/** @inheritDoc */
 	public function hasTransactionRound() {
-		return ( $this->trxRoundId !== false );
+		// TODO: check for implicit rounds or rename and check for implicit rounds with writes?
+		return ( $this->trxRoundFname !== null );
 	}
 
+	/** @inheritDoc */
 	public function isReadyForRoundOperations() {
 		return ( $this->trxRoundStage === self::ROUND_CURSORY );
 	}
@@ -431,6 +440,7 @@ abstract class LBFactory implements ILBFactory {
 		}
 	}
 
+	/** @inheritDoc */
 	public function hasPrimaryChanges() {
 		foreach ( $this->getLBsForOwner() as $lb ) {
 			if ( $lb->hasPrimaryChanges() ) {
@@ -440,6 +450,7 @@ abstract class LBFactory implements ILBFactory {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function laggedReplicaUsed() {
 		foreach ( $this->getLBsForOwner() as $lb ) {
 			if ( $lb->laggedReplicaUsed() ) {
@@ -449,6 +460,7 @@ abstract class LBFactory implements ILBFactory {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function hasOrMadeRecentPrimaryChanges( $age = null ) {
 		foreach ( $this->getLBsForOwner() as $lb ) {
 			if ( $lb->hasOrMadeRecentPrimaryChanges( $age ) ) {
@@ -458,6 +470,7 @@ abstract class LBFactory implements ILBFactory {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function waitForReplication( array $opts = [] ) {
 		$opts += [
 			'timeout' => $this->replicationWaitTimeout,
@@ -510,6 +523,7 @@ abstract class LBFactory implements ILBFactory {
 		return !$failed;
 	}
 
+	/** @inheritDoc */
 	public function setWaitForReplicationListener( $name, ?callable $callback = null ) {
 		if ( $callback ) {
 			$this->replicationWaitCallbacks[$name] = $callback;
@@ -518,6 +532,7 @@ abstract class LBFactory implements ILBFactory {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getEmptyTransactionTicket( $fname ) {
 		if ( $this->hasPrimaryChanges() ) {
 			$this->logger->error(
@@ -531,11 +546,19 @@ abstract class LBFactory implements ILBFactory {
 		return $this->ticket;
 	}
 
+	/** @inheritDoc */
 	public function getPrimaryDatabase( $domain = false ): IDatabase {
 		return $this->getMappedDatabase( DB_PRIMARY, [], $domain );
 	}
 
-	public function getReplicaDatabase( $domain = false, $group = null ): IReadableDatabase {
+	/** @inheritDoc */
+	public function getAutoCommitPrimaryConnection( $domain = false ): IDatabase {
+		return $this->getLoadBalancer( $domain )
+			->getConnection( DB_PRIMARY, [], $this->getMappedDomain( $domain ), ILoadBalancer::CONN_TRX_AUTOCOMMIT );
+	}
+
+	/** @inheritDoc */
+	public function getReplicaDatabase( string|false $domain = false, $group = null ): IReadableDatabase {
 		if ( $group === null ) {
 			$groups = [];
 		} else {
@@ -544,8 +567,9 @@ abstract class LBFactory implements ILBFactory {
 		return $this->getMappedDatabase( DB_REPLICA, $groups, $domain );
 	}
 
+	/** @inheritDoc */
 	public function getLoadBalancer( $domain = false ): ILoadBalancer {
-		if ( $domain !== false && in_array( $domain, $this->virtualDomains ) ) {
+		if ( $domain !== false && str_starts_with( $domain, 'virtual-' ) ) {
 			if ( isset( $this->virtualDomainsMapping[$domain] ) ) {
 				$config = $this->virtualDomainsMapping[$domain];
 				if ( isset( $config['cluster'] ) ) {
@@ -569,15 +593,65 @@ abstract class LBFactory implements ILBFactory {
 	 * @param string|false $domain
 	 * @return IDatabase
 	 */
-	private function getMappedDatabase( $index, $groups, $domain ) {
-		if ( $domain !== false && in_array( $domain, $this->virtualDomains ) ) {
-			$dbDomain = $this->virtualDomainsMapping[$domain]['db'] ?? false;
-		} else {
-			$dbDomain = $domain;
-		}
-		return $this->getLoadBalancer( $domain )->getConnection( $index, $groups, $dbDomain );
+	private function getMappedDatabase( $index, $groups, string|false $domain ) {
+		return $this->getLoadBalancer( $domain )
+			->getConnection( $index, $groups, $this->getMappedDomain( $domain ) );
 	}
 
+	/**
+	 * @internal For installer and getMappedDatabase
+	 */
+	public function getMappedDomain( string|false $domain ): string|false {
+		if ( $domain !== false && str_starts_with( $domain, 'virtual-' ) ) {
+			return $this->virtualDomainsMapping[$domain]['db'] ?? false;
+		} else {
+			return $domain;
+		}
+	}
+
+	/**
+	 * Determine whether, after mapping, the domain refers to the main domain
+	 * of the local wiki.
+	 *
+	 * @internal for installer
+	 * @param string|false $domain
+	 * @return bool
+	 */
+	public function isLocalDomain( $domain ) {
+		if ( $domain !== false && str_starts_with( $domain, 'virtual-' ) ) {
+			if ( isset( $this->virtualDomainsMapping[$domain] ) ) {
+				$config = $this->virtualDomainsMapping[$domain];
+				if ( isset( $config['cluster'] ) ) {
+					// In an external cluster
+					return false;
+				}
+				$domain = $config['db'];
+			} else {
+				// Unconfigured virtual domain is always local
+				return true;
+			}
+		}
+		return $domain === false || $domain === $this->getLocalDomainID();
+	}
+
+	/**
+	 * Is the domain a virtual domain with a statically configured database name?
+	 *
+	 * @internal for installer
+	 * @param string|false $domain
+	 * @return bool
+	 */
+	public function isSharedVirtualDomain( $domain ) {
+		if ( $domain !== false
+			&& str_starts_with( $domain, 'virtual-' )
+			&& isset( $this->virtualDomainsMapping[$domain] )
+		) {
+			return $this->virtualDomainsMapping[$domain]['db'] !== false;
+		}
+		return false;
+	}
+
+	/** @inheritDoc */
 	final public function commitAndWaitForReplication( $fname, $ticket, array $opts = [] ) {
 		if ( $ticket !== $this->ticket ) {
 			$this->logger->error(
@@ -590,9 +664,9 @@ abstract class LBFactory implements ILBFactory {
 
 		// The transaction owner and any caller with the empty transaction ticket can commit
 		// so that getEmptyTransactionTicket() callers don't risk seeing DBTransactionError.
-		if ( $this->trxRoundId !== false && $fname !== $this->trxRoundId ) {
-			$this->logger->info( "$fname: committing on behalf of {$this->trxRoundId}" );
-			$fnameEffective = $this->trxRoundId;
+		if ( $this->trxRoundFname !== null && $fname !== $this->trxRoundFname ) {
+			$this->logger->info( "$fname: committing on behalf of {$this->trxRoundFname}" );
+			$fnameEffective = $this->trxRoundFname;
 		} else {
 			$fnameEffective = $fname;
 		}
@@ -610,6 +684,16 @@ abstract class LBFactory implements ILBFactory {
 
 	public function disableChronologyProtection() {
 		$this->chronologyProtector->setEnabled( false );
+	}
+
+	public function setDefaultGroupName( string $defaultGroup ): void {
+		// for future LBs
+		$this->defaultGroup = $defaultGroup;
+
+		// For existing LBs
+		foreach ( $this->getLBsForOwner() as $lb ) {
+			$lb->setDefaultGroupName( $defaultGroup );
+		}
 	}
 
 	/**
@@ -633,48 +717,47 @@ abstract class LBFactory implements ILBFactory {
 			'wanCache' => $this->wanCache,
 			'profiler' => $this->profiler,
 			'trxProfiler' => $this->trxProfiler,
+			'tracer' => $this->tracer,
 			'logger' => $this->logger,
 			'errorLogger' => $this->errorLogger,
 			'deprecationLogger' => $this->deprecationLogger,
-			'statsdDataFactory' => $this->statsd,
+			'statsFactory' => $this->statsFactory,
 			'cliMode' => $this->cliMode,
 			'agent' => $this->agent,
 			'defaultGroup' => $this->defaultGroup,
 			'chronologyProtector' => $this->chronologyProtector,
 			'roundStage' => $initStage,
-			'criticalSectionProvider' => $this->csProvider
+			'criticalSectionProvider' => $this->csProvider,
+			'shuffleSharding' => $this->shuffleSharding,
+			'uniqueIdentifier' => $this->uniqueIdentifier,
 		];
 	}
 
-	/**
-	 * @param ILoadBalancerForOwner $lb
-	 */
 	protected function initLoadBalancer( ILoadBalancerForOwner $lb ) {
-		if ( $this->trxRoundId !== false ) {
-			$lb->beginPrimaryChanges( $this->trxRoundId ); // set DBO_TRX
+		if ( $this->trxRoundFname !== null ) {
+			$lb->beginPrimaryChanges( $this->trxRoundFname ); // set DBO_TRX
 		}
 
 		$lb->setTableAliases( $this->tableAliases );
-		$lb->setIndexAliases( $this->indexAliases );
 		$lb->setDomainAliases( $this->domainAliases );
 	}
 
+	/** @inheritDoc */
 	public function setTableAliases( array $aliases ) {
 		$this->tableAliases = $aliases;
 	}
 
-	public function setIndexAliases( array $aliases ) {
-		$this->indexAliases = $aliases;
-	}
-
+	/** @inheritDoc */
 	public function setDomainAliases( array $aliases ) {
 		$this->domainAliases = $aliases;
 	}
 
+	/** @inheritDoc */
 	public function getTransactionProfiler(): TransactionProfiler {
 		return $this->trxProfiler;
 	}
 
+	/** @inheritDoc */
 	public function setLocalDomainPrefix( $prefix ) {
 		$this->localDomain = new DatabaseDomain(
 			$this->localDomain->getDatabase(),
@@ -687,6 +770,7 @@ abstract class LBFactory implements ILBFactory {
 		}
 	}
 
+	/** @inheritDoc */
 	public function redefineLocalDomain( $domain ) {
 		$this->closeAll( __METHOD__ );
 
@@ -697,6 +781,7 @@ abstract class LBFactory implements ILBFactory {
 		}
 	}
 
+	/** @inheritDoc */
 	public function closeAll( $fname = __METHOD__ ) {
 		/** @noinspection PhpUnusedLocalVariableInspection */
 		$scope = ScopedCallback::newScopedIgnoreUserAbort();
@@ -706,10 +791,12 @@ abstract class LBFactory implements ILBFactory {
 		}
 	}
 
+	/** @inheritDoc */
 	public function setAgentName( $agent ) {
 		$this->agent = $agent;
 	}
 
+	/** @inheritDoc */
 	public function hasStreamingReplicaServers() {
 		foreach ( $this->getLBsForOwner() as $lb ) {
 			if ( $lb->hasStreamingReplicaServers() ) {
@@ -719,6 +806,7 @@ abstract class LBFactory implements ILBFactory {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function setDefaultReplicationWaitTimeout( $seconds ) {
 		$old = $this->replicationWaitTimeout;
 		$this->replicationWaitTimeout = max( 1, (int)$seconds );
@@ -731,11 +819,80 @@ abstract class LBFactory implements ILBFactory {
 	 */
 	private function assertTransactionRoundStage( $stage ) {
 		if ( $this->trxRoundStage !== $stage ) {
-			$transactionName = $this->trxRoundId ?: '<unknown>';
+			$transactionName = $this->trxRoundFname ?? '<unknown>';
 			throw new DBTransactionError(
 				null,
 				"Transaction '$transactionName' round stage must be '$stage' (not '{$this->trxRoundStage}')"
 			);
 		}
+	}
+
+	/** @inheritDoc */
+	public function getRemotePrimaryDatabase( $wikiId, $virtualDomain ): IDatabase {
+		return $this->getRemoteDatabase( ILoadBalancer::DB_PRIMARY, $wikiId, $virtualDomain );
+	}
+
+	/** @inheritDoc */
+	public function getRemoteReplicaDatabase( $wikiId, $virtualDomain, $group = null ): IReadableDatabase {
+		return $this->getRemoteDatabase( ILoadBalancer::DB_REPLICA, $wikiId, $virtualDomain, $group );
+	}
+
+	/**
+	 * Helper method to get a remote database connection.
+	 *
+	 * @param int $index
+	 * @param string|false $wikiId
+	 * @param string|false $virtualDomain
+	 * @param mixed $group
+	 * @return IDatabase
+	 */
+	private function getRemoteDatabase( int $index, $wikiId, $virtualDomain, $group = null ): IDatabase {
+		$groups = $group !== null ? [ $group ] : [];
+
+		// Fall back to local wiki if wikiId is false or the local domain ID
+		if ( $this->isLocalDomain( $wikiId ) ) {
+			return $this->getMappedDatabase( $index, $groups, $virtualDomain );
+		}
+
+		// Fall back to external wiki if no remote mapping is configured
+		if ( !isset( $this->remoteVirtualDomainsMapping[$wikiId] ) ) {
+			return $this->getMappedDatabase( $index, $groups, $wikiId );
+		}
+
+		$wikiMapping = $this->remoteVirtualDomainsMapping[$wikiId];
+
+		// Fall back to external wiki if the specific virtual domain is not configured
+		if ( !isset( $wikiMapping[$virtualDomain] ) ) {
+			return $this->getMappedDatabase( $index, $groups, $wikiId );
+		}
+
+		$config = $wikiMapping[$virtualDomain];
+		$dbDomain = $config['db'] ?? false;
+		$cluster = $config['cluster'] ?? null;
+
+		if ( $dbDomain === false ) {
+			// A "db" of false would resolve to the *caller's own* local domain (see
+			// LoadBalancer::resolveDomainInstance()), not to a database belonging to $wikiId.
+			// That is never correct for a remote mapping entry, so this is almost certainly
+			// misconfiguration: the "db" key must name the remote wiki's actual database.
+			$this->logger->warning(
+				'{method}: remoteVirtualDomainsMapping entry for wiki \'{wikiId}\', ' .
+					'virtual domain \'{virtualDomain}\' has no "db" set; ' .
+					'this will resolve to the local domain of the calling wiki, not \'{wikiId}\'',
+				[
+					'method' => __METHOD__,
+					'wikiId' => $wikiId,
+					'virtualDomain' => $virtualDomain,
+				]
+			);
+		}
+
+		if ( $cluster !== null ) {
+			$lb = $this->getExternalLB( $cluster );
+		} else {
+			$lb = $this->getMainLB( $dbDomain );
+		}
+
+		return $lb->getConnection( $index, $groups, $dbDomain );
 	}
 }

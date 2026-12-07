@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -35,7 +21,6 @@ use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Wikimedia\LightweightObjectStore\ExpirationAwareness;
-use Wikimedia\LightweightObjectStore\StorageAwareness;
 use Wikimedia\ScopedCallback;
 use Wikimedia\Stats\StatsFactory;
 
@@ -83,7 +68,6 @@ use Wikimedia\Stats\StatsFactory;
  */
 abstract class BagOStuff implements
 	ExpirationAwareness,
-	StorageAwareness,
 	IStoreKeyEncoder,
 	LoggerAwareInterface
 {
@@ -110,6 +94,57 @@ abstract class BagOStuff implements
 	/** @var float|null */
 	private $wallClockOverride;
 
+	/** Storage operation succeeded, or no operation was performed. Exposed via getLastError(). */
+	public const ERR_NONE = 0;
+	/** Storage operation failed to yield a complete response. */
+	public const ERR_NO_RESPONSE = 1;
+	/** Storage operation could not establish a connection. */
+	public const ERR_UNREACHABLE = 2;
+	/** Storage operation failed due to usage limitations or an I/O error. */
+	public const ERR_UNEXPECTED = 3;
+
+	/**
+	 * Key in getQoS() for durability of storage writes.
+	 *
+	 * This helps middleware distinguish between different kinds of BagOStuff
+	 * implementations, without hardcoding class names, and in a way that works
+	 * even through a wrapper like CachedBagOStuff, MultiWriteBagOStuff, or
+	 * WANObjectCache.
+	 *
+	 * Value must be a QOS_DURABILITY_ constant, where higher means stronger.
+	 *
+	 * Example use cases:
+	 *
+	 * - SqlBlobStore::getCacheTTL, skip main cache if the cache is also sql-based.
+	 * - MediumSpecificBagOStuff::unlock, use stricter logic if the lock is known
+	 *   to be stored in the current process.
+	 *
+	 * @see BagOStuff::getQoS
+	 */
+	public const ATTR_DURABILITY = 2;
+	/** Storage is disabled or never saves data, not even temporarily (EmptyBagOStuff). */
+	public const QOS_DURABILITY_NONE = 1;
+	/** Storage survives in memory until the end of the current request or CLI process (HashBagOStuff). */
+	public const QOS_DURABILITY_SCRIPT = 2;
+	/** Storage survives in memory until a shared service is restarted (e.g. MemcachedBagOStuff). */
+	public const QOS_DURABILITY_SERVICE = 3;
+	/**
+	 * Storage survives on disk on a best-effort basis (e.g. RedisBagOStuff).
+	 *
+	 * Very recent writes may be lost when the service is restarted, because the storage
+	 * service is not expected to synchronously flush to disk (fsync), and writes are not
+	 * expected to be replicated in case of server maintenance or replacement.
+	 */
+	public const QOS_DURABILITY_DISK = 4;
+	/**
+	 * Storage survives on disk with high availability (SqlBagOStuff).
+	 *
+	 * Writes typically wait for flush to disk and/or have replication.
+	 */
+	public const QOS_DURABILITY_RDBMS = 5;
+	/** Generic "unknown" value; useful for comparisons (always "good enough") */
+	public const QOS_UNKNOWN = INF;
+
 	/** Bitfield constants for get()/getMulti(); these are only advisory */
 	/** If supported, avoid reading stale data due to replication */
 	public const READ_LATEST = 1;
@@ -121,14 +156,10 @@ abstract class BagOStuff implements
 	public const WRITE_CACHE_ONLY = 8;
 	/** Allow partitioning of the value if it is a large string */
 	public const WRITE_ALLOW_SEGMENTS = 16;
-	/**
-	 * Delete all the segments if the value is partitioned
-	 * @deprecated since 1.43 Use WRITE_ALLOW_SEGMENTS instead.
-	 */
-	public const WRITE_PRUNE_SEGMENTS = self::WRITE_ALLOW_SEGMENTS;
+
 	/**
 	 * If supported, do not block on write operation completion; instead, treat writes as
-	 * succesful based on whether they could be buffered. When using this flag with methods
+	 * successful based on whether they could be buffered. When using this flag with methods
 	 * that yield item values, the boolean "true" will be used as a placeholder. The next
 	 * blocking operation (e.g. typical read) will trigger a flush of the operation buffer.
 	 */
@@ -161,12 +192,13 @@ abstract class BagOStuff implements
 	 *
 	 * @param array $params Parameters include:
 	 *   - keyspace: Keyspace to use for keys in makeKey(). [Default: "local"]
-	 *   - asyncHandler: Callable to use for scheduling tasks after the web request ends.
-	 *      In CLI mode, it should run the task immediately. [Default: null]
-	 *   - stats: IStatsdDataFactory instance. [optional]
+	 *   - stats: StatsFactory instance. [optional]
 	 *   - logger: \Psr\Log\LoggerInterface instance. [optional]
+	 *   - asyncHandler: Callable to use for scheduling tasks after the web request ends.
+	 *       In CLI mode, it should run the task immediately. [Default: null]
 	 *
-	 * @phan-param array{keyspace?:string,logger?:\Psr\Log\LoggerInterface,asyncHandler?:callable} $params
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @phan-param array{keyspace?:string,stats?:\Wikimedia\Stats\StatsFactory,logger?:\Psr\Log\LoggerInterface,asyncHandler?:callable} $params
 	 */
 	public function __construct( array $params = [] ) {
 		$this->keyspace = $params['keyspace'] ?? 'local';
@@ -184,7 +216,7 @@ abstract class BagOStuff implements
 	 *
 	 * @return void
 	 */
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
 	}
 
@@ -364,10 +396,10 @@ abstract class BagOStuff implements
 	 * @param int $exptime Lock time-to-live [optional]; 1 day maximum
 	 * @param string $rclass Allow reentry if set and the current lock used this value
 	 *
-	 * @return ScopedCallback|null Returns null on failure
 	 * @since 1.26
 	 */
-	final public function getScopedLock( $key, $timeout = 6, $exptime = 30, $rclass = '' ) {
+	#[\NoDiscard]
+	final public function getScopedLock( $key, $timeout = 6, $exptime = 30, $rclass = '' ): ?ScopedCallback {
 		$exptime = min( $exptime ?: INF, self::TTL_DAY );
 
 		if ( !$this->lock( $key, $timeout, $exptime, $rclass ) ) {
@@ -382,7 +414,7 @@ abstract class BagOStuff implements
 	/**
 	 * Delete all objects expiring before a certain date
 	 *
-	 * @param string|int $timestamp The reference date in MW or TS_UNIX format
+	 * @param string|int $timestamp The reference date in MW or TS::UNIX format
 	 * @param callable|null $progress Optional, a function which will be called
 	 *     regularly during long-running operations with the percentage progress
 	 *     as the first parameter. [optional]
@@ -508,17 +540,6 @@ abstract class BagOStuff implements
 	}
 
 	/**
-	 * Clear the "last error" registry
-	 *
-	 * @since 1.23
-	 * @deprecated Since 1.38, hard deprecated in 1.43
-	 */
-	public function clearLastError() {
-		wfDeprecated( __METHOD__, '1.38' );
-		$this->lastError = self::ERR_NONE;
-	}
-
-	/**
 	 * Set the "last error" registry due to a problem encountered during an attempted operation
 	 *
 	 * @param int $error BagOStuff:ERR_* constant
@@ -540,10 +561,8 @@ abstract class BagOStuff implements
 	 *
 	 * @see BagOStuff::makeKeyInternal
 	 * @since 1.27
-	 *
 	 * @param string $keygroup Key group component, should be under 48 characters.
 	 * @param string|int ...$components Additional, ordered, key components for entity IDs
-	 *
 	 * @return string Colon-separated, keyspace-prepended, ordered list of encoded components
 	 */
 	public function makeGlobalKey( $keygroup, ...$components ) {
@@ -571,10 +590,8 @@ abstract class BagOStuff implements
 	 *
 	 * @see BagOStuff::makeKeyInternal
 	 * @since 1.27
-	 *
 	 * @param string $keygroup Key group component, should be under 48 characters.
 	 * @param string|int ...$components Additional, ordered, key components for entity IDs
-	 *
 	 * @return string Colon-separated, keyspace-prepended, ordered list of encoded components
 	 */
 	public function makeKey( $keygroup, ...$components ) {
@@ -585,7 +602,6 @@ abstract class BagOStuff implements
 	 * Check whether a cache key is in the global keyspace
 	 *
 	 * @param string $key
-	 *
 	 * @return bool
 	 * @since 1.35
 	 */
@@ -661,9 +677,9 @@ abstract class BagOStuff implements
 	/**
 	 * Make a cache key for the given keyspace and components
 	 *
-	 * Subclasses may override this method in order to apply different escaping,
-	 * or to deal with size constraints (such as MemcachedBagOStuff). For example
-	 * by converting long components into hashes.
+	 * Subclasses may override this method to apply different escaping,
+	 * or to deal with size constraints (such as MemcachedBagOStuff).
+	 * For example, by converting long components into hashes.
 	 *
 	 * If you override this method, you MUST override ::requireConvertGenericKey()
 	 * to return true. This ensures that wrapping classes (e.g. MultiWriteBagOStuff)
@@ -673,7 +689,7 @@ abstract class BagOStuff implements
 	 * @since 1.27
 	 *
 	 * @param string $keyspace
-	 * @param string[]|int[] $components Key group and other components
+	 * @param string[]|int[]|null[] $components Key group and other components
 	 *
 	 * @return string
 	 */
@@ -685,7 +701,39 @@ abstract class BagOStuff implements
 		$key = $keyspace;
 		foreach ( $components as $component ) {
 			// Escape delimiter (":") and escape ("%") characters
-			$key .= ':' . strtr( $component, [ '%' => '%25', ':' => '%3A' ] );
+			$key .= ':' . strtr( $component ?? '', [ '%' => '%25', ':' => '%3A' ] );
+		}
+
+		return $key;
+	}
+
+	/**
+	 * Re-format a cache key that is too long.
+	 *
+	 * @since 1.45
+	 * @see BagOStuff::makeKeyInternal
+	 * @param string $key
+	 * @param int $maxLength
+	 * @return string
+	 */
+	protected function makeFallbackKey( string $key, int $maxLength ) {
+		if ( strlen( $key ) > $maxLength ) {
+			// Components are "<0=keyspace>:<1=keygroup>:<others...>"
+			$components = str_replace( [ '%3A', '%25' ], [ ':', '%' ], explode( ':', $key ) );
+			if ( count( $components ) < 2 ) {
+				throw new InvalidArgumentException( 'Key lacks keyspace' );
+			}
+
+			// Prefer to preserve the keygroup for statistics.
+			// Try "mywiki:mykeygroup:#<64-char hash>"
+			// This gives 138 chars (205-64-3) for the keyspace and keygroup.
+			$hash = hash( 'sha256', $key );
+			$key = $components[0] . ':' . $components[1] . ':#' . $hash;
+			if ( strlen( $key ) > $maxLength ) {
+				// Try "mywiki:BagOStuff-long-key:##<64-char hash>"
+				// Might be legacy code that passes a long string as the key without a keygroup.
+				$key = $components[0] . ':BagOStuff-long-key:##' . $hash;
+			}
 		}
 
 		return $key;

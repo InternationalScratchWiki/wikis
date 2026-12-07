@@ -9,22 +9,25 @@ use Wikimedia\Parsoid\Config\Env;
 use Wikimedia\Parsoid\Config\PageConfig;
 use Wikimedia\Parsoid\Config\SiteConfig;
 use Wikimedia\Parsoid\Core\ContentMetadataCollector;
-use Wikimedia\Parsoid\Core\ContentMetadataCollectorStringSets as CMCSS;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\DomSourceRange;
 use Wikimedia\Parsoid\Core\MediaStructure;
 use Wikimedia\Parsoid\Core\Sanitizer;
+use Wikimedia\Parsoid\Core\SourceRange;
+use Wikimedia\Parsoid\Core\SourceString;
 use Wikimedia\Parsoid\DOM\Document;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
+use Wikimedia\Parsoid\Fragments\PFragment;
+use Wikimedia\Parsoid\Fragments\WikitextPFragment;
 use Wikimedia\Parsoid\Html2Wt\ConstrainedText\WikiLinkText;
 use Wikimedia\Parsoid\Html2Wt\LinkHandlerUtils;
 use Wikimedia\Parsoid\Html2Wt\SerializerState;
 use Wikimedia\Parsoid\NodeData\DataMwError;
 use Wikimedia\Parsoid\Tokens\KV;
-use Wikimedia\Parsoid\Tokens\SourceRange;
 use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
+use Wikimedia\Parsoid\Utils\DiffDOMUtils;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PipelineUtils;
@@ -97,7 +100,7 @@ class ParsoidExtensionAPI {
 		$this->wt2htmlOpts = $options['wt2html'] ?? null;
 		$this->html2wtOpts = $options['html2wt'] ?? null;
 		$this->serializerState = $this->html2wtOpts['state'] ?? null;
-		$this->frame = $this->wt2htmlOpts['frame'] ?? null;
+		$this->frame = $this->wt2htmlOpts['frame'] ?? $env->topFrame;
 		$this->extTag = $this->wt2htmlOpts['extTag'] ?? null;
 	}
 
@@ -114,13 +117,18 @@ class ParsoidExtensionAPI {
 	 * with the localized message.  See T266666
 	 *
 	 * @unstable
-	 * @param string $key
+	 * @param DataMwError|string $key
 	 * @param mixed ...$params
 	 * @return DocumentFragment
 	 */
-	public function pushError( string $key, ...$params ): DocumentFragment {
-		$this->errors[] = new DataMwError( $key, $params );
-		return WTUtils::createInterfaceI18nFragment( $this->getTopLevelDoc(), $key, $params );
+	public function pushError( DataMwError|string $key, ...$params ): DocumentFragment {
+		$err = $key instanceof DataMwError ? $key : new DataMwError( $key, $params );
+		$this->errors[] = $err;
+		$domFragment = WTUtils::createInterfaceI18nFragment( $this->getTopLevelDoc(), $err->key, $params );
+		$i18nFrag = $domFragment->firstChild;
+		'@phan-var Element $i18nFrag'; // @var Element $firstNode
+		$i18nFrag->setAttribute( 'class', 'error' );
+		return $domFragment;
 	}
 
 	/**
@@ -197,6 +205,7 @@ class ParsoidExtensionAPI {
 	 * The use of this method is discouraged; use ::addPageContentI18nAttribute(...) and
 	 * ::addInterfaceI18nAttribute(...) where possible rather than, respectively,
 	 * ::addLangI18nAttribute(..., $wgContLang, ...) and ::addLangI18nAttribute(..., $wgLang, ...).
+	 *
 	 * @param Element $element element on which to add internationalization information
 	 * @param Bcp47Code $lang language in which the  attribute will be localized
 	 * @param string $name name of the attribute whose value will be localized
@@ -205,7 +214,7 @@ class ParsoidExtensionAPI {
 	 */
 	public function addLangI18nAttribute(
 		Element $element, Bcp47Code $lang, string $name, string $key, array $params
-	) {
+	): void {
 		WTUtils::addLangI18nAttribute( $element, $lang, $name, $key, $params );
 	}
 
@@ -223,7 +232,7 @@ class ParsoidExtensionAPI {
 	 * @return Document
 	 */
 	public function getTopLevelDoc(): Document {
-		return $this->env->topLevelDoc;
+		return $this->env->getTopLevelDoc();
 	}
 
 	/**
@@ -235,7 +244,7 @@ class ParsoidExtensionAPI {
 	 * @return string
 	 */
 	public function newAboutId(): string {
-		return $this->env->newAboutId();
+		return DOMDataUtils::getBag( $this->getTopLevelDoc() )->newAboutId();
 	}
 
 	/**
@@ -306,6 +315,7 @@ class ParsoidExtensionAPI {
 	/**
 	 * Are we parsing for a preview?
 	 * FIXME: Right now, we never do; when we do, this needs to be modified to reflect reality
+	 *
 	 * @unstable
 	 * @return bool
 	 */
@@ -334,22 +344,50 @@ class ParsoidExtensionAPI {
 	}
 
 	/**
-	 * Get the content DOM corresponding to an id
-	 * @param string $contentId
+	 * Get the content DOM corresponding to an id or an Element
+	 * @param string|Element $contentIdOrElement
 	 * @return DocumentFragment
 	 */
-	public function getContentDOM( string $contentId ): DocumentFragment {
-		return $this->env->getDOMFragment( $contentId );
+	public function getContentDOM( $contentIdOrElement ): DocumentFragment {
+		if ( $contentIdOrElement instanceof Element ) {
+			return WTUtils::getDOMFragmentContents( $contentIdOrElement );
+		}
+		// Back-compat for old code which passes a string ID.
+		$bag = DOMDataUtils::getBag( $this->getTopLevelDoc() );
+		$nd = $bag->getObject( (int)$contentIdOrElement );
+		return $nd->parsoid->html;
 	}
 
+	/**
+	 * @deprecated since 0.22; use ::clearContentId() instead
+	 */
 	public function clearContentDOM( string $contentId ): void {
-		$this->env->removeDOMFragment( $contentId );
+		// Can't hard-deprecate this until Cite is rewritten to use
+		// getContentDOM/clearContentId instead of
+		// getContentId/clearContentDOM.
+		/* does nothing */
+	}
+
+	/**
+	 * Get an ID from a Node which is storing a DOMFragment, which can
+	 * be passed to ::getContentDOM() to retrieve the DOMFragment.
+	 * @deprecated since 0.22; use ::getContentDOM() instead
+	 */
+	public function getContentId( Element $node ): string {
+		return DOMCompat::getAttribute( $node, DOMDataUtils::DATA_OBJECT_ATTR_NAME );
+	}
+
+	/**
+	 * Remove the DOMFragment referenced from this node.
+	 */
+	public function clearContentId( Element $node ): void {
+		WTUtils::getDOMFragmentContents( $node, clearAfter: true );
 	}
 
 	/**
 	 * Parse wikitext to DOM
 	 *
-	 * @param string $wikitext
+	 * @param string|PFragment $wikitextOrPFragment
 	 * @param array $opts
 	 * - srcOffsets
 	 * - processInNewFrame
@@ -363,28 +401,40 @@ class ParsoidExtensionAPI {
 	 * @return DocumentFragment
 	 */
 	public function wikitextToDOM(
-		string $wikitext, array $opts, bool $sol
+		$wikitextOrPFragment, array $opts, bool $sol
 	): DocumentFragment {
-		if ( $wikitext === '' ) {
+		if ( is_string( $wikitextOrPFragment ) ) {
+			$srcOffsets = $opts['srcOffsets'] ?? null;
+			if ( $srcOffsets !== null && !$srcOffsets instanceof DomSourceRange ) {
+				$srcOffsets = DomSourceRange::fromTsr( $srcOffsets );
+			}
+			$pFragment = WikitextPFragment::newFromWt(
+				$wikitextOrPFragment, $srcOffsets
+			);
+		} else {
+			$pFragment = $wikitextOrPFragment;
+		}
+		if ( $pFragment->isEmpty() ) {
 			$domFragment = $this->getTopLevelDoc()->createDocumentFragment();
 		} else {
 			// Parse content to DOM and pass DOM-fragment token back to the main pipeline.
 			// The DOM will get unwrapped and integrated  when processing the top level document.
+			[
+				'frame' => $frame,
+				'wikitext' => $wikitext,
+				'srcOffsets' => $srcOffsets,
+			] = PipelineUtils::preparePFragment(
+				$this->env, $this->frame, $pFragment, $opts
+			);
 			$parseOpts = $opts['parseOpts'] ?? [];
-			$srcOffsets = $opts['srcOffsets'] ?? null;
-			$frame = $this->frame;
-			if ( !empty( $opts['processInNewFrame'] ) ) {
-				$frame = $frame->newChild( $frame->getTitle(), [], $wikitext );
-				$srcOffsets = new SourceRange( 0, strlen( $wikitext ) );
-			}
 			$domFragment = PipelineUtils::processContentInPipeline(
 				$this->env, $frame, $wikitext,
 				[
 					// Full pipeline for processing content
 					'pipelineType' => 'wikitext-to-fragment',
 					'pipelineOpts' => [
-						'expandTemplates' => true,
-						'extTag' => $parseOpts['extTag'],
+						'expandTemplates' => $parseOpts['expandTemplates'] ?? true,
+						'extTag' => $parseOpts['extTag'] ?? null,
 						'extTagOpts' => $parseOpts['extTagOpts'] ?? null,
 						'inTemplate' => $this->inTemplate(),
 						'inlineContext' => ( $parseOpts['context'] ?? '' ) === 'inline',
@@ -403,7 +453,7 @@ class ParsoidExtensionAPI {
 			}
 
 			if ( $dsrFn ) {
-				ContentUtils::shiftDSR( $this->env, $domFragment, $dsrFn, $this );
+				ContentUtils::shiftDSR( $this->env, $domFragment, $dsrFn );
 			}
 		}
 		return $domFragment;
@@ -428,7 +478,7 @@ class ParsoidExtensionAPI {
 	 *   - extTag
 	 *   - extTagOpts
 	 *   - context
-	 * @return DocumentFragment
+	 * @return DocumentFragment "prepared and loaded"
 	 */
 	public function extTagToDOM(
 		array $extArgs, string $wikitext, array $opts
@@ -453,12 +503,7 @@ class ParsoidExtensionAPI {
 			// Sanitize args and set on the wrapper
 			Sanitizer::applySanitizedArgs( $this->env->getSiteConfig(), $wrapper, $extArgs );
 
-			// Mark empty content DOMs
-			if ( $wikitext === '' ) {
-				DOMDataUtils::getDataParsoid( $wrapper )->empty = true;
-			}
-
-			if ( !empty( $this->extTag->isSelfClosed() ) ) {
+			if ( $this->extTag->isSelfClosed() ) {
 				DOMDataUtils::getDataParsoid( $wrapper )->selfClose = true;
 			}
 		}
@@ -588,6 +633,25 @@ class ParsoidExtensionAPI {
 	}
 
 	/**
+	 * Updates all arguments, similar to findAndUpdateArg, but applies the closure to all arguments
+	 * @param KV[] &$extArgs Array of extension args
+	 * @param ?Closure $updater $updater will get the existing string value
+	 *    for the key and value of the arg and is expected to return an updated value.
+	 */
+	public function updateAllArgs( array &$extArgs, ?Closure $updater = null ): void {
+		if ( !$updater ) {
+			return;
+		}
+		foreach ( $extArgs as $i => $kv ) {
+			$k = TokenUtils::tokensToString( $kv->k );
+			$val = $kv->v;
+			$kv = clone $kv;
+			$kv->v = $updater( $k, TokenUtils::tokensToString( $val ) );
+			$extArgs[$i] = $kv;
+		}
+	}
+
+	/**
 	 * This method adds a new argument to the extension args array
 	 * @param KV[] &$extArgs
 	 * @param string $key
@@ -611,23 +675,23 @@ class ParsoidExtensionAPI {
 
 	/**
 	 * Extensions might be interested in examining (their) content embedded
-	 * in data-mw attributes that don't otherwise show up in the DOM.
+	 * in attributes that don't otherwise show up in the DOM.
 	 *
 	 * Ex: inline media captions that aren't rendered, language variant markup,
 	 *     attributes that are transcluded. More scenarios might be added later.
 	 *
 	 * @param Element $elt The node whose data attributes need to be examined
-	 * @param Closure $proc The processor that will process the embedded HTML
-	 *        Signature: (string) -> string
-	 *        This processor will be provided the HTML string as input
-	 *        and is expected to return a possibly modified string.
+	 * @param callable(DocumentFragment):bool $proc
+	 *        The processor that will process the embedded HTML.
+	 *        This processor will be provided a DocumentFragment
+	 *        and is expected to return true if that fragment was modified.
 	 */
-	public function processAttributeEmbeddedHTML( Element $elt, Closure $proc ): void {
-		ContentUtils::processAttributeEmbeddedHTML( $this, $elt, $proc );
+	public function processAttributeEmbeddedDom( Element $elt, callable $proc ): void {
+		ContentUtils::processAttributeEmbeddedDom( $this->getSiteConfig(), $elt, $proc );
 	}
 
 	/**
-	 * Copy $from->childNodes to $to and clone the data attributes of $from
+	 * Copy childNodes of $from to $to and clone the data attributes of $from
 	 * to $to.
 	 *
 	 * @param Element $from
@@ -638,10 +702,10 @@ class ParsoidExtensionAPI {
 	): void {
 		DOMUtils::migrateChildren( $from, $to );
 		DOMDataUtils::setDataParsoid(
-			$to, DOMDataUtils::getDataParsoid( $from )->clone()
+			$to, clone DOMDataUtils::getDataParsoid( $from )
 		);
 		DOMDataUtils::setDataMw(
-			$to, Utils::clone( DOMDataUtils::getDataMw( $from ) )
+			$to, clone DOMDataUtils::getDataMw( $from )
 		);
 	}
 
@@ -652,11 +716,16 @@ class ParsoidExtensionAPI {
 	 * This does not run any hooks however since that would be unexpected.
 	 * This also doesn't support replacing template args from a frame.
 	 *
-	 * @param string $wikitext
-	 * @return string preprocessed wikitext
+	 * This version takes fragments as input and output.
+	 *
+	 * @param PFragment $fragment The input fragment
+	 * @param bool|null &$error Set to true if we hit resource limits
+	 * @return PFragment expanded wikitext OR error message to print
+	 *
+	 * @unstable EXPERIMENTAL! This interface may change further
 	 */
-	public function preprocessWikitext( string $wikitext ): string {
-		return Wikitext::preprocess( $this->env, $wikitext )['src'];
+	public function preprocessFragment( PFragment $fragment, ?bool &$error = null ): PFragment {
+		return Wikitext::preprocessFragment( $this->env, $fragment, $error );
 	}
 
 	/**
@@ -670,23 +739,32 @@ class ParsoidExtensionAPI {
 	 * @return DocumentFragment
 	 */
 	public function htmlToDom(
-		string $html, ?Document $doc = null, ?array $options = []
+		string $html, ?Document $doc = null, ?array $options = null
 	): DocumentFragment {
+		if ( $doc !== null ) {
+			$this->env->getSiteConfig()->deprecated( __METHOD__ . ' with $doc', '0.23' );
+		}
+		if ( $options !== null ) {
+			$this->env->getSiteConfig()->deprecated( __METHOD__ . ' with $options', '0.23' );
+		}
 		return ContentUtils::createAndLoadDocumentFragment(
-			$doc ?? $this->getTopLevelDoc(), $html, $options
+			$doc ?? $this->getTopLevelDoc(), $html
 		);
 	}
 
 	/**
 	 * Serialize DOM element to string (inner/outer HTML is controlled by flag).
-	 * If $releaseDom is set to true, the DOM will be left in non-canonical form
-	 * and is not safe to use after this call. This is primarily a performance optimization.
+	 * Callers should be aware that this call mutates the DOM in a couple ways:
+	 * (a) It drops any dom-diff markers (only used in html2wt transformations)
+	 * (b) It drops data-parsoid.tmp data from $node (used in wt2html transformations)
+	 * So, this method is not safe to be used as a debugging aid since it has
+	 * side effects on the DOM.
 	 *
 	 * @param Node $node
 	 * @param bool $innerHTML if true, inner HTML of the element will be returned
 	 *    This flag defaults to false
 	 * @param bool $releaseDom if true, the DOM will not be in canonical form after this call
-	 *    This flag defaults to false
+	 *    This flag defaults to false. This is now a dead argument and no longer used.
 	 * @return string
 	 */
 	public function domToHtml(
@@ -695,11 +773,9 @@ class ParsoidExtensionAPI {
 		// FIXME: This is going to drop any diff markers but since
 		// the dom differ doesn't traverse into extension content (right now),
 		// none should exist anyways.
-		$html = ContentUtils::ppToXML( $node, [ 'innerXML' => $innerHTML ] );
-		if ( !$releaseDom ) {
-			DOMDataUtils::visitAndLoadDataAttribs( $node );
-		}
-		return $html;
+		// FIXME: This roundtrip discards data-parsoid.tmp data from $node.
+		// Maybe it meant to set keepTmp, but that flag is currently broken.
+		return ContentUtils::ppToXML( $node, [ 'innerXML' => $innerHTML, 'fragment' => true ] );
 	}
 
 	/**
@@ -713,9 +789,10 @@ class ParsoidExtensionAPI {
 
 	/**
 	 * FIXME: This is a bit broken - shouldn't be needed ideally
+	 *
 	 * @param string $flag
 	 */
-	public function setHtml2wtStateFlag( string $flag ) {
+	public function setHtml2wtStateFlag( string $flag ): void {
 		$this->serializerState->{$flag} = true;
 	}
 
@@ -737,17 +814,24 @@ class ParsoidExtensionAPI {
 	 * @param array $opts
 	 *  - extName: (string) Name of the extension whose body we are serializing
 	 *  - inPHPBlock: (bool) FIXME: This needs to be removed
-	 * @param Element $node DOM to serialize
+	 * @param DocumentFragment|Element $df DOM to serialize
 	 * @param bool $releaseDom If $releaseDom is set to true, the DOM will be left in
 	 *  non-canonical form and is not safe to use after this call. This is primarily a
 	 *  performance optimization.  This flag defaults to false.
 	 * @return mixed
+	 * @note Passing an Element as $df is deprecated as of Parsoid 0.23.
 	 */
-	public function domToWikitext( array $opts, Element $node, bool $releaseDom = false ) {
-		// FIXME: WTS expects the input DOM to be a <body> element!
-		// Till that is fixed, we have to go through this round-trip!
-		// TODO: Move $node children to a fragment and call `$serializer->domToWikitext`
-		return $this->htmlToWikitext( $opts, $this->domToHtml( $node, $releaseDom ) );
+	public function domToWikitext( array $opts, Element|DocumentFragment $df, bool $releaseDom = false ) {
+		if ( $df instanceof Element ) {
+			$node = $df;
+			// Passing an element is deprecated and will emit warnings in the future.
+			// FIXME: This call has been busted since a4385806 where we were mistakenly
+			// using $releaseDom as the second arg to actually request $node's innerHTML.
+			return $this->htmlToWikitext( $opts, $this->domToHtml( $node, $releaseDom, false ) );
+		}
+		$state = $this->serializerState;
+		$opts['env'] = $this->env;
+		return $state->serializer->domToWikitext( $opts, $df );
 	}
 
 	/**
@@ -855,15 +939,8 @@ class ParsoidExtensionAPI {
 	 * @param Document $doc
 	 */
 	public function postProcessDOM( Document $doc ): void {
-		$env = $this->env;
-		// From CleanUp::saveDataParsoid
-		$body = DOMCompat::getBody( $doc );
-		DOMDataUtils::visitAndStoreDataAttribs( $body, [
-			'storeInPageBundle' => $env->pageBundle,
-			'env' => $env
-		] );
 		// Ugh! But, this whole method needs to go away anyway
-		( new AddMetaData( null ) )->run( $env, $body );
+		( new AddMetaData( null ) )->run( $this->env, DOMCompat::getBody( $doc ) );
 	}
 
 	/**
@@ -875,7 +952,7 @@ class ParsoidExtensionAPI {
 	 *   the latter of which can signify that the value came from source.
 	 *   Where,
 	 *     [0] is the fully-constructed image option
-	 *     [1] is the full wikitext source offset for it
+	 *     [1] is the full wikitext SourceRange for it
 	 * @param ?string &$error Error string is set when the return is null.
 	 * @param ?bool $forceBlock Forces the media to be rendered in a figure as
 	 *   opposed to a span.
@@ -892,7 +969,8 @@ class ParsoidExtensionAPI {
 
 		$fileNs = $this->getSiteConfig()->canonicalNamespaceId( 'file' );
 
-		$title = $this->makeTitle( $titleStr, 0 );
+		$decodedTitleStr = Utils::decodeWtEntities( $titleStr );
+		$title = $this->makeTitle( $decodedTitleStr, 0 );
 		if ( $title === null || $title->getNamespace() !== $fileNs ) {
 			$error = "{$extTagName}_no_image";
 			return null;
@@ -918,7 +996,7 @@ class ParsoidExtensionAPI {
 
 		$pieces[] = ']]';
 
-		$shiftOffset = static function ( int $offset ) use ( $pieces ): ?int {
+		$shiftOffset = static function ( int $offset ) use ( $pieces ): ?SourceRange {
 			foreach ( $pieces as $p ) {
 				if ( is_string( $p ) ) {
 					$offset -= strlen( $p );
@@ -927,7 +1005,13 @@ class ParsoidExtensionAPI {
 					}
 				} else {
 					if ( $offset <= strlen( $p[0] ) && isset( $p[1] ) ) {
-						return $p[1] + $offset;
+						if ( $p[1] instanceof SourceRange ) {
+							return $p[1]->offset( $offset );
+						} else {
+							// Deprecated: source information missing.
+							return ( new SourceRange( $p[1], $p[1] ) )
+								->offset( $offset );
+						}
 					}
 					$offset -= strlen( $p[0] );
 					if ( $offset <= 0 ) {
@@ -943,6 +1027,9 @@ class ParsoidExtensionAPI {
 			$imageWt .= ( is_string( $p ) ? $p : $p[0] );
 		}
 
+		// Create a new source, because this assembled wikitext doesn't
+		// literally appear on the page.
+		$source = new SourceString( $imageWt );
 		$domFragment = $this->wikitextToDOM(
 			$imageWt,
 			[
@@ -951,9 +1038,7 @@ class ParsoidExtensionAPI {
 					'extTagOpts' => $extTagOpts,
 					'context' => 'inline',
 				],
-				// Create new frame, because $pieces doesn't literally appear
-				// on the page, it has been hand-crafted here
-				'processInNewFrame' => true,
+				'srcOffsets' => SourceRange::fromSource( $source ),
 				// Shift the DSRs in the DOM by startOffset, and strip DSRs
 				// for bits which aren't the caption or file, since they
 				// don't refer to actual source wikitext
@@ -968,7 +1053,9 @@ class ParsoidExtensionAPI {
 						return null;
 					}
 					return new DomSourceRange(
-						$start, $end, $dsr->openWidth, $dsr->closeWidth
+						$start?->start, $end?->start,
+						$dsr->openWidth, $dsr->closeWidth,
+						source: $start?->source
 					);
 				},
 			],
@@ -984,11 +1071,11 @@ class ParsoidExtensionAPI {
 		if ( !$forceBlock ) {
 			$validWrappers[] = 'span';
 		}
-		if ( !in_array( DOMCompat::nodeName( $thumb ), $validWrappers, true ) ) {
+		if ( !in_array( DOMUtils::nodeName( $thumb ), $validWrappers, true ) ) {
 			$error = "{$extTagName}_invalid_image";
 			return null;
 		}
-		DOMUtils::assertElt( $thumb );
+		'@phan-var Element $thumb'; // @var Element $thumb
 
 		// Detach the $thumb since the $domFragment is going out of scope
 		// See https://bugs.php.net/bug.php?id=39593
@@ -1018,7 +1105,7 @@ class ParsoidExtensionAPI {
 	 * The converse to ::renderMedia.
 	 *
 	 * @param MediaStructure $ms
-	 * @return array Where,
+	 * @return array{0:string,1:string} Where,
 	 *   [0] is the media title string
 	 *   [1] is the string of media options
 	 */
@@ -1032,22 +1119,6 @@ class ParsoidExtensionAPI {
 			// Note that $ct could be an AutoURLLinkText, not just null
 			return [ '', '' ];
 		}
-	}
-
-	/**
-	 * @param array $modules
-	 * @deprecated Use ::getMetadata()->appendOutputStrings( MODULE, ...) instead.
-	 */
-	public function addModules( array $modules ) {
-		$this->getMetadata()->appendOutputStrings( CMCSS::MODULE, $modules );
-	}
-
-	/**
-	 * @param array $modulestyles
-	 * @deprecated Use ::getMetadata()->appendOutputStrings(MODULE_STYLE, ...) instead.
-	 */
-	public function addModuleStyles( array $modulestyles ) {
-		$this->getMetadata()->appendOutputStrings( CMCSS::MODULE_STYLE, $modulestyles );
 	}
 
 	/**
@@ -1066,6 +1137,37 @@ class ParsoidExtensionAPI {
 			$this->env->getPageConfig(),
 			$this->env->getMetadata(),
 			$key
+		);
+	}
+
+	/**
+	 * The #tag parserfunction is used for eager expansion of extension tag
+	 * content.  Nowikis are used to escape arguments to the parserfunction
+	 * from that expansion.  This method removes the escapes and returns the
+	 * protected content.
+	 *
+	 * Similar to the call to unstripNoWiki in CoreParserFunctions::tagObj
+	 */
+	public function removeNowikiEscapesFromContent( string $content ): string {
+		return preg_replace_callback(
+			'/' . preg_quote( PipelineUtils::PARSOID_FRAGMENT_PREFIX, '/' ) . '\d+}}/s',
+			function ( $matches ) {
+				$pFragment = $this->env->getPFragment( $matches[0] );
+				$fragment = DOMUtils::parseHTMLToFragment(
+					$this->getTopLevelDoc(),
+					$pFragment->asHtmlString( $this )
+				);
+				if (
+					DiffDOMUtils::hasNChildren( $fragment, 1 ) &&
+					DOMUtils::nodeName( $fragment->firstChild ) === 'span' &&
+					DOMUtils::hasTypeOf( $fragment->firstChild, 'mw:Nowiki' )
+				) {
+					return $fragment->textContent;
+				} else {
+					return $matches[0];
+				}
+			},
+			$content
 		);
 	}
 }

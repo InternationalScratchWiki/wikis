@@ -5,9 +5,9 @@ namespace Wikimedia\Parsoid\Html2Wt\ConstrainedText;
 
 use Wikimedia\Parsoid\Config\Env;
 use Wikimedia\Parsoid\Config\SiteConfig;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\NodeData\DataParsoid;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 
 /**
@@ -35,7 +35,7 @@ class ExtLinkText extends ConstrainedText {
 	protected static function fromSelSerImpl(
 		string $text, Element $node, DataParsoid $dataParsoid,
 		Env $env, array $opts
-	): ?ExtLinkText {
+	): ?self {
 		$stx = $dataParsoid->stx ?? '';
 		if ( DOMUtils::hasRel( $node, 'mw:ExtLink' ) &&
 			!in_array( $stx, [ 'simple', 'piped' ], true )

@@ -2,37 +2,27 @@
 /**
  * Copyright © 2004 Brooke Vibber <bvibber@wikimedia.org>
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use ISearchResultSet;
-use MediaWiki\Config\ServiceOptions;
 use MediaWiki\Content\IContentHandlerFactory;
 use MediaWiki\Deferred\DeferredUpdates;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\Html\Html;
 use MediaWiki\Interwiki\InterwikiLookup;
-use MediaWiki\Languages\LanguageConverterFactory;
+use MediaWiki\Language\LanguageConverterFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Message\Message;
+use MediaWiki\Navigation\CodexPagerNavigationBuilder;
 use MediaWiki\Output\OutputPage;
 use MediaWiki\Request\WebRequest;
+use MediaWiki\Search\ISearchResultSet;
+use MediaWiki\Search\SearchEngine;
+use MediaWiki\Search\SearchEngineConfig;
+use MediaWiki\Search\SearchEngineFactory;
 use MediaWiki\Search\SearchResultThumbnailProvider;
 use MediaWiki\Search\SearchWidgets\BasicSearchResultSetWidget;
 use MediaWiki\Search\SearchWidgets\DidYouMeanWidget;
@@ -46,11 +36,7 @@ use MediaWiki\Status\Status;
 use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
 use MediaWiki\User\Options\UserOptionsManager;
-use MediaWiki\Xml\Xml;
-use RepoGroup;
-use SearchEngine;
-use SearchEngineConfig;
-use SearchEngineFactory;
+use StatusValue;
 use Wikimedia\Rdbms\ReadOnlyMode;
 
 /**
@@ -109,68 +95,27 @@ class SpecialSearch extends SpecialPage {
 	protected $runSuggestion = true;
 
 	/**
-	 * Search engine configurations.
-	 * @var SearchEngineConfig
-	 */
-	protected $searchConfig;
-
-	private SearchEngineFactory $searchEngineFactory;
-	private NamespaceInfo $nsInfo;
-	private IContentHandlerFactory $contentHandlerFactory;
-	private InterwikiLookup $interwikiLookup;
-	private ReadOnlyMode $readOnlyMode;
-	private UserOptionsManager $userOptionsManager;
-	private LanguageConverterFactory $languageConverterFactory;
-	private RepoGroup $repoGroup;
-	private SearchResultThumbnailProvider $thumbnailProvider;
-	private TitleMatcher $titleMatcher;
-
-	/**
-	 * @var Status Holds any parameter validation errors that should
+	 * @var StatusValue Holds any parameter validation errors that should
 	 *  be displayed back to the user.
 	 */
 	private $loadStatus;
 
 	private const NAMESPACES_CURRENT = 'sense';
 
-	/**
-	 * @param SearchEngineConfig $searchConfig
-	 * @param SearchEngineFactory $searchEngineFactory
-	 * @param NamespaceInfo $nsInfo
-	 * @param IContentHandlerFactory $contentHandlerFactory
-	 * @param InterwikiLookup $interwikiLookup
-	 * @param ReadOnlyMode $readOnlyMode
-	 * @param UserOptionsManager $userOptionsManager
-	 * @param LanguageConverterFactory $languageConverterFactory
-	 * @param RepoGroup $repoGroup
-	 * @param SearchResultThumbnailProvider $thumbnailProvider
-	 * @param TitleMatcher $titleMatcher
-	 */
 	public function __construct(
-		SearchEngineConfig $searchConfig,
-		SearchEngineFactory $searchEngineFactory,
-		NamespaceInfo $nsInfo,
-		IContentHandlerFactory $contentHandlerFactory,
-		InterwikiLookup $interwikiLookup,
-		ReadOnlyMode $readOnlyMode,
-		UserOptionsManager $userOptionsManager,
-		LanguageConverterFactory $languageConverterFactory,
-		RepoGroup $repoGroup,
-		SearchResultThumbnailProvider $thumbnailProvider,
-		TitleMatcher $titleMatcher
+		protected readonly SearchEngineConfig $searchConfig,
+		private readonly SearchEngineFactory $searchEngineFactory,
+		private readonly NamespaceInfo $nsInfo,
+		private readonly IContentHandlerFactory $contentHandlerFactory,
+		private readonly InterwikiLookup $interwikiLookup,
+		private readonly ReadOnlyMode $readOnlyMode,
+		private readonly UserOptionsManager $userOptionsManager,
+		private readonly LanguageConverterFactory $languageConverterFactory,
+		private readonly RepoGroup $repoGroup,
+		private readonly SearchResultThumbnailProvider $thumbnailProvider,
+		private readonly TitleMatcher $titleMatcher,
 	) {
 		parent::__construct( 'Search' );
-		$this->searchConfig = $searchConfig;
-		$this->searchEngineFactory = $searchEngineFactory;
-		$this->nsInfo = $nsInfo;
-		$this->contentHandlerFactory = $contentHandlerFactory;
-		$this->interwikiLookup = $interwikiLookup;
-		$this->readOnlyMode = $readOnlyMode;
-		$this->userOptionsManager = $userOptionsManager;
-		$this->languageConverterFactory = $languageConverterFactory;
-		$this->repoGroup = $repoGroup;
-		$this->thumbnailProvider = $thumbnailProvider;
-		$this->titleMatcher = $titleMatcher;
 	}
 
 	/**
@@ -190,7 +135,7 @@ class SpecialSearch extends SpecialPage {
 		// in releasing page view data. As such issue a 301 redirect to the correct
 		// URL.
 		if ( $par !== null && $par !== '' && $term === '' ) {
-			$query = $request->getValues();
+			$query = $request->getQueryValues();
 			unset( $query['title'] );
 			// Strip underscores from title parameter; most of the time we'll want
 			// text form here. But don't strip underscores from actual text params!
@@ -208,7 +153,7 @@ class SpecialSearch extends SpecialPage {
 			// Remove the token from the URL to prevent the user from inadvertently
 			// exposing it (e.g. by pasting it into a public wiki page) or undoing
 			// later settings changes (e.g. by reloading the page).
-			$query = $request->getValues();
+			$query = $request->getQueryValues();
 			unset( $query['title'], $query['nsRemember'] );
 			$out->redirect( $this->getPageTitle()->getFullURL( $query ) );
 			return;
@@ -237,7 +182,14 @@ class SpecialSearch extends SpecialPage {
 				$url = str_replace( '$1', urlencode( $term ), $searchForwardUrl );
 				$out->redirect( $url );
 			} else {
-				$out->addHTML( $this->showGoogleSearch( $term ) );
+				$out->addHTML( Html::errorBox( Html::rawElement(
+					'p',
+					[ 'class' => 'mw-searchdisabled' ],
+					$this->msg( 'searchdisabled', [ 'mw:Special:MyLanguage/Manual:$wgSearchForwardUrl' ] )->parse()
+				) ) );
+				$titleNs = count( $this->namespaces ) === 1 ? reset( $this->namespaces ) : null;
+				$title = Title::newFromText( $term, $titleNs );
+				$this->showCreateLink( $title, 0, null, null );
 			}
 
 			return;
@@ -247,37 +199,12 @@ class SpecialSearch extends SpecialPage {
 	}
 
 	/**
-	 * Output a google search form if search is disabled
-	 *
-	 * @param string $term Search term
-	 * @todo FIXME Maybe we should get rid of this raw html message at some future time
-	 * @return string HTML
-	 * @return-taint escaped
-	 */
-	private function showGoogleSearch( $term ) {
-		return "<fieldset>" .
-				"<legend>" .
-					$this->msg( 'search-external' )->escaped() .
-				"</legend>" .
-				"<p class='mw-searchdisabled'>" .
-					$this->msg( 'searchdisabled' )->escaped() .
-				"</p>" .
-				// googlesearch is part of $wgRawHtmlMessages and safe to use as is here
-				$this->msg( 'googlesearch' )->rawParams(
-					htmlspecialchars( $term ),
-					'UTF-8',
-					$this->msg( 'searchbutton' )->escaped()
-				)->text() .
-			"</fieldset>";
-	}
-
-	/**
 	 * Set up basic search parameters from the request and user settings.
 	 *
 	 * @see tests/phpunit/includes/specials/SpecialSearchTest.php
 	 */
 	public function load() {
-		$this->loadStatus = new Status();
+		$this->loadStatus = new StatusValue();
 
 		$request = $this->getRequest();
 		$this->searchEngineType = $request->getVal( 'srbackend' );
@@ -381,16 +308,16 @@ class SpecialSearch extends SpecialPage {
 		return $url ?? $title->getFullUrlForRedirect();
 	}
 
-	private function redirectOnExactMatch() {
+	private function redirectOnExactMatch(): bool {
 		if ( !$this->getConfig()->get( MainConfigNames::SearchMatchRedirectPreference ) ) {
 			// If the preference for whether to redirect is disabled, use the default setting
-			return $this->userOptionsManager->getDefaultOption(
+			return (bool)$this->userOptionsManager->getDefaultOption(
 				'search-match-redirect',
 				$this->getUser()
 			);
 		} else {
 			// Otherwise use the user's preference
-			return $this->userOptionsManager->getOption( $this->getUser(), 'search-match-redirect' );
+			return $this->userOptionsManager->getBoolOption( $this->getUser(), 'search-match-redirect' );
 		}
 	}
 
@@ -405,10 +332,6 @@ class SpecialSearch extends SpecialPage {
 		$out = $this->getOutput();
 		$widgetOptions = $this->getConfig()->get( MainConfigNames::SpecialSearchFormOptions );
 		$formWidget = new SearchFormWidget(
-			new ServiceOptions(
-				SearchFormWidget::CONSTRUCTOR_OPTIONS,
-				$this->getConfig()
-			),
 			$this,
 			$this->searchConfig,
 			$this->getHookContainer(),
@@ -428,7 +351,7 @@ class SpecialSearch extends SpecialPage {
 			// only do the form render here for the empty $term case. Rendering
 			// the form when a search is provided is repeated below.
 			$out->addHTML( $formWidget->render(
-				$this->profile, $term, 0, 0, $this->offset, $this->isPowerSearch(), $widgetOptions
+				$this->profile, $term, 0, 0, false, $this->offset, $this->isPowerSearch(), $widgetOptions
 			) );
 			return;
 		}
@@ -446,7 +369,8 @@ class SpecialSearch extends SpecialPage {
 			return;
 		}
 
-		$title = Title::newFromText( $term );
+		$titleNs = count( $this->namespaces ) === 1 ? reset( $this->namespaces ) : null;
+		$title = Title::newFromText( $term, $titleNs );
 		$languageConverter = $this->languageConverterFactory->getLanguageConverter( $this->getContentLanguage() );
 		if ( $languageConverter->hasVariants() ) {
 			// findVariantLink will replace the link arg as well but we want to keep our original
@@ -458,35 +382,34 @@ class SpecialSearch extends SpecialPage {
 		$showSuggestion = $title === null || !$title->isKnown();
 		$engine->setShowSuggestion( $showSuggestion );
 
-		$rewritten = $engine->replacePrefixes( $term );
-		if ( $rewritten !== $term ) {
-			wfDeprecatedMsg( 'SearchEngine::replacePrefixes()  was overridden by ' .
-				get_class( $engine ) . ', this is deprecated since MediaWiki 1.32',
-				'1.32', false, false );
-		}
-
 		// fetch search results
-		$titleMatches = $engine->searchTitle( $rewritten );
-		$textMatches = $engine->searchText( $rewritten );
+		$titleMatches = $engine->searchTitle( $term );
+		$textMatches = $engine->searchText( $term );
 
 		$textStatus = null;
-		if ( $textMatches instanceof Status ) {
+		if ( $textMatches instanceof StatusValue ) {
 			$textStatus = $textMatches;
 			$textMatches = $textStatus->getValue();
 		}
 
+		if ( $textMatches && $textMatches->numRows() ) {
+			$engine->augmentSearchResults( $textMatches );
+		}
+
+		$this->getHookRunner()->onSpecialSearchResults( $term, $titleMatches, $textMatches );
+
 		// Get number of results
 		$titleMatchesNum = $textMatchesNum = $numTitleMatches = $numTextMatches = 0;
+		$approxTotalRes = false;
 		if ( $titleMatches ) {
 			$titleMatchesNum = $titleMatches->numRows();
 			$numTitleMatches = $titleMatches->getTotalHits();
+			$approxTotalRes = $titleMatches->isApproximateTotalHits();
 		}
 		if ( $textMatches ) {
 			$textMatchesNum = $textMatches->numRows();
 			$numTextMatches = $textMatches->getTotalHits();
-			if ( $textMatchesNum > 0 ) {
-				$engine->augmentSearchResults( $textMatches );
-			}
+			$approxTotalRes = $approxTotalRes || $textMatches->isApproximateTotalHits();
 		}
 		$num = $titleMatchesNum + $textMatchesNum;
 		$totalRes = $numTitleMatches + $numTextMatches;
@@ -494,7 +417,8 @@ class SpecialSearch extends SpecialPage {
 		// start rendering the page
 		$out->enableOOUI();
 		$out->addHTML( $formWidget->render(
-			$this->profile, $term, $num, $totalRes, $this->offset, $this->isPowerSearch(), $widgetOptions
+			$this->profile, $term, $num, $totalRes, $approxTotalRes, $this->offset, $this->isPowerSearch(),
+			$widgetOptions
 		) );
 
 		// did you mean... suggestions
@@ -516,7 +440,7 @@ class SpecialSearch extends SpecialPage {
 		if ( $this->offset > 0 ) {
 			$classNames[] = 'mw-searchresults-has-offset';
 		}
-		$out->addHTML( '<div class="' . implode( ' ', $classNames ) . '">' );
+		$out->addHTML( Html::openElement( 'div', [ 'class' => $classNames ] ) );
 
 		$out->addHTML( '<div class="mw-search-results-info">' );
 
@@ -529,12 +453,12 @@ class SpecialSearch extends SpecialPage {
 			[ $error, $warning ] = $textStatus->splitByErrorType();
 			if ( $error->getMessages() ) {
 				$out->addHTML( Html::errorBox(
-					$error->getHTML( 'search-error' )
+					Status::wrap( $error )->getHTML( 'search-error' )
 				) );
 			}
 			if ( $warning->getMessages() ) {
 				$out->addHTML( Html::warningBox(
-					$warning->getHTML( 'search-warning' )
+					Status::wrap( $warning )->getHTML( 'search-warning' )
 				) );
 			}
 		}
@@ -550,8 +474,6 @@ class SpecialSearch extends SpecialPage {
 
 		// Show the create link ahead
 		$this->showCreateLink( $title, $num, $titleMatches, $textMatches );
-
-		$this->getHookRunner()->onSpecialSearchResults( $term, $titleMatches, $textMatches );
 
 		// Close <div class='mw-search-results-info'>
 		$out->addHTML( '</div>' );
@@ -574,7 +496,7 @@ class SpecialSearch extends SpecialPage {
 			$sidebarResultWidget,
 			$linkRenderer,
 			$this->interwikiLookup,
-			$engine->getFeatureData( 'show-multimedia-search-results' )
+			$engine->getFeatureData( 'show-multimedia-search-results' ) ?? false
 		);
 
 		$widget = new BasicSearchResultSetWidget( $this, $mainResultWidget, $sidebarResultsWidget );
@@ -621,8 +543,19 @@ class SpecialSearch extends SpecialPage {
 
 		if ( !$title->isExternal() ) {
 			if ( $title->isKnown() ) {
-				$messageName = 'searchmenu-exists';
-				$linkClass = 'mw-search-exists';
+				$firstTitle = null;
+				if ( $titleMatches && $titleMatches->numRows() > 0 ) {
+					$firstTitle = $titleMatches->extractTitles()[0] ?? null;
+				} elseif ( $textMatches && $textMatches->numRows() > 0 ) {
+					$firstTitle = $textMatches->extractTitles()[0] ?? null;
+				}
+
+				if ( $firstTitle && $title->isSamePageAs( $firstTitle ) ) {
+					$messageName = '';
+				} else {
+					$messageName = 'searchmenu-exists';
+					$linkClass = 'mw-search-exists';
+				}
 			} elseif (
 				$this->contentHandlerFactory->getContentHandler( $title->getContentModel() )
 					->supportsDirectEditing()
@@ -630,6 +563,8 @@ class SpecialSearch extends SpecialPage {
 			) {
 				$messageName = 'searchmenu-new';
 			}
+		} else {
+			$messageName = 'searchmenu-new-external';
 		}
 
 		$params = [
@@ -640,12 +575,8 @@ class SpecialSearch extends SpecialPage {
 		$this->getHookRunner()->onSpecialSearchCreateLink( $title, $params );
 
 		// Extensions using the hook might still return an empty $messageName
-		// @phan-suppress-next-line PhanRedundantCondition Set by hook
 		if ( $messageName ) {
 			$this->getOutput()->wrapWikiMsg( "<p class=\"$linkClass\">\n$1</p>", $params );
-		} else {
-			// preserve the paragraph for margins etc...
-			$this->getOutput()->addHTML( '<p></p>' );
 		}
 	}
 
@@ -683,7 +614,7 @@ class SpecialSearch extends SpecialPage {
 			];
 
 			$subtitle .= ' (';
-			$subtitle .= Xml::element(
+			$subtitle .= Html::element(
 				'a',
 				[
 					'href' => $this->getPageTitle()->getLocalURL( $params ),
@@ -700,6 +631,8 @@ class SpecialSearch extends SpecialPage {
 		$out->addModuleStyles( [
 			'mediawiki.special', 'mediawiki.special.search.styles',
 			'mediawiki.widgets.SearchInputWidget.styles',
+			// Special page makes use of Html::warningBox and Html::errorBox in multiple places.
+			'mediawiki.codex.messagebox.styles',
 		] );
 	}
 
@@ -721,7 +654,7 @@ class SpecialSearch extends SpecialPage {
 	 */
 	protected function powerSearch( &$request ) {
 		$arr = [];
-		foreach ( $this->searchConfig->searchableNamespaces() as $ns => $name ) {
+		foreach ( $this->searchConfig->searchableNamespaces() as $ns => $_ ) {
 			if ( $request->getCheck( 'ns' . $ns ) ) {
 				$arr[] = $ns;
 			}
@@ -925,13 +858,57 @@ class SpecialSearch extends SpecialPage {
 		}
 	}
 
+	/**
+	 * Generate navigation for pagination
+	 *
+	 * @param int $offset
+	 * @param int $limit
+	 * @param array $query Optional URL query parameter string
+	 * @param bool $atEnd Optional param for specified if this is the last page
+	 * @param string|false $subpage Optional param for specifying subpage
+	 * @return string
+	 */
+	protected function buildPrevNextNavigation(
+		$offset,
+		$limit,
+		array $query = [],
+		$atEnd = false,
+		$subpage = false
+	) {
+		$navBuilder = new CodexPagerNavigationBuilder(
+			$this->getContext(), array_merge( $this->getRequest()->getQueryValues(), $query )
+		);
+		$navBuilder
+			->setPage( $this->getPageTitle( $subpage ) )
+			->setLinkQuery( [ 'limit' => $limit, 'offset' => $offset ] + $query )
+			->setLimitLinkQueryParam( 'limit' )
+			->setCurrentLimit( $limit )
+			->setPrevTooltipMsg( 'prevn-title' )
+			->setNextTooltipMsg( 'nextn-title' )
+			->setLimitTooltipMsg( 'shown-title' )
+			->setHideLast( true );
+
+		if ( $offset > 0 ) {
+			$navBuilder->setFirstLinkQuery( [ 'offset' => 0 ] );
+			$navBuilder->setPrevLinkQuery( [ 'offset' => (string)max( $offset - $limit, 0 ) ] );
+		}
+		if ( !$atEnd ) {
+			$navBuilder->setNextLinkQuery( [ 'offset' => (string)( $offset + $limit ) ] );
+		}
+
+		return $navBuilder->getHtml();
+	}
+
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'pages';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialSearch::class, 'SpecialSearch' );
+// @codeCoverageIgnoreEnd

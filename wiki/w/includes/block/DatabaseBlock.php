@@ -2,21 +2,7 @@
 /**
  * Class for blocks stored in the database.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -24,18 +10,15 @@ namespace MediaWiki\Block;
 
 use InvalidArgumentException;
 use MediaWiki\Block\Restriction\ActionRestriction;
+use MediaWiki\Block\Restriction\CreatePageNamespaceRestriction;
 use MediaWiki\Block\Restriction\NamespaceRestriction;
 use MediaWiki\Block\Restriction\PageRestriction;
 use MediaWiki\Block\Restriction\Restriction;
 use MediaWiki\Html\Html;
-use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserIdentity;
 use stdClass;
-use UnexpectedValueException;
-use Wikimedia\IPUtils;
-use Wikimedia\Rdbms\IDatabase;
 
 /**
  * A DatabaseBlock (unlike a SystemBlock) is stored in the database, may give
@@ -113,7 +96,9 @@ class DatabaseBlock extends AbstractBlock {
 		if ( isset( $options['decodedExpiry'] ) ) {
 			$this->setExpiry( $options['decodedExpiry'] );
 		} else {
-			$this->setExpiry( $this->getDBConnection( DB_REPLICA )->decodeExpiry( $options['expiry'] ) );
+			$dbr = MediaWikiServices::getInstance()->getConnectionProvider()
+				->getReplicaDatabase( $this->getWikiId() );
+			$this->setExpiry( $dbr->decodeExpiry( $options['expiry'] ) );
 		}
 
 		if ( $options['restrictions'] !== null ) {
@@ -134,7 +119,7 @@ class DatabaseBlock extends AbstractBlock {
 	 *
 	 * @deprecated since 1.42 use DatabaseBlockStore::newFromID()
 	 * @param int $id ID to search for
-	 * @return DatabaseBlock|null
+	 * @return self|null
 	 */
 	public static function newFromID( $id ) {
 		wfDeprecated( __METHOD__, '1.42' );
@@ -143,48 +128,22 @@ class DatabaseBlock extends AbstractBlock {
 	}
 
 	/**
-	 * Return the tables, fields, and join conditions to be selected to create
-	 * a new block object.
-	 *
-	 * Since 1.34, ipb_by and ipb_by_text have not been present in the
-	 * database, but they continue to be available in query results as
-	 * aliases.
-	 *
-	 * @deprecated since 1.43, use DatabaseBlockStore::getQueryInfo()
-	 * @since 1.31
-	 *
-	 * @return array[] With three keys:
-	 *   - tables: (string[]) to include in the `$table` to `IDatabase->select()`
-	 *     or `SelectQueryBuilder::tables`
-	 *   - fields: (string[]) to include in the `$vars` to `IDatabase->select()`
-	 *     or `SelectQueryBuilder::fields`
-	 *   - joins: (array) to include in the `$join_conds` to `IDatabase->select()`
-	 *     or `SelectQueryBuilder::joinConds`
-	 * @phan-return array{tables:string[],fields:string[],joins:array}
-	 */
-	public static function getQueryInfo() {
-		wfDeprecated( __METHOD__, '1.43' );
-		return MediaWikiServices::getInstance()->getDatabaseBlockStore()
-			->getQueryInfo( DatabaseBlockStore::SCHEMA_IPBLOCKS );
-	}
-
-	/**
 	 * Check if two blocks are effectively equal.  Doesn't check irrelevant things like
 	 * the blocking user or the block timestamp, only things which affect the blocked user
 	 *
-	 * @param DatabaseBlock $block
+	 * @param self $block
 	 * @return bool
 	 */
-	public function equals( DatabaseBlock $block ) {
+	public function equals( self $block ) {
 		return (
-			(string)$this->target == (string)$block->target
-			&& $this->type == $block->type
+			( $this->target ? $this->target->equals( $block->target ) : $block->target === null )
 			&& $this->auto == $block->auto
 			&& $this->isHardblock() == $block->isHardblock()
 			&& $this->isCreateAccountBlocked() == $block->isCreateAccountBlocked()
 			&& $this->getExpiry() == $block->getExpiry()
 			&& $this->isAutoblocking() == $block->isAutoblocking()
 			&& $this->getHideName() == $block->getHideName()
+			&& $this->getHideBlock() == $block->getHideBlock()
 			&& $this->isEmailBlocked() == $block->isEmailBlocked()
 			&& $this->isUsertalkEditAllowed() == $block->isUsertalkEditAllowed()
 			&& $this->getReasonComment()->text == $block->getReasonComment()->text
@@ -198,85 +157,31 @@ class DatabaseBlock extends AbstractBlock {
 	}
 
 	/**
-	 * Get a set of SQL conditions which will select range blocks encompassing a given range
-	 *
-	 * @deprecated since 1.43 use DatabaseBlockStore::getRangeCond
-	 *
-	 * @param string $start Hexadecimal IP representation
-	 * @param string|null $end Hexadecimal IP representation, or null to use $start = $end
-	 * @return string
-	 */
-	public static function getRangeCond( $start, $end = null ) {
-		wfDeprecated( __METHOD__, '1.43' );
-		return MediaWikiServices::getInstance()->getDatabaseBlockStore()
-			->getRangeCond( $start, $end, DatabaseBlockStore::SCHEMA_IPBLOCKS );
-	}
-
-	/**
 	 * Create a new DatabaseBlock object from a database row
+	 *
+	 * @deprecated since 1.44 use DatabaseBlockStore::newFromRow
+	 *
 	 * @param stdClass $row Row from the ipblocks table
-	 * @return DatabaseBlock
+	 * @return self
 	 */
 	public static function newFromRow( $row ) {
+		wfDeprecated( __METHOD__, '1.44' );
 		$services = MediaWikiServices::getInstance();
 		$db = $services->getConnectionProvider()->getReplicaDatabase();
 		return $services->getDatabaseBlockStore()->newFromRow( $db, $row );
 	}
 
 	/**
-	 * Delete the row from the IP blocks table.
-	 *
-	 * @deprecated since 1.36 Use DatabaseBlockStore::deleteBlock instead.
-	 * @return bool
-	 */
-	public function delete() {
-		return MediaWikiServices::getInstance()
-			->getDatabaseBlockStoreFactory()
-			->getDatabaseBlockStore( $this->getWikiId() )
-			->deleteBlock( $this );
-	}
-
-	/**
-	 * Insert a block into the block table. Will fail if there is a conflicting
-	 * block (same name and options) already in the database.
-	 *
-	 * @deprecated since 1.36 Use DatabaseBlockStore::insertBlock instead.
-	 *             Passing a custom db connection is no longer supported since 1.42.
-	 *
-	 * @return bool|array False on failure, assoc array on success:
-	 * 	('id' => block ID, 'autoIds' => array of autoblock IDs)
-	 */
-	public function insert() {
-		return MediaWikiServices::getInstance()
-			->getDatabaseBlockStoreFactory()
-			->getDatabaseBlockStore( $this->getWikiId() )
-			->insertBlock( $this );
-	}
-
-	/**
-	 * Update a block in the DB with new parameters.
-	 * The ID field needs to be loaded first.
-	 *
-	 * @deprecated since 1.36 Use DatabaseBlockStore::updateBlock instead.
-	 * @return bool|array False on failure, array on success:
-	 *   ('id' => block ID, 'autoIds' => array of autoblock IDs)
-	 */
-	public function update() {
-		return MediaWikiServices::getInstance()
-			->getDatabaseBlockStoreFactory()
-			->getDatabaseBlockStore( $this->getWikiId() )
-			->updateBlock( $this );
-	}
-
-	/**
 	 * Checks whether a given IP is on the autoblock exemption list.
 	 *
 	 * @since 1.36
+	 * @deprecated since 1.44 use AutoblockExemptionList::isExempt
 	 *
 	 * @param string $ip The IP to check
 	 * @return bool
 	 */
 	public static function isExemptedFromAutoblocks( $ip ) {
+		wfDeprecated( __METHOD__, '1.44' );
 		return MediaWikiServices::getInstance()->getAutoblockExemptionList()
 			->isExempt( $ip );
 	}
@@ -290,6 +195,7 @@ class DatabaseBlock extends AbstractBlock {
 	 * @return int|false ID if an autoblock was inserted, false if not.
 	 */
 	public function doAutoblock( $autoblockIP ) {
+		wfDeprecated( __METHOD__, '1.42' );
 		return MediaWikiServices::getInstance()
 			->getDatabaseBlockStoreFactory()
 			->getDatabaseBlockStore( $this->getWikiId() )
@@ -313,6 +219,7 @@ class DatabaseBlock extends AbstractBlock {
 	 * @deprecated since 1.42, use DatabaseBlockStore::updateTimestamp instead
 	 */
 	public function updateTimestamp() {
+		wfDeprecated( __METHOD__, '1.42' );
 		MediaWikiServices::getInstance()
 			->getDatabaseBlockStoreFactory()
 			->getDatabaseBlockStore( $this->getWikiId() )
@@ -320,38 +227,41 @@ class DatabaseBlock extends AbstractBlock {
 	}
 
 	/**
-	 * Get the IP address at the start of the range in Hex form
-	 * @return string IP in Hex form
+	 * Get the IP address at the start of the range in hex form, or null if
+	 * the target is not a range.
+	 *
+	 * @return string|null
 	 */
 	public function getRangeStart() {
-		switch ( $this->type ) {
-			case self::TYPE_USER:
-				return '';
-			case self::TYPE_IP:
-				return IPUtils::toHex( $this->target );
-			case self::TYPE_RANGE:
-				[ $start, /*...*/ ] = IPUtils::parseRange( $this->target );
-				return $start;
-			default:
-				throw new UnexpectedValueException( "Block with invalid type" );
-		}
+		return $this->target instanceof RangeBlockTarget
+			? $this->target->getHexRangeStart() : null;
 	}
 
 	/**
-	 * Get the IP address at the end of the range in Hex form
-	 * @return string IP in Hex form
+	 * Get the IP address at the end of the range in hex form, or null if
+	 * the target is not a range.
+	 *
+	 * @return string|null
 	 */
 	public function getRangeEnd() {
-		switch ( $this->type ) {
-			case self::TYPE_USER:
-				return '';
-			case self::TYPE_IP:
-				return IPUtils::toHex( $this->target );
-			case self::TYPE_RANGE:
-				[ /*...*/, $end ] = IPUtils::parseRange( $this->target );
-				return $end;
-			default:
-				throw new UnexpectedValueException( "Block with invalid type" );
+		return $this->target instanceof RangeBlockTarget
+			? $this->target->getHexRangeEnd() : null;
+	}
+
+	/**
+	 * Get the IP address of the single-IP block or the start of the range in
+	 * hexadecimal form, or null if the target is not an IP.
+	 *
+	 * @since 1.44
+	 * @return string|null
+	 */
+	public function getIpHex() {
+		if ( $this->target instanceof RangeBlockTarget ) {
+			return $this->target->getHexRangeStart();
+		} elseif ( $this->target instanceof AnonIpBlockTarget ) {
+			return $this->target->toHex();
+		} else {
+			return null;
 		}
 	}
 
@@ -455,30 +365,36 @@ class DatabaseBlock extends AbstractBlock {
 
 	/**
 	 * Given a target and the target's type, get an existing block object if possible.
+	 *
+	 * @deprecated since 1.44
+	 *
 	 * @param string|UserIdentity|int|null $specificTarget A block target, which may be one of
 	 *   several types:
-	 *     * A user to block, in which case $target will be a User
-	 *     * An IP to block, in which case $target will be a User generated by using
-	 *       User::newFromName( $ip, false ) to turn off name validation
-	 *     * An IP range, in which case $target will be a String "123.123.123.123/18" etc
-	 *     * The ID of an existing block, in the format "#12345" (since pure numbers are valid
-	 *       usernames
-	 *     Calling this with a user, IP address or range will not select autoblocks, and will
-	 *     only select a block where the targets match exactly (so looking for blocks on
-	 *     1.2.3.4 will not select 1.2.0.0/16 or even 1.2.3.4/32)
+	 *   * A user to block, in which case $target will be a User
+	 *   * An IP to block, in which case $target will be a User generated by using
+	 *     User::newFromName( $ip, false ) to turn off name validation
+	 *   * An IP range, in which case $target will be a String "123.123.123.123/18" etc
+	 *   * The ID of an existing block, in the format "#12345" (since pure numbers are valid
+	 *     usernames
+	 *
+	 *   Calling this with a user, IP address or range will not select autoblocks, and will
+	 *   only select a block where the targets match exactly (so looking for blocks on
+	 *   1.2.3.4 will not select 1.2.0.0/16 or even 1.2.3.4/32).
+	 *
 	 * @param string|UserIdentity|int|null $vagueTarget As above, but we will search for *any*
-	 *     block which affects that target (so for an IP address, get ranges containing that IP;
-	 *     and also get any relevant autoblocks). Leave empty or blank to skip IP-based lookups.
+	 *   block which affects that target (so for an IP address, get ranges containing that IP;
+	 *   and also get any relevant autoblocks). Leave empty or blank to skip IP-based lookups.
 	 * @param bool $fromPrimary Whether to use the DB_PRIMARY database
-	 * @return DatabaseBlock|null (null if no relevant block could be found). The target and type
-	 *     of the returned block will refer to the actual block which was found, which might
-	 *     not be the same as the target you gave if you used $vagueTarget!
+	 * @return self|null (null if no relevant block could be found). The target and type
+	 *   of the returned block will refer to the actual block which was found, which might
+	 *   not be the same as the target you gave if you used $vagueTarget!
 	 */
 	public static function newFromTarget(
 		$specificTarget,
 		$vagueTarget = null,
 		$fromPrimary = false
 	) {
+		wfDeprecated( __METHOD__, '1.44' );
 		return MediaWikiServices::getInstance()->getDatabaseBlockStore()
 			->newFromTarget( $specificTarget, $vagueTarget, $fromPrimary );
 	}
@@ -486,23 +402,28 @@ class DatabaseBlock extends AbstractBlock {
 	/**
 	 * This is similar to DatabaseBlock::newFromTarget, but it returns all the relevant blocks.
 	 *
+	 * @deprecated since 1.44
+	 *
 	 * @since 1.34
 	 * @param string|UserIdentity|int|null $specificTarget
 	 * @param string|UserIdentity|int|null $vagueTarget
 	 * @param bool $fromPrimary
-	 * @return DatabaseBlock[] Any relevant blocks
+	 * @return self[] Any relevant blocks
 	 */
 	public static function newListFromTarget(
 		$specificTarget,
 		$vagueTarget = null,
 		$fromPrimary = false
 	) {
+		wfDeprecated( __METHOD__, '1.44' );
 		return MediaWikiServices::getInstance()->getDatabaseBlockStore()
 			->newListFromTarget( $specificTarget, $vagueTarget, $fromPrimary );
 	}
 
 	/**
 	 * Get all blocks that match any IP from an array of IP addresses
+	 *
+	 * @deprecated since 1.44
 	 *
 	 * @param array $ipChain List of IPs (strings), usually retrieved from the
 	 *     X-Forwarded-For header of the request
@@ -513,6 +434,7 @@ class DatabaseBlock extends AbstractBlock {
 	 * @since 1.22
 	 */
 	public static function getBlocksForIPList( array $ipChain, $applySoftBlocks, $fromPrimary = false ) {
+		wfDeprecated( __METHOD__, '1.44' );
 		return MediaWikiServices::getInstance()->getBlockManager()
 			->getBlocksForIPList( $ipChain, $applySoftBlocks, $fromPrimary );
 	}
@@ -521,7 +443,7 @@ class DatabaseBlock extends AbstractBlock {
 	 * @inheritDoc
 	 *
 	 * Autoblocks have whichever type corresponds to their target, so to detect if a block is an
-	 * autoblock, we have to check the mAuto property instead.
+	 * autoblock, we have to check the auto property instead.
 	 */
 	public function getType(): ?int {
 		return $this->auto
@@ -633,13 +555,28 @@ class DatabaseBlock extends AbstractBlock {
 	/**
 	 * @inheritDoc
 	 */
-	public function appliesToRight( $right ) {
-		// Temporarily access service container until the feature flag is removed: T280532
-		$config = MediaWikiServices::getInstance()->getMainConfig();
+	public function appliesToCreatePageInNamespace( int $ns ): bool {
+		if ( $this->isSitewide() ) {
+			return true;
+		}
 
+		// Blocks do not apply to virtual namespaces.
+		if ( $ns < 0 ) {
+			return false;
+		}
+
+		$restriction = $this->findRestriction( CreatePageNamespaceRestriction::TYPE, $ns );
+
+		return (bool)$restriction;
+	}
+
+	/**
+	 * @inheritDoc
+	 */
+	public function appliesToRight( $right ) {
 		$res = parent::appliesToRight( $right );
 
-		if ( !$res && $config->get( MainConfigNames::EnablePartialActionBlocks ) ) {
+		if ( !$res ) {
 			$blockActions = MediaWikiServices::getInstance()->getBlockActionInfo()
 				->getAllBlockActions();
 
@@ -681,11 +618,6 @@ class DatabaseBlock extends AbstractBlock {
 		return null;
 	}
 
-	/**
-	 * Get a BlockRestrictionStore instance
-	 *
-	 * @return BlockRestrictionStore
-	 */
 	private function getBlockRestrictionStore(): BlockRestrictionStore {
 		// TODO: get rid of global state here
 		return MediaWikiServices::getInstance()
@@ -732,16 +664,5 @@ class DatabaseBlock extends AbstractBlock {
 		}
 		$this->assertWiki( $user->getWikiId() );
 		$this->blocker = $user;
-	}
-
-	/**
-	 * @param int $i Specific or virtual (DB_PRIMARY/DB_REPLICA) server index
-	 * @return IDatabase
-	 */
-	private function getDBConnection( int $i ) {
-		return MediaWikiServices::getInstance()
-			->getDBLoadBalancerFactory()
-			->getMainLB( $this->getWikiId() )
-			->getConnection( $i, [], $this->getWikiId() );
 	}
 }

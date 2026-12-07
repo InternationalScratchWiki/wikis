@@ -1,33 +1,27 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\FileRepo;
+
+use Closure;
+use InvalidArgumentException;
+use MediaWiki\MainConfigNames;
+use MediaWiki\MediaWikiServices;
 use MediaWiki\Output\StreamFile;
 use Shellbox\Command\BoxedCommand;
+use StatusValue;
 use Wikimedia\FileBackend\FileBackend;
+use Wikimedia\ObjectCache\MapCacheLRU;
 use Wikimedia\Rdbms\IDatabase;
 
 /**
  * Proxy backend that manages file layout rewriting for FileRepo.
  *
  * LocalRepo may be configured to store files under their title names or by SHA-1.
- * This acts as a shim in the latter case, providing backwards compatability for
+ * This acts as a shim in the latter case, providing backwards compatibility for
  * most callers. All "public"/"deleted" zone files actually go in an "original"
  * container and are never changed.
  *
@@ -48,6 +42,7 @@ class FileBackendDBRepoWrapper extends FileBackend {
 	protected $resolvedPathCache;
 	/** @var IDatabase[] */
 	protected $dbs;
+	private int $migrationStage;
 
 	public function __construct( array $config ) {
 		/** @var FileBackend $backend */
@@ -59,6 +54,9 @@ class FileBackendDBRepoWrapper extends FileBackend {
 		$this->repoName = $config['repoName'];
 		$this->dbHandleFunc = $config['dbHandleFactory'];
 		$this->resolvedPathCache = new MapCacheLRU( 100 );
+		$this->migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::FileSchemaMigrationStage
+		);
 	}
 
 	/**
@@ -110,20 +108,38 @@ class FileBackendDBRepoWrapper extends FileBackend {
 
 			if ( $container === "{$this->repoName}-public" ) {
 				$name = basename( $path );
-				if ( str_contains( $path, '!' ) ) {
-					$sha1 = $db->newSelectQueryBuilder()
-						->select( 'oi_sha1' )
-						->from( 'oldimage' )
-						->where( [ 'oi_archive_name' => $name ] )
-						->caller( __METHOD__ )->fetchField();
+				if ( $this->migrationStage & SCHEMA_COMPAT_READ_OLD ) {
+					if ( str_contains( $path, '!' ) ) {
+						$sha1 = $db->newSelectQueryBuilder()
+							->select( 'oi_sha1' )
+							->from( 'oldimage' )
+							->where( [ 'oi_archive_name' => $name ] )
+							->caller( __METHOD__ )->fetchField();
+					} else {
+						$sha1 = $db->newSelectQueryBuilder()
+							->select( 'img_sha1' )
+							->from( 'image' )
+							->where( [ 'img_name' => $name ] )
+							->caller( __METHOD__ )->fetchField();
+					}
 				} else {
-					$sha1 = $db->newSelectQueryBuilder()
-						->select( 'img_sha1' )
-						->from( 'image' )
-						->where( [ 'img_name' => $name ] )
-						->caller( __METHOD__ )->fetchField();
+					if ( str_contains( $path, '!' ) ) {
+						$sha1 = $db->newSelectQueryBuilder()
+							->select( 'fr_sha1' )
+							->from( 'filerevision' )
+							->where( [ 'fr_archive_name' => $name ] )
+							->caller( __METHOD__ )->fetchField();
+					} else {
+						$sha1 = $db->newSelectQueryBuilder()
+							->select( 'fr_sha1' )
+							->from( 'file' )
+							->join( 'filerevision', null, 'file_latest = fr_id' )
+							->where( [ 'file_name' => $name ] )
+							->caller( __METHOD__ )->fetchField();
+					}
 				}
-				if ( $sha1 === null || !strlen( $sha1 ) ) {
+
+				if ( !is_string( $sha1 ) || $sha1 === '' ) {
 					$resolved[$i] = $path; // give up
 					continue;
 				}
@@ -147,62 +163,77 @@ class FileBackendDBRepoWrapper extends FileBackend {
 		return $res;
 	}
 
+	/** @inheritDoc */
 	protected function doOperationsInternal( array $ops, array $opts ) {
 		return $this->backend->doOperationsInternal( $this->mungeOpPaths( $ops ), $opts );
 	}
 
+	/** @inheritDoc */
 	protected function doQuickOperationsInternal( array $ops, array $opts ) {
 		return $this->backend->doQuickOperationsInternal( $this->mungeOpPaths( $ops ), $opts );
 	}
 
+	/** @inheritDoc */
 	protected function doPrepare( array $params ) {
 		return $this->backend->doPrepare( $params );
 	}
 
+	/** @inheritDoc */
 	protected function doSecure( array $params ) {
 		return $this->backend->doSecure( $params );
 	}
 
+	/** @inheritDoc */
 	protected function doPublish( array $params ) {
 		return $this->backend->doPublish( $params );
 	}
 
+	/** @inheritDoc */
 	protected function doClean( array $params ) {
 		return $this->backend->doClean( $params );
 	}
 
+	/** @inheritDoc */
 	public function concatenate( array $params ) {
 		return $this->translateSrcParams( __FUNCTION__, $params );
 	}
 
+	/** @inheritDoc */
 	public function fileExists( array $params ) {
 		return $this->translateSrcParams( __FUNCTION__, $params );
 	}
 
+	/** @inheritDoc */
 	public function getFileTimestamp( array $params ) {
 		return $this->translateSrcParams( __FUNCTION__, $params );
 	}
 
+	/** @inheritDoc */
 	public function getFileSize( array $params ) {
 		return $this->translateSrcParams( __FUNCTION__, $params );
 	}
 
+	/** @inheritDoc */
 	public function getFileStat( array $params ) {
 		return $this->translateSrcParams( __FUNCTION__, $params );
 	}
 
+	/** @inheritDoc */
 	public function getFileXAttributes( array $params ) {
 		return $this->translateSrcParams( __FUNCTION__, $params );
 	}
 
+	/** @inheritDoc */
 	public function getFileSha1Base36( array $params ) {
 		return $this->translateSrcParams( __FUNCTION__, $params );
 	}
 
+	/** @inheritDoc */
 	public function getFileProps( array $params ) {
 		return $this->translateSrcParams( __FUNCTION__, $params );
 	}
 
+	/** @inheritDoc */
 	public function streamFile( array $params ) {
 		// The stream methods use the file extension to determine the
 		// Content-Type (as MediaWiki should already validate it on upload).
@@ -215,22 +246,27 @@ class FileBackendDBRepoWrapper extends FileBackend {
 		return $this->translateSrcParams( __FUNCTION__, $params );
 	}
 
+	/** @inheritDoc */
 	public function getFileContentsMulti( array $params ) {
 		return $this->translateArrayResults( __FUNCTION__, $params );
 	}
 
+	/** @inheritDoc */
 	public function getLocalReferenceMulti( array $params ) {
 		return $this->translateArrayResults( __FUNCTION__, $params );
 	}
 
+	/** @inheritDoc */
 	public function getLocalCopyMulti( array $params ) {
 		return $this->translateArrayResults( __FUNCTION__, $params );
 	}
 
+	/** @inheritDoc */
 	public function getFileHttpUrl( array $params ) {
 		return $this->translateSrcParams( __FUNCTION__, $params );
 	}
 
+	/** @inheritDoc */
 	public function addShellboxInputFile( BoxedCommand $command, string $boxedName,
 		array $params
 	) {
@@ -238,18 +274,22 @@ class FileBackendDBRepoWrapper extends FileBackend {
 		return $this->backend->addShellboxInputFile( $command, $boxedName, $params );
 	}
 
+	/** @inheritDoc */
 	public function directoryExists( array $params ) {
 		return $this->backend->directoryExists( $params );
 	}
 
+	/** @inheritDoc */
 	public function getDirectoryList( array $params ) {
 		return $this->backend->getDirectoryList( $params );
 	}
 
+	/** @inheritDoc */
 	public function getFileList( array $params ) {
 		return $this->backend->getFileList( $params );
 	}
 
+	/** @inheritDoc */
 	public function getFeatures() {
 		return $this->backend->getFeatures();
 	}
@@ -263,10 +303,12 @@ class FileBackendDBRepoWrapper extends FileBackend {
 		$this->backend->preloadCache( $paths );
 	}
 
+	/** @inheritDoc */
 	public function preloadFileStat( array $params ) {
 		return $this->translateSrcParams( __FUNCTION__, $params );
 	}
 
+	/** @inheritDoc */
 	public function getScopedLocksForOps( array $ops, StatusValue $status ) {
 		return $this->backend->getScopedLocksForOps( $ops, $status );
 	}
@@ -366,3 +408,6 @@ class FileBackendDBRepoWrapper extends FileBackend {
 		return $ops;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( FileBackendDBRepoWrapper::class, 'FileBackendDBRepoWrapper' );

@@ -2,18 +2,22 @@
 
 namespace MediaWiki\Actions;
 
-use Action;
-use Article;
-use BadTitleError;
-use ErrorPageError;
-use HTMLFileCache;
-use HttpError;
+use MediaWiki\Cache\HTMLFileCache;
 use MediaWiki\Context\RequestContext;
+use MediaWiki\Exception\BadTitleError;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Exception\HttpError;
+use MediaWiki\Exception\MWExceptionRenderer;
+use MediaWiki\Exception\PermissionsError;
+use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiEntryPoint;
 use MediaWiki\Output\OutputPage;
+use MediaWiki\Page\Article;
+use MediaWiki\Page\WikiFilePage;
 use MediaWiki\Permissions\PermissionStatus;
+use MediaWiki\Profiler\Profiler;
 use MediaWiki\Profiler\ProfilingContext;
 use MediaWiki\Request\DerivativeRequest;
 use MediaWiki\Request\FauxRequest;
@@ -23,13 +27,8 @@ use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\MalformedTitleException;
 use MediaWiki\Title\Title;
 use MediaWiki\User\User;
-use MWExceptionRenderer;
-use PermissionsError;
-use Profiler;
 use Throwable;
 use UnexpectedValueException;
-use ViewAction;
-use WikiFilePage;
 use Wikimedia\Rdbms\DBConnectionError;
 
 /**
@@ -43,7 +42,6 @@ class ActionEntryPoint extends MediaWikiEntryPoint {
 
 	/**
 	 * Overwritten to narrow the return type to RequestContext
-	 * @return RequestContext
 	 */
 	protected function getContext(): RequestContext {
 		/** @var RequestContext $context */
@@ -272,9 +270,7 @@ class ActionEntryPoint extends MediaWikiEntryPoint {
 					->getRevisionLookup()
 					->getRevisionById( $oldid );
 				if ( $revRecord ) {
-					$ret = Title::newFromLinkTarget(
-						$revRecord->getPageAsLinkTarget()
-					);
+					$ret = Title::newFromPageIdentity( $revRecord->getPage() );
 				}
 			}
 		}
@@ -331,7 +327,7 @@ class ActionEntryPoint extends MediaWikiEntryPoint {
 		if ( !$context->hasTitle() ) {
 			try {
 				$context->setTitle( $this->parseTitle( $context->getRequest() ) );
-			} catch ( MalformedTitleException $ex ) {
+			} catch ( MalformedTitleException ) {
 				$context->setTitle( SpecialPage::getTitleFor( 'Badtitle' ) );
 			}
 		}
@@ -348,6 +344,10 @@ class ActionEntryPoint extends MediaWikiEntryPoint {
 	 */
 	public function getAction(): string {
 		return $this->getContext()->getActionName();
+	}
+
+	private function getHookRunner(): HookRunner {
+		return new HookRunner( $this->mediaWikiServices->getHookContainer() );
 	}
 
 	/**
@@ -370,10 +370,6 @@ class ActionEntryPoint extends MediaWikiEntryPoint {
 
 		$request = $context->getRequest();
 		$output = $context->getOutput();
-
-		if ( $request->getRawVal( 'printable' ) === 'yes' ) {
-			$output->setPrintable();
-		}
 
 		$user = $context->getUser();
 		$title = $context->getTitle();
@@ -424,14 +420,14 @@ class ActionEntryPoint extends MediaWikiEntryPoint {
 		if ( $title->isExternal() ) {
 			$rdfrom = $request->getVal( 'rdfrom' );
 			if ( $rdfrom ) {
-				$url = $title->getFullURL( [ 'rdfrom' => $rdfrom ] );
+				$url = $title->getFullURLForRedirect( [ 'rdfrom' => $rdfrom ] );
 			} else {
-				$query = $request->getValues();
+				$query = $request->getQueryValues();
 				unset( $query['title'] );
-				$url = $title->getFullURL( $query );
+				$url = $title->getFullURLForRedirect( $query );
 			}
 			// Check for a redirect loop
-			if ( $url !== $request->getFullRequestURL() && $title->isLocal() ) {
+			if ( $url !== $request->getFullRequestURL() ) {
 				// 301 so google et al report the target as the actual url.
 				$output->redirect( $url, 301 );
 			} else {
@@ -559,11 +555,21 @@ class ActionEntryPoint extends MediaWikiEntryPoint {
 		$request = $this->getRequest();
 		$output = $this->getOutput();
 
+		if ( $request->getRawVal( 'printable' ) === 'yes'
+			&& ( $request->getRawVal( 'action' ) ?? 'view' ) === 'view'
+			&& $request->getCheck( 'title' )
+		) {
+			// Optimization: Replace popular deprecated URL with cheap and cacheable redirect (T259141)
+			$output->setCdnMaxage( 1200 );
+			$output->redirect( $title->getFullURL(), '301' );
+			return true;
+		}
+
 		if ( ( $request->getRawVal( 'action' ) ?? 'view' ) !== 'view'
 			|| $request->wasPosted()
 			|| ( $request->getCheck( 'title' )
 				&& $title->getPrefixedDBkey() == $request->getText( 'title' ) )
-			|| count( $request->getValueNames( [ 'action', 'title' ] ) )
+			|| count( array_diff( array_keys( $request->getQueryValues() ), [ 'action', 'title' ] ) )
 			|| !$this->getHookRunner()->onTestCanonicalRedirect( $request, $title, $output )
 		) {
 			return false;
@@ -679,7 +685,7 @@ class ActionEntryPoint extends MediaWikiEntryPoint {
 					// Rewrite environment to redirected article
 					$rpage = $services->getWikiPageFactory()->newFromTitle( $target );
 					$rpage->loadPageData();
-					if ( $rpage->exists() || ( is_object( $file ) && !$file->isLocal() ) ) {
+					if ( $target->isKnown() || ( is_object( $file ) && !$file->isLocal() ) ) {
 						$rarticle = Article::newFromWikiPage( $rpage, $context );
 						$rarticle->setRedirectedFrom( $title );
 
@@ -713,18 +719,24 @@ class ActionEntryPoint extends MediaWikiEntryPoint {
 			return;
 		}
 
-		$t = microtime( true );
 		$actionName = $this->getAction();
 		$services = $this->getServiceContainer();
+		// To avoid garbage in the data we do not submit this timer when:
+		// * nosuchaction: The action is not defined in the code, e.g. action=blabla.
+		// * PermissionsError: The action handler Action::show is not even called,
+		//   and these fast errors should not influence the latency graph.
+		$timer = $services->getStatsFactory()->getTiming( 'action_executeTiming_seconds' )
+			->setLabel( 'action', strtr( $actionName, '.', '_' ) )
+			->start();
 
 		$action = $services->getActionFactory()->getAction( $actionName, $article, $this->getContext() );
 		if ( $action instanceof Action ) {
-			ProfilingContext::singleton()->init( MW_ENTRY_POINT, $actionName );
-
 			// Check read permissions
 			if ( $action->needsReadRights() && !$user->isAllowed( 'read' ) ) {
 				throw new PermissionsError( 'read' );
 			}
+
+			ProfilingContext::singleton()->init( MW_ENTRY_POINT, $actionName );
 
 			// Narrow DB query expectations for this HTTP request
 			if ( $request->wasPosted() && !$action->doesWrites() ) {
@@ -733,26 +745,25 @@ class ActionEntryPoint extends MediaWikiEntryPoint {
 				$trxProfiler->setExpectations( $trxLimits['POST-nonwrite'], __METHOD__ );
 			}
 
-			// Let CDN cache things if we can purge them.
-			// Also unconditionally cache page views.
 			if ( $this->getConfig( MainConfigNames::UseCdn ) ) {
-				$htmlCacheUpdater = $services->getHtmlCacheUpdater();
+				$htmlCacheUpdater = $services->getHTMLCacheUpdater();
+				// Let CDN cache things if we can purge them.
+				// E.g. canonical URLs for the pageview and for action=history
+				//
+				// NOTE: This has (almost) no effect on canonical URLs for action=raw,
+				// because RawAction does not use OutputPage for HTTP 200 responses.
 				if ( $request->matchURLForCDN( $htmlCacheUpdater->getUrls( $requestTitle ) ) ) {
 					$output->setCdnMaxage( $this->getConfig( MainConfigNames::CdnMaxAge ) );
 				} elseif ( $action instanceof ViewAction ) {
+					// T309063: Unconditionally cache non-canonical pageview URLs for 1h
+					// E.g. oldid, diff, or garbage query params.
 					$output->setCdnMaxage( 3600 );
 				}
 			}
 
 			$action->show();
 
-			$runTime = microtime( true ) - $t;
-
-			$statAction = strtr( $actionName, '.', '_' );
-			$services->getStatsFactory()->getTiming( 'action_executeTiming_seconds' )
-				->setLabel( 'action', $statAction )
-				->copyToStatsdAt( 'action.' . $statAction . '.executeTiming' )
-				->observe( 1000 * $runTime );
+			$timer->stop();
 
 			return;
 		}

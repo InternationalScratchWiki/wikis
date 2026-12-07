@@ -10,21 +10,7 @@
 /**
  * Base class for all file backends.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup FileBackend
  */
@@ -32,17 +18,20 @@
 namespace Wikimedia\FileBackend;
 
 use InvalidArgumentException;
-use LockManager;
-use MediaWiki\FileBackend\FSFile\TempFSFileFactory;
-use NullLockManager;
 use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
-use ScopedLock;
 use Shellbox\Command\BoxedCommand;
 use StatusValue;
 use Wikimedia\FileBackend\FSFile\FSFile;
 use Wikimedia\FileBackend\FSFile\TempFSFile;
+use Wikimedia\FileBackend\FSFile\TempFSFileFactory;
+use Wikimedia\Http\HttpHeader;
+use Wikimedia\LockManager\LockManager;
+use Wikimedia\LockManager\NullLockManager;
+use Wikimedia\LockManager\ScopedLock;
+use Wikimedia\Message\MessageParam;
+use Wikimedia\Message\MessageSpecifier;
 use Wikimedia\ScopedCallback;
 
 /**
@@ -130,13 +119,13 @@ abstract class FileBackend implements LoggerAwareInterface {
 	protected $lockManager;
 	/** @var LoggerInterface */
 	protected $logger;
-	/** @var callable|null */
-	protected $profiler;
 
 	/** @var callable */
 	private $obResetFunc;
 	/** @var callable */
 	private $headerFunc;
+	/** @var callable */
+	private $asyncHandler;
 	/** @var array Option map for use with HTTPFileStreamer */
 	protected $streamerOptions;
 	/** @var callable|null */
@@ -147,7 +136,7 @@ abstract class FileBackend implements LoggerAwareInterface {
 	public const ATTR_METADATA = 2; // files can be stored with metadata key/values
 	public const ATTR_UNICODE_PATHS = 4; // files can have Unicode paths (not just ASCII)
 
-	/** @var false Idiom for "no info; non-existant file" (since 1.34) */
+	/** @var false Idiom for "no info; non-existent file" (since 1.34) */
 	protected const STAT_ABSENT = false;
 
 	/** @var null Idiom for "no info; I/O errors" (since 1.34) */
@@ -177,11 +166,11 @@ abstract class FileBackend implements LoggerAwareInterface {
 	 *
 	 * @param array $config Parameters include:
 	 *   - name : The unique name of this backend.
-	 *      This should consist of alphanumberic, '-', and '_' characters.
+	 *      This should consist of alphanumeric, '-', and '_' characters.
 	 *      This name should not be changed after use.
 	 *      Note that the name is *not* used in actual container names.
 	 *   - domainId : Prefix to container names that is unique to this backend.
-	 *      It should only consist of alphanumberic, '-', and '_' characters.
+	 *      It should only consist of alphanumeric, '-', and '_' characters.
 	 *      This ID is what avoids collisions if multiple logical backends
 	 *      use the same storage system, so this should be set carefully.
 	 *   - lockManager : LockManager object to use for any file locking.
@@ -198,9 +187,8 @@ abstract class FileBackend implements LoggerAwareInterface {
 	 *   - obResetFunc : alternative callback to clear the output buffer
 	 *   - streamMimeFunc : alternative method to determine the content type from the path
 	 *   - headerFunc : alternative callback for sending response headers
+	 *   - asyncHandler : callback for scheduling deferred updated
 	 *   - logger : Optional PSR logger object.
-	 *   - profiler : Optional callback that takes a section name argument and returns
-	 *      a ScopedCallback instance that ends the profile section in its destructor.
 	 *   - statusWrapper : Optional callback that is used to wrap returned StatusValues
 	 */
 	public function __construct( array $config ) {
@@ -228,19 +216,14 @@ abstract class FileBackend implements LoggerAwareInterface {
 		$this->concurrency = isset( $config['concurrency'] )
 			? (int)$config['concurrency']
 			: 50;
-		$this->obResetFunc = $config['obResetFunc']
-			?? [ self::class, 'resetOutputBufferTheDefaultWay' ];
-		$this->headerFunc = $config['headerFunc'] ?? 'header';
+		$this->obResetFunc = $config['obResetFunc'] ?? self::resetOutputBufferTheDefaultWay( ... );
+		$this->headerFunc = $config['headerFunc'] ?? HttpHeader::send( ... );
+		$this->asyncHandler = $config['asyncHandler'] ?? null;
 		$this->streamerOptions = [
 			'obResetFunc' => $this->obResetFunc,
 			'headerFunc' => $this->headerFunc,
 			'streamMimeFunc' => $config['streamMimeFunc'] ?? null,
 		];
-
-		$this->profiler = $config['profiler'] ?? null;
-		if ( !is_callable( $this->profiler ) ) {
-			$this->profiler = null;
-		}
 		$this->logger = $config['logger'] ?? new NullLogger();
 		$this->statusWrapper = $config['statusWrapper'] ?? null;
 		// tmpDirectory gets precedence for backward compatibility
@@ -251,8 +234,24 @@ abstract class FileBackend implements LoggerAwareInterface {
 		}
 	}
 
+	/**
+	 * @param string $header
+	 */
 	protected function header( $header ) {
 		( $this->headerFunc )( $header );
+	}
+
+	/**
+	 * @param callable $update
+	 *
+	 * @return void
+	 */
+	protected function callNowOrLater( callable $update ) {
+		if ( $this->asyncHandler ) {
+			( $this->asyncHandler )( $update );
+		} else {
+			$update();
+		}
 	}
 
 	protected function resetOutputBuffer() {
@@ -260,7 +259,7 @@ abstract class FileBackend implements LoggerAwareInterface {
 		( $this->obResetFunc )();
 	}
 
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
 	}
 
@@ -309,6 +308,10 @@ abstract class FileBackend implements LoggerAwareInterface {
 	/**
 	 * Get an explanatory message if this backend is read-only
 	 *
+	 * You can temporarily disable uploads and other file writes via
+	 * `$wgFileBackends[]['readOnly']`, `$wgReadOnly`, or `$wgReadOnlyFile`.
+	 *
+	 * @see FileBackendGroup::register
 	 * @return string|bool Returns false if the backend is not read-only
 	 */
 	final public function getReadOnlyReason() {
@@ -1027,7 +1030,7 @@ abstract class FileBackend implements LoggerAwareInterface {
 	 * @param array $params Parameters include:
 	 *   - src    : source storage path
 	 *   - latest : use the latest available data
-	 * @return string|false TS_MW timestamp or false (missing file or I/O error)
+	 * @return string|false TS::MW timestamp or false (missing file or I/O error)
 	 */
 	abstract public function getFileTimestamp( array $params );
 
@@ -1101,7 +1104,7 @@ abstract class FileBackend implements LoggerAwareInterface {
 	 * Get quick information about a file at a storage path in the backend.
 	 * If the file does not exist, then this returns false.
 	 * Otherwise, the result is an associative array that includes:
-	 *   - mtime  : the last-modified timestamp (TS_MW)
+	 *   - mtime  : the last-modified timestamp (TS::MW)
 	 *   - size   : the file size (bytes)
 	 * Additional values may be included for internal use only.
 	 *
@@ -1436,7 +1439,7 @@ abstract class FileBackend implements LoggerAwareInterface {
 	 * @return StatusValue
 	 */
 	final public function lockFiles( array $paths, $type, $timeout = 0 ) {
-		$paths = array_map( [ __CLASS__, 'normalizeStoragePath' ], $paths );
+		$paths = array_map( self::normalizeStoragePath( ... ), $paths );
 
 		return $this->wrapStatus( $this->lockManager->lock( $paths, $type, $timeout ) );
 	}
@@ -1449,7 +1452,7 @@ abstract class FileBackend implements LoggerAwareInterface {
 	 * @return StatusValue
 	 */
 	final public function unlockFiles( array $paths, $type ) {
-		$paths = array_map( [ __CLASS__, 'normalizeStoragePath' ], $paths );
+		$paths = array_map( self::normalizeStoragePath( ... ), $paths );
 
 		return $this->wrapStatus( $this->lockManager->unlock( $paths, $type ) );
 	}
@@ -1475,10 +1478,10 @@ abstract class FileBackend implements LoggerAwareInterface {
 	) {
 		if ( $type === 'mixed' ) {
 			foreach ( $paths as &$typePaths ) {
-				$typePaths = array_map( [ __CLASS__, 'normalizeStoragePath' ], $typePaths );
+				$typePaths = array_map( self::normalizeStoragePath( ... ), $typePaths );
 			}
 		} else {
-			$paths = array_map( [ __CLASS__, 'normalizeStoragePath' ], $paths );
+			$paths = array_map( self::normalizeStoragePath( ... ), $paths );
 		}
 
 		return ScopedLock::factory( $this->lockManager, $paths, $type, $status, $timeout );
@@ -1554,7 +1557,7 @@ abstract class FileBackend implements LoggerAwareInterface {
 	 * @return bool
 	 */
 	final public static function isStoragePath( $path ) {
-		return ( strpos( $path ?? '', 'mwstore://' ) === 0 );
+		return ( str_starts_with( $path ?? '', 'mwstore://' ) );
 	}
 
 	/**
@@ -1628,9 +1631,13 @@ abstract class FileBackend implements LoggerAwareInterface {
 	 * @return string
 	 */
 	final public static function extensionFromPath( $path, $case = 'lowercase' ) {
+		if ( func_num_args() > 1 ) {
+			wfDeprecated( __METHOD__ . ' with $case', '1.47' );
+		}
+
 		// This will treat a string starting with . as not having an extension, but store paths have
 		// to start with 'mwstore://', so "garbage in, garbage out".
-		$i = strrpos( $path ?? '', '.' );
+		$i = strrpos( $path, '.' );
 		$ext = $i ? substr( $path, $i + 1 ) : '';
 
 		if ( $case === 'lowercase' ) {
@@ -1640,6 +1647,17 @@ abstract class FileBackend implements LoggerAwareInterface {
 		}
 
 		return $ext;
+	}
+
+	/**
+	 * Get the file name from a storage path
+	 *
+	 * @since 1.47
+	 */
+	final public static function fileNameFromPath( string $path ): string {
+		$slashPos = strrpos( $path, '/' );
+		$fileName = $slashPos === false ? $path : substr( $path, $slashPos + 1 );
+		return rawurldecode( $fileName );
 	}
 
 	/**
@@ -1670,7 +1688,7 @@ abstract class FileBackend implements LoggerAwareInterface {
 		}
 		$parts[] = $type;
 
-		if ( strlen( $filename ) ) {
+		if ( $filename !== '' ) {
 			$parts[] = "filename*=UTF-8''" . rawurlencode( basename( $filename ) );
 		}
 
@@ -1695,14 +1713,14 @@ abstract class FileBackend implements LoggerAwareInterface {
 		// Remove any leading directory separator
 		$path = ltrim( $path, '/' );
 		// Use the same traversal protection as Title::secureAndSplit()
-		if ( strpos( $path, '.' ) !== false ) {
+		if ( str_contains( $path, '.' ) ) {
 			if (
 				$path === '.' ||
 				$path === '..' ||
-				strpos( $path, './' ) === 0 ||
-				strpos( $path, '../' ) === 0 ||
-				strpos( $path, '/./' ) !== false ||
-				strpos( $path, '/../' ) !== false
+				str_starts_with( $path, './' ) ||
+				str_starts_with( $path, '../' ) ||
+				str_contains( $path, '/./' ) ||
+				str_contains( $path, '/../' )
 			) {
 				return null;
 			}
@@ -1713,15 +1731,18 @@ abstract class FileBackend implements LoggerAwareInterface {
 
 	/**
 	 * Yields the result of the status wrapper callback on either:
-	 *   - StatusValue::newGood() if this method is called without parameters
-	 *   - StatusValue::newFatal() with all parameters to this method if passed in
+	 *   - StatusValue::newGood(), if this method is called without a message
+	 *   - StatusValue::newFatal( ... ) with all parameters to this method, if a message was given
 	 *
-	 * @param mixed ...$args
+	 * @param null|string $message Message key
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param MessageParam|MessageSpecifier|string|int|float|list<MessageParam|MessageSpecifier|string|int|float> ...$params
+	 *   See Message::params()
 	 * @return StatusValue
 	 */
-	final protected function newStatus( ...$args ) {
-		if ( count( $args ) ) {
-			$sv = StatusValue::newFatal( ...$args );
+	final protected function newStatus( $message = null, ...$params ) {
+		if ( $message !== null ) {
+			$sv = StatusValue::newFatal( $message, ...$params );
 		} else {
 			$sv = StatusValue::newGood();
 		}
@@ -1734,15 +1755,7 @@ abstract class FileBackend implements LoggerAwareInterface {
 	 * @return StatusValue Modified status or StatusValue subclass
 	 */
 	final protected function wrapStatus( StatusValue $sv ) {
-		return $this->statusWrapper ? call_user_func( $this->statusWrapper, $sv ) : $sv;
-	}
-
-	/**
-	 * @param string $section
-	 * @return ScopedCallback|null
-	 */
-	protected function scopedProfileSection( $section ) {
-		return $this->profiler ? ( $this->profiler )( $section ) : null;
+		return $this->statusWrapper ? ( $this->statusWrapper )( $sv ) : $sv;
 	}
 
 	/**

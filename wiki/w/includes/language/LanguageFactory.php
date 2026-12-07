@@ -1,38 +1,20 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-namespace MediaWiki\Languages;
+namespace MediaWiki\Language;
 
 use InvalidArgumentException;
-use LocalisationCache;
 use LogicException;
-use MapCacheLRU;
 use MediaWiki\Config\Config;
 use MediaWiki\Config\ServiceOptions;
 use MediaWiki\HookContainer\HookContainer;
-use MediaWiki\Language\Language;
-use MediaWiki\Language\LanguageCode;
-use MediaWiki\Language\LanguageConverter;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Title\NamespaceInfo;
 use Wikimedia\Bcp47Code\Bcp47Code;
+use Wikimedia\ObjectCache\MapCacheLRU;
 
 /**
  * Internationalisation code
@@ -42,32 +24,8 @@ use Wikimedia\Bcp47Code\Bcp47Code;
  * @since 1.35
  */
 class LanguageFactory {
-	/** @var ServiceOptions */
-	private $options;
-
-	/** @var NamespaceInfo */
-	private $namespaceInfo;
-
-	/** @var LocalisationCache */
-	private $localisationCache;
-
-	/** @var LanguageNameUtils */
-	private $langNameUtils;
-
-	/** @var LanguageFallback */
-	private $langFallback;
-
-	/** @var LanguageConverterFactory */
-	private $langConverterFactory;
-
-	/** @var HookContainer */
-	private $hookContainer;
-
 	/** @var MapCacheLRU */
 	private $langObjCache;
-
-	/** @var Config */
-	private $config;
 
 	/** @var array */
 	private $parentLangCache = [];
@@ -82,40 +40,23 @@ class LanguageFactory {
 	/** How many distinct Language objects to retain at most in memory (T40439). */
 	private const LANG_CACHE_SIZE = 10;
 
-	/**
-	 * @param ServiceOptions $options
-	 * @param NamespaceInfo $namespaceInfo
-	 * @param LocalisationCache $localisationCache
-	 * @param LanguageNameUtils $langNameUtils
-	 * @param LanguageFallback $langFallback
-	 * @param LanguageConverterFactory $langConverterFactory
-	 * @param HookContainer $hookContainer
-	 * @param Config $config
-	 */
 	public function __construct(
-		ServiceOptions $options,
-		NamespaceInfo $namespaceInfo,
-		LocalisationCache $localisationCache,
-		LanguageNameUtils $langNameUtils,
-		LanguageFallback $langFallback,
-		LanguageConverterFactory $langConverterFactory,
-		HookContainer $hookContainer,
-		Config $config
+		private readonly ServiceOptions $options,
+		private readonly NamespaceInfo $namespaceInfo,
+		private readonly LocalisationCache $localisationCache,
+		private readonly LanguageNameUtils $langNameUtils,
+		private readonly LanguageFallback $langFallback,
+		private readonly LanguageConverterFactory $langConverterFactory,
+		private readonly HookContainer $hookContainer,
+		private readonly Config $config,
+		private readonly LeximorphFactory $leximorphFactory,
 	) {
 		// We have both ServiceOptions and a Config object because
 		// the Language class hasn't (yet) been updated to use ServiceOptions
 		// and for now gets a full Config
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
 
-		$this->options = $options;
-		$this->namespaceInfo = $namespaceInfo;
-		$this->localisationCache = $localisationCache;
-		$this->langNameUtils = $langNameUtils;
-		$this->langFallback = $langFallback;
-		$this->langConverterFactory = $langConverterFactory;
-		$this->hookContainer = $hookContainer;
 		$this->langObjCache = new MapCacheLRU( self::LANG_CACHE_SIZE );
-		$this->config = $config;
 	}
 
 	/**
@@ -200,7 +141,8 @@ class LanguageFactory {
 			$this->langFallback,
 			$this->langConverterFactory,
 			$this->hookContainer,
-			$this->config
+			$this->config,
+			$this->leximorphFactory
 		];
 
 		if ( !$this->langNameUtils->isValidBuiltInCode( $code ) ) {
@@ -212,7 +154,7 @@ class LanguageFactory {
 		// Check if there is a language class for the code
 		$class = $this->classFromCode( $code, $fallback );
 		// LanguageCode does not inherit Language
-		if ( class_exists( $class ) && is_a( $class, 'Language', true ) ) {
+		if ( class_exists( $class ) && is_a( $class, Language::class, true ) ) {
 			return new $class( ...$constructorArgs );
 		}
 
@@ -232,13 +174,13 @@ class LanguageFactory {
 	/**
 	 * @param string $code
 	 * @param bool $fallback Whether we're going through the language fallback chain
-	 * @return string Name of the language class
+	 * @return class-string<Language> Name of the language class
 	 */
 	private function classFromCode( $code, $fallback = true ) {
 		if ( $fallback && $code == 'en' ) {
-			return 'Language';
+			return Language::class;
 		} else {
-			return 'Language' . str_replace( '-', '_', ucfirst( $code ) );
+			return '\\MediaWiki\\Languages\\Language' . str_replace( '-', '_', ucfirst( $code ) );
 		}
 	}
 
@@ -269,8 +211,24 @@ class LanguageFactory {
 				$this->parentLangCache[$code] = null;
 				return null;
 			}
-			foreach ( LanguageConverter::$languagesWithVariants as $mainCode ) {
-				$lang = $this->getLanguage( $mainCode );
+			// Optimization: Avoid creating all converters just to find the parent (T443175)
+			$codeBase = explode( '-', $code )[0];
+			$fallbacks = array_intersect( [
+				// Example: "uz-latn" to "uz", which isn't a registered language on its own
+				$codeBase,
+				// Example: "ike-cans" to "iu"
+				//
+				// For historical reasons there is a discrepancy where:
+				// * getParentLanguage considers languages with converters their own parent,
+				//   but languages without converters as having no parent.
+				// * LanguageConverter::getLanguageConverter always returns a converter,
+				//   defaulting to TrivialLanguageConverter where
+				//   TrivialLanguageConverter::hasVariant considers the language as always
+				//   having itself as a variant.
+				...$this->langFallback->getAll( $code )
+			], LanguageConverter::$languagesWithVariants );
+			foreach ( $fallbacks as $fallbackCode ) {
+				$lang = $this->getLanguage( $fallbackCode );
 				$converter = $this->langConverterFactory->getLanguageConverter( $lang );
 				if ( $converter->hasVariant( $code ) ) {
 					$this->parentLangCache[$code] = $lang;
@@ -283,3 +241,6 @@ class LanguageFactory {
 		return $this->parentLangCache[$code];
 	}
 }
+
+/** @deprecated class alias since 1.45 */
+class_alias( LanguageFactory::class, 'MediaWiki\\Languages\\LanguageFactory' );

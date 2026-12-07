@@ -9,7 +9,9 @@ use MediaWiki\User\Registration\UserRegistrationLookup;
 use MediaWiki\User\UserGroupManager;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityUtils;
+use Psr\Log\LoggerInterface;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 class ConditionalDefaultsLookup {
 
@@ -20,30 +22,22 @@ class ConditionalDefaultsLookup {
 		MainConfigNames::ConditionalUserOptions,
 	];
 
-	private ServiceOptions $options;
-	private UserRegistrationLookup $userRegistrationLookup;
-	private UserIdentityUtils $userIdentityUtils;
 	/**
 	 * UserGroupManager must be provided as a callback function to avoid circular dependency
 	 * @var callable
 	 */
 	private $userGroupManagerCallback;
-	private array $extraConditions;
+	private ?array $extraConditions = null;
 
 	public function __construct(
-		ServiceOptions $options,
-		UserRegistrationLookup $userRegistrationLookup,
-		UserIdentityUtils $userIdentityUtils,
+		private readonly ServiceOptions $options,
+		private readonly UserRegistrationLookup $userRegistrationLookup,
+		private readonly UserIdentityUtils $userIdentityUtils,
+		private readonly LoggerInterface $logger,
 		callable $userGroupManagerCallback,
-		array $extraConditions = []
 	) {
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
-
-		$this->options = $options;
-		$this->userRegistrationLookup = $userRegistrationLookup;
-		$this->userIdentityUtils = $userIdentityUtils;
 		$this->userGroupManagerCallback = $userGroupManagerCallback;
-		$this->extraConditions = $extraConditions;
 	}
 
 	/**
@@ -88,7 +82,7 @@ class ConditionalDefaultsLookup {
 			// At the zeroth index of the conditional case, the intended value is found; the rest
 			// of the array are conditions, which are evaluated in checkConditionsForUser().
 			$value = array_shift( $conditionalDefault );
-			if ( $this->checkConditionsForUser( $userIdentity, $conditionalDefault ) ) {
+			if ( $this->checkConditionsForUser( $userIdentity, $optionName, $conditionalDefault ) ) {
 				return $value;
 			}
 		}
@@ -100,12 +94,13 @@ class ConditionalDefaultsLookup {
 	 * Are ALL conditions satisfied for the given user?
 	 *
 	 * @param UserIdentity $userIdentity
+	 * @param string $optionName
 	 * @param array $conditions
 	 * @return bool
 	 */
-	private function checkConditionsForUser( UserIdentity $userIdentity, array $conditions ): bool {
+	private function checkConditionsForUser( UserIdentity $userIdentity, string $optionName, array $conditions ): bool {
 		foreach ( $conditions as $condition ) {
-			if ( !$this->checkConditionForUser( $userIdentity, $condition ) ) {
+			if ( !$this->checkConditionForUser( $userIdentity, $optionName, $condition ) ) {
 				return false;
 			}
 		}
@@ -116,12 +111,14 @@ class ConditionalDefaultsLookup {
 	 * Is ONE condition satisfied for the given user?
 	 *
 	 * @param UserIdentity $userIdentity
+	 * @param string $optionName
 	 * @param array|int $cond Either [ CUDCOND_*, args ] or CUDCOND_*, depending on whether the
 	 * condition has any arguments.
 	 * @return bool
 	 */
 	private function checkConditionForUser(
 		UserIdentity $userIdentity,
+		string $optionName,
 		$cond
 	): bool {
 		if ( !is_array( $cond ) ) {
@@ -138,10 +135,19 @@ class ConditionalDefaultsLookup {
 					return false;
 				}
 
-				return (
-					(int)ConvertibleTimestamp::convert( TS_UNIX, $registration ) -
-					(int)ConvertibleTimestamp::convert( TS_UNIX, $cond[0] )
-				) > 0;
+				$cutoff = ConvertibleTimestamp::convert( TS::MW, $cond[0] );
+				if ( $cutoff === false ) {
+					$this->logger->warning(
+						'Invalid timestamp for CUDCOND_AFTER with option {option_name}: {timestamp}',
+						[
+							'option_name' => $optionName,
+							'timestamp' => $cond[0],
+							'user_id' => $userIdentity->getId(),
+						]
+					);
+					return false;
+				}
+				return $registration > $cutoff;
 			case CUDCOND_ANON:
 				return !$userIdentity->isRegistered();
 			case CUDCOND_NAMED:
@@ -152,9 +158,6 @@ class ConditionalDefaultsLookup {
 				$userGroupManager = $userGroupManagerCallback();
 				return in_array( $cond[0], $userGroupManager->getUserEffectiveGroups( $userIdentity ) );
 			default:
-				if ( array_key_exists( $condName, $this->extraConditions ) ) {
-					return call_user_func( $this->extraConditions[$condName], $userIdentity, $cond );
-				}
 				throw new InvalidArgumentException( 'Unsupported condition ' . $condName );
 		}
 	}

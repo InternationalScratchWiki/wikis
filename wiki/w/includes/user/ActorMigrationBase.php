@@ -1,22 +1,6 @@
 <?php
 /**
- * Methods to help with the actor table migration
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -30,8 +14,7 @@ use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\Rdbms\IReadableDatabase;
 
 /**
- * This abstract base class helps migrate core and extension code to use the
- * actor table.
+ * Help migrate core and extension code with the actor table migration.
  *
  * @stable to extend
  * @since 1.37
@@ -41,29 +24,24 @@ class ActorMigrationBase {
 	private $joinCache = [];
 
 	/** @var int One of the SCHEMA_COMPAT_READ_* values */
-	private $readStage;
+	private readonly int $readStage;
 
 	/** @var int A combination of the SCHEMA_COMPAT_WRITE_* flags */
-	private $writeStage;
+	private readonly int $writeStage;
 
-	protected ActorStoreFactory $actorStoreFactory;
-
-	/** @var array */
-	private $fieldInfos;
-
-	private bool $allowUnknown;
+	private readonly bool $allowUnknown;
 
 	private bool $forImport = false;
 
 	/**
 	 * @param array $fieldInfos An array of associative arrays, giving configuration
 	 *   information about fields which are being migrated. Subkeys are:
-	 *    - removedVersion: The version in which the field was removed
-	 *    - deprecatedVersion: The version in which the field was deprecated
-	 *    - component: The component for removedVersion and deprecatedVersion.
-	 *      Default: MediaWiki.
-	 *    - textField: Override the old text field name. Default {$key}_text.
-	 *    - actorField: Override the actor field name. Default {$key}_actor.
+	 *   - removedVersion: The version in which the field was removed
+	 *   - deprecatedVersion: The version in which the field was deprecated
+	 *   - component: The component for removedVersion and deprecatedVersion.
+	 *     Default: MediaWiki.
+	 *   - textField: Override the old text field name. Default {$key}_text.
+	 *   - actorField: Override the actor field name. Default {$key}_actor.
 	 *   All subkeys are optional.
 	 *
 	 * @stable to override
@@ -71,22 +49,21 @@ class ActorMigrationBase {
 	 *
 	 * @param int $stage The migration stage. This is a combination of
 	 *   SCHEMA_COMPAT_* flags:
-	 *     - SCHEMA_COMPAT_READ_OLD, SCHEMA_COMPAT_WRITE_OLD: Use the old schema,
-	 *       with *_user and *_user_text fields.
-	 *     - SCHEMA_COMPAT_READ_NEW, SCHEMA_COMPAT_WRITE_NEW: Use the new
-	 *       schema. All relevant tables join directly to the actor table.
+	 *   - SCHEMA_COMPAT_READ_OLD, SCHEMA_COMPAT_WRITE_OLD: Use the old schema,
+	 *     with *_user and *_user_text fields.
+	 *   - SCHEMA_COMPAT_READ_NEW, SCHEMA_COMPAT_WRITE_NEW: Use the new
+	 *     schema. All relevant tables join directly to the actor table.
 	 *
 	 * @param ActorStoreFactory $actorStoreFactory
 	 * @param array $options Array of other options. May contain:
 	 *   - allowUnknown: Allow fields not present in $fieldInfos. True by default.
 	 */
 	public function __construct(
-		$fieldInfos,
+		private readonly array $fieldInfos,
 		$stage,
-		ActorStoreFactory $actorStoreFactory,
-		$options = []
+		protected readonly ActorStoreFactory $actorStoreFactory,
+		$options = [],
 	) {
-		$this->fieldInfos = $fieldInfos;
 		$this->allowUnknown = $options['allowUnknown'] ?? true;
 
 		$writeStage = $stage & SCHEMA_COMPAT_WRITE_MASK;
@@ -108,8 +85,6 @@ class ActorMigrationBase {
 		}
 		$this->readStage = $readStage;
 		$this->writeStage = $writeStage;
-
-		$this->actorStoreFactory = $actorStoreFactory;
 	}
 
 	/**
@@ -385,6 +360,3 @@ class ActorMigrationBase {
 		}
 	}
 }
-
-/** @deprecated class alias since 1.40 */
-class_alias( ActorMigrationBase::class, 'ActorMigrationBase' );

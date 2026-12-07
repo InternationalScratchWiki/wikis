@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -25,14 +11,19 @@ use MediaWiki\SpecialPage\RedirectSpecialPage;
 use MediaWiki\Title\Title;
 
 /**
- * Redirect from Special:PermanentLink/### to index.php?oldid=###.
+ * Redirect from Special:PermanentLink/### to index.php?oldid=###
  *
+ * This is effectively a shortcut for Special:Redirect/revision/###.
+ *
+ * This exists to allow for easy handwritten links to old revisions in
+ * wikitext using `[[Link]]` syntax, especially in edit summaries (T2268).
+ *
+ * @see SpecialRedirect
  * @ingroup SpecialPage
  */
 class SpecialPermanentLink extends RedirectSpecialPage {
 	public function __construct() {
 		parent::__construct( 'PermanentLink' );
-		$this->mAllowedRedirectParams = [];
 	}
 
 	/**
@@ -65,28 +56,35 @@ class SpecialPermanentLink extends RedirectSpecialPage {
 			],
 		], $this->getContext(), 'permanentlink' )
 			->setSubmitTextMsg( 'permanentlink-submit' )
-			->setSubmitCallback( [ $this, 'onFormSubmit' ] )
+			->setSubmitCallback( $this->onFormSubmit( ... ) )
 			->show();
 	}
 
-	public function onFormSubmit( $formData ) {
+	/**
+	 * @param array $formData
+	 */
+	private function onFormSubmit( $formData ) {
 		$revid = $formData['revid'];
 		$title = $this->getPageTitle( $revid ?: null );
 		$url = $title->getFullUrlForRedirect();
 		$this->getOutput()->redirect( $url );
 	}
 
+	/** @inheritDoc */
 	public function isListed() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'redirects';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialPermanentLink::class, 'SpecialPermanentLink' );
+// @codeCoverageIgnoreEnd

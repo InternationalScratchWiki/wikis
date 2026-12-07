@@ -41,15 +41,31 @@ class ParamInfo implements JsonCodecable {
 		$this->srcOffsets = $srcOffsets;
 	}
 
+	public function __clone() {
+		if ( $this->srcOffsets !== null ) {
+			$this->srcOffsets = clone $this->srcOffsets;
+		}
+	}
+
 	/**
-	 * Create an object from unserialized data-parsoid.pi
-	 * @param array $data
+	 * Returns true if this parameter uses a numeric key, like positional
+	 * arguments do.  Note that only positive integers are considered
+	 * numeric keys, since argument numbering is 1-based.
+	 */
+	public function isNumericKey(): bool {
+		return (bool)preg_match( '/^[1-9][0-9]*$/D', $this->k );
+	}
+
+	/**
+	 * Create an object from unserialized data-parsoid.pi (T404772)
+	 *
+	 * @param array $json
 	 * @return self
 	 */
-	public static function newFromJsonArray( array $data ): ParamInfo {
-		$info = new self( $data['k'] ?? '' );
-		$info->named = $data['named'] ?? false;
-		$info->spc = $data['spc'] ?? null;
+	public static function newFromJsonArray( array $json ): ParamInfo {
+		$info = new self( $json['k'] ?? '' );
+		$info->named = $json['named'] ?? false;
+		$info->spc = $json['spc'] ?? null;
 		return $info;
 	}
 
@@ -57,7 +73,8 @@ class ParamInfo implements JsonCodecable {
 	 * Serialize for data-parsoid.pi. The rest of the data is temporary, it is
 	 * not needed across requests.
 	 *
-	 * @return array
+	 * @return array{k: string, named?: true, spc?: array<string>}
+	 * @see DOMRangeBuilder::encapsulateTemplates() and T404772
 	 */
 	public function toJsonArray(): array {
 		$ret = [ 'k' => $this->k ];

@@ -1,33 +1,21 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\EditPage;
 
-use MediaWiki\Cache\LinkBatchFactory;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Html\Html;
 use MediaWiki\Linker\LinkRenderer;
+use MediaWiki\Message\Message;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Page\PageReference;
 use MediaWiki\Permissions\RestrictionStore;
 use MediaWiki\Title\Title;
+use Wikimedia\Message\ListType;
 
 /**
  * Handles formatting for the "templates used on this page"
@@ -37,42 +25,12 @@ use MediaWiki\Title\Title;
  */
 class TemplatesOnThisPageFormatter {
 
-	/**
-	 * @var IContextSource
-	 */
-	private $context;
-
-	/**
-	 * @var LinkRenderer
-	 */
-	private $linkRenderer;
-
-	/**
-	 * @var LinkBatchFactory
-	 */
-	private $linkBatchFactory;
-
-	/**
-	 * @var RestrictionStore
-	 */
-	private $restrictionStore;
-
-	/**
-	 * @param IContextSource $context
-	 * @param LinkRenderer $linkRenderer
-	 * @param LinkBatchFactory $linkBatchFactory
-	 * @param RestrictionStore $restrictionStore
-	 */
 	public function __construct(
-		IContextSource $context,
-		LinkRenderer $linkRenderer,
-		LinkBatchFactory $linkBatchFactory,
-		RestrictionStore $restrictionStore
+		private readonly IContextSource $context,
+		private readonly LinkRenderer $linkRenderer,
+		private readonly LinkBatchFactory $linkBatchFactory,
+		private readonly RestrictionStore $restrictionStore
 	) {
-		$this->context = $context;
-		$this->linkRenderer = $linkRenderer;
-		$this->linkBatchFactory = $linkBatchFactory;
-		$this->restrictionStore = $restrictionStore;
 	}
 
 	/**
@@ -86,7 +44,7 @@ class TemplatesOnThisPageFormatter {
 	 * @param PageReference|string|null $more An escaped link for "More..." of the templates
 	 * @return string HTML output
 	 */
-	public function format( array $templates, $type = false, $more = null ) {
+	public function format( array $templates, $type = false, $more = null ): string {
 		if ( !$templates ) {
 			// No templates
 			return '';
@@ -112,7 +70,7 @@ class TemplatesOnThisPageFormatter {
 		}
 		$outText .= Html::closeElement( 'div' ) . Html::openElement( 'ul' ) . "\n";
 
-		usort( $templates, [ Title::class, 'compare' ] );
+		usort( $templates, Title::compare( ... ) );
 		foreach ( $templates as $template ) {
 			$outText .= $this->formatTemplate( $template );
 		}
@@ -137,11 +95,8 @@ class TemplatesOnThisPageFormatter {
 	 * Builds a list item for an individual template
 	 *
 	 * The output of this is repeated for live-preview in resources/src/mediawiki.page.preview.js
-	 *
-	 * @param PageIdentity $target
-	 * @return string
 	 */
-	private function formatTemplate( PageIdentity $target ) {
+	private function formatTemplate( PageIdentity $target ): string {
 		if ( !$target->canExist() ) {
 			return Html::rawElement( 'li', [], $this->linkRenderer->makeLink( $target ) );
 		}
@@ -162,46 +117,42 @@ class TemplatesOnThisPageFormatter {
 	 * If the page is protected, get the relevant text
 	 * for those restrictions
 	 *
-	 * @param array $restrictions
 	 * @return string HTML
 	 */
-	private function getRestrictionsText( array $restrictions ) {
-		$protected = '';
+	private function getRestrictionsText( array $restrictions ): string {
 		if ( !$restrictions ) {
-			return $protected;
+			return '';
 		}
 
-		// Check backwards-compatible messages
+		// Construct the message from restriction-level-*
+		// e.g. restriction-level-sysop, restriction-level-autoconfirmed
+		$msgs = array_map(
+			fn ( $r ) => $this->context->msg( "restriction-level-$r" ),
+			$restrictions
+		);
+
+		// Check backwards-compatible messages for the built-in protection levels
 		$msg = null;
 		if ( $restrictions === [ 'sysop' ] ) {
 			$msg = $this->context->msg( 'template-protected' );
 		} elseif ( $restrictions === [ 'autoconfirmed' ] ) {
 			$msg = $this->context->msg( 'template-semiprotected' );
 		}
-		if ( $msg && !$msg->isDisabled() ) {
-			$protected = $msg->parse();
-		} else {
-			// Construct the message from restriction-level-*
-			// e.g. restriction-level-sysop, restriction-level-autoconfirmed
-			$msgs = [];
-			foreach ( $restrictions as $r ) {
-				$msgs[] = $this->context->msg( "restriction-level-$r" )->parse();
-			}
-			$protected = $this->context->msg( 'parentheses' )
-				->rawParams( $this->context->getLanguage()->commaList( $msgs ) )->escaped();
+		if ( !$msg || $msg->isDisabled() ) {
+			// By default wrap protection levels in parentheses
+			$msg = $this->context->msg( 'parentheses' );
 		}
 
-		return $protected;
+		return $msg->params( Message::listParam( $msgs, ListType::COMMA ) )->parse();
 	}
 
 	/**
 	 * Return a link to the edit page, with the text
 	 * saying "view source" if the user can't edit the page
 	 *
-	 * @param PageIdentity $page
 	 * @return string HTML
 	 */
-	private function buildEditLink( PageIdentity $page ) {
+	private function buildEditLink( PageIdentity $page ): string {
 		if ( $this->context->getAuthority()->probablyCan( 'edit', $page ) ) {
 			$linkMsg = 'editlink';
 		} else {
@@ -217,6 +168,3 @@ class TemplatesOnThisPageFormatter {
 	}
 
 }
-
-/** @deprecated class alias since 1.40 */
-class_alias( TemplatesOnThisPageFormatter::class, 'TemplatesOnThisPageFormatter' );

@@ -10,6 +10,7 @@ use MediaWiki\Status\Status;
  */
 class PostgresConnectForm extends DatabaseConnectForm {
 
+	/** @inheritDoc */
 	public function getHtml() {
 		return $this->getTextBox(
 				'wgDBserver',
@@ -41,6 +42,7 @@ class PostgresConnectForm extends DatabaseConnectForm {
 			$this->getInstallUserBox();
 	}
 
+	/** @inheritDoc */
 	public function submit() {
 		// Get variables from the request
 		$newValues = $this->setVarsFromRequest( [
@@ -53,9 +55,9 @@ class PostgresConnectForm extends DatabaseConnectForm {
 
 		// Validate them
 		$status = Status::newGood();
-		if ( !strlen( $newValues['wgDBname'] ) ) {
+		if ( ( $newValues['wgDBname'] ?? '' ) === '' ) {
 			$status->fatal( 'config-missing-db-name' );
-		} elseif ( !preg_match( '/^[a-zA-Z0-9_]+$/', $newValues['wgDBname'] ) ) {
+		} elseif ( !preg_match( '/^[a-zA-Z0-9_-]+$/', $newValues['wgDBname'] ) ) {
 			$status->fatal( 'config-invalid-db-name', $newValues['wgDBname'] );
 		}
 		if ( !preg_match( '/^[a-zA-Z0-9_]*$/', $newValues['wgDBmwschema'] ) ) {
@@ -91,7 +93,6 @@ class PostgresConnectForm extends DatabaseConnectForm {
 
 	/**
 	 * Downcast the DatabaseInstaller
-	 * @return PostgresInstaller
 	 */
 	private function getPostgresInstaller(): PostgresInstaller {
 		// @phan-suppress-next-line PhanTypeMismatchReturnSuperType

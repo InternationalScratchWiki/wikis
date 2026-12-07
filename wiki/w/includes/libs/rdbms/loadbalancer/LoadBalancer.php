@@ -1,38 +1,24 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms;
 
-use ArrayUtils;
 use InvalidArgumentException;
-use Liuggio\StatsdClient\Factory\StatsdDataFactoryInterface;
 use LogicException;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use RuntimeException;
 use Throwable;
 use UnexpectedValueException;
+use Wikimedia\ArrayUtils\ArrayUtils;
 use Wikimedia\ObjectCache\BagOStuff;
 use Wikimedia\ObjectCache\EmptyBagOStuff;
 use Wikimedia\ObjectCache\WANObjectCache;
 use Wikimedia\ScopedCallback;
-use Wikimedia\Stats\NullStatsdDataFactory;
+use Wikimedia\Stats\StatsFactory;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
 
 /**
  * @see ILoadBalancer
@@ -50,14 +36,16 @@ class LoadBalancer implements ILoadBalancerForOwner {
 
 	/** @var TransactionProfiler */
 	private $trxProfiler;
-	/** @var StatsdDataFactoryInterface */
-	private $statsd;
+	/** @var StatsFactory */
+	private $statsFactory;
 	/** @var LoggerInterface */
 	private $logger;
 	/** @var callable Exception logger */
 	private $errorLogger;
 	/** @var DatabaseDomain Local DB domain ID and default for new connections */
 	private $localDomain;
+	/** @var bool Whether this PHP instance is for a CLI script */
+	private $cliMode;
 
 	/** @var array<string,array<int,Database[]>> Map of (connection pool => server index => Database[]) */
 	private $conns;
@@ -66,15 +54,13 @@ class LoadBalancer implements ILoadBalancerForOwner {
 	private $clusterName;
 	/** @var ServerInfo */
 	private $serverInfo;
-	/** @var array<string,array<int,int|float>> Map of (group => server index => weight) */
-	private $groupLoads;
+	/** @var array<int,int|float> Map of server index => weight */
+	private $loads;
 	/** @var string|null Default query group to use with getConnection() */
 	private $defaultGroup;
 
 	/** @var array[] $aliases Map of (table => (dbname, schema, prefix) map) */
 	private $tableAliases = [];
-	/** @var string[] Map of (index alias => index) */
-	private $indexAliases = [];
 	/** @var DatabaseDomain[]|string[] Map of (domain alias => DB domain) */
 	private $domainAliases = [];
 	/** @var callable[] Map of (name => callable) */
@@ -82,8 +68,8 @@ class LoadBalancer implements ILoadBalancerForOwner {
 	/** @var bool[] Map of (domain => whether to use "temp tables only" mode) */
 	private $tempTablesOnlyMode = [];
 
-	/** @var string|false Explicit DBO_TRX transaction round active or false if none */
-	private $trxRoundId = false;
+	/** @var string|null Active explicit transaction round owner or false if none */
+	private $trxRoundFname = null;
 	/** @var string Stage of the current transaction round in the transaction round life-cycle */
 	private $trxRoundStage = self::ROUND_CURSORY;
 	/** @var int[] The group replica server indexes keyed by group */
@@ -102,11 +88,12 @@ class LoadBalancer implements ILoadBalancerForOwner {
 	/** @var bool Whether the session consistency callback already executed */
 	private $chronologyProtectorCalled = false;
 
-	/** @var Database|null The last connection handle that caused a problem */
+	/** @var IDatabaseForOwner|null The last connection handle that caused a problem */
 	private $lastErrorConn;
 
 	/** @var DatabaseDomain[] Map of (domain ID => domain instance) */
 	private $nonLocalDomainCache = [];
+	private ?string $uniqueIdentifier = null;
 
 	/**
 	 * @var int Modification counter for invalidating connections held by
@@ -167,13 +154,10 @@ class LoadBalancer implements ILoadBalancerForOwner {
 			: DatabaseDomain::newUnspecified();
 
 		$this->serverInfo = new ServerInfo();
-		$this->groupLoads = [ self::GROUP_GENERIC => [] ];
+		$this->loads = [];
 		foreach ( $this->serverInfo->normalizeServerMaps( $params['servers'] ?? [] ) as $i => $server ) {
 			$this->serverInfo->addServer( $i, $server );
-			foreach ( $server['groupLoads'] as $group => $weight ) {
-				$this->groupLoads[$group][$i] = $weight;
-			}
-			$this->groupLoads[self::GROUP_GENERIC][$i] = $server['load'];
+			$this->loads[$i] = $server['load'];
 		}
 		// If the cluster name is not specified, fallback to the current primary name
 		$this->clusterName = $params['clusterName']
@@ -195,7 +179,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		$this->logger = $params['logger'] ?? new NullLogger();
 
 		$this->trxProfiler = $params['trxProfiler'] ?? new TransactionProfiler();
-		$this->statsd = $params['statsdDataFactory'] ?? new NullStatsdDataFactory();
+		$this->statsFactory = $params['statsFactory'] ?? StatsFactory::newNull();
 
 		// Set up LoadMonitor
 		$loadMonitorConfig = $params['loadMonitor'] ?? [ 'class' => LoadMonitorNull::class ];
@@ -209,9 +193,13 @@ class LoadBalancer implements ILoadBalancerForOwner {
 			$class = $compat[$class];
 		}
 		$this->loadMonitor = new $class(
-			$this, $this->srvCache, $this->wanCache, $loadMonitorConfig );
-		$this->loadMonitor->setLogger( $this->logger );
-		$this->loadMonitor->setStatsdDataFactory( $this->statsd );
+			$this,
+			$this->srvCache,
+			$this->wanCache,
+			$this->logger,
+			$this->statsFactory,
+			$loadMonitorConfig
+		);
 
 		if ( isset( $params['chronologyProtector'] ) ) {
 			$this->chronologyProtector = $params['chronologyProtector'];
@@ -225,11 +213,17 @@ class LoadBalancer implements ILoadBalancerForOwner {
 			}
 		}
 
-		$group = $params['defaultGroup'] ?? self::GROUP_GENERIC;
-		$this->defaultGroup = isset( $this->groupLoads[ $group ] ) ? $group : self::GROUP_GENERIC;
+		$this->cliMode = $params['cliMode'] ?? ( PHP_SAPI === 'cli' || PHP_SAPI === 'phpdbg' );
+
+		$this->defaultGroup = $params['defaultGroup'] ?? self::GROUP_GENERIC;
+		if ( empty( $params['shuffleSharding'] ) ) {
+			$this->uniqueIdentifier = null;
+		} else {
+			$this->uniqueIdentifier = $params['uniqueIdentifier'] ?? null;
+		}
 	}
 
-	private static function newTrackedConnectionsArray() {
+	private static function newTrackedConnectionsArray(): array {
 		// Note that CATEGORY_GAUGE connections are untracked
 		return [
 			self::CATEGORY_ROUND => [],
@@ -245,15 +239,12 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		return $this->localDomain->getId();
 	}
 
-	public function resolveDomainID( $domain ): string {
+	/** @inheritDoc */
+	public function resolveDomainID( DatabaseDomain|string|false $domain ): string {
 		return $this->resolveDomainInstance( $domain )->getId();
 	}
 
-	/**
-	 * @param DatabaseDomain|string|false $domain
-	 * @return DatabaseDomain
-	 */
-	final protected function resolveDomainInstance( $domain ): DatabaseDomain {
+	final protected function resolveDomainInstance( DatabaseDomain|string|false $domain ): DatabaseDomain {
 		if ( $domain instanceof DatabaseDomain ) {
 			return $domain; // already a domain instance
 		} elseif ( $domain === false || $domain === $this->localDomain->getId() ) {
@@ -272,39 +263,6 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		}
 
 		return $cachedDomain;
-	}
-
-	/**
-	 * Get the first group in $groups with assigned servers, falling back to the default group
-	 *
-	 * @param string[]|string|false $groups Query group(s) in preference order, [], or false
-	 * @param int $i Specific server index or DB_PRIMARY/DB_REPLICA
-	 * @return string Query group
-	 */
-	private function resolveGroups( $groups, $i ) {
-		// If a specific replica server was specified, then $groups makes no sense
-		if ( $i > 0 && $groups !== [] && $groups !== false ) {
-			$list = implode( ', ', (array)$groups );
-			throw new LogicException( "Query group(s) ($list) given with server index (#$i)" );
-		}
-
-		if ( $groups === [] || $groups === false || $groups === $this->defaultGroup ) {
-			$resolvedGroup = $this->defaultGroup;
-		} elseif ( is_string( $groups ) ) {
-			$resolvedGroup = isset( $this->groupLoads[$groups] ) ? $groups : $this->defaultGroup;
-		} elseif ( is_array( $groups ) ) {
-			$resolvedGroup = $this->defaultGroup;
-			foreach ( $groups as $group ) {
-				if ( isset( $this->groupLoads[$group] ) ) {
-					$resolvedGroup = $group;
-					break;
-				}
-			}
-		} else {
-			$resolvedGroup = $this->defaultGroup;
-		}
-
-		return $resolvedGroup;
 	}
 
 	/**
@@ -377,6 +335,11 @@ class LoadBalancer implements ILoadBalancerForOwner {
 	private function getRandomNonLagged( array $loads, $sessionLagLimit = INF ) {
 		$lags = $this->getLagTimes();
 
+		$dbs = [];
+		foreach ( $loads as $i => $load ) {
+			$srvName = $this->serverInfo->getServerName( $i );
+			$dbs[$srvName] = $i;
+		}
 		// Unset excessively lagged servers from the load group
 		foreach ( $lags as $i => $lag ) {
 			if ( $i !== ServerInfo::WRITER_INDEX ) {
@@ -392,6 +355,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 						[ 'db_server' => $srvName ]
 					);
 					unset( $loads[$i] );
+					unset( $dbs[$srvName] );
 				} elseif ( $lag > $maxServerLag ) {
 					$this->logger->debug(
 						__METHOD__ .
@@ -399,6 +363,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 						[ 'db_server' => $srvName, 'lag' => $lag, 'maxlag' => $maxServerLag ]
 					);
 					unset( $loads[$i] );
+					unset( $dbs[$srvName] );
 				}
 			}
 		}
@@ -410,15 +375,59 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		}
 
 		// Return a server index based on weighted random selection
-		return ArrayUtils::pickRandom( $loads );
+		return $this->shuffleSharding( $dbs, $loads );
 	}
 
-	public function getReaderIndex( $group = false ) {
-		$group = is_string( $group ) ? $group : self::GROUP_GENERIC;
+	/**
+	 * Apply shuffle sharding. Idea originally from Amazon's Route 53.
+	 *
+	 * It basically used a unique identifier from the request (IP is good enough) and uses hashing
+	 * to pick a consistent set of 2 or 3 from the pool. Then using randomness, picks one at random.
+	 *
+	 * It provides many benefits and makes the system more robust against issues or attacks.
+	 *
+	 * @param array $dbs Map of server name => server index
+	 * @param array $loads Map of (server index => weight) for a load group
+	 * @return int Index of the server
+	 */
+	private function shuffleSharding( $dbs, $loads ) {
+		// shuffle sharding doesn't make sense in small groups
+		if ( count( $loads ) <= 3 || $this->uniqueIdentifier === null ) {
+			return ArrayUtils::pickRandom( $loads );
+		}
 
+		ArrayUtils::consistentHashSort( $dbs, $this->uniqueIdentifier );
+		$keys = array_values( $dbs );
+		return ArrayUtils::pickRandom( [
+			$keys[0] => $loads[$keys[0]],
+			$keys[1] => $loads[$keys[1]],
+			$keys[2] => $loads[$keys[2]],
+		] );
+	}
+
+	/**
+	 * @inheritDoc
+	 * @param string|false|string[] $group
+	 * @param int $flags Bitfield of class CONN_* constants of the calling connection request;
+	 *  only CONN_TRX_AUTOCOMMIT is used, to open the probe connection in the matching pool
+	 */
+	public function getReaderIndex( $group = false, int $flags = 0 ) {
 		if ( !$this->serverInfo->hasReplicaServers() ) {
 			// There is only one possible server to use (the primary)
 			return ServerInfo::WRITER_INDEX;
+		}
+
+		if (
+			$group === 'dump' ||
+			$group === 'vslow' ||
+			$group === [ 'dump' ] ||
+			$group === [ 'vslow' ] ||
+			$this->defaultGroup === 'dump' ||
+			$this->defaultGroup === 'vslow'
+		) {
+			$group = 'vslow';
+		} else {
+			$group = self::GROUP_GENERIC;
 		}
 
 		$index = $this->getExistingReaderIndex( $group );
@@ -430,7 +439,20 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		}
 
 		// Get the server weight array for this load group
-		$loads = $this->groupLoads[$group] ?? [];
+		if ( $group === 'vslow' ) {
+			// pick the replica with the lowest weight above zero as the vslow
+			$lowestWeight = INF;
+			$loads = $this->loads;
+			foreach ( $this->loads as $index => $weight ) {
+				if ( $weight > 0 && $weight < $lowestWeight ) {
+					$loads = [ $index => $weight ];
+					$lowestWeight = $weight;
+				}
+			}
+		} else {
+			$loads = $this->loads;
+		}
+
 		if ( !$loads ) {
 			$this->logger->info( __METHOD__ . ": no loads for group $group" );
 			return false;
@@ -446,7 +468,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		$this->loadMonitor->scaleLoads( $loads );
 
 		// Pick a server, accounting for load weights, lag, and session consistency
-		$i = $this->pickReaderIndex( $loads );
+		$i = $this->pickReaderIndex( $loads, $flags & self::CONN_TRX_AUTOCOMMIT );
 		if ( $i === false ) {
 			// Connection attempts failed
 			return false;
@@ -488,9 +510,10 @@ class LoadBalancer implements ILoadBalancerForOwner {
 	 * This will leave the server connection open within the pool for reuse
 	 *
 	 * @param array<int,int|float> $loads Map of (server index => weight) for a load group
+	 * @param int $poolFlags CONN_TRX_AUTOCOMMIT or 0; selects the pool of the probe connection
 	 * @return int|false Server index to use as the load group reader index; false on failure
 	 */
-	private function pickReaderIndex( array $loads ) {
+	private function pickReaderIndex( array $loads, int $poolFlags = 0 ) {
 		if ( $loads === [] ) {
 			throw new InvalidArgumentException( "Load group array is empty" );
 		}
@@ -532,8 +555,13 @@ class LoadBalancer implements ILoadBalancerForOwner {
 
 			// Get a connection to this server without triggering complementary connections
 			// to other servers (due to things like lag or read-only checks). We want to avoid
-			// the risk of overhead and recursion here.
-			$conn = $this->getServerConnection( $i, self::DOMAIN_ANY, self::CONN_SILENCE_ERRORS );
+			// the risk of overhead and recursion here. Use the pool of the caller, so that
+			// CONN_TRX_AUTOCOMMIT callers reuse this connection instead of opening another one.
+			$conn = $this->getServerConnection(
+				$i,
+				self::DOMAIN_ANY,
+				$poolFlags | self::CONN_SILENCE_ERRORS
+			);
 			if ( !$conn ) {
 				$this->logger->warning( __METHOD__ . ": failed connecting to $serverName" );
 				unset( $currentLoads[$i] ); // avoid this server next iteration
@@ -552,6 +580,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		return $i;
 	}
 
+	/** @inheritDoc */
 	public function waitForAll( DBPrimaryPos $pos, $timeout = null ) {
 		$timeout = $timeout ?: self::MAX_WAIT_DEFAULT;
 
@@ -561,13 +590,13 @@ class LoadBalancer implements ILoadBalancerForOwner {
 
 			$failedReplicas = [];
 			foreach ( $this->serverInfo->getStreamingReplicaIndexes() as $i ) {
-				if ( $this->serverHasLoadInAnyGroup( $i ) ) {
-					$start = microtime( true );
+				if ( isset( $this->loads[$i] ) && $this->loads[$i] > 0 ) {
+					$start = ConvertibleTimestamp::hrtime();
 					$ok = $this->awaitSessionPrimaryPos( $i, $timeout );
 					if ( !$ok ) {
 						$failedReplicas[] = $this->getServerName( $i );
 					}
-					$timeout -= intval( microtime( true ) - $start );
+					$timeout -= intval( ( ConvertibleTimestamp::hrtime() - $start ) / 1e9 );
 				}
 			}
 
@@ -594,19 +623,10 @@ class LoadBalancer implements ILoadBalancerForOwner {
 	}
 
 	/**
-	 * @param int $i Specific server index
-	 * @return bool
+	 * @param int $i
+	 * @param int $flags
+	 * @return IDatabaseForOwner|false
 	 */
-	private function serverHasLoadInAnyGroup( $i ) {
-		foreach ( $this->groupLoads as $loadsByIndex ) {
-			if ( ( $loadsByIndex[$i] ?? 0 ) > 0 ) {
-				return true;
-			}
-		}
-
-		return false;
-	}
-
 	public function getAnyOpenConnection( $i, $flags = 0 ) {
 		$i = ( $i === self::DB_PRIMARY ) ? ServerInfo::WRITER_INDEX : $i;
 		$conn = false;
@@ -742,7 +762,8 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		return $ok;
 	}
 
-	public function getConnection( $i, $groups = [], $domain = false, $flags = 0 ) {
+	/** @inheritDoc */
+	public function getConnection( $i, $groups = [], string|false $domain = false, $flags = 0 ) {
 		if ( self::fieldHasBit( $flags, self::CONN_SILENCE_ERRORS ) ) {
 			throw new UnexpectedValueException(
 				__METHOD__ . ' got CONN_SILENCE_ERRORS; connection is already deferred'
@@ -757,9 +778,9 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		return new DBConnRef( $this, [ $i, $groups, $domain, $flags ], $role, $this->modcount );
 	}
 
+	/** @inheritDoc */
 	public function getConnectionInternal( $i, $groups = [], $domain = false, $flags = 0 ): IDatabase {
 		$domain = $this->resolveDomainID( $domain );
-		$group = $this->resolveGroups( $groups, $i );
 		$flags = $this->sanitizeConnectionFlags( $flags, $domain );
 		// If given DB_PRIMARY/DB_REPLICA, resolve it to a specific server index. Resolving
 		// DB_REPLICA might trigger getServerConnection() calls due to the getReaderIndex()
@@ -769,7 +790,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		if ( $i === self::DB_PRIMARY ) {
 			$serverIndex = ServerInfo::WRITER_INDEX;
 		} elseif ( $i === self::DB_REPLICA ) {
-			$groupIndex = $this->getReaderIndex( $group );
+			$groupIndex = $this->getReaderIndex( $groups, $flags );
 			if ( $groupIndex !== false ) {
 				// Group connection succeeded
 				$serverIndex = $groupIndex;
@@ -784,6 +805,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		return $this->getServerConnection( $serverIndex, $domain, $flags );
 	}
 
+	/** @inheritDoc */
 	public function getServerConnection( $i, $domain, $flags = 0 ) {
 		$domainInstance = DatabaseDomain::newFromId( $domain );
 		// Number of connections made before getting the server index and handle
@@ -822,15 +844,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		return $conn;
 	}
 
-	/**
-	 * @deprecated since 1.39.
-	 */
-	public function getConnectionRef( $i, $groups = [], $domain = false, $flags = 0 ): DBConnRef {
-		wfDeprecated( __METHOD__, '1.39' );
-		// @phan-suppress-next-line PhanTypeMismatchReturnSuperType to be removed soon
-		return $this->getConnection( $i, $groups, $domain, $flags );
-	}
-
+	/** @inheritDoc */
 	public function getMaintenanceConnectionRef(
 		$i,
 		$groups = [],
@@ -964,6 +978,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getServerAttributes( $i ) {
 		return $this->databaseFactory->attributesFromType(
 			$this->getServerType( $i ),
@@ -1037,14 +1052,11 @@ class LoadBalancer implements ILoadBalancerForOwner {
 			] ),
 			Database::NEW_UNCONNECTED
 		);
-		// Set alternative table/index names before any queries can be issued
+		// Set alternative table names before any queries can be issued
 		$conn->setTableAliases( $this->tableAliases );
-		$conn->setIndexAliases( $this->indexAliases );
 		// Account for any active transaction round and listeners
+		$this->syncConnectionRoundState( $conn );
 		if ( $i === ServerInfo::WRITER_INDEX ) {
-			if ( $this->trxRoundId !== false ) {
-				$this->applyTransactionRoundFlags( $conn );
-			}
 			foreach ( $this->trxRecurringCallbacks as $name => $callback ) {
 				$conn->setTransactionListener( $name, $callback );
 			}
@@ -1054,7 +1066,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		try {
 			$conn->initConnection();
 			++$this->connectionCounter;
-		} catch ( DBConnectionError $e ) {
+		} catch ( DBConnectionError ) {
 			$this->lastErrorConn = $conn;
 			// ignore; let the DB handle the logging
 		}
@@ -1117,11 +1129,11 @@ class LoadBalancer implements ILoadBalancerForOwner {
 	}
 
 	/**
-	 * @param string $extraLbError Separat load balancer error
+	 * @param string $extraLbError Separate load balancer error
 	 * @throws DBConnectionError
 	 * @return never
 	 */
-	private function reportConnectionError( $extraLbError = '' ) {
+	private function reportConnectionError( $extraLbError = '' ): never {
 		if ( $this->lastErrorConn instanceof IDatabaseForOwner ) {
 			$srvName = $this->lastErrorConn->getServerName();
 			$lastDbError = $this->lastErrorConn->lastError() ?: 'unknown error';
@@ -1165,37 +1177,45 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		throw $exception;
 	}
 
+	/** @inheritDoc */
 	public function getServerCount() {
 		return $this->serverInfo->getServerCount();
 	}
 
+	/** @inheritDoc */
 	public function hasReplicaServers() {
 		return $this->serverInfo->hasReplicaServers();
 	}
 
+	/** @inheritDoc */
 	public function hasStreamingReplicaServers() {
 		return $this->serverInfo->hasStreamingReplicaServers();
 	}
 
+	/** @inheritDoc */
 	public function getServerName( $i ): string {
 		return $this->serverInfo->getServerName( $i );
 	}
 
+	/** @inheritDoc */
 	public function getServerInfo( $i ) {
 		return $this->serverInfo->getServerInfo( $i );
 	}
 
+	/** @inheritDoc */
 	public function getServerType( $i ) {
 		return $this->serverInfo->getServerType( $i );
 	}
 
+	/** @inheritDoc */
 	public function getPrimaryPos() {
 		$conn = $this->getAnyOpenConnection( ServerInfo::WRITER_INDEX );
 		if ( $conn ) {
 			return $conn->getPrimaryPos();
 		}
 
-		$conn = $this->getConnectionInternal( ServerInfo::WRITER_INDEX, self::CONN_SILENCE_ERRORS );
+		/** @var IDatabaseForOwner|null $conn */
+		$conn = $this->getConnectionInternal( ServerInfo::WRITER_INDEX, [], false, self::CONN_SILENCE_ERRORS );
 		// @phan-suppress-next-line PhanRedundantCondition
 		if ( !$conn ) {
 			$this->reportConnectionError();
@@ -1237,26 +1257,12 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		$paramServers = $params['servers'];
 		$newIndexByServerIndex = $this->serverInfo->reconfigureServers( $paramServers );
 		foreach ( $newIndexByServerIndex as $i => $ni ) {
-			if ( $ni !== null ) {
-				// Server still exists in the new config
-				$newWeightByGroup = $paramServers[$ni]['groupLoads'] ?? [];
-				$newWeightByGroup[ILoadBalancer::GROUP_GENERIC] = $paramServers[$ni]['load'];
-				// Check if the server was removed from any load groups
-				foreach ( $this->groupLoads as $group => $weightByIndex ) {
-					if ( isset( $weightByIndex[$i] ) && !isset( $newWeightByGroup[$group] ) ) {
-						// Server no longer in this load group in the new config
-						$anyServerDepooled = true;
-						unset( $this->groupLoads[$group][$i] );
-					}
-				}
-			} else {
+			if ( $ni === null ) {
 				// Server no longer exists in the new config
 				$anyServerDepooled = true;
 				// Note that if the primary server is depooled and a replica server promoted
 				// to new primary, then DB_PRIMARY handles will fail with server index errors
-				foreach ( $this->groupLoads as $group => $loads ) {
-					unset( $this->groupLoads[$group][$i] );
-				}
+				unset( $this->loads[$i] );
 			}
 		}
 
@@ -1279,11 +1285,13 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		}
 	}
 
+	/** @inheritDoc */
 	public function disable( $fname = __METHOD__ ) {
 		$this->closeAll( $fname );
 		$this->disabled = true;
 	}
 
+	/** @inheritDoc */
 	public function closeAll( $fname = __METHOD__ ) {
 		/** @noinspection PhpUnusedLocalVariableInspection */
 		$scope = ScopedCallback::newScopedIgnoreUserAbort();
@@ -1299,8 +1307,6 @@ class LoadBalancer implements ILoadBalancerForOwner {
 	 *
 	 * Using this function makes sure the LoadBalancer knows the connection is closed.
 	 * If you use $conn->close() directly, the load balancer won't update its state.
-	 *
-	 * @param IDatabaseForOwner $conn
 	 */
 	private function closeConnection( IDatabaseForOwner $conn ) {
 		if ( $conn instanceof DBConnRef ) {
@@ -1340,6 +1346,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		$conn->close( __METHOD__ );
 	}
 
+	/** @inheritDoc */
 	public function finalizePrimaryChanges( $fname = __METHOD__ ) {
 		$this->assertTransactionRoundStage( [ self::ROUND_CURSORY, self::ROUND_FINALIZED ] );
 		/** @noinspection PhpUnusedLocalVariableInspection */
@@ -1366,6 +1373,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		return $total;
 	}
 
+	/** @inheritDoc */
 	public function approvePrimaryChanges( int $maxWriteDuration, $fname = __METHOD__ ) {
 		$this->assertTransactionRoundStage( self::ROUND_FINALIZED );
 		/** @noinspection PhpUnusedLocalVariableInspection */
@@ -1420,11 +1428,12 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		$this->trxRoundStage = self::ROUND_APPROVED;
 	}
 
+	/** @inheritDoc */
 	public function beginPrimaryChanges( $fname = __METHOD__ ) {
-		if ( $this->trxRoundId !== false ) {
+		if ( $this->trxRoundFname !== null ) {
 			throw new DBTransactionError(
 				null,
-				"Transaction round '{$this->trxRoundId}' already started"
+				"Transaction round '{$this->trxRoundFname}' already started"
 			);
 		}
 		$this->assertTransactionRoundStage( self::ROUND_CURSORY );
@@ -1434,18 +1443,19 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		// Clear any empty transactions (no writes/callbacks) from the implicit round
 		$this->flushPrimarySnapshots( $fname );
 
-		$this->trxRoundId = $fname;
+		$this->trxRoundFname = $fname;
 		$this->trxRoundStage = self::ROUND_ERROR; // "failed" until proven otherwise
 		// Mark applicable handles as participating in this explicit transaction round.
 		// For each of these handles, any writes and callbacks will be tied to a single
 		// transaction. The (peer) handles will reject begin()/commit() calls unless they
 		// are part of an en masse commit or an en masse rollback.
-		foreach ( $this->getOpenPrimaryConnections() as $conn ) {
-			$this->applyTransactionRoundFlags( $conn );
+		foreach ( $this->getOpenConnections() as $conn ) {
+			$this->syncConnectionRoundState( $conn );
 		}
 		$this->trxRoundStage = self::ROUND_CURSORY;
 	}
 
+	/** @inheritDoc */
 	public function commitPrimaryChanges( $fname = __METHOD__ ) {
 		$this->assertTransactionRoundStage( self::ROUND_APPROVED );
 		/** @noinspection PhpUnusedLocalVariableInspection */
@@ -1453,8 +1463,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 
 		$failures = [];
 
-		$restore = ( $this->trxRoundId !== false );
-		$this->trxRoundId = false;
+		$this->trxRoundFname = null;
 		$this->trxRoundStage = self::ROUND_ERROR; // "failed" until proven otherwise
 		// Commit any writes and clear any snapshots as well (callbacks require AUTOCOMMIT).
 		// Note that callbacks should already be suppressed due to finalizePrimaryChanges().
@@ -1472,15 +1481,14 @@ class LoadBalancer implements ILoadBalancerForOwner {
 				"Commit failed on server(s) " . implode( "\n", array_unique( $failures ) )
 			);
 		}
-		if ( $restore ) {
-			// Unmark handles as participating in this explicit transaction round
-			foreach ( $this->getOpenPrimaryConnections() as $conn ) {
-				$this->undoTransactionRoundFlags( $conn );
-			}
+		// Unmark handles as participating in this explicit transaction round
+		foreach ( $this->getOpenConnections() as $conn ) {
+			$this->syncConnectionRoundState( $conn );
 		}
 		$this->trxRoundStage = self::ROUND_COMMIT_CALLBACKS;
 	}
 
+	/** @inheritDoc */
 	public function runPrimaryTransactionIdleCallbacks( $fname = __METHOD__ ) {
 		if ( $this->trxRoundStage === self::ROUND_COMMIT_CALLBACKS ) {
 			$type = IDatabase::TRIGGER_COMMIT;
@@ -1527,6 +1535,10 @@ class LoadBalancer implements ILoadBalancerForOwner {
 							[ 'exception' => new RuntimeException() ]
 						)
 					);
+					$this->statsFactory->getCounter( 'rdbms_callback_writes_found_total' )
+						->setLabel( 'db_cluster', $this->getClusterName() )
+						->setLabel( 'db_server', $conn->getServerName() )
+						->increment();
 				} elseif ( $conn->trxLevel() ) {
 					// A callback from another handle read from this one and DBO_TRX is set,
 					// which can easily happen if there is only one DB (no replicas)
@@ -1545,6 +1557,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		return $errors[0] ?? null;
 	}
 
+	/** @inheritDoc */
 	public function runPrimaryTransactionListenerCallbacks( $fname = __METHOD__ ) {
 		if ( $this->trxRoundStage === self::ROUND_COMMIT_CALLBACKS ) {
 			$type = IDatabase::TRIGGER_COMMIT;
@@ -1569,25 +1582,24 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		return $errors[0] ?? null;
 	}
 
+	/** @inheritDoc */
 	public function rollbackPrimaryChanges( $fname = __METHOD__ ) {
 		/** @noinspection PhpUnusedLocalVariableInspection */
 		$scope = ScopedCallback::newScopedIgnoreUserAbort();
 
-		$restore = ( $this->trxRoundId !== false );
-		$this->trxRoundId = false;
+		$this->trxRoundFname = null;
 		$this->trxRoundStage = self::ROUND_ERROR; // "failed" until proven otherwise
 		foreach ( $this->getOpenPrimaryConnections() as $conn ) {
 			$conn->rollback( $fname, $conn::FLUSHING_ALL_PEERS );
 		}
-		if ( $restore ) {
-			// Unmark handles as participating in this explicit transaction round
-			foreach ( $this->getOpenPrimaryConnections() as $conn ) {
-				$this->undoTransactionRoundFlags( $conn );
-			}
+		// Unmark handles as participating in this explicit transaction round
+		foreach ( $this->getOpenConnections() as $conn ) {
+			$this->syncConnectionRoundState( $conn );
 		}
 		$this->trxRoundStage = self::ROUND_ROLLBACK_CALLBACKS;
 	}
 
+	/** @inheritDoc */
 	public function flushPrimarySessions( $fname = __METHOD__ ) {
 		$this->assertTransactionRoundStage( [ self::ROUND_CURSORY ] );
 		if ( $this->hasPrimaryChanges() ) {
@@ -1610,11 +1622,9 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		if ( !in_array( $this->trxRoundStage, $stages, true ) ) {
 			$stageList = implode(
 				'/',
-				array_map( static function ( $v ) {
-					return "'$v'";
-				}, $stages )
+				array_map( static fn ( $v ) => "'$v'", $stages )
 			);
-			$transactionName = $this->trxRoundId ?: '<unknown>';
+			$transactionName = $this->trxRoundFname ?? '<unknown>';
 			throw new DBTransactionError(
 				null,
 				"Transaction '$transactionName' round stage must be '$stageList' (not '{$this->trxRoundStage}')"
@@ -1623,7 +1633,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 	}
 
 	/**
-	 * Make all DB servers with DBO_DEFAULT/DBO_TRX set join the transaction round
+	 * Make connections with DBO_DEFAULT/DBO_TRX set join any active transaction round
 	 *
 	 * Some servers may have neither flag enabled, meaning that they opt out of such
 	 * transaction rounds and remain in auto-commit mode. Such behavior might be desired
@@ -1631,39 +1641,48 @@ class LoadBalancer implements ILoadBalancerForOwner {
 	 *
 	 * @param Database $conn
 	 */
-	private function applyTransactionRoundFlags( Database $conn ) {
+	private function syncConnectionRoundState( Database $conn ) {
 		if ( $conn->getLBInfo( self::INFO_CONN_CATEGORY ) !== self::CATEGORY_ROUND ) {
 			return; // transaction rounds do not apply to these connections
 		}
 
-		if ( $conn->getFlag( $conn::DBO_DEFAULT ) ) {
-			// DBO_TRX is controlled entirely by CLI mode presence with DBO_DEFAULT.
-			// Force DBO_TRX even in CLI mode since a commit round is expected soon.
-			$conn->setFlag( $conn::DBO_TRX, $conn::REMEMBER_PRIOR );
+		if ( $this->trxRoundFname !== null ) {
+			// Explicit transaction round
+			$trxRoundLevel = 1;
+		} else {
+			// Implicit auto-commit round (cli mode) or implicit transaction round (web mode)
+			$trxRoundLevel = ( $this->cliMode ? 0 : 1 );
 		}
 
+		// CATEGORY_ROUND DB handles with DBO_DEFAULT are considered "round aware" and the
+		// load balancer will take over the logic of when DBO_TRX is set for such DB handles.
+		// DBO_TRX will be set only when a transaction round is active (explicit or implicit).
+		if ( $conn->getFlag( $conn::DBO_DEFAULT ) ) {
+			if ( $trxRoundLevel ) {
+				// Wrap queries in a transaction joined to the active transaction round
+				$conn->setFlag( $conn::DBO_TRX );
+			} else {
+				// Do not wrap queries in a transaction (no active transaction round)
+				$conn->clearFlag( $conn::DBO_TRX );
+			}
+		}
+
+		// Note that DBO_TRX is normally only set above or by DatabaseFactory applying
+		// DBO_DEFAULT. However, integration tests might directly force DBO_TRX in the
+		// server configuration arrays. Such handles will still be flushed during calls
+		// to {@link LoadBalancer::commitPrimaryChanges()}.
 		if ( $conn->getFlag( $conn::DBO_TRX ) ) {
-			$conn->setLBInfo( $conn::LB_TRX_ROUND_ID, $this->trxRoundId );
+			// DB handle is participating in the active transaction round
+			$conn->setLBInfo( $conn::LB_TRX_ROUND_LEVEL, $trxRoundLevel );
+			$conn->setLBInfo( $conn::LB_TRX_ROUND_FNAME, $this->trxRoundFname );
+		} else {
+			// DB handle is not participating in any transaction rounds
+			$conn->setLBInfo( $conn::LB_TRX_ROUND_LEVEL, 0 );
+			$conn->setLBInfo( $conn::LB_TRX_ROUND_FNAME, null );
 		}
 	}
 
-	/**
-	 * @param Database $conn
-	 */
-	private function undoTransactionRoundFlags( Database $conn ) {
-		if ( $conn->getLBInfo( self::INFO_CONN_CATEGORY ) !== self::CATEGORY_ROUND ) {
-			return; // transaction rounds do not apply to these connections
-		}
-
-		if ( $conn->getFlag( $conn::DBO_TRX ) ) {
-			$conn->setLBInfo( $conn::LB_TRX_ROUND_ID, null ); // remove the round ID
-		}
-
-		if ( $conn->getFlag( $conn::DBO_DEFAULT ) ) {
-			$conn->restoreFlags( $conn::RESTORE_PRIOR );
-		}
-	}
-
+	/** @inheritDoc */
 	public function flushReplicaSnapshots( $fname = __METHOD__ ) {
 		foreach ( $this->conns as $poolConnsByServer ) {
 			foreach ( $poolConnsByServer as $serverIndex => $serverConns ) {
@@ -1677,16 +1696,19 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		}
 	}
 
+	/** @inheritDoc */
 	public function flushPrimarySnapshots( $fname = __METHOD__ ) {
 		foreach ( $this->getOpenPrimaryConnections() as $conn ) {
 			$conn->flushSnapshot( $fname );
 		}
 	}
 
+	/** @inheritDoc */
 	public function hasPrimaryConnection() {
 		return (bool)$this->getAnyOpenConnection( ServerInfo::WRITER_INDEX );
 	}
 
+	/** @inheritDoc */
 	public function hasPrimaryChanges() {
 		foreach ( $this->getOpenPrimaryConnections() as $conn ) {
 			if ( $conn->writesOrCallbacksPending() ) {
@@ -1697,8 +1719,9 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function lastPrimaryChangeTimestamp() {
-		$lastTime = false;
+		$lastTime = null;
 		foreach ( $this->getOpenPrimaryConnections() as $conn ) {
 			$lastTime = max( $lastTime, $conn->lastDoneWrites() );
 		}
@@ -1706,6 +1729,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		return $lastTime;
 	}
 
+	/** @inheritDoc */
 	public function hasOrMadeRecentPrimaryChanges( $age = null ) {
 		$age ??= self::MAX_WAIT_DEFAULT;
 
@@ -1713,6 +1737,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 			|| $this->lastPrimaryChangeTimestamp() > microtime( true ) - $age );
 	}
 
+	/** @inheritDoc */
 	public function pendingPrimaryChangeCallers() {
 		$fnames = [];
 		foreach ( $this->getOpenPrimaryConnections() as $conn ) {
@@ -1722,6 +1747,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		return $fnames;
 	}
 
+	/** @inheritDoc */
 	public function explicitTrxActive() {
 		foreach ( $this->getOpenPrimaryConnections() as $conn ) {
 			if ( $conn->explicitTrxActive() ) {
@@ -1736,10 +1762,12 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		$this->logger->warning( __METHOD__ . ": setting lagged replica mode" );
 	}
 
+	/** @inheritDoc */
 	public function laggedReplicaUsed() {
 		return $this->laggedReplicaMode;
 	}
 
+	/** @inheritDoc */
 	public function getReadOnlyReason() {
 		if ( $this->readOnlyReason !== false ) {
 			return $this->readOnlyReason;
@@ -1774,7 +1802,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 				if ( $conn ) {
 					try {
 						$value = (int)$conn->serverIsReadOnly();
-					} catch ( DBError $e ) {
+					} catch ( DBError ) {
 						$value = is_int( $oldValue ) ? $oldValue : 0;
 					}
 				} else {
@@ -1791,6 +1819,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		);
 	}
 
+	/** @inheritDoc */
 	public function pingAll() {
 		$success = true;
 		foreach ( $this->getOpenConnections() as $conn ) {
@@ -1829,6 +1858,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getMaxLag() {
 		$host = '';
 		$maxLag = -1;
@@ -1838,7 +1868,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 			$lagTimes = $this->getLagTimes();
 			foreach ( $lagTimes as $i => $lag ) {
 				// Allowing the value to be unset due to stale cache (T361824)
-				$load = $this->groupLoads[self::GROUP_GENERIC][$i] ?? 0;
+				$load = $this->loads[$i] ?? 0;
 				if ( $load > 0 && $lag > $maxLag ) {
 					$maxLag = $lag;
 					$host = $this->serverInfo->getServerInfoStrict( $i, 'host' );
@@ -1850,6 +1880,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		return [ $host, $maxLag, $maxIndex ];
 	}
 
+	/** @inheritDoc */
 	public function getLagTimes() {
 		if ( !$this->hasReplicaServers() ) {
 			return [ ServerInfo::WRITER_INDEX => 0 ]; // no replication = no lag
@@ -1880,6 +1911,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		);
 	}
 
+	/** @inheritDoc */
 	public function waitForPrimaryPos( IDatabase $conn ) {
 		if ( $conn->getLBInfo( self::INFO_SERVER_INDEX ) === ServerInfo::WRITER_INDEX ) {
 			return true; // not a replica DB server
@@ -1922,6 +1954,7 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		return $ok;
 	}
 
+	/** @inheritDoc */
 	public function setTransactionListener( $name, ?callable $callback = null ) {
 		if ( $callback ) {
 			$this->trxRecurringCallbacks[$name] = $callback;
@@ -1937,14 +1970,11 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		$this->tableAliases = $aliases;
 	}
 
-	public function setIndexAliases( array $aliases ) {
-		$this->indexAliases = $aliases;
-	}
-
 	public function setDomainAliases( array $aliases ) {
 		$this->domainAliases = $aliases;
 	}
 
+	/** @inheritDoc */
 	public function setLocalDomainPrefix( $prefix ) {
 		$oldLocalDomain = $this->localDomain;
 		$this->localDomain = new DatabaseDomain(
@@ -1962,11 +1992,13 @@ class LoadBalancer implements ILoadBalancerForOwner {
 		}
 	}
 
+	/** @inheritDoc */
 	public function redefineLocalDomain( $domain ) {
 		$this->closeAll( __METHOD__ );
 		$this->localDomain = DatabaseDomain::newFromId( $domain );
 	}
 
+	/** @inheritDoc */
 	public function setTempTablesOnlyMode( $value, $domain ) {
 		$old = $this->tempTablesOnlyMode[$domain] ?? false;
 		if ( $value ) {
@@ -2004,13 +2036,10 @@ class LoadBalancer implements ILoadBalancerForOwner {
 	 * @return array
 	 */
 	protected function getConnLogContext( IDatabase $conn, array $extras = [] ) {
-		return array_merge(
-			[
-				'db_server' => $conn->getServerName(),
-				'db_domain' => $conn->getDomainID()
-			],
-			$extras
-		);
+		return $extras + [
+			'db_server' => $conn->getServerName(),
+			'db_domain' => $conn->getDomainID(),
+		];
 	}
 
 	/**
@@ -2019,6 +2048,14 @@ class LoadBalancer implements ILoadBalancerForOwner {
 	 * @codeCoverageIgnore
 	 */
 	public function setMockTime( &$time ) {
+		if ( !$this->loadMonitor instanceof LoadMonitor ) {
+			throw new LogicException( 'Cannot set mock time on ' . $this::class . ' (consider adding ' .
+				'setMockTime to ILoadMonitor).' );
+		}
 		$this->loadMonitor->setMockTime( $time );
+	}
+
+	public function setDefaultGroupName( string $defaultGroup ): void {
+		$this->defaultGroup = $defaultGroup;
 	}
 }

@@ -1,7 +1,31 @@
-/*!
+/**
  * JavaScript for signup form.
+ *
+ * @module mediawiki.special.createaccount
  */
-const HtmlformChecker = require( './HtmlformChecker.js' );
+const HtmlformCheckerV2 = require( './HtmlformCheckerV2.js' );
+const mountUsernamePolicyPopover = require( './username-policy-popover.js' );
+const SignupValidatorFactory = require( './validators.js' );
+
+/**
+ * Minerva: wire “Choose carefully” (username policy popover).
+ *
+ * @param $root
+ * @memberof module:mediawiki.special.createaccount
+ */
+function bootstrapUsernamePolicyPopover( $root ) {
+	const usernameHelpButton = $root.find( '#mw-username-help' ).get( 0 );
+	if ( !usernameHelpButton ) {
+		return;
+	}
+
+	function onUsernameHelpClick( ev ) {
+		ev.preventDefault();
+		usernameHelpButton.removeEventListener( 'click', onUsernameHelpClick, true );
+		mountUsernamePolicyPopover( usernameHelpButton );
+	}
+	usernameHelpButton.addEventListener( 'click', onUsernameHelpClick, true );
+}
 
 // When sending password by email, hide the password input fields.
 $( () => {
@@ -33,92 +57,76 @@ $( () => {
 } );
 
 // Check if the username is invalid or already taken; show username normalisation warning
-mw.hook( 'htmlform.enhance' ).add( ( $root ) => {
+// Attach password hide functionality
+mw.hook( 'htmlform.enhance' ).add( async ( $root ) => {
 	const $usernameInput = $root.find( '#wpName2' ),
 		$passwordInput = $root.find( '#wpPassword2' ),
+		$confirmPasswordInput = $root.find( '#wpRetype' ),
 		$emailInput = $root.find( '#wpEmail' ),
-		$realNameInput = $root.find( '#wpRealName' ),
-		api = new mw.Api();
+		$realNameInput = $root.find( '#wpRealName' );
 
-	function checkUsername( username ) {
-		// We could just use .then() if we didn't have to pass on .abort()…
-
-		// Leading/trailing/multiple whitespace characters are always stripped in usernames,
-		// this should not require a warning. We do warn about underscores.
-		username = username.replace( / +/g, ' ' ).trim();
-
-		const d = $.Deferred();
-		const apiPromise = api.get( {
-			action: 'query',
-			list: 'users',
-			ususers: username,
-			usprop: 'cancreate',
-			formatversion: 2,
-			errorformat: 'html',
-			errorsuselocal: true,
-			uselang: mw.config.get( 'wgUserLanguage' )
-		} )
-			.done( ( resp ) => {
-				const userinfo = resp.query.users[ 0 ];
-
-				if ( resp.query.users.length !== 1 || userinfo.invalid ) {
-					d.resolve( { valid: false, messages: [ mw.message( 'noname' ).parseDom() ] } );
-				} else if ( userinfo.userid !== undefined ) {
-					d.resolve( { valid: false, messages: [ mw.message( 'userexists' ).parseDom() ] } );
-				} else if ( !userinfo.cancreate ) {
-					d.resolve( {
-						valid: false,
-						messages: userinfo.cancreateerror ? userinfo.cancreateerror.map( ( m ) => m.html ) : []
-					} );
-				} else if ( userinfo.name !== username ) {
-					d.resolve( { valid: true, messages: [
-						mw.message( 'createacct-normalization', username, userinfo.name ).parseDom()
-					] } );
-				} else {
-					d.resolve( { valid: true, messages: [] } );
-				}
-			} )
-			.fail( d.reject );
-
-		return d.promise( { abort: apiPromise.abort } );
-	}
-
-	function checkPassword() {
-		// We could just use .then() if we didn't have to pass on .abort()…
-		const d = $.Deferred();
-
-		if ( $usernameInput.val().trim() === '' ) {
-			d.resolve( { valid: true, messages: [] } );
-			return d.promise();
+	$usernameInput.on( 'input', () => {
+		const originalCaretPosition = $usernameInput[ 0 ].selectionStart;
+		const originalUsername = $usernameInput.val();
+		const fixedUsername = fixUsername( originalUsername );
+		if ( fixedUsername === originalUsername ) {
+			return;
 		}
+		const newCaretPosition = Math.max( 0,
+			originalCaretPosition - ( originalUsername.length - fixedUsername.length )
+		);
+		$usernameInput.val( fixedUsername );
+		$usernameInput[ 0 ].setSelectionRange(
+			newCaretPosition,
+			newCaretPosition
+		);
+	} );
 
-		const apiPromise = api.post( {
-			action: 'validatepassword',
-			user: $usernameInput.val(),
-			password: $passwordInput.val(),
-			email: $emailInput.val() || '',
-			realname: $realNameInput.val() || '',
-			formatversion: 2,
-			errorformat: 'html',
-			errorsuselocal: true,
-			uselang: mw.config.get( 'wgUserLanguage' )
-		} )
-			.done( ( resp ) => {
-				const pwinfo = resp.validatepassword || {};
-
-				d.resolve( {
-					valid: pwinfo.validity === 'Good',
-					messages: pwinfo.validitymessages ? pwinfo.validitymessages.map( ( m ) => m.html ) : []
-				} );
-			} )
-			.fail( d.reject );
-
-		return d.promise( { abort: apiPromise.abort } );
+	function fixUsername( username ) {
+		username = username.replace( /_/g, ' ' );
+		// trim leading spaces, replace with trimStart() once T419142 is done
+		username = username.replace( /^\s+/, '' );
+		// Note that this has some minor differences from MediaWiki-core's normalization
+		// but is expected to be fully compatible
+		username = username.charAt( 0 ).toUpperCase() + username.slice( 1 );
+		return username;
 	}
 
-	const usernameChecker = new HtmlformChecker( $usernameInput, checkUsername );
-	usernameChecker.attach();
+	function attachCheckers() {
+		const checkerFactory = new SignupValidatorFactory( new mw.Api() );
+		const checkUsername = checkerFactory.getUsernameChecker( $usernameInput[ 0 ] );
+		const usernameChecker = new HtmlformCheckerV2( $usernameInput, checkUsername, { feedback: true } );
+		usernameChecker.attach();
 
-	const passwordChecker = new HtmlformChecker( $passwordInput, checkPassword );
-	passwordChecker.attach( $usernameInput.add( $emailInput ).add( $realNameInput ) );
+		const checkPassword = checkerFactory.getPasswordChecker(
+			$passwordInput[ 0 ],
+			$usernameInput[ 0 ],
+			$emailInput[ 0 ],
+			$realNameInput[ 0 ]
+		);
+		const passwordChecker = new HtmlformCheckerV2( $passwordInput, checkPassword );
+		passwordChecker.attach( $usernameInput.add( $emailInput ).add( $realNameInput ) );
+
+		const checkConfirmPassword = checkerFactory.getConfirmPasswordChecker(
+			$passwordInput[ 0 ],
+			$confirmPasswordInput[ 0 ]
+		);
+		const confirmPasswordChecker = new HtmlformCheckerV2( $confirmPasswordInput, checkConfirmPassword );
+		confirmPasswordChecker.attach( $passwordInput );
+	}
+
+	function attachPasswordRevealFunctionality() {
+		Array.from( document.querySelectorAll( '#userlogin2 #wpPassword2, #userlogin2 #wpRetype' ) ).forEach( ( passwordInput ) => {
+			const iconElement = Array.from( passwordInput.parentElement.children ).find(
+				( element ) => element.classList.contains( 'mw-password-reveal-icon' )
+			);
+			iconElement.addEventListener( 'click', () => {
+				passwordInput.type = passwordInput.type === 'password' ? 'text' : 'password';
+			} );
+		} );
+	}
+
+	attachCheckers();
+	attachPasswordRevealFunctionality();
+	bootstrapUsernamePolicyPopover( $root );
 } );

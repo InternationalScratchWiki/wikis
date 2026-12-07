@@ -1,9 +1,9 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\RecentChanges\Hook;
 
 // phpcs:disable Squiz.Classes.ValidClassName.NotCamelCaps
-use RecentChange;
+use MediaWiki\RecentChanges\RecentChange;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -23,3 +23,6 @@ interface RecentChange_saveHook {
 	 */
 	public function onRecentChange_save( $recentChange );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( RecentChange_saveHook::class, 'MediaWiki\\Hook\\RecentChange_saveHook' );

@@ -1,34 +1,22 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use LogEventsList;
-use LogPage;
-use MediaWiki\Cache\LinkBatchFactory;
+use MediaWiki\ChangeTags\ChangeTagsFormatter;
+use MediaWiki\ChangeTags\ChangeTagsStore;
 use MediaWiki\CommentFormatter\CommentFormatter;
 use MediaWiki\HTMLForm\HTMLForm;
+use MediaWiki\Logging\LogEventsList;
+use MediaWiki\Logging\LogPage;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\Page\MergeHistoryFactory;
-use MediaWiki\Pager\MergeHistoryPager;
 use MediaWiki\Revision\RevisionStore;
 use MediaWiki\SpecialPage\SpecialPage;
+use MediaWiki\Specials\Pager\MergeHistoryPager;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
 use Wikimedia\Rdbms\IConnectionProvider;
@@ -55,6 +43,9 @@ class SpecialMergeHistory extends SpecialPage {
 	/** @var string */
 	protected $mTimestamp;
 
+	/** @var string */
+	protected $mTimestampOld;
+
 	/** @var int */
 	protected $mTargetID;
 
@@ -76,37 +67,30 @@ class SpecialMergeHistory extends SpecialPage {
 	/** @var Title|null */
 	protected $mDestObj;
 
-	private MergeHistoryFactory $mergeHistoryFactory;
-	private LinkBatchFactory $linkBatchFactory;
-	private IConnectionProvider $dbProvider;
-	private RevisionStore $revisionStore;
-	private CommentFormatter $commentFormatter;
-
 	/** @var Status */
 	private $mStatus;
 
-	/**
-	 * @param MergeHistoryFactory $mergeHistoryFactory
-	 * @param LinkBatchFactory $linkBatchFactory
-	 * @param IConnectionProvider $dbProvider
-	 * @param RevisionStore $revisionStore
-	 * @param CommentFormatter $commentFormatter
-	 */
 	public function __construct(
-		MergeHistoryFactory $mergeHistoryFactory,
-		LinkBatchFactory $linkBatchFactory,
-		IConnectionProvider $dbProvider,
-		RevisionStore $revisionStore,
-		CommentFormatter $commentFormatter
+		private readonly MergeHistoryFactory $mergeHistoryFactory,
+		private readonly LinkBatchFactory $linkBatchFactory,
+		private readonly IConnectionProvider $dbProvider,
+		private readonly RevisionStore $revisionStore,
+		private readonly CommentFormatter $commentFormatter,
+		private readonly ChangeTagsStore $changeTagsStore,
+		private readonly ChangeTagsFormatter $changeTagsFormatter,
 	) {
-		parent::__construct( 'MergeHistory', 'mergehistory' );
-		$this->mergeHistoryFactory = $mergeHistoryFactory;
-		$this->linkBatchFactory = $linkBatchFactory;
-		$this->dbProvider = $dbProvider;
-		$this->revisionStore = $revisionStore;
-		$this->commentFormatter = $commentFormatter;
+		parent::__construct( 'MergeHistory' );
 	}
 
+	/** @inheritDoc */
+	public function getRestriction(): string {
+		return 'mergehistory';
+	}
+
+	/**
+	 * @codeCoverageIgnore Merely declarative
+	 * @inheritDoc
+	 */
 	public function doesWrites() {
 		return true;
 	}
@@ -127,6 +111,10 @@ class SpecialMergeHistory extends SpecialPage {
 		if ( $this->mTimestamp === null || !preg_match( '/[0-9]{14}(\|[0-9]+)?/', $this->mTimestamp ) ) {
 			$this->mTimestamp = '';
 		}
+		$this->mTimestampOld = $request->getVal( 'mergepointold' );
+		if ( $this->mTimestampOld === null || !preg_match( '/[0-9]{14}(\|[0-9]+)?/', $this->mTimestamp ) ) {
+			$this->mTimestampOld = '';
+		}
 		$this->mComment = $request->getText( 'wpComment' );
 
 		$this->mMerge = $request->wasPosted()
@@ -142,6 +130,7 @@ class SpecialMergeHistory extends SpecialPage {
 		}
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$this->useTransactionalTimeLimit();
 
@@ -217,6 +206,11 @@ class SpecialMergeHistory extends SpecialPage {
 				'default' => $this->mTimestamp,
 				'name' => 'mergepoint'
 			],
+			'mergepointold' => [
+				'type' => 'hidden',
+				'default' => $this->mTimestampOld,
+				'name' => 'mergepointold'
+			],
 			'target' => [
 				'type' => 'title',
 				'label-message' => 'mergehistory-from',
@@ -252,10 +246,13 @@ class SpecialMergeHistory extends SpecialPage {
 			$this->dbProvider,
 			$this->revisionStore,
 			$this->commentFormatter,
+			$this->changeTagsStore,
+			$this->changeTagsFormatter,
 			[],
 			$this->mTargetObj,
 			$this->mDestObj,
-			$this->mTimestamp
+			$this->mTimestamp,
+			$this->mTimestampOld
 		);
 		$haveRevisions = $revisions->getNumRows() > 0;
 
@@ -264,6 +261,7 @@ class SpecialMergeHistory extends SpecialPage {
 			'mediawiki.interface.helpers.styles',
 			'mediawiki.special'
 		] );
+		$out->addModules( 'mediawiki.special.mergeHistory' );
 		$titleObj = $this->getPageTitle();
 		$action = $titleObj->getLocalURL( [ 'action' => 'submit' ] );
 		# Start the form here
@@ -309,7 +307,7 @@ class SpecialMergeHistory extends SpecialPage {
 				],
 				'submit' => [
 					'type' => 'submit',
-					'default' => $this->msg( 'mergehistory-submit' ),
+					'buttonlabel' => $this->msg( 'mergehistory-submit' ),
 					'section' => 'mergehistory-submit',
 					'id' => 'mw-merge-submit',
 					'name' => 'merge'
@@ -330,7 +328,7 @@ class SpecialMergeHistory extends SpecialPage {
 				$revisions->getNavigationBar()
 			);
 		} else {
-			$form->setFooterHtml( $this->msg( 'mergehistory-empty' ) );
+			$form->setFooterHtml( $this->msg( 'mergehistory-empty' )->escaped() );
 		}
 
 		$form->prepareForm()->displayForm( false );
@@ -339,8 +337,6 @@ class SpecialMergeHistory extends SpecialPage {
 		$mergeLogPage = new LogPage( 'merge' );
 		$out->addHTML( '<h2>' . $mergeLogPage->getName()->escaped() . "</h2>\n" );
 		LogEventsList::showLogExtract( $out, 'merge', $this->mTargetObj );
-
-		return true;
 	}
 
 	/**
@@ -369,13 +365,18 @@ class SpecialMergeHistory extends SpecialPage {
 		}
 
 		// MergeHistory object
-		$mh = $this->mergeHistoryFactory->newMergeHistory( $targetTitle, $destTitle, $this->mTimestamp );
+		$mh = $this->mergeHistoryFactory->newMergeHistory(
+			$targetTitle,
+			$destTitle,
+			$this->mTimestamp,
+			$this->mTimestampOld
+		);
 
 		// Merge!
 		$mergeStatus = $mh->merge( $this->getAuthority(), $this->mComment );
 		if ( !$mergeStatus->isOK() ) {
 			// Failed merge
-			$this->getOutput()->addWikiMsg( $mergeStatus->getMessage() );
+			$this->getOutput()->addWikiMsg( Status::wrap( $mergeStatus )->getMessage() );
 			return false;
 		}
 
@@ -401,13 +402,19 @@ class SpecialMergeHistory extends SpecialPage {
 		return true;
 	}
 
+	/**
+	 * @codeCoverageIgnore Merely declarative
+	 * @inheritDoc
+	 */
 	protected function getGroupName() {
 		return 'pagetools';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialMergeHistory::class, 'SpecialMergeHistory' );
+// @codeCoverageIgnoreEnd

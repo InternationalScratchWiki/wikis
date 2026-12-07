@@ -2,21 +2,7 @@
 /**
  * Implements the Pbkdf2PasswordUsingOpenSSL class for the MediaWiki software.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -31,7 +17,7 @@ namespace MediaWiki\Password;
  */
 class Pbkdf2PasswordUsingOpenSSL extends AbstractPbkdf2Password {
 	/**
-	 * @var array<string, string>
+	 * @var array<string,string>|null
 	 */
 	private static $digestAlgos;
 
@@ -57,7 +43,7 @@ class Pbkdf2PasswordUsingOpenSSL extends AbstractPbkdf2Password {
 	];
 
 	protected function getDigestAlgo( string $algo ): ?string {
-		if ( !isset( self::$digestAlgos ) ) {
+		if ( self::$digestAlgos === null ) {
 			self::$digestAlgos = array_intersect( self::DIGEST_ALGOS, openssl_get_md_methods() );
 		}
 		return self::$digestAlgos[$algo] ?? null;

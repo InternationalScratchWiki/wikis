@@ -1,22 +1,13 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\Language\Converters;
+
+use MediaWiki\Language\LanguageConverter;
+use Wikimedia\ReplacementArray;
 
 /**
  * Converts Serbo-Croatian from Latin script to Cyrillic script
@@ -26,6 +17,13 @@
 class ShConverter extends LanguageConverter {
 
 	private const TO_CYRILLIC = [
+		'konjug' => 'конјуг', // T385768
+		'konjun' => 'конјун', // T385768
+		'Konjug' => 'Конјуг', // T385768
+		'Konjun' => 'Конјун', // T385768
+		'wiki' => 'вики', // T385826
+		'Wiki' => 'Вики', // T385826
+
 		'dž' => 'џ',
 		'lj' => 'љ',
 		'nj' => 'њ',
@@ -123,3 +121,6 @@ class ShConverter extends LanguageConverter {
 		return $this->translateWithoutRomanNumbers( $text, $variant );
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ShConverter::class, 'ShConverter' );

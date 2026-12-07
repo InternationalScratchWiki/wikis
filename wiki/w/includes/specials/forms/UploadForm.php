@@ -1,24 +1,14 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Specials\Forms;
+
+use Exception;
 use MediaWiki\Context\IContextSource;
+use MediaWiki\FileRepo\LocalRepo;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Html\Html;
@@ -27,9 +17,13 @@ use MediaWiki\Language\Language;
 use MediaWiki\Linker\LinkRenderer;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Specials\FormFields\Licenses;
+use MediaWiki\Specials\FormFields\UploadSourceField;
 use MediaWiki\Specials\SpecialUpload;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\NamespaceInfo;
+use MediaWiki\Upload\UploadBase;
+use MediaWiki\Upload\UploadFromUrl;
 use Wikimedia\RequestTimeout\TimeoutException;
 
 /**
@@ -59,30 +53,18 @@ class UploadForm extends HTMLForm {
 	/** @var string[] */
 	protected $mSourceIds;
 
-	/** @var array */
+	/** @var array<string,int> */
 	protected $mMaxUploadSize = [];
 
-	private LocalRepo $localRepo;
-	private Language $contentLanguage;
-	private NamespaceInfo $nsInfo;
 	private HookRunner $hookRunner;
 
-	/**
-	 * @param array $options
-	 * @param IContextSource|null $context
-	 * @param LinkRenderer|null $linkRenderer
-	 * @param LocalRepo|null $localRepo
-	 * @param Language|null $contentLanguage
-	 * @param NamespaceInfo|null $nsInfo
-	 * @param HookContainer|null $hookContainer
-	 */
 	public function __construct(
 		array $options = [],
 		?IContextSource $context = null,
 		?LinkRenderer $linkRenderer = null,
-		?LocalRepo $localRepo = null,
-		?Language $contentLanguage = null,
-		?NamespaceInfo $nsInfo = null,
+		private ?LocalRepo $localRepo = null,
+		?Language $unused = null,
+		private ?NamespaceInfo $nsInfo = null,
 		?HookContainer $hookContainer = null
 	) {
 		if ( $context instanceof IContextSource ) {
@@ -96,15 +78,10 @@ class UploadForm extends HTMLForm {
 		if ( !$localRepo ) {
 			$localRepo = $services->getRepoGroup()->getLocalRepo();
 		}
-		if ( !$contentLanguage ) {
-			$contentLanguage = $services->getContentLanguage();
-		}
 		if ( !$nsInfo ) {
 			$nsInfo = $services->getNamespaceInfo();
 		}
-		$this->localRepo = $localRepo;
-		$this->contentLanguage = $contentLanguage;
-		$this->nsInfo = $nsInfo;
+
 		$this->hookRunner = new HookRunner( $hookContainer ?? $services->getHookContainer() );
 
 		$this->mWatch = !empty( $options['watch'] );
@@ -158,6 +135,18 @@ class UploadForm extends HTMLForm {
 	}
 
 	/**
+	 * Whether the JavaScript chunked-upload path should be offered for this
+	 * request, either via the $wgEnableChunkedUploads config or the
+	 * 'usechunked' request parameter.
+	 *
+	 * @return bool
+	 */
+	private function useChunkedUploads() {
+		return $this->getConfig()->get( MainConfigNames::EnableChunkedUploads )
+			|| $this->getRequest()->getBool( 'usechunked' );
+	}
+
+	/**
 	 * Get the descriptor of the fieldset that contains the file source
 	 * selection. The section is 'source'
 	 *
@@ -193,12 +182,42 @@ class UploadForm extends HTMLForm {
 			];
 		}
 
-		$this->mMaxUploadSize['file'] = min(
-			UploadBase::getMaxUploadSize( 'file' ),
-			UploadBase::getMaxPhpUploadSize()
-		);
+		// Without JavaScript, uploads are bound by the PHP request size limit.
+		$jsMaxUploadSize = UploadBase::getMaxUploadSize( 'file' );
+		$noJsMaxUploadSize = min( $jsMaxUploadSize, UploadBase::getMaxPhpUploadSize() );
 
-		$help = $this->msg( 'upload-maxfilesize' )->sizeParams( $this->mMaxUploadSize['file'] )->parse();
+		$help = '';
+
+		if ( $this->useChunkedUploads() ) {
+			$this->mMaxUploadSize['file'] = $jsMaxUploadSize;
+
+			// Render a different maximum size in the help text based on whether
+			// the client has JavaScript enabled or not by using js/nojs classes.
+			$help .= Html::rawElement(
+				'span',
+				[ 'class' => 'mw-upload-maxfilesize-nojs' ],
+				$this->msg( 'upload-maxfilesize' )
+					->sizeParams( $noJsMaxUploadSize )
+					->parse()
+			);
+			$help .= Html::rawElement(
+				'span',
+				[ 'class' => 'mw-upload-maxfilesize-js' ],
+				$this->msg( 'upload-maxfilesize' )
+					->sizeParams( $jsMaxUploadSize )
+					->parse()
+			);
+		} else {
+			$this->mMaxUploadSize['file'] = $noJsMaxUploadSize;
+
+			$help .= Html::rawElement(
+				'span',
+				[],
+				$this->msg( 'upload-maxfilesize' )
+					->sizeParams( $noJsMaxUploadSize )
+					->parse()
+			);
+		}
 
 		// If the user can also upload by URL, there are 2 different file size limits.
 		// This extra message helps stress which limit corresponds to what.
@@ -216,7 +235,7 @@ class UploadForm extends HTMLForm {
 			'label-message' => 'sourcefilename',
 			'upload-type' => 'File',
 			'radio' => &$radio,
-			'help' => $help,
+			'help-raw' => $help,
 			'checked' => $selectedSourceType == 'file',
 		];
 
@@ -230,7 +249,7 @@ class UploadForm extends HTMLForm {
 				'label-message' => 'sourceurl',
 				'upload-type' => 'url',
 				'radio' => &$radio,
-				'help' => $this->msg( 'upload-maxfilesize' )->sizeParams( $this->mMaxUploadSize['url'] )->parse() .
+				'help-raw' => $this->msg( 'upload-maxfilesize' )->sizeParams( $this->mMaxUploadSize['url'] )->parse() .
 					$this->msg( 'word-separator' )->escaped() .
 					$this->msg( 'upload_source_url' )->parse(),
 				'checked' => $selectedSourceType == 'url',
@@ -310,19 +329,23 @@ class UploadForm extends HTMLForm {
 				$file = $stash->getFile( $this->mSessionKey );
 			} catch ( TimeoutException $e ) {
 				throw $e;
-			} catch ( Exception $e ) {
+			} catch ( Exception ) {
 				$file = null;
 			}
 			if ( $file ) {
 				$mto = $file->transform( [ 'width' => 120 ] );
-				if ( $mto ) {
+				if ( $mto && !$mto->isError() ) {
 					$this->addHeaderHtml(
-						'<div class="thumb t' .
-						$this->contentLanguage->alignEnd() . '">' .
-						Html::element( 'img', [
-							'src' => $mto->getUrl(),
-							'class' => 'thumbimage',
-						] ) . '</div>', 'description' );
+						Html::rawElement(
+							'figure',
+							[
+								'typeof' => 'mw:File',
+								'class' => 'mw-upload-halign-end',
+							],
+							$mto->toHtml()
+						),
+						'description'
+					);
 				}
 			}
 		}
@@ -382,6 +405,7 @@ class UploadForm extends HTMLForm {
 		}
 
 		if ( $config->get( MainConfigNames::UseCopyrightUpload ) ) {
+			wfDeprecated( '$wgUseCopyrightUpload', '1.47' );
 			$descriptor['UploadCopyStatus'] = [
 				'type' => 'text',
 				'section' => 'description',
@@ -441,6 +465,17 @@ class UploadForm extends HTMLForm {
 			];
 		}
 
+		// Preserve the 'usechunked' query parameter across a native (non-AJAX)
+		// form submission, whose action URL drops the original query string,
+		// so it isn't lost if the submission needs to redisplay the form.
+		if ( $this->getRequest()->getBool( 'usechunked' ) ) {
+			$descriptor['UseChunked'] = [
+				'type' => 'hidden',
+				'name' => 'usechunked',
+				'default' => '1',
+			];
+		}
+
 		return $descriptor;
 	}
 
@@ -473,6 +508,9 @@ class UploadForm extends HTMLForm {
 			'wgFileExtensions' =>
 				array_values( array_unique( $config->get( MainConfigNames::FileExtensions ) ) ),
 			'wgMaxUploadSize' => $this->mMaxUploadSize,
+			'wgMaxPhpUploadSize' => UploadBase::getMaxPhpUploadSize(),
+			'wgMinUploadChunkSize' => $config->get( MainConfigNames::MinUploadChunkSize ),
+			'wgEnableChunkedUploads' => $this->useChunkedUploads(),
 			'wgFileCanRotate' => SpecialUpload::rotationEnabled(),
 		];
 
@@ -493,3 +531,8 @@ class UploadForm extends HTMLForm {
 		return false;
 	}
 }
+
+// @codeCoverageIgnoreStart
+/** @deprecated class alias since 1.46 */
+class_alias( UploadForm::class, 'UploadForm' );
+// @codeCoverageIgnoreEnd

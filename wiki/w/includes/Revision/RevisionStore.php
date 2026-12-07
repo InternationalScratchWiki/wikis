@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * Attribution notice: when this file was created, much of its content was taken
  * from the Revision.php file as present in release 1.30. Refer to the history
  * of that file for original authorship (that file was removed entirely in 1.37,
@@ -32,17 +18,20 @@ use MediaWiki\CommentStore\CommentStoreComment;
 use MediaWiki\Content\Content;
 use MediaWiki\Content\FallbackContent;
 use MediaWiki\Content\IContentHandlerFactory;
+use MediaWiki\Content\UnknownContentModelException;
 use MediaWiki\DAO\WikiAwareEntity;
+use MediaWiki\Exception\MWException;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Linker\LinkTarget;
-use MediaWiki\MainConfigNames;
-use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\LegacyArticleIdAccess;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Page\PageIdentityValue;
+use MediaWiki\Page\PageReference;
 use MediaWiki\Page\PageStore;
 use MediaWiki\Permissions\Authority;
+use MediaWiki\RecentChanges\RecentChange;
+use MediaWiki\RecentChanges\RecentChangeLookup;
 use MediaWiki\Storage\BadBlobException;
 use MediaWiki\Storage\BlobAccessException;
 use MediaWiki\Storage\BlobStore;
@@ -55,21 +44,19 @@ use MediaWiki\Title\TitleFactory;
 use MediaWiki\User\ActorStore;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\Utils\MWTimestamp;
-use MWException;
-use MWUnknownContentModelException;
 use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
-use RecentChange;
 use RuntimeException;
 use StatusValue;
 use stdClass;
 use Traversable;
 use Wikimedia\Assert\Assert;
+use Wikimedia\Assert\ParameterAssertionException;
+use Wikimedia\Assert\PreconditionException;
 use Wikimedia\IPUtils;
 use Wikimedia\ObjectCache\BagOStuff;
 use Wikimedia\ObjectCache\WANObjectCache;
-use Wikimedia\Rdbms\Database;
 use Wikimedia\Rdbms\DBAccessObjectUtils;
 use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\Rdbms\IDBAccessObject;
@@ -78,6 +65,7 @@ use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\IResultWrapper;
 use Wikimedia\Rdbms\Platform\ISQLPlatform;
 use Wikimedia\Rdbms\SelectQueryBuilder;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Service for looking up page revisions.
@@ -101,6 +89,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	public const INCLUDE_OLD = 'include_old';
 	public const INCLUDE_NEW = 'include_new';
 	public const INCLUDE_BOTH = 'include_both';
+	public const INCLUDE_DELETED_REVISIONS = 'include_deleted_revisions';
 
 	/**
 	 * @var SqlBlobStore
@@ -112,58 +101,20 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 */
 	private $wikiId;
 
-	/**
-	 * @var ILoadBalancer
-	 */
-	private $loadBalancer;
-
-	/**
-	 * @var WANObjectCache
-	 */
-	private $cache;
-
-	/**
-	 * @var BagOStuff
-	 */
-	private $localCache;
-
-	/**
-	 * @var CommentStore
-	 */
-	private $commentStore;
-
-	/** @var ActorStore */
-	private $actorStore;
-
-	/**
-	 * @var LoggerInterface
-	 */
-	private $logger;
-
-	/**
-	 * @var NameTableStore
-	 */
-	private $contentModelStore;
-
-	/**
-	 * @var NameTableStore
-	 */
-	private $slotRoleStore;
-
-	/** @var SlotRoleRegistry */
-	private $slotRoleRegistry;
-
-	/** @var IContentHandlerFactory */
-	private $contentHandlerFactory;
-
-	/** @var HookRunner */
-	private $hookRunner;
-
-	/** @var PageStore */
-	private $pageStore;
-
-	/** @var TitleFactory */
-	private $titleFactory;
+	private ILoadBalancer $loadBalancer;
+	private WANObjectCache $cache;
+	private BagOStuff $localCache;
+	private CommentStore $commentStore;
+	private ActorStore $actorStore;
+	private LoggerInterface $logger;
+	private NameTableStore $contentModelStore;
+	private NameTableStore $slotRoleStore;
+	private SlotRoleRegistry $slotRoleRegistry;
+	private IContentHandlerFactory $contentHandlerFactory;
+	private HookRunner $hookRunner;
+	private PageStore $pageStore;
+	private TitleFactory $titleFactory;
+	private RecentChangeLookup $recentChangeLookup;
 
 	/**
 	 * @param ILoadBalancer $loadBalancer
@@ -184,10 +135,10 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 * @param PageStore $pageStore
 	 * @param TitleFactory $titleFactory
 	 * @param HookContainer $hookContainer
+	 * @param RecentChangeLookup $recentChangeLookup
 	 * @param false|string $wikiId Relevant wiki id or WikiAwareEntity::LOCAL for the current one
 	 *
 	 * @todo $blobStore should be allowed to be any BlobStore!
-	 *
 	 */
 	public function __construct(
 		ILoadBalancer $loadBalancer,
@@ -203,6 +154,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 		PageStore $pageStore,
 		TitleFactory $titleFactory,
 		HookContainer $hookContainer,
+		RecentChangeLookup $recentChangeLookup,
 		$wikiId = WikiAwareEntity::LOCAL
 	) {
 		Assert::parameterType( [ 'string', 'false' ], $wikiId, '$wikiId' );
@@ -222,9 +174,10 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 		$this->pageStore = $pageStore;
 		$this->titleFactory = $titleFactory;
 		$this->hookRunner = new HookRunner( $hookContainer );
+		$this->recentChangeLookup = $recentChangeLookup;
 	}
 
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
 	}
 
@@ -360,11 +313,6 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 		);
 	}
 
-	/**
-	 * @param PageIdentity $page
-	 *
-	 * @return PageIdentity
-	 */
 	private function wrapPage( PageIdentity $page ): PageIdentity {
 		if ( $this->wikiId === WikiAwareEntity::LOCAL ) {
 			// NOTE: since there is still a lot of code that needs a full Title,
@@ -442,7 +390,6 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 
 		// Checks
 		$this->failOnNull( $rev->getSize(), 'size field' );
-		$this->failOnEmpty( $rev->getSha1(), 'sha1 field' );
 		$this->failOnEmpty( $rev->getTimestamp(), 'timestamp field' );
 		$comment = $this->failOnNull( $rev->getComment( RevisionRecord::RAW ), 'comment' );
 		$user = $this->failOnNull( $rev->getUser( RevisionRecord::RAW ), 'user' );
@@ -463,15 +410,13 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 				$mainSlot->getSize() === $rev->getSize(),
 				'The revisions\'s size must match the main slot\'s size (see T239717)'
 			);
-			Assert::precondition(
-				$mainSlot->getSha1() === $rev->getSha1(),
-				'The revisions\'s SHA1 hash must match the main slot\'s SHA1 hash (see T239717)'
-			);
 		}
 
 		$pageId = $this->failOnEmpty( $rev->getPageId( $this->wikiId ), 'rev_page field' ); // check this early
 
 		$parentId = $rev->getParentId() ?? $this->getPreviousRevisionId( $dbw, $rev );
+
+		Assert::precondition( $pageId > 0, 'revision must have an ID' );
 
 		/** @var RevisionRecord $rev */
 		$rev = $dbw->doAtomicSection(
@@ -627,9 +572,9 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 		UserIdentity $user,
 		CommentStoreComment $comment,
 		PageIdentity $page,
-		$pageId,
-		$parentId
-	) {
+		int $pageId,
+		int $parentId
+	): RevisionRecord {
 		$slotRoles = $rev->getSlotRoles();
 
 		$revisionRow = $this->insertRevisionRowOn(
@@ -651,7 +596,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 			$slot = $rev->getSlot( $role, RevisionRecord::RAW );
 
 			// If the SlotRecord already has a revision ID set, this means it already exists
-			// in the database, and should already belong to the current revision.
+			// in the database, and should already belong to the latest revision.
 			// However, a slot may already have a revision, but no content ID, if the slot
 			// is emulated based on the archive table, because we are in SCHEMA_COMPAT_READ_OLD
 			// mode, and the respective archive row was not yet migrated to the new schema.
@@ -760,7 +705,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 * @return array a revision table row
 	 *
 	 * @throws MWException
-	 * @throws MWUnknownContentModelException
+	 * @throws UnknownContentModelException
 	 */
 	private function insertRevisionRowOn(
 		IDatabase $dbw,
@@ -821,7 +766,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 					}
 					$fname = __METHOD__;
 					$dbw->onTransactionResolution(
-						static function ( $trigger, IDatabase $dbw ) use ( $fname ) {
+						static function () use ( $dbw, $fname ): void {
 							$dbw->unlock( 'fix-for-T202032', $fname );
 						},
 						__METHOD__
@@ -897,7 +842,6 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 			'rev_timestamp'  => $dbw->timestamp( $rev->getTimestamp() ),
 			'rev_deleted'    => $rev->getVisibility(),
 			'rev_len'        => $rev->getSize(),
-			'rev_sha1'       => $rev->getSha1(),
 		];
 
 		if ( $rev->getId( $this->wikiId ) !== null ) {
@@ -991,7 +935,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 * @param string $role
 	 *
 	 * @throws MWException
-	 * @throws MWUnknownContentModelException
+	 * @throws UnknownContentModelException
 	 */
 	private function checkContent( Content $content, PageIdentity $page, string $role ) {
 		// Note: may return null for revisions that have not yet been inserted
@@ -1014,7 +958,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	}
 
 	/**
-	 * Create a new null-revision for insertion into a page's
+	 * Create a new dummy revision for insertion into a page's
 	 * history. This will not re-save the text, but simply refer
 	 * to the text from the previous version.
 	 *
@@ -1022,13 +966,12 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 * operations and other such meta-modifications.
 	 *
 	 * @note This method grabs a FOR UPDATE lock on the relevant row of the page table,
-	 * to prevent a new revision from being inserted before the null revision has been written
+	 * to prevent a new revision from being inserted before the dummy revision has been written
 	 * to the database.
 	 *
 	 * MCR migration note: this replaced Revision::newNullRevision
 	 *
-	 * @todo Introduce newFromParentRevision(). newNullRevision can then be based on that
-	 * (or go away).
+	 * @deprecated since 1.44, use PageUpdater::saveDummyRevision() instead.
 	 *
 	 * @param IDatabase $dbw used for obtaining the lock on the page table row
 	 * @param PageIdentity $page the page to read from
@@ -1060,7 +1003,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 			->caller( __METHOD__ )->fetchField();
 
 		if ( !$pageLatest ) {
-			$msg = 'T235589: Failed to select table row during null revision creation' .
+			$msg = 'T235589: Failed to select table row during dummy revision creation' .
 				" Page id '$pageId' does not exist.";
 			$this->logger->error(
 				$msg,
@@ -1088,7 +1031,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 		}
 
 		// Construct the new revision
-		$timestamp = MWTimestamp::now( TS_MW );
+		$timestamp = MWTimestamp::now( TS::MW );
 		$newRevision = MutableRevisionRecord::newFromParentRevision( $oldRevision );
 
 		$newRevision->setComment( $comment );
@@ -1118,7 +1061,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	}
 
 	/**
-	 * Get the RC object belonging to the current revision, if there's one
+	 * Get the RC object belonging to the latest revision, if there's one
 	 *
 	 * MCR migration note: this replaced Revision::getRecentChange
 	 *
@@ -1131,23 +1074,21 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 * @return null|RecentChange
 	 */
 	public function getRecentChange( RevisionRecord $rev, $flags = 0 ) {
-		if ( ( $flags & IDBAccessObject::READ_LATEST ) == IDBAccessObject::READ_LATEST ) {
-			$dbType = DB_PRIMARY;
-		} else {
-			$dbType = DB_REPLICA;
+		if ( $this->wikiId !== RevisionRecord::LOCAL ) {
+			throw new PreconditionException( 'RecentChangeLookup is only available for the local wiki' );
 		}
 
-		$rc = RecentChange::newFromConds(
+		$rc = $this->recentChangeLookup->getRecentChangeByConds(
 			[
 				'rc_this_oldid' => $rev->getId( $this->wikiId ),
 				// rc_this_oldid does not have to be unique,
 				// in particular, it is shared with categorization
 				// changes. Prefer the original change because callers
 				// often expect a change for patrolling.
-				'rc_type' => [ RC_EDIT, RC_NEW, RC_LOG ],
+				'rc_source' => [ RecentChange::SRC_EDIT, RecentChange::SRC_NEW, RecentChange::SRC_LOG ],
 			],
 			__METHOD__,
-			$dbType
+			( $flags & IDBAccessObject::READ_LATEST ) == IDBAccessObject::READ_LATEST
 		);
 
 		// XXX: cache this locally? Glue it to the RevisionRecord?
@@ -1213,8 +1154,8 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 			} catch ( BlobAccessException $e ) {
 				throw new RevisionAccessException(
 					'Failed to load data blob from {address} for revision {revision}. '
-						. 'If this problem persist, use the findBadBlobs maintenance script '
-						. 'to investigate the issue and mark bad blobs.',
+						. 'If this problem persists, use the findBadBlobs maintenance script '
+						. 'to investigate the issue and mark the bad blobs.',
 					[ 'address' => $e->getMessage(), 'revision' => $slot->getRevision() ],
 					0,
 					$e
@@ -1277,20 +1218,21 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 *      IDBAccessObject::READ_LATEST: Select the data from the primary DB
 	 *      IDBAccessObject::READ_LOCKING : Select & lock the data from the primary DB
 	 *
-	 * @param LinkTarget|PageIdentity $page Calling with LinkTarget is deprecated since 1.36
+	 * @param LinkTarget|PageReference $page Calling with LinkTarget is deprecated since 1.36
 	 * @param int $revId (optional)
 	 * @param int $flags Bitfield (optional)
 	 * @return RevisionRecord|null
 	 */
 	public function getRevisionByTitle( $page, $revId = 0, $flags = 0 ) {
-		$conds = [
-			'page_namespace' => $page->getNamespace(),
-			'page_title' => $page->getDBkey()
-		];
-
-		if ( $page instanceof LinkTarget ) {
-			// Only resolve LinkTarget to a Title when operating in the context of the local wiki (T248756)
-			$page = $this->wikiId === WikiAwareEntity::LOCAL ? Title::castFromLinkTarget( $page ) : null;
+		$conds = $this->getPageConditions( $page );
+		if ( !$conds ) {
+			return null;
+		}
+		if ( !( $page instanceof PageIdentity ) ) {
+			if ( !( $page instanceof PageReference ) ) {
+				wfDeprecated( __METHOD__ . ' with a LinkTarget', '1.45' );
+			}
+			$page = null;
 		}
 
 		if ( $revId ) {
@@ -1360,7 +1302,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 *
 	 * MCR migration note: this replaced Revision::loadFromTimestamp
 	 *
-	 * @param LinkTarget|PageIdentity $page Calling with LinkTarget is deprecated since 1.36
+	 * @param LinkTarget|PageReference $page Calling with LinkTarget is deprecated since 1.36
 	 * @param string $timestamp
 	 * @param int $flags Bitfield (optional) include:
 	 *      IDBAccessObject::READ_LATEST: Select the data from the primary DB
@@ -1373,20 +1315,20 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 		string $timestamp,
 		int $flags = IDBAccessObject::READ_NORMAL
 	): ?RevisionRecord {
-		if ( $page instanceof LinkTarget ) {
-			// Only resolve LinkTarget to a Title when operating in the context of the local wiki (T248756)
-			$page = $this->wikiId === WikiAwareEntity::LOCAL ? Title::castFromLinkTarget( $page ) : null;
+		$conds = $this->getPageConditions( $page );
+		if ( !$conds ) {
+			return null;
 		}
+		if ( !( $page instanceof PageIdentity ) ) {
+			if ( !( $page instanceof PageReference ) ) {
+				wfDeprecated( __METHOD__ . ' with a LinkTarget', '1.45' );
+			}
+			$page = null;
+		}
+
 		$db = $this->getDBConnectionRefForQueryFlags( $flags );
-		return $this->newRevisionFromConds(
-			[
-				'rev_timestamp' => $db->timestamp( $timestamp ),
-				'page_namespace' => $page->getNamespace(),
-				'page_title' => $page->getDBkey()
-			],
-			$flags,
-			$page
-		);
+		$conds['rev_timestamp'] = $db->timestamp( $timestamp );
+		return $this->newRevisionFromConds( $conds, $flags, $page );
 	}
 
 	/**
@@ -1403,10 +1345,6 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 			return $this->constructSlotRecords( $revId, $res, $queryFlags, $page );
 		}
 
-		$ttl = MediaWikiServices::getInstance()
-			->getMainConfig()
-			->get( MainConfigNames::RevisionSlotsCacheExpiry );
-
 		// TODO: These caches should not be needed. See T297147#7563670
 		$res = $this->localCache->getWithSetCallback(
 			$this->localCache->makeKey(
@@ -1415,8 +1353,8 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 				$page->getId( $page->getWikiId() ),
 				$revId
 			),
-			$ttl['local'] ?? $this->localCache::TTL_UNCACHEABLE,
-			function () use ( $revId, $queryFlags, $page, $ttl ) {
+			$this->localCache::TTL_HOUR,
+			function () use ( $revId, $queryFlags, $page ) {
 				return $this->cache->getWithSetCallback(
 					$this->cache->makeKey(
 						'revision-slots',
@@ -1424,7 +1362,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 						$page->getId( $page->getWikiId() ),
 						$revId
 					),
-					$ttl['WAN'] ?? WANObjectCache::TTL_UNCACHEABLE,
+					WANObjectCache::TTL_DAY,
 					function () use ( $revId, $queryFlags, $page ) {
 						$res = $this->loadSlotRecordsFromDb( $revId, $queryFlags, $page );
 						if ( !$res ) {
@@ -1443,7 +1381,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 		return $this->constructSlotRecords( $revId, $res, $queryFlags, $page );
 	}
 
-	private function loadSlotRecordsFromDb( $revId, $queryFlags, PageIdentity $page ): array {
+	private function loadSlotRecordsFromDb( int $revId, int $queryFlags, PageIdentity $page ): array {
 		$revQuery = $this->getSlotsQueryInfo( [ 'content' ] );
 
 		$db = $this->getDBConnectionRefForQueryFlags( $queryFlags );
@@ -1661,9 +1599,11 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 			$page = $overrides['title'];
 		}
 
-		if ( !isset( $page ) ) {
+		if ( $page === null ) {
 			if ( isset( $row->ar_namespace ) && isset( $row->ar_title ) ) {
-				$page = Title::makeTitle( $row->ar_namespace, $row->ar_title );
+				// Represent a non-existing page.
+				// NOTE: The page title may be invalid by latest rules (T384628).
+				$page = PageIdentityValue::localIdentity( 0, $row->ar_namespace, $row->ar_title );
 			} else {
 				throw new InvalidArgumentException(
 					'A Title or ar_namespace and ar_title must be given'
@@ -1929,8 +1869,8 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 *        If this parameter is given and any of the rows has a rev_page_id that is different
 	 *        from Article Id associated with the page, an InvalidArgumentException is thrown.
 	 *
-	 * @return StatusValue a status with a RevisionRecord[] of successfully fetched revisions
-	 *                     and an array of errors for the revisions failed to fetch.
+	 * @return StatusValue<array<int,?RevisionRecord>> a status with an array of successfully fetched revisions
+	 *                     (keyed by revision IDs) and with warnings for the revisions failed to fetch.
 	 */
 	public function newRevisionsFromBatch(
 		$rows,
@@ -2028,8 +1968,8 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 
 		// which method to use for creating RevisionRecords
 		$newRevisionRecord = $archiveMode
-			? [ $this, 'newRevisionFromArchiveRowAndSlots' ]
-			: [ $this, 'newRevisionFromRowAndSlots' ];
+			? $this->newRevisionFromArchiveRowAndSlots( ... )
+			: $this->newRevisionFromRowAndSlots( ... );
 
 		if ( !isset( $options['slots'] ) ) {
 			$result->setResult(
@@ -2112,7 +2052,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 							$queryFlags,
 							$titlesByPageKey[$row->_page_key]
 						);
-					} catch ( MWException $e ) {
+					} catch ( MWException | ParameterAssertionException $e ) {
 						$result->warning( 'internalerror_info', $e->getMessage() );
 						return null;
 					}
@@ -2131,7 +2071,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 *
 	 * @param Traversable|array $rowsOrIds list of revision ids, or revision or archive rows
 	 *        from a db query.
-	 * @param array $options Supports the following options:
+	 * @param array{slots?: string[], blobs?: bool} $options Supports the following options:
 	 *               'slots' - a list of slot role names to fetch. If omitted or true or null,
 	 *                         all slots are fetched
 	 *               'blobs' - whether the serialized content of each slot should be loaded.
@@ -2139,7 +2079,8 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 *                        in the blob_data field.
 	 * @param int $queryFlags
 	 *
-	 * @return StatusValue a status containing, if isOK() returns true, a two-level nested
+	 * @return StatusValue<array<int,array<string,stdClass>>>
+	 *         a status containing, if isOK() returns true, a two-level nested
 	 *         associative array, mapping from revision ID to an associative array that maps from
 	 *         role name to a database row object. The database row object will contain the fields
 	 *         defined by getSlotQueryInfo() with the 'content' flag set, plus the blob_data field
@@ -2154,12 +2095,11 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 		$result = new StatusValue();
 
 		$revIds = [];
-		foreach ( $rowsOrIds as $row ) {
-			if ( is_object( $row ) ) {
-				$revIds[] = isset( $row->ar_rev_id ) ? (int)$row->ar_rev_id : (int)$row->rev_id;
-			} else {
-				$revIds[] = (int)$row;
+		foreach ( $rowsOrIds as $id ) {
+			if ( $id instanceof stdClass ) {
+				$id = $id->ar_rev_id ?? $id->rev_id;
 			}
+			$revIds[] = (int)$id;
 		}
 
 		// Nothing to do.
@@ -2179,7 +2119,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 			foreach ( $options['slots'] as $slot ) {
 				try {
 					$slotIds[] = $this->slotRoleStore->getId( $slot );
-				} catch ( NameTableAccessException $exception ) {
+				} catch ( NameTableAccessException ) {
 					// Do not fail when slot has no id (unused slot)
 					// This also means for this slot are never data in the database
 				}
@@ -2257,14 +2197,15 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 * slots, or content objects should use newRevisionsFromBatch() instead.
 	 *
 	 * @param Traversable|array $rowsOrIds list of revision ids, or revision rows from a db query.
-	 * @param array|null $slots the role names for which to get slots.
+	 * @param string[]|null $slots the role names for which to get slots.
 	 * @param int $queryFlags
 	 *
-	 * @return StatusValue a status containing, if isOK() returns true, a two-level nested
-	 *         associative array, mapping from revision ID to an associative array that maps from
-	 *         role name to an anonymous object containing two fields:
-	 *         - model_name: the name of the content's model
-	 *         - blob_data: serialized content data
+	 * @return StatusValue<array<int,array<string,stdClass>>>
+	 *   a status containing, if isOK() returns true, a two-level nested
+	 *   associative array, mapping from revision ID to an associative array that maps from
+	 *   role name to an anonymous object containing two fields:
+	 *   - model_name: the name of the content's model
+	 *   - blob_data: serialized content data
 	 */
 	public function getContentBlobsForBatch(
 		$rowsOrIds,
@@ -2371,8 +2312,6 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	/**
 	 * Throws an exception if the given database connection does not belong to the wiki this
 	 * RevisionStore is bound to.
-	 *
-	 * @param IReadableDatabase $db
 	 */
 	private function checkDatabaseDomain( IReadableDatabase $db ) {
 		$dbDomain = $db->getDomainID();
@@ -2441,29 +2380,26 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 */
 	public function getQueryInfo( $options = [] ) {
 		$ret = [
-			'tables' => [],
-			'fields' => [],
-			'joins'  => [],
+			'tables' => [
+				'revision',
+				'actor_rev_user' => 'actor',
+			],
+			'fields' => [
+				'rev_id',
+				'rev_page',
+				'rev_actor' => 'rev_actor',
+				'rev_user' => 'actor_rev_user.actor_user',
+				'rev_user_text' => 'actor_rev_user.actor_name',
+				'rev_timestamp',
+				'rev_minor_edit',
+				'rev_deleted',
+				'rev_len',
+				'rev_parent_id',
+			],
+			'joins' => [
+				'actor_rev_user' => [ 'JOIN', "actor_rev_user.actor_id = rev_actor" ],
+			]
 		];
-
-		$ret['tables'] = array_merge( $ret['tables'], [
-			'revision',
-			'actor_rev_user' => 'actor',
-		] );
-		$ret['fields'] = array_merge( $ret['fields'], [
-			'rev_id',
-			'rev_page',
-			'rev_actor' => 'rev_actor',
-			'rev_user' => 'actor_rev_user.actor_user',
-			'rev_user_text' => 'actor_rev_user.actor_name',
-			'rev_timestamp',
-			'rev_minor_edit',
-			'rev_deleted',
-			'rev_len',
-			'rev_parent_id',
-			'rev_sha1',
-		] );
-		$ret['joins']['actor_rev_user'] = [ 'JOIN', "actor_rev_user.actor_id = rev_actor" ];
 
 		$commentQuery = $this->commentStore->getJoin( 'rev_comment' );
 		$ret['tables'] = array_merge( $ret['tables'], $commentQuery['tables'] );
@@ -2485,9 +2421,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 
 		if ( in_array( 'user', $options, true ) ) {
 			$ret['tables'][] = 'user';
-			$ret['fields'] = array_merge( $ret['fields'], [
-				'user_name',
-			] );
+			$ret['fields'][] = 'user_name';
 			$ret['joins']['user'] = [
 				'LEFT JOIN',
 				[ 'actor_rev_user.actor_user != 0', 'user_id = actor_rev_user.actor_user' ]
@@ -2540,22 +2474,19 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 */
 	public function getSlotsQueryInfo( $options = [] ) {
 		$ret = [
-			'tables' => [],
-			'fields' => [],
+			'tables' => [ 'slots' ],
+			'fields' => [
+				'slot_revision_id',
+				'slot_content_id',
+				'slot_origin',
+				'slot_role_id',
+			],
 			'joins'  => [],
-			'keys'  => [],
+			'keys'  => [
+				'rev_id' => 'slot_revision_id',
+				'role_id' => 'slot_role_id',
+			],
 		];
-
-		$ret['keys']['rev_id'] = 'slot_revision_id';
-		$ret['keys']['role_id'] = 'slot_role_id';
-
-		$ret['tables'][] = 'slots';
-		$ret['fields'] = array_merge( $ret['fields'], [
-			'slot_revision_id',
-			'slot_content_id',
-			'slot_origin',
-			'slot_role_id',
-		] );
 
 		if ( in_array( 'role', $options, true ) ) {
 			// Use left join to attach role name, so we still find the revision row even
@@ -2649,7 +2580,6 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 				'ar_deleted',
 				'ar_len',
 				'ar_parent_id',
-				'ar_sha1',
 				'ar_actor',
 				'ar_user' => 'archive_actor.actor_user',
 				'ar_user_text' => 'archive_actor.actor_name',
@@ -2858,7 +2788,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 				->where( [ 'rev_id' => $id ] )
 				->caller( __METHOD__ )->fetchField();
 
-		return ( $timestamp !== false ) ? MWTimestamp::convert( TS_MW, $timestamp ) : false;
+		return ( $timestamp !== false ) ? MWTimestamp::convert( TS::MW, $timestamp ) : false;
 	}
 
 	/**
@@ -2943,7 +2873,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	}
 
 	/**
-	 * Load a revision based on a known page ID and current revision ID from the DB
+	 * Load a revision based on a known page ID and latest revision ID from the DB
 	 *
 	 * This method allows for the use of caching, though accessing anything that normally
 	 * requires permission checks (aside from the text) will trigger a small DB lookup.
@@ -2951,11 +2881,12 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 * MCR migration note: this replaced Revision::newKnownCurrent
 	 *
 	 * @param PageIdentity $page the associated page
-	 * @param int $revId current revision of this page. Defaults to $title->getLatestRevID().
+	 * @param int $revId Latest revision of this page. Defaults to $title->getLatestRevID().
 	 *
 	 * @return RevisionRecord|false Returns false if missing
+	 * @since 1.46
 	 */
-	public function getKnownCurrentRevision( PageIdentity $page, $revId = 0 ) {
+	public function getKnownLatestRevision( PageIdentity $page, $revId = 0 ) {
 		$db = $this->getReplicaConnection();
 		$revIdPassed = $revId;
 		$pageId = $this->getArticleId( $page );
@@ -2992,10 +2923,7 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 			// Page/rev IDs passed in from DB to reflect history merges
 			$this->getRevisionRowCacheKey( $db, $pageId, $revId ),
 			WANObjectCache::TTL_WEEK,
-			function ( $curValue, &$ttl, array &$setOpts ) use (
-				$db, $revId, &$fromCache
-			) {
-				$setOpts += Database::getCacheSetOptions( $db );
+			function () use ( $db, $revId, &$fromCache ) {
 				$row = $this->fetchRevisionRowFromConds( $db, [ 'rev_id' => intval( $revId ) ] );
 				if ( $row ) {
 					$fromCache = false;
@@ -3020,10 +2948,20 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	}
 
 	/**
+	 * @param PageIdentity $page the associated page
+	 * @param int $revId Latest revision of this page
+	 * @return RevisionRecord|false Returns false if missing
+	 * @deprecated Since 1.46; use getKnownLatestRevision()
+	 */
+	public function getKnownCurrentRevision( PageIdentity $page, $revId = 0 ) {
+		return $this->getKnownLatestRevision( $page, $revId );
+	}
+
+	/**
 	 * Get the first revision of a given page.
 	 *
 	 * @since 1.35
-	 * @param LinkTarget|PageIdentity $page Calling with LinkTarget is deprecated since 1.36
+	 * @param LinkTarget|PageReference $page Calling with LinkTarget is deprecated since 1.36
 	 * @param int $flags
 	 * @return RevisionRecord|null
 	 */
@@ -3031,17 +2969,18 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 		$page,
 		int $flags = IDBAccessObject::READ_NORMAL
 	): ?RevisionRecord {
-		if ( $page instanceof LinkTarget ) {
-			// Only resolve LinkTarget to a Title when operating in the context of the local wiki (T248756)
-			$page = $this->wikiId === WikiAwareEntity::LOCAL ? Title::castFromLinkTarget( $page ) : null;
+		$conds = $this->getPageConditions( $page );
+		if ( !$conds ) {
+			return null;
 		}
-		return $this->newRevisionFromConds(
-			[
-				'page_namespace' => $page->getNamespace(),
-				'page_title' => $page->getDBkey()
-			],
-			$flags,
-			$page,
+		if ( !( $page instanceof PageIdentity ) ) {
+			if ( !( $page instanceof PageReference ) ) {
+				wfDeprecated( __METHOD__ . ' with a LinkTarget', '1.45' );
+			}
+			$page = null;
+		}
+
+		return $this->newRevisionFromConds( $conds, $flags, $page,
 			[
 				'ORDER BY' => [ 'rev_timestamp ASC', 'rev_id ASC' ],
 				'IGNORE INDEX' => [ 'revision' => 'rev_timestamp' ], // See T159319
@@ -3085,6 +3024,33 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 					"Revision {$rev->getId( $this->wikiId )} doesn't belong to page {$pageId}"
 				);
 			}
+		}
+	}
+
+	/**
+	 * @param LinkTarget|PageReference $page Calling with LinkTarget is deprecated since 1.36
+	 * @return array|null
+	 */
+	private function getPageConditions( LinkTarget|PageReference $page ): ?array {
+		if ( $page instanceof PageIdentity ) {
+			return $page->exists() ? [ 'page_id' => $page->getId( $this->wikiId ) ] : null;
+		} elseif ( $page instanceof PageReference ) {
+			if ( $page->getWikiId() !== $this->wikiId ) {
+				throw new InvalidArgumentException( 'Non-matching wiki ID for PageReference' );
+			}
+			return [
+				'page_namespace' => $page->getNamespace(),
+				'page_title' => $page->getDBkey(),
+			];
+		} else {
+			// Only resolve LinkTarget when operating in the context of the local wiki (T248756)
+			if ( $this->wikiId !== WikiAwareEntity::LOCAL ) {
+				throw new InvalidArgumentException( 'Cannot use non-local LinkTarget' );
+			}
+			return [
+				'page_namespace' => $page->getNamespace(),
+				'page_title' => $page->getDBkey(),
+			];
 		}
 	}
 
@@ -3339,6 +3305,11 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	 *     RevisionStore::INCLUDE_OLD Include $old in the range; $new is excluded.
 	 *     RevisionStore::INCLUDE_NEW Include $new in the range; $old is excluded.
 	 *     RevisionStore::INCLUDE_BOTH Include both $old and $new in the range.
+	 *     RevisionStore::INCLUDE_DELETED_REVISIONS Include revisions that have been
+	 *     revision deleted.
+	 *
+	 *     If no options are selected, the first revision, last revision, and revision
+	 *     deleted revisions will not be included.
 	 * @throws InvalidArgumentException in case either revision is unsaved or
 	 *  the revisions do not belong to the same page.
 	 * @return int Number of revisions between these revisions.
@@ -3362,11 +3333,14 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 		}
 
 		$dbr = $this->getReplicaConnection();
+		$where = [ 'rev_page' => $pageId ];
+		// If $options is a string, convert it to an array
+		$options = (array)$options;
+		if ( !in_array( self::INCLUDE_DELETED_REVISIONS, $options ) ) {
+			$where[] = $dbr->bitAnd( 'rev_deleted', RevisionRecord::DELETED_TEXT ) . " = 0";
+		}
 		$conds = array_merge(
-			[
-				'rev_page' => $pageId,
-				$dbr->bitAnd( 'rev_deleted', RevisionRecord::DELETED_TEXT ) . " = 0"
-			],
+			$where,
 			$this->getRevisionLimitConditions( $dbr, $old, $new, $options )
 		);
 		if ( $max !== null ) {
@@ -3403,8 +3377,21 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 	): ?RevisionRecord {
 		$revision->assertWiki( $this->wikiId );
 		$db = $this->getReplicaConnection();
-		$subquery = $this->newSelectQueryBuilder( $db )
-			->joinComment()
+
+		// Build the target slot role ID => sha1 array from the provided revision
+		// (this is seemingly necessary *before* fetching the candidate revisions: T406027)
+		$searchedSlotHashes = [];
+		$slots = $revision->getSlots()->getPrimarySlots();
+		foreach ( $slots as $slot ) {
+			$roleId = $this->slotRoleStore->acquireId( $slot->getRole() );
+			$searchedSlotHashes[$roleId] = $slot->getSha1();
+		}
+		ksort( $searchedSlotHashes );
+
+		// First fetch the IDs of the most recent revisions for this page, limited by the search limit.
+		$candidateRevIds = $db->newSelectQueryBuilder()
+			->select( 'rev_id' )
+			->from( 'revision' )
 			->where( [ 'rev_page' => $revision->getPageId( $this->wikiId ) ] )
 			// Include 'rev_id' in the ordering in case there are multiple revs with same timestamp
 			->orderBy( [ 'rev_timestamp', 'rev_id' ], SelectQueryBuilder::SORT_DESC )
@@ -3413,14 +3400,48 @@ class RevisionStore implements RevisionFactory, RevisionLookup, LoggerAwareInter
 			->limit( $searchLimit )
 			// skip the most recent edit, we can't revert to it anyway
 			->offset( 1 )
-			->caller( __METHOD__ );
+			->caller( __METHOD__ )
+			->fetchFieldValues();
 
-		// fetchRow effectively uses LIMIT 1 clause, returning only the first result
-		$revisionRow = $db->newSelectQueryBuilder()
-			->select( '*' )
-			->from( $subquery, 'recent_revs' )
-			->where( [ 'rev_sha1' => $revision->getSha1() ] )
-			->caller( __METHOD__ )->fetchRow();
+		if ( $candidateRevIds === [] ) {
+			return null;
+		}
+
+		// Then, for only those revisions, fetch their slot role ID => sha1 data.
+		$candidateRevisions = $db->newSelectQueryBuilder()
+			->select( [ 'slot_revision_id', 'slot_role_id', 'content_sha1' ] )
+			->from( 'slots' )
+			->join( 'content', null, 'content_id = slot_content_id' )
+			->where( [ 'slot_revision_id' => $candidateRevIds ] )
+			->caller( __METHOD__ )
+			->fetchResultSet();
+
+		// Build a map of candidate revisions to their slot role ID => sha1 arrays
+		$candidateSlotHashes = [];
+		foreach ( $candidateRevisions as $candidate ) {
+			$candidateSlotHashes[$candidate->slot_revision_id][$candidate->slot_role_id] = $candidate->content_sha1;
+		}
+
+		// Find the first revision that has the same slot role ID => sha1 array as the provided revision.
+		// We use $candidateRevIds, which are ordered by the revision timestamps, to ensure we return
+		// the most recent revision that matches.
+		$matchRevId = null;
+		foreach ( $candidateRevIds as $revId ) {
+			ksort( $candidateSlotHashes[$revId] );
+			if ( $candidateSlotHashes[$revId] === $searchedSlotHashes ) {
+				$matchRevId = $revId;
+				break;
+			}
+		}
+
+		$revisionRow = null;
+		if ( $matchRevId !== null ) {
+			$revisionRow = $this->newSelectQueryBuilder( $db )
+				->joinComment()
+				->where( [ 'rev_id' => $matchRevId ] )
+				->caller( __METHOD__ )
+				->fetchRow();
+		}
 
 		return $revisionRow ? $this->newRevisionFromRow( $revisionRow ) : null;
 	}

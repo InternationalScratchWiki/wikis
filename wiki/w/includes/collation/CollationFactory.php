@@ -1,27 +1,12 @@
 <?php
 
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Collation;
 
-use Collation;
 use InvalidArgumentException;
 use MediaWiki\Config\ServiceOptions;
 use MediaWiki\HookContainer\HookContainer;
@@ -44,26 +29,26 @@ class CollationFactory {
 
 	private const CORE_COLLATIONS = [
 		'uppercase' => [
-			'class' => \UppercaseCollation::class,
+			'class' => UppercaseCollation::class,
 			'services' => [
 				'LanguageFactory',
 			]
 		],
 		'numeric' => [
-			'class' => \NumericUppercaseCollation::class,
+			'class' => NumericUppercaseCollation::class,
 			'services' => [
 				'LanguageFactory',
 				'ContentLanguage',
 			]
 		],
 		'identity' => [
-			'class' => \IdentityCollation::class,
+			'class' => IdentityCollation::class,
 			'services' => [
 				'ContentLanguage',
 			]
 		],
 		'uca-default' => [
-			'class' => \IcuCollation::class,
+			'class' => IcuCollation::class,
 			'services' => [
 				'LanguageFactory',
 			],
@@ -72,7 +57,7 @@ class CollationFactory {
 			]
 		],
 		'uca-default-u-kn' => [
-			'class' => \IcuCollation::class,
+			'class' => IcuCollation::class,
 			'services' => [
 				'LanguageFactory',
 			],
@@ -80,20 +65,26 @@ class CollationFactory {
 				'root-u-kn',
 			]
 		],
-		'xx-uca-ckb' => [
-			'class' => \CollationCkb::class,
-			'services' => [
-				'LanguageFactory',
-			]
-		],
 		'uppercase-ab' => [
-			'class' => \AbkhazUppercaseCollation::class,
+			'class' => AbkhazUppercaseCollation::class,
 			'services' => [
 				'LanguageFactory',
 			]
 		],
 		'uppercase-ba' => [
-			'class' => \BashkirUppercaseCollation::class,
+			'class' => BashkirUppercaseCollation::class,
+			'services' => [
+				'LanguageFactory',
+			]
+		],
+		'uppercase-smn' => [
+			'class' => InariSaamiUppercaseCollation::class,
+			'services' => [
+				'LanguageFactory',
+			]
+		],
+		'uppercase-ckb' => [
+			'class' => CentralKurdishUppercaseCollation::class,
 			'services' => [
 				'LanguageFactory',
 			]
@@ -125,9 +116,6 @@ class CollationFactory {
 		$this->hookRunner = new HookRunner( $hookContainer );
 	}
 
-	/**
-	 * @return Collation
-	 */
 	public function getCategoryCollation(): Collation {
 		return $this->makeCollation( $this->getDefaultCollationName() );
 	}
@@ -136,28 +124,24 @@ class CollationFactory {
 		return $this->options->get( MainConfigNames::CategoryCollation );
 	}
 
-	/**
-	 * @param string $collationName
-	 * @return Collation
-	 */
 	public function makeCollation( string $collationName ): Collation {
 		if ( isset( self::CORE_COLLATIONS[$collationName] ) ) {
 			return $this->instantiateCollation( self::CORE_COLLATIONS[$collationName] );
 		}
 
-		if ( preg_match( '/^uca-([A-Za-z@=-]+)$/', $collationName, $match ) ) {
+		if ( preg_match( '/^(uca|pinyin)-([A-Za-z@;=-]+)$/', $collationName, $match ) ) {
 			return $this->instantiateCollation( [
-				'class' => \IcuCollation::class,
+				'class' => $match[1] === 'pinyin' ? PinyinCollation::class : IcuCollation::class,
 				'services' => [
 					'LanguageFactory',
 				],
 				'args' => [
-					$match[1],
+					$match[2],
 				]
 			] );
-		} elseif ( preg_match( '/^remote-uca-([A-Za-z@=-]+)$/', $collationName, $match ) ) {
+		} elseif ( preg_match( '/^remote-uca-([A-Za-z@;=-]+)$/', $collationName, $match ) ) {
 			return $this->instantiateCollation( [
-				'class' => \RemoteIcuCollation::class,
+				'class' => RemoteIcuCollation::class,
 				'services' => [
 					'ShellboxClientFactory'
 				],

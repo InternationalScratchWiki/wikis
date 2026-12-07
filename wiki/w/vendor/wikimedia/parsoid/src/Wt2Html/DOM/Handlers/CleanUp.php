@@ -5,13 +5,13 @@ namespace Wikimedia\Parsoid\Wt2Html\DOM\Handlers;
 
 use Wikimedia\Assert\Assert;
 use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\DomSourceRange;
 use Wikimedia\Parsoid\DOM\Comment;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\DOM\Text;
 use Wikimedia\Parsoid\NodeData\TempData;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\DTState;
@@ -23,7 +23,7 @@ use Wikimedia\Parsoid\Wt2Html\TT\PreHandler;
 class CleanUp {
 	/**
 	 * @param Element $node
-	 * @return bool|Element
+	 * @return bool|?Node
 	 */
 	public static function stripMarkerMetas( Element $node ) {
 		// This meta tag can never have data-mw associated with it.
@@ -35,7 +35,7 @@ class CleanUp {
 			// Sometimes a non-tpl meta node might get the mw:Transclusion typeof
 			// element attached to it. So, check if the node has data-mw,
 			// in which case we also have to keep it.
-			( !DOMDataUtils::validDataMw( $node ) && (
+			( DOMDataUtils::getDataMw( $node )->isEmpty() && (
 				(
 					DOMUtils::hasTypeOf( $node, 'mw:Placeholder/StrippedTag' ) &&
 					// NOTE: In ComputeDSR, we don't zero out the width of these
@@ -89,7 +89,14 @@ class CleanUp {
 				}
 				continue;
 			} elseif ( $n instanceof Element ) {
-				if ( WTUtils::isRenderingTransparentNode( $n ) ) {
+				if ( isset( Consts::$Output['FlaggedEmptyElts'][DOMUtils::nodeName( $n )] ) ) {
+					if ( self::isEmptyNode( $n, $hasRTNodes ) ) {
+						continue;
+					} else {
+						return false;
+					}
+				}
+				if ( WTUtils::isRenderingTransparentNode( $n ) || DOMUtils::hasClass( $n, 'mw-empty-elt' ) ) {
 					$hasRTNodes = true;
 					continue;
 				}
@@ -116,33 +123,60 @@ class CleanUp {
 	public const ALLOWED_TPL_WRAPPER_ATTRS = [
 		'about' => 1,
 		'typeof' => 1,
+		'data-parsoid' => 1,
+		'data-mw' => 1
 	];
 
 	/**
 	 * @param Node $node
 	 * @param DTState $state
-	 * @return bool|Node
+	 * @return bool|?Node
 	 */
 	public static function handleEmptyElements( Node $node, DTState $state ) {
 		// Set by isEmptyNode() to indicate whether a node which is "empty" contained
 		// invisible "rendering transparent" nodes.
 		$hasRTNodes = false;
 
+		// Remove mw-empty-elt span nodes introduced by DOMRangeBuilder
+		// that are deletable (IEW children only, if any).
+		if ( $node instanceof Element && DOMUtils::nodeName( $node ) === 'span' &&
+			DOMUtils::hasClass( $node, 'mw-empty-elt' )
+		) {
+			if ( WTUtils::isFirstEncapsulationWrapperNode( $node ) ) {
+				return true;
+			}
+
+			if ( !$node->hasChildNodes() ||
+				( $node->childElementCount === 1 && DOMUtils::isIEW( $node->firstChild ) )
+			) {
+				$next = $node->nextSibling;
+				DOMCompat::remove( $node );
+				return $next;
+			}
+			return true;
+		}
+
 		if ( !( $node instanceof Element ) ||
-			!isset( Consts::$Output['FlaggedEmptyElts'][DOMCompat::nodeName( $node )] ) ||
+			!isset( Consts::$Output['FlaggedEmptyElts'][DOMUtils::nodeName( $node )] ) ||
 			!self::isEmptyNode( $node, $hasRTNodes )
 		) {
 			return true;
 		}
-		foreach ( DOMUtils::attributes( $node ) as $name => $value ) {
-			// Skip the Parsoid-added data attribute and template-wrapping attributes
-			if ( $name === DOMDataUtils::DATA_OBJECT_ATTR_NAME ||
-				( ( $state->tplInfo ?? null ) && isset( self::ALLOWED_TPL_WRAPPER_ATTRS[$name] ) )
-			) {
-				continue;
-			}
 
-			return true;
+		// While RemexCompatFormatter::element in the legacy parser will only
+		// mark these nodes as empty elements if they don't have any
+		// attributes, Parser::handleTables will drop empty wikitext syntax
+		// trs, regardless of attributes.
+		if ( DOMUtils::nodeName( $node ) !== 'tr' || WTUtils::isLiteralHTMLNode( $node ) ) {
+			foreach ( DOMCompat::attributes( $node ) as $name => $_value ) {
+				// Skip the Parsoid-added data attribute and template-wrapping attributes
+				if ( $name === DOMDataUtils::DATA_OBJECT_ATTR_NAME ||
+					( ( $state->tplInfo ?? null ) && isset( self::ALLOWED_TPL_WRAPPER_ATTRS[$name] ) )
+				) {
+					continue;
+				}
+				return true;
+			}
 		}
 
 		/**
@@ -199,6 +233,11 @@ class CleanUp {
 			if ( $c instanceof Text && preg_match( '/^[ \t]*$/D', $c->nodeValue ) ) {
 				$node->removeChild( $c );
 				$trimmedLen += strlen( $c->nodeValue );
+				$updateDSR = !$skipped;
+			} elseif ( $c instanceof Element && DOMUtils::hasTypeOf( $c, 'mw:DisplaySpace' ) ) {
+				$node->removeChild( $c );
+				// even though content of node is 2-byte character (NBSP), original space was 1-byte character
+				$trimmedLen += 1;
 				$updateDSR = !$skipped;
 			} elseif ( !WTUtils::isRenderingTransparentNode( $c ) ) {
 				break;
@@ -260,7 +299,7 @@ class CleanUp {
 	 *
 	 * @param Node $node
 	 * @param DTState $state
-	 * @return bool|Node The next node or true to continue with $node->nextSibling
+	 * @return bool|?Node The next node or true to continue with $node->nextSibling
 	 */
 	public static function finalCleanup( Node $node, DTState $state ) {
 		if ( !( $node instanceof Element ) ) {
@@ -271,8 +310,11 @@ class CleanUp {
 
 		$dp = DOMDataUtils::getDataParsoid( $node );
 		// Delete from data parsoid, wikitext originating autoInsertedEnd info
-		if ( !empty( $dp->autoInsertedEnd ) && !WTUtils::hasLiteralHTMLMarker( $dp ) &&
-			isset( Consts::$WTTagsWithNoClosingTags[DOMCompat::nodeName( $node )] )
+		if (
+			!empty( $dp->autoInsertedEnd ) &&
+			!WTUtils::hasLiteralHTMLMarker( $dp ) &&
+			isset( Consts::$WTTagsWithNoClosingTags[DOMUtils::nodeName( $node )] ) &&
+			!WTUtils::serializeChildTableTagAsHTML( $node )
 		) {
 			unset( $dp->autoInsertedEnd );
 		}
@@ -282,15 +324,16 @@ class CleanUp {
 			// still clean them up as if they are the head of encapsulation.
 			WTUtils::isParsoidSectionTag( $node );
 
-		// Remove dp.src from elements that have valid data-mw and dsr.
+		// Remove dp.src from elements that have non-empty data-mw and dsr.
 		// This should reduce data-parsoid bloat.
 		//
 		// Presence of data-mw is a proxy for us knowing how to serialize
 		// this content from HTML. Token handlers should strip src for
 		// content where data-mw isn't necessary and html2wt knows how to
 		// handle the HTML markup.
-		$validDSR = DOMDataUtils::validDataMw( $node ) && Utils::isValidDSR( $dp->dsr ?? null );
-		$isPageProp = DOMCompat::nodeName( $node ) === 'meta' &&
+		$validDSR = Utils::isValidDSR( $dp->dsr ?? null ) &&
+			!DOMDataUtils::getDataMw( $node )->isEmpty();
+		$isPageProp = DOMUtils::nodeName( $node ) === 'meta' &&
 			str_starts_with( DOMCompat::getAttribute( $node, 'property' ) ?? '', 'mw:PageProp/' );
 		if ( $validDSR && !$isPageProp ) {
 			unset( $dp->src );
@@ -304,10 +347,6 @@ class CleanUp {
 		if ( property_exists( $dp, 'tsr' ) ) {
 			unset( $dp->tsr );
 		}
-
-		// Remove temporary information
-		// @phan-suppress-next-line PhanTypeObjectUnsetDeclaredProperty
-		unset( $dp->tmp );
 
 		// Various places, like ContentUtils::shiftDSR, can set this to `null`
 		if ( property_exists( $dp, 'dsr' ) && $dp->dsr === null ) {
@@ -348,7 +387,7 @@ class CleanUp {
 		// Trim whitespace from some wikitext markup
 		// not involving explicit HTML tags (T157481)
 		if ( !WTUtils::hasLiteralHTMLMarker( $dp ) &&
-			isset( Consts::$WikitextTagsWithTrimmableWS[DOMCompat::nodeName( $node )] )
+			isset( Consts::$WikitextTagsWithTrimmableWS[DOMUtils::nodeName( $node )] )
 		) {
 			self::trimWhiteSpace( $node, $dp->dsr ?? null );
 		}
@@ -357,22 +396,17 @@ class CleanUp {
 	}
 
 	/**
-	 * Perform some final cleanup
+	 * Mark which data-parsoid attributes can be discarded
 	 *
 	 * @param Node $node
 	 * @param DTState $state
-	 * @return bool|Node The next node or true to continue with $node->nextSibling
+	 * @return bool|?Node The next node or true to continue with $node->nextSibling
 	 */
-	public static function saveDataParsoid( Node $node, DTState $state ) {
+	public static function markDiscardableDataParsoid( Node $node, DTState $state ) {
 		if ( !( $node instanceof Element ) ) {
 			return true;
 		}
 		Assert::invariant( $state->atTopLevel, 'This pass should only be run on the top-level' );
-		$usedIdIndex = &$state->usedIdIndex;
-		if ( DOMUtils::isBody( $node ) ) {
-			// Initialization
-			$usedIdIndex = DOMDataUtils::usedIdIndex( $node );
-		}
 
 		$env = $state->env;
 		$dp = DOMDataUtils::getDataParsoid( $node );
@@ -380,37 +414,42 @@ class CleanUp {
 			// Traversal isn't done with tplInfo for section tags, but we should
 			// still clean them up as if they are the head of encapsulation.
 			WTUtils::isParsoidSectionTag( $node );
-		$discardDataParsoid = $env->discardDataParsoid;
 
 		// Strip data-parsoid from templated content, where unnecessary.
-		if ( ( $state->tplInfo ?? null ) &&
+		$discardDataParsoid = (
+			( $state->tplInfo ?? null ) &&
 			// Always keep info for the first node
 			!$isFirstEncapsulationWrapperNode &&
 			// We can't remove data-parsoid from inside <references> text,
 			// as that's the only HTML representation we have left for it.
 			!self::inNativeContent( $env, $node ) &&
-			// FIXME: We can't remove dp from nodes with stx information
-			// because the serializer uses stx information in some cases to
+			// FIXME(T100856): stx is semantic info and should probably be
+			// moved out of data-parsoid.  We can't remove dp from nodes
+			// with stx information for two scenarios.
+			//
+			// 1. The serializer uses stx information in some cases to
 			// emit the right newline separators.
 			//
 			// For example, "a\n\nb" and "<p>a</p><p>b/p>" both generate
 			// identical html but serialize to different wikitext.
 			//
-			// This is only needed for the last top-level node .
-			( empty( $dp->stx ) || ( $state->tplInfo->last ?? null ) !== $node )
-		) {
-			$discardDataParsoid = true;
-		}
-
-		DOMDataUtils::storeDataAttribs( $node, [
-				'discardDataParsoid' => $discardDataParsoid,
-				// Even though we're passing in the `env`, this is the only place
-				// we want the storage to happen, so don't refactor this in there.
-				'storeInPageBundle' => $env->pageBundle,
-				'idIndex' => $usedIdIndex,
-				'env' => $env
-			]
+			// This is only needed for the last top-level node.
+			//
+			// 2. We omit heading wrapping for html literals in core's
+			// OutputTransform stages and need a way to distinguish them.
+			( empty( $dp->stx ) || !(
+				( $state->tplInfo->last ?? null ) === $node ||
+				DOMUtils::isHeading( $node )
+			) )
 		);
+
+		// Mark this as an empty AND new data-parsoid
+		if ( $discardDataParsoid ) {
+			// We cannot unset data-parsoid because any code that runs after
+			// this that calls DOMDataUtils::getDataParsoid will reinitialize
+			// it to an empty object.
+			$dp->setTempFlag( TempData::DISCARDABLE_DP );
+		}
 
 		return true;
 	}

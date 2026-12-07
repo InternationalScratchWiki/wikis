@@ -1,23 +1,14 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Page;
+
+use BadMethodCallException;
+use InvalidArgumentException;
+use MediaWiki\Actions\InfoAction;
 use MediaWiki\Category\Category;
 use MediaWiki\CommentStore\CommentStoreComment;
 use MediaWiki\Content\Content;
@@ -25,28 +16,30 @@ use MediaWiki\Content\ContentHandler;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\DAO\WikiAwareEntityTrait;
 use MediaWiki\Deferred\DeferredUpdates;
+use MediaWiki\Deferred\LinksUpdate\CategoryLinksTable;
+use MediaWiki\Deferred\LinksUpdate\PageLinksTable;
 use MediaWiki\Edit\PreparedEdit;
 use MediaWiki\HookContainer\ProtectedHookAccessorTrait;
+use MediaWiki\JobQueue\Jobs\HTMLCacheUpdateJob;
+use MediaWiki\JobQueue\Jobs\RefreshLinksJob;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\Logger\LoggerFactory;
+use MediaWiki\Logging\ManualLogEntry;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
-use MediaWiki\Page\DeletePage;
-use MediaWiki\Page\ExistingPageRecord;
-use MediaWiki\Page\PageIdentity;
-use MediaWiki\Page\PageRecord;
-use MediaWiki\Page\PageReference;
-use MediaWiki\Page\PageStoreRecord;
-use MediaWiki\Page\ParserOutputAccess;
+use MediaWiki\Page\Event\PageProtectionChangedEvent;
 use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Parser\ParserOutput;
+use MediaWiki\Parser\ParserOutputFlags;
 use MediaWiki\Permissions\Authority;
+use MediaWiki\RecentChanges\RecentChange;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\RevisionStore;
 use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Status\Status;
 use MediaWiki\Storage\DerivedPageDataUpdater;
 use MediaWiki\Storage\EditResult;
+use MediaWiki\Storage\PageUpdateCauses;
 use MediaWiki\Storage\PageUpdater;
 use MediaWiki\Storage\PageUpdaterFactory;
 use MediaWiki\Storage\PageUpdateStatus;
@@ -55,20 +48,25 @@ use MediaWiki\Storage\RevisionSlotsUpdate;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleArrayFromResult;
 use MediaWiki\User\User;
+use MediaWiki\User\UserArray;
 use MediaWiki\User\UserArrayFromResult;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\Utils\MWTimestamp;
 use MediaWiki\WikiMap\WikiMap;
+use RuntimeException;
+use stdClass;
+use Stringable;
 use Wikimedia\Assert\Assert;
 use Wikimedia\Assert\PreconditionException;
+use Wikimedia\Message\MessageSpecifier;
 use Wikimedia\NonSerializable\NonSerializableTrait;
 use Wikimedia\Rdbms\FakeResultWrapper;
 use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\Rdbms\IDBAccessObject;
 use Wikimedia\Rdbms\ILoadBalancer;
 use Wikimedia\Rdbms\IReadableDatabase;
-use Wikimedia\Rdbms\RawSQLValue;
 use Wikimedia\Rdbms\SelectQueryBuilder;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * @defgroup Page Page
@@ -119,7 +117,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	protected $mLatest = false;
 
 	/**
-	 * @var PreparedEdit|false Map of cache fields (text, parser output, ect) for a proposed/new edit
+	 * @var PreparedEdit|false Map of cache fields (text, parser output, etc.) for a proposed/new edit
 	 * @note for access by subclasses only
 	 */
 	protected $mPreparedEdit = false;
@@ -140,7 +138,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	private $mLastRevision = null;
 
 	/**
-	 * @var string Timestamp of the current revision or empty string if not loaded
+	 * @var string Timestamp of the latest revision or empty string if not loaded
 	 */
 	protected $mTimestamp = '';
 
@@ -164,9 +162,6 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 */
 	private $derivedDataUpdater = null;
 
-	/**
-	 * @param PageIdentity $pageIdentity
-	 */
 	public function __construct( PageIdentity $pageIdentity ) {
 		$pageIdentity->assertWiki( PageIdentity::LOCAL );
 
@@ -188,7 +183,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	}
 
 	/**
-	 * Convert 'fromdb', 'fromdbmaster' and 'forupdate' to READ_* constants.
+	 * Convert deprecated 'fromdb', 'fromdbmaster' and 'forupdate' to READ_* constants.
 	 *
 	 * @param stdClass|string|int $type
 	 * @return mixed
@@ -207,9 +202,6 @@ class WikiPage implements Stringable, Page, PageRecord {
 		}
 	}
 
-	/**
-	 * @return PageUpdaterFactory
-	 */
 	private function getPageUpdaterFactory(): PageUpdaterFactory {
 		return MediaWikiServices::getInstance()->getPageUpdaterFactory();
 	}
@@ -241,7 +233,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	/**
 	 * Returns the ContentHandler instance to be used to deal with the content of this WikiPage.
 	 *
-	 * Shorthand for ContentHandler::getForModelID( $this->getContentModel() );
+	 * Shorthand for ContentHandlerFactory::getContentHandler( $this->getContentModel() );
 	 *
 	 * @return ContentHandler
 	 *
@@ -409,14 +401,16 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 *
 	 * @param stdClass|string|int $from One of the following:
 	 *   - A DB query result object.
-	 *   - "fromdb" or IDBAccessObject::READ_NORMAL to get from a replica DB.
-	 *   - "fromdbmaster" or IDBAccessObject::READ_LATEST to get from the primary DB.
-	 *   - "forupdate"  or IDBAccessObject::READ_LOCKING to get from the primary DB
-	 *     using SELECT FOR UPDATE.
+	 *   - IDBAccessObject::READ_NORMAL to get from a replica DB.
+	 *   - IDBAccessObject::READ_LATEST to get from the primary DB.
+	 *   - IDBAccessObject::READ_LOCKING to get from the primary DB using SELECT FOR UPDATE.
+	 *   - "fromdb", alias for IDBAccessObject::READ_NORMAL (deprecated Since 1.46)
+	 *   - "fromdbmaster", alias for IDBAccessObject::READ_LATEST (deprecated Since 1.46)
+	 *   - "forupdate", alias for IDBAccessObject::READ_LOCKING (deprecated Since 1.46)
 	 *
 	 * @return void
 	 */
-	public function loadPageData( $from = 'fromdb' ) {
+	public function loadPageData( $from = IDBAccessObject::READ_NORMAL ) {
 		$from = self::convertSelectType( $from );
 		if ( is_int( $from ) && $from <= $this->mDataLoadedFrom ) {
 			// We already have the data from the correct location, no need to load it twice.
@@ -454,15 +448,16 @@ class WikiPage implements Stringable, Page, PageRecord {
 	/**
 	 * Checks whether the page data was loaded using the given database access mode (or better).
 	 *
-	 * @since 1.32
-	 *
 	 * @param string|int $from One of the following:
-	 *   - "fromdb" or IDBAccessObject::READ_NORMAL to get from a replica DB.
-	 *   - "fromdbmaster" or IDBAccessObject::READ_LATEST to get from the primary DB.
-	 *   - "forupdate"  or IDBAccessObject::READ_LOCKING to get from the primary DB
-	 *     using SELECT FOR UPDATE.
+	 *   - IDBAccessObject::READ_NORMAL to get from a replica DB.
+	 *   - IDBAccessObject::READ_LATEST to get from the primary DB.
+	 *   - IDBAccessObject::READ_LOCKING to get from the primary DB using SELECT FOR UPDATE.
+	 *   - "fromdb", alias for IDBAccessObject::READ_NORMAL (deprecated Since 1.46)
+	 *   - "fromdbmaster", alias for IDBAccessObject::READ_LATEST (deprecated Since 1.46)
+	 *   - "forupdate", alias for IDBAccessObject::READ_LOCKING (deprecated Since 1.46)
 	 *
 	 * @return bool
+	 * @since 1.32
 	 */
 	public function wasLoadedFrom( $from ) {
 		$from = self::convertSelectType( $from );
@@ -482,15 +477,19 @@ class WikiPage implements Stringable, Page, PageRecord {
 	/**
 	 * Load the object from a database row
 	 *
-	 * @since 1.20
 	 * @param stdClass|false $data DB row containing fields returned by getQueryInfo() or false
 	 * @param string|int $from One of the following:
-	 *        - "fromdb" or IDBAccessObject::READ_NORMAL if the data comes from a replica DB
-	 *        - "fromdbmaster" or IDBAccessObject::READ_LATEST if the data comes from the primary DB
-	 *        - "forupdate"  or IDBAccessObject::READ_LOCKING if the data comes from
-	 *          the primary DB using SELECT FOR UPDATE
+	 *   - IDBAccessObject::READ_NORMAL if the data was from a replica DB
+	 *   - IDBAccessObject::READ_LATEST if the data was from the primary DB
+	 *   - IDBAccessObject::READ_LOCKING if the data was from the primary DB using SELECT FOR UPDATE
+	 *   - "fromdb", alias for IDBAccessObject::READ_NORMAL (deprecated Since 1.46)
+	 *   - "fromdbmaster", alias for IDBAccessObject::READ_LATEST (deprecated Since 1.46)
+	 *   - "forupdate", alias for IDBAccessObject::READ_LOCKING (deprecated Since 1.46)
+	 * @since 1.20
 	 */
 	public function loadFromRow( $data, $from ) {
+		$from = self::convertSelectType( $from );
+
 		$lc = MediaWikiServices::getInstance()->getLinkCache();
 		$lc->clearLink( $this->mTitle );
 
@@ -499,17 +498,24 @@ class WikiPage implements Stringable, Page, PageRecord {
 
 			$this->mTitle->loadFromRow( $data );
 			$this->mId = intval( $data->page_id );
-			$this->mTouched = MWTimestamp::convert( TS_MW, $data->page_touched );
+			$this->mTouched = MWTimestamp::convert( TS::MW, $data->page_touched );
 			$this->mLanguage = $data->page_lang ?? null;
 			$this->mLinksUpdated = $data->page_links_updated === null
 				? null
-				: MWTimestamp::convert( TS_MW, $data->page_links_updated );
+				: MWTimestamp::convert( TS::MW, $data->page_links_updated );
 			$this->mPageIsRedirectField = (bool)$data->page_is_redirect;
 			$this->mIsNew = (bool)( $data->page_is_new ?? 0 );
 			$this->mLatest = intval( $data->page_latest );
 			// T39225: $latest may no longer match the cached latest RevisionRecord object.
 			// Double-check the ID of any cached latest RevisionRecord object for consistency.
-			if ( $this->mLastRevision && $this->mLastRevision->getId() != $this->mLatest ) {
+			// T400380: since a DB row had to be loaded in, clear the latest RevisionRecord
+			// object if it can from object cache (e.g. it is RevisionStoreCacheRecord).
+			if (
+				$this->mLastRevision && (
+					$from > $this->mDataLoadedFrom ||
+					$this->mLastRevision->getId() != $this->mLatest
+				)
+			) {
 				$this->mLastRevision = null;
 				$this->mTimestamp = '';
 			}
@@ -524,7 +530,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 		}
 
 		$this->mDataLoaded = true;
-		$this->mDataLoadedFrom = self::convertSelectType( $from );
+		$this->mDataLoadedFrom = $from;
 	}
 
 	/**
@@ -650,7 +656,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 
 	/**
 	 * Get the page_touched field
-	 * @return string Timestamp in TS_MW format
+	 * @return string Timestamp in TS::MW format
 	 */
 	public function getTouched() {
 		if ( !$this->mDataLoaded ) {
@@ -672,7 +678,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 
 	/**
 	 * Get the page_links_updated field
-	 * @return string|null Timestamp in TS_MW format
+	 * @return string|null Timestamp in TS::MW format
 	 */
 	public function getLinksTimestamp() {
 		if ( !$this->mDataLoaded ) {
@@ -684,7 +690,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	/**
 	 * Get the page_latest field
 	 * @param string|false $wikiId
-	 * @return int The rev_id of current revision
+	 * @return int The rev_id of latest revision
 	 */
 	public function getLatest( $wikiId = self::LOCAL ) {
 		$this->assertWiki( $wikiId );
@@ -726,7 +732,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 			$revision = $this->getRevisionStore()
 				->getRevisionByPageId( $this->getId(), $latest, IDBAccessObject::READ_LATEST );
 		} else {
-			$revision = $this->getRevisionStore()->getKnownCurrentRevision( $this->getTitle(), $latest );
+			$revision = $this->getRevisionStore()->getKnownLatestRevision( $this->getTitle(), $latest );
 		}
 
 		if ( $revision ) {
@@ -736,7 +742,6 @@ class WikiPage implements Stringable, Page, PageRecord {
 
 	/**
 	 * Set the latest revision
-	 * @param RevisionRecord $revRecord
 	 */
 	private function setLastEdit( RevisionRecord $revRecord ) {
 		$this->mLastRevision = $revRecord;
@@ -756,7 +761,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	}
 
 	/**
-	 * Get the content of the current revision. No side-effects...
+	 * Get the content of the latest revision. No side-effects...
 	 *
 	 * @param int $audience One of:
 	 *   RevisionRecord::FOR_PUBLIC       to be displayed to all users
@@ -764,7 +769,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 *   RevisionRecord::RAW              get the text regardless of permissions
 	 * @param Authority|null $performer object to check for, only if FOR_THIS_USER is passed
 	 *   to the $audience parameter
-	 * @return Content|null The content of the current revision
+	 * @return Content|null The content of the latest revision
 	 *
 	 * @since 1.21
 	 */
@@ -785,7 +790,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 			$this->loadLastEdit();
 		}
 
-		return MWTimestamp::convert( TS_MW, $this->mTimestamp );
+		return MWTimestamp::convert( TS::MW, $this->mTimestamp );
 	}
 
 	/**
@@ -794,7 +799,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 * @return void
 	 */
 	public function setTimestamp( $ts ) {
-		$this->mTimestamp = MWTimestamp::convert( TS_MW, $ts );
+		$this->mTimestamp = MWTimestamp::convert( TS::MW, $ts );
 	}
 
 	/**
@@ -893,9 +898,15 @@ class WikiPage implements Stringable, Page, PageRecord {
 	}
 
 	/**
-	 * Determine whether a page would be suitable for being counted as an
-	 * article in the site_stats table based on the title & its content
+	 * Whether the page may count towards the the site's number of "articles".
 	 *
+	 * This is tracked in the `site_stats` table, and calculated based on the
+	 * namespace, page metadata, and content.
+	 *
+	 * @see $wgArticleCountMethod
+	 * @see SlotRoleHandler::supportsArticleCount
+	 * @see Content::isCountable
+	 * @see WikitextContent::isCountable
 	 * @param PreparedEdit|PreparedUpdate|false $editInfo (false):
 	 *   An object returned by prepareTextForEdit() or getCurrentUpdate() respectively;
 	 *   If false is given, the current database state will be used.
@@ -932,15 +943,13 @@ class WikiPage implements Stringable, Page, PageRecord {
 			// nasty special case to avoid re-parsing to detect links
 
 			if ( $editInfo ) {
-				// ParserOutput::getLinks() is a 2D array of page links, so
-				// to be really correct we would need to recurse in the array
-				// but the main array should only have items in it if there are
-				// links.
-				$hasLinks = (bool)count( $editInfo->output->getLinks() );
+				$hasLinks = $editInfo->output->hasLinks();
 			} else {
 				// NOTE: keep in sync with RevisionRenderer::getLinkCount
 				// NOTE: keep in sync with DerivedPageDataUpdater::isCountable
-				$dbr = $mwServices->getConnectionProvider()->getReplicaDatabase();
+				$dbr = $mwServices
+					->getConnectionProvider()
+					->getReplicaDatabase( PageLinksTable::VIRTUAL_DOMAIN );
 				$hasLinks = (bool)$dbr->newSelectQueryBuilder()
 					->select( '1' )
 					->from( 'pagelinks' )
@@ -962,10 +971,12 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 * The target will be fetched from the redirect table if possible.
 	 *
 	 * @deprecated since 1.38 Use RedirectLookup::getRedirectTarget() instead.
+	 * Emits deprecation warnings since 1.47.
 	 *
 	 * @return Title|null Title object, or null if this page is not a redirect
 	 */
 	public function getRedirectTarget() {
+		wfDeprecated( __METHOD__, '1.38' );
 		$target = MediaWikiServices::getInstance()->getRedirectLookup()->getRedirectTarget( $this );
 		return Title::castFromLinkTarget( $target );
 	}
@@ -973,11 +984,13 @@ class WikiPage implements Stringable, Page, PageRecord {
 	/**
 	 * Insert or update the redirect table entry for this page to indicate it redirects to $rt
 	 * @deprecated since 1.43; use {@link RedirectStore::updateRedirectTarget()} instead.
+	 * Emits deprecation warnings since 1.47.
 	 * @param LinkTarget $rt Redirect target
 	 * @param int|null $oldLatest Prior page_latest for check and set
 	 * @return bool Success
 	 */
 	public function insertRedirectEntry( LinkTarget $rt, $oldLatest = null ) {
+		wfDeprecated( '1.43', __METHOD__ );
 		return MediaWikiServices::getInstance()->getRedirectStore()
 			->updateRedirectTarget( $this, $rt );
 	}
@@ -988,7 +1001,8 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 * @return bool|Title|string False, Title of in-wiki target, or string with URL
 	 */
 	public function followRedirect() {
-		return $this->getRedirectURL( $this->getRedirectTarget() );
+		$target = MediaWikiServices::getInstance()->getRedirectLookup()->getRedirectTarget( $this );
+		return $this->getRedirectURL( Title::castFromLinkTarget( $target ) );
 	}
 
 	/**
@@ -1037,7 +1051,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	/**
 	 * Get a list of users who have edited this article, not including the user who made
 	 * the most recent revision, which you can get from $article->getUser() if you want it
-	 * @return UserArrayFromResult
+	 * @return UserArray
 	 */
 	public function getContributors() {
 		// @todo: This is expensive; cache this info somewhere.
@@ -1080,13 +1094,15 @@ class WikiPage implements Stringable, Page, PageRecord {
 	/**
 	 * Should the parser cache be used?
 	 *
+	 * @deprecated since 1.47; use ParserOutputAccess::shouldUseCache()
+	 *
 	 * @param ParserOptions $parserOptions ParserOptions to check
 	 * @param int $oldId
 	 * @return bool
 	 */
 	public function shouldCheckParserCache( ParserOptions $parserOptions, $oldId ) {
+		wfDeprecated( __METHOD__, '1.47' );
 		// NOTE: Keep in sync with ParserOutputAccess::shouldUseCache().
-		// TODO: Once ParserOutputAccess is stable, deprecated this method.
 		return $this->exists()
 			&& ( $oldId === null || $oldId === 0 || $oldId === $this->getLatest() )
 			&& $this->getContentHandler()->isParserCacheSupported();
@@ -1102,15 +1118,22 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 *
 	 * @since 1.19
 	 * @param ParserOptions|null $parserOptions ParserOptions to use for the parse operation
-	 * @param null|int $oldid Revision ID to get the text from, passing null or 0 will
-	 *   get the current revision (default value)
+	 * @param null|int|RevisionRecord $oldid Revision or Revision ID to get the text from, passing null or 0 will
+	 *   get the latest revision (default value)
 	 * @param bool $noCache Do not read from or write to caches.
+	 * @param array $options Extra ParserOutputAccess options; see
+	 *   ParserOutputAccess::getParserOutput()
+	 * @param MessageSpecifier[] &$errors Errors returned by ParserOutputAccess
+	 *   on a failure (false return value).
 	 * @return ParserOutput|false ParserOutput or false if the revision was not found or is not public
 	 */
 	public function getParserOutput(
-		?ParserOptions $parserOptions = null, $oldid = null, $noCache = false
+		?ParserOptions $parserOptions = null, $oldid = null, $noCache = false,
+		array $options = [], array &$errors = []
 	) {
-		if ( $oldid ) {
+		if ( $oldid instanceof RevisionRecord ) {
+			$revision = $oldid;
+		} elseif ( $oldid ) {
 			$revision = $this->getRevisionStore()->getRevisionByTitle( $this->getTitle(), $oldid );
 
 			if ( !$revision ) {
@@ -1124,25 +1147,39 @@ class WikiPage implements Stringable, Page, PageRecord {
 			$parserOptions = ParserOptions::newFromAnon();
 		}
 
-		$options = $noCache ? ParserOutputAccess::OPT_NO_CACHE : 0;
+		if ( $noCache ) {
+			$options += [ ParserOutputAccess::OPT_NO_CACHE => true ];
+		}
 
 		$status = MediaWikiServices::getInstance()->getParserOutputAccess()->getParserOutput(
 			$this, $parserOptions, $revision, $options
 		);
-		return $status->isOK() ? $status->getValue() : false; // convert null to false
+		if ( $status->isOK() ) {
+			return $status->getValue();
+		} else {
+			$errors = [ ...$status->getMessages() ];
+			// convert null to false
+			return false;
+		}
 	}
 
 	/**
 	 * Do standard deferred updates after page view (existing or missing page)
 	 * @param Authority $performer The viewing user
-	 * @param int $oldid Revision id being viewed; if not given or 0, latest revision is assumed
-	 * @param RevisionRecord|null $oldRev The RevisionRecord associated with $oldid.
+	 * @param RevisionRecord|null|int $oldRev The revision being viewed, or null if
+	 *   the latest revision is used. Passing integer for $oldid is deprecated since 1.46
+	 * @param RevisionRecord|null $oldRevDeprecated Deprecated since 1.46
 	 */
 	public function doViewUpdates(
 		Authority $performer,
-		$oldid = 0,
-		?RevisionRecord $oldRev = null
+		$oldRev = null,
+		$oldRevDeprecated = null
 	) {
+		if ( func_num_args() > 2 ) {
+			wfDeprecatedMsg( 'Passing $oldid to ' . __METHOD__ . ' is deprecated since 1.46.' );
+			$oldRev = $oldRevDeprecated;
+		}
+
 		if ( MediaWikiServices::getInstance()->getReadOnlyMode()->isReadOnly() ) {
 			return;
 		}
@@ -1175,7 +1212,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 		// Update newtalk and watchlist notification status
 		MediaWikiServices::getInstance()
 			->getWatchlistManager()
-			->clearTitleUserNotifications( $performer, $this, $oldid, $oldRev );
+			->clearTitleUserNotifications( $performer, $this, $oldRev );
 	}
 
 	/**
@@ -1192,7 +1229,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 		$this->mTitle->invalidateCache();
 
 		// Clear file cache and send purge after above page_touched update was committed
-		$hcu = MediaWikiServices::getInstance()->getHtmlCacheUpdater();
+		$hcu = MediaWikiServices::getInstance()->getHTMLCacheUpdater();
 		$hcu->purgeTitleUrls( $this->mTitle, $hcu::PURGE_PRESEND );
 
 		if ( $this->mTitle->getNamespace() === NS_MEDIAWIKI ) {
@@ -1211,6 +1248,8 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 * or else the record will be left in a funky state.
 	 * Best if all done inside a transaction.
 	 *
+	 * @internal Low level interface, not safe for use in extensions!
+	 *
 	 * @todo Factor out into a PageStore service, to be used by PageUpdater.
 	 *
 	 * @param IDatabase $dbw
@@ -1222,25 +1261,35 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 */
 	public function insertOn( $dbw, $pageId = null ) {
 		$pageIdForInsert = $pageId ? [ 'page_id' => $pageId ] : [];
+		$row = [
+			'page_namespace'    => $this->mTitle->getNamespace(),
+			'page_title'        => $this->mTitle->getDBkey(),
+			'page_is_redirect'  => 0, // Will set this shortly...
+			'page_is_new'       => 1,
+			'page_random'       => wfRandom(),
+			'page_touched'      => $dbw->timestamp(),
+			'page_latest'       => 0, // Fill this in shortly...
+			'page_len'          => 0, // Fill this in shortly...
+		] + $pageIdForInsert;
 		$dbw->newInsertQueryBuilder()
 			->insertInto( 'page' )
 			->ignore()
-			->row( [
-				'page_namespace'    => $this->mTitle->getNamespace(),
-				'page_title'        => $this->mTitle->getDBkey(),
-				'page_is_redirect'  => 0, // Will set this shortly...
-				'page_is_new'       => 1,
-				'page_random'       => wfRandom(),
-				'page_touched'      => $dbw->timestamp(),
-				'page_latest'       => 0, // Fill this in shortly...
-				'page_len'          => 0, // Fill this in shortly...
-			] + $pageIdForInsert )
+			->row( $row )
 			->caller( __METHOD__ )->execute();
 
 		if ( $dbw->affectedRows() > 0 ) {
 			$newid = $pageId ? (int)$pageId : $dbw->insertId();
 			$this->mId = $newid;
 			$this->mTitle->resetArticleID( $newid );
+
+			// Duplicate the row on secondary links storage if needed but set the page_id
+			$row['page_id'] = $newid;
+			$insert = $dbw->newInsertQueryBuilder()
+				->insertInto( 'page' )
+				->ignore()
+				->row( $row )
+				->caller( __METHOD__ );
+			MediaWikiServices::getInstance()->getLinkWriteDuplicator()->duplicate( $insert );
 
 			return $newid;
 		} else {
@@ -1250,6 +1299,8 @@ class WikiPage implements Stringable, Page, PageRecord {
 
 	/**
 	 * Update the page record to point to a newly saved revision.
+	 *
+	 * @internal Low level interface, not safe for use in extensions!
 	 *
 	 * @todo Factor out into a PageStore service, or move into PageUpdater.
 	 *
@@ -1289,7 +1340,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 			$conditions['page_latest'] = $lastRevision;
 		}
 
-		$model = $revision->getSlot( SlotRecord::MAIN, RevisionRecord::RAW )->getModel();
+		$model = $revision->getMainContentModel();
 
 		$row = [ /* SET */
 			'page_latest'        => $revId,
@@ -1300,11 +1351,13 @@ class WikiPage implements Stringable, Page, PageRecord {
 			'page_content_model' => $model,
 		];
 
-		$dbw->newUpdateQueryBuilder()
+		$update = $dbw->newUpdateQueryBuilder()
 			->update( 'page' )
 			->set( $row )
 			->where( $conditions )
-			->caller( __METHOD__ )->execute();
+			->caller( __METHOD__ );
+		$update->execute();
+		MediaWikiServices::getInstance()->getLinkWriteDuplicator()->duplicate( $update );
 
 		$result = $dbw->affectedRows() > 0;
 		if ( $result ) {
@@ -1372,7 +1425,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 * or 'new' for a new section.
 	 * @param Content $sectionContent New content of the section.
 	 * @param string $sectionTitle New section's subject, only if $section is "new".
-	 * @param string $edittime Revision timestamp or null to use the current revision.
+	 * @param string|null $edittime Revision timestamp or null to use the latest revision.
 	 *
 	 * @return Content|null New complete article content, or null if error.
 	 *
@@ -1459,11 +1512,13 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 *
 	 * @deprecated since 1.32, use exists() instead, or simply omit the EDIT_UPDATE
 	 * and EDIT_NEW flags. To protect against race conditions, use PageUpdater::grabParentRevision.
+	 * Emits deprecation warnings since 1.47.
 	 *
 	 * @param int $flags
 	 * @return int Updated $flags
 	 */
 	public function checkFlags( $flags ) {
+		wfDeprecated( __METHOD__, '1.32' );
 		if ( !( $flags & EDIT_NEW ) && !( $flags & EDIT_UPDATE ) ) {
 			if ( $this->exists() ) {
 				$flags |= EDIT_UPDATE;
@@ -1545,66 +1600,14 @@ class WikiPage implements Stringable, Page, PageRecord {
 	}
 
 	/**
-	 * Returns a PageUpdater for creating new revisions on this page (or creating the page).
-	 *
-	 * The PageUpdater can also be used to detect the need for edit conflict resolution,
-	 * and to protected such conflict resolution from concurrent edits using a check-and-set
-	 * mechanism.
-	 *
-	 * @since 1.32
-	 *
-	 * @note Once extensions no longer rely on WikiPage to get access to the state of an ongoing
-	 * edit via prepareContentForEdit() and WikiPage::getCurrentUpdate(),
-	 * this method should be deprecated and callers should be migrated to using
-	 * PageUpdaterFactory::newPageUpdater() instead.
-	 *
-	 * @param Authority|UserIdentity $performer
-	 * @param RevisionSlotsUpdate|null $forUpdate If given, allows any cached ParserOutput
-	 *        that may already have been returned via getDerivedDataUpdater to be re-used.
-	 *
-	 * @return PageUpdater
-	 */
-	public function newPageUpdater( $performer, ?RevisionSlotsUpdate $forUpdate = null ) {
-		if ( $performer instanceof Authority ) {
-			// TODO: Deprecate this. But better get rid of this method entirely.
-			$performer = $performer->getUser();
-		}
-
-		$pageUpdater = $this->getPageUpdaterFactory()->newPageUpdaterForDerivedPageDataUpdater(
-			$this,
-			$performer,
-			$this->getDerivedDataUpdater( $performer, null, $forUpdate, true )
-		);
-
-		return $pageUpdater;
-	}
-
-	/**
 	 * Change an existing article or create a new article. Updates RC and all necessary caches,
 	 * optionally via the deferred update array.
-	 *
-	 * @deprecated since 1.36, use PageUpdater::saveRevision instead. Note that the new method
-	 * expects callers to take care of checking EDIT_MINOR against the minoredit right, and to
-	 * apply the autopatrol right as appropriate.
 	 *
 	 * @param Content $content New content
 	 * @param Authority $performer doing the edit
 	 * @param string|CommentStoreComment $summary Edit summary
-	 * @param int $flags Bitfield:
-	 *      EDIT_NEW
-	 *          Article is known or assumed to be non-existent, create a new one
-	 *      EDIT_UPDATE
-	 *          Article is known or assumed to be pre-existing, update it
-	 *      EDIT_MINOR
-	 *          Mark this edit minor, if the user is allowed to do so
-	 *      EDIT_SUPPRESS_RC
-	 *          Do not log the change in recentchanges
-	 *      EDIT_FORCE_BOT
-	 *          Mark the edit a "bot" edit regardless of user rights
-	 *      EDIT_AUTOSUMMARY
-	 *          Fill in blank summaries with generated text where possible
-	 *      EDIT_INTERNAL
-	 *          Signal that the page retrieve/save cycle happened entirely in this request.
+	 * @param int $flags Bitfield, see the EDIT_XXX constants such as EDIT_NEW
+	 *        or EDIT_FORCE_BOT.
 	 *
 	 * If neither EDIT_NEW nor EDIT_UPDATE is specified, the status of the
 	 * article will be detected. If EDIT_UPDATE is specified and the article
@@ -1623,7 +1626,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 * (with ChangeTags::canAddTagsAccompanyingChange)
 	 * @param int $undidRevId Id of revision that was undone or 0
 	 *
-	 * @return PageUpdateStatus Possible errors:
+	 * @return PageUpdateStatus<array> Possible errors:
 	 *     edit-hook-aborted: The ArticleSave hook aborted the edit but didn't
 	 *       set the fatal flag of $status.
 	 *     edit-gone-missing: In update mode, but the article didn't exist.
@@ -1636,6 +1639,10 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 *  $return->value will contain an associative array with members as follows:
 	 *     new: Boolean indicating if the function attempted to create a new article.
 	 *     revision-record: The revision record object for the inserted revision, or null.
+	 *
+	 * @deprecated since 1.36, use PageUpdater::saveRevision instead. Note that the new method
+	 * expects callers to take care of checking EDIT_MINOR against the minoredit right, and to
+	 * apply the autopatrol right as appropriate.
 	 *
 	 * @since 1.36
 	 */
@@ -1669,10 +1676,11 @@ class WikiPage implements Stringable, Page, PageRecord {
 		// NOTE: while doUserEditContent() executes, callbacks to getDerivedDataUpdater and
 		// prepareContentForEdit will generally use the DerivedPageDataUpdater that is also
 		// used by this PageUpdater. However, there is no guarantee for this.
-		$updater = $this->newPageUpdater( $performer, $slotsUpdate )
-				->setContent( SlotRecord::MAIN, $content )
+		$updater = $this->newPageUpdater( $performer->getUser(), $slotsUpdate )
+			->setContent( SlotRecord::MAIN, $content )
 			->setOriginalRevisionId( $originalRevId );
 		if ( $undidRevId ) {
+			$updater->setCause( PageUpdateCauses::CAUSE_UNDO );
 			$updater->markAsRevert(
 				EditResult::REVERT_UNDO,
 				$undidRevId,
@@ -1710,17 +1718,52 @@ class WikiPage implements Stringable, Page, PageRecord {
 	}
 
 	/**
+	 * Returns a PageUpdater for creating new revisions on this page (or creating the page).
+	 *
+	 * The PageUpdater can also be used to detect the need for edit conflict resolution,
+	 * and to protected such conflict resolution from concurrent edits using a check-and-set
+	 * mechanism.
+	 *
+	 * @since 1.32
+	 *
+	 * @note Once extensions no longer rely on WikiPage to get access to the state of an ongoing
+	 * edit via prepareContentForEdit() and WikiPage::getCurrentUpdate(),
+	 * this method should be deprecated and callers should be migrated to using
+	 * PageUpdaterFactory::newPageUpdater() instead.
+	 *
+	 * @param Authority|UserIdentity $performer Passing an Authority is deprecated since 1.47.
+	 * @param RevisionSlotsUpdate|null $forUpdate If given, allows any cached ParserOutput
+	 *        that may already have been returned via getDerivedDataUpdater to be re-used.
+	 *
+	 * @return PageUpdater
+	 */
+	public function newPageUpdater( $performer, ?RevisionSlotsUpdate $forUpdate = null ) {
+		if ( !$performer instanceof UserIdentity && $performer instanceof Authority ) {
+			wfDeprecatedMsg( __METHOD__ . ' with an Authority as $performer is deprecated', '1.47' );
+			$performer = $performer->getUser();
+		}
+
+		$pageUpdater = $this->getPageUpdaterFactory()->newPageUpdaterForDerivedPageDataUpdater(
+			$this,
+			$performer,
+			$this->getDerivedDataUpdater( $performer, null, $forUpdate, true )
+		);
+
+		return $pageUpdater;
+	}
+
+	/**
 	 * Get parser options suitable for rendering the primary article wikitext
 	 *
 	 * @see ParserOptions::newCanonical
 	 *
 	 * @param IContextSource|UserIdentity|string $context One of the following:
-	 *        - IContextSource: Use the User and the Language of the provided
-	 *          context
-	 *        - UserIdentity: Use the provided UserIdentity object and $wgLang
-	 *          for the language, so use an IContextSource object if possible.
-	 *        - 'canonical': Canonical options (anonymous user with default
-	 *          preferences and content language).
+	 *   - IContextSource: Use the User and the Language of the provided
+	 *     context
+	 *   - UserIdentity: Use the provided UserIdentity object and $wgLang
+	 *     for the language, so use an IContextSource object if possible.
+	 *   - 'canonical': Canonical options (anonymous user with default
+	 *     preferences and content language).
 	 * @return ParserOptions
 	 */
 	public function makeParserOptions( $context ) {
@@ -1747,6 +1790,20 @@ class WikiPage implements Stringable, Page, PageRecord {
 			// @todo ConversionTable should become a separate content model, so
 			// we don't need special cases like this one, but see T313455.
 			$options->disableContentConversion();
+		}
+		# Add in the preferred variant from the URL or user preferences
+		$services = MediaWikiServices::getInstance();
+		$languageConverterFactory = $services->getLanguageConverterFactory();
+		if ( !$languageConverterFactory->isConversionDisabled() ) {
+			$converter = $languageConverterFactory->getLanguageConverter(
+				$title->getPageLanguage()
+			);
+			if ( $converter->hasVariants() ) {
+				$variant = $services->getLanguageFactory()->getLanguage(
+					$converter->getPreferredVariant()
+				);
+				$options->setVariant( $variant );
+			}
 		}
 
 		return $options;
@@ -1804,37 +1861,27 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 * Update links tables, site stats, search index and message cache.
 	 * Purges pages that include this page if the text was changed here.
 	 * Every 100th edit, prune the recent changes table.
+	 * Does not emit domain events.
 	 *
-	 * @deprecated since 1.32 (soft), use DerivedPageDataUpdater::doUpdates instead.
+	 * @deprecated since 1.32, use DerivedPageDataUpdater::doUpdates instead.
+	 *             Emitting warnings since 1.44
 	 *
 	 * @param RevisionRecord $revisionRecord (Switched from the old Revision class to
 	 *    RevisionRecord since 1.35)
 	 * @param UserIdentity $user User object that did the revision
-	 * @param array $options Array of options, following indexes are used:
-	 * - changed: bool, whether the revision changed the content (default true)
-	 * - created: bool, whether the revision created the page (default false)
-	 * - moved: bool, whether the page was moved (default false)
-	 * - restored: bool, whether the page was undeleted (default false)
-	 * - oldrevision: RevisionRecord object for the pre-update revision (default null)
-	 * - oldcountable: bool, null, or string 'no-change' (default null):
-	 *   - bool: whether the page was counted as an article before that
-	 *     revision, only used in changed is true and created is false
-	 *   - null: if created is false, don't update the article count; if created
-	 *     is true, do update the article count
-	 *   - 'no-change': don't update the article count, ever
-	 *  - causeAction: an arbitrary string identifying the reason for the update.
-	 *    See DataUpdate::getCauseAction(). (default 'edit-page')
-	 *  - causeAgent: name of the user who caused the update. See DataUpdate::getCauseAgent().
-	 *    (string, defaults to the passed user)
+	 * @param array $options Array of options, see DerivedPageDataUpdater::prepareUpdate.
 	 */
 	public function doEditUpdates(
 		RevisionRecord $revisionRecord,
 		UserIdentity $user,
 		array $options = []
 	) {
+		wfDeprecated( __METHOD__, '1.32' ); // emitting warnings since 1.44
+
 		$options += [
 			'causeAction' => 'edit-page',
 			'causeAgent' => $user->getName(),
+			'emitEvents' => false // prior page state is unknown, can't emit events
 		];
 
 		$updater = $this->getDerivedDataUpdater( $user, $revisionRecord );
@@ -1897,6 +1944,14 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 *     matched the $rev and $options. This mechanism is intended as a temporary stop-gap,
 	 *     for the time until caches have been changed to store RenderedRevision states instead
 	 *     of ParserOutput objects. (default: null) (since 1.33)
+	 *   - known-revision-options: ParserOptions object associated with the known-revision-output.
+	 *     If known-revision-options is not supplied, the options are selected
+	 *     to match the known-revision-output.  If that is also missing, then
+	 *     the value of for-links-update will be used to generate options.
+	 *   - for-links-update: whether the canonical rendering is for a links update, in which
+	 *     case if no known-revision-output or known-revision-options are given the parser
+	 *     is selected by $wgUseParsoidLinksUpdate. Otherwise canonical options
+	 *     are used. (default: true) (since 1.47)
 	 * @since 1.32
 	 */
 	public function doSecondaryDataUpdates( array $options = [] ) {
@@ -1926,7 +1981,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 * @param UserIdentity $user The user updating the restrictions
 	 * @param string[] $tags Change tags to add to the pages and protection log entries
 	 *   ($user should be able to add the specified tags before this is called)
-	 * @return Status Status object; if action is taken, $status->value is the log_id of the
+	 * @return Status<?int> Status object; if action is taken, $status->value is the log_id of the
 	 *   protection log entry.
 	 */
 	public function doUpdateRestrictions( array $limit, array $expiry,
@@ -1935,10 +1990,10 @@ class WikiPage implements Stringable, Page, PageRecord {
 		$services = MediaWikiServices::getInstance();
 		$readOnlyMode = $services->getReadOnlyMode();
 		if ( $readOnlyMode->isReadOnly() ) {
-			return Status::newFatal( wfMessage( 'readonlytext', $readOnlyMode->getReason() ) );
+			return Status::newFatal( 'readonlytext', $readOnlyMode->getReason() );
 		}
 
-		$this->loadPageData( 'fromdbmaster' );
+		$this->loadPageData( IDBAccessObject::READ_LATEST );
 		$restrictionStore = $services->getRestrictionStore();
 		$restrictionStore->loadRestrictions( $this->mTitle, IDBAccessObject::READ_LATEST );
 		$restrictionTypes = $restrictionStore->listApplicableRestrictionTypes( $this->mTitle );
@@ -1958,19 +2013,26 @@ class WikiPage implements Stringable, Page, PageRecord {
 		$changed = false;
 
 		$dbw = $services->getConnectionProvider()->getPrimaryDatabase();
+		$restrictionMapBefore = [];
+		$restrictionMapAfter = [];
 
 		foreach ( $restrictionTypes as $action ) {
 			if ( !isset( $expiry[$action] ) || $expiry[$action] === $dbw->getInfinity() ) {
 				$expiry[$action] = 'infinity';
 			}
-			if ( !isset( $limit[$action] ) ) {
-				$limit[$action] = '';
-			} elseif ( $limit[$action] != '' ) {
-				$protect = true;
-			}
 
 			// Get current restrictions on $action
-			$current = implode( '', $restrictionStore->getRestrictions( $this->mTitle, $action ) );
+			$restrictionMapBefore[$action] = $restrictionStore->getRestrictions( $this->mTitle, $action );
+			$limit[$action] ??= '';
+
+			if ( $limit[$action] === '' ) {
+				$restrictionMapAfter[$action] = [];
+			} else {
+				$protect = true;
+				$restrictionMapAfter[$action] = explode( ',', $limit[$action] );
+			}
+
+			$current = implode( ',', $restrictionMapBefore[$action] );
 			if ( $current != '' ) {
 				$isProtected = true;
 			}
@@ -2012,14 +2074,14 @@ class WikiPage implements Stringable, Page, PageRecord {
 		$logParamsDetails = [];
 
 		// Null revision (used for change tag insertion)
-		$nullRevisionRecord = null;
+		$dummyRevisionRecord = null;
+
+		$legacyUser = $services->getUserFactory()->newFromUserIdentity( $user );
+		if ( !$this->getHookRunner()->onArticleProtect( $this, $legacyUser, $limit, $reason ) ) {
+			return Status::newGood();
+		}
 
 		if ( $id ) { // Protection of existing page
-			$legacyUser = $services->getUserFactory()->newFromUserIdentity( $user );
-			if ( !$this->getHookRunner()->onArticleProtect( $this, $legacyUser, $limit, $reason ) ) {
-				return Status::newGood();
-			}
-
 			// Only certain restrictions can cascade...
 			$editrestriction = isset( $limit['edit'] )
 				? [ $limit['edit'] ]
@@ -2046,9 +2108,8 @@ class WikiPage implements Stringable, Page, PageRecord {
 				$cascade = false;
 			}
 
-			// insert null revision to identify the page protection change as edit summary
-			$latest = $this->getLatest();
-			$nullRevisionRecord = $this->insertNullProtectionRevision(
+			// insert dummy revision to identify the page protection change as edit summary
+			$dummyRevisionRecord = $this->insertNullProtectionRevision(
 				$revCommentMsg,
 				$limit,
 				$expiry,
@@ -2057,7 +2118,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 				$user
 			);
 
-			if ( $nullRevisionRecord === null ) {
+			if ( $dummyRevisionRecord === null ) {
 				return Status::newFatal( 'no-null-revision', $this->mTitle->getPrefixedText() );
 			}
 
@@ -2105,45 +2166,25 @@ class WikiPage implements Stringable, Page, PageRecord {
 				}
 			}
 
-			$this->getHookRunner()->onRevisionFromEditComplete(
-				$this, $nullRevisionRecord, $latest, $user, $tags );
+			$restrictionStore->flushRestrictions( $this->mTitle );
 
-			$this->getHookRunner()->onArticleProtectComplete( $this, $legacyUser, $limit, $reason );
 		} else { // Protection of non-existing page (also known as "title protection")
 			// Cascade protection is meaningless in this case
 			$cascade = false;
 
+			$restrictionStore->setCreateProtection(
+				$this->mTitle, $limit['create'], $expiry['create'], $reason, $user
+			);
 			if ( $limit['create'] != '' ) {
-				$commentFields = $services->getCommentStore()->insert( $dbw, 'pt_reason', $reason );
-				$dbw->newReplaceQueryBuilder()
-					->table( 'protected_titles' )
-					->uniqueIndexFields( [ 'pt_namespace', 'pt_title' ] )
-					->rows( [
-						'pt_namespace' => $this->mTitle->getNamespace(),
-						'pt_title' => $this->mTitle->getDBkey(),
-						'pt_create_perm' => $limit['create'],
-						'pt_timestamp' => $dbw->timestamp(),
-						'pt_expiry' => $dbw->encodeExpiry( $expiry['create'] ),
-						'pt_user' => $user->getId(),
-					] + $commentFields )
-					->caller( __METHOD__ )->execute();
 				$logParamsDetails[] = [
 					'type' => 'create',
 					'level' => $limit['create'],
 					'expiry' => $expiry['create'],
 				];
-			} else {
-				$dbw->newDeleteQueryBuilder()
-					->deleteFrom( 'protected_titles' )
-					->where( [
-						'pt_namespace' => $this->mTitle->getNamespace(),
-						'pt_title' => $this->mTitle->getDBkey()
-					] )
-					->caller( __METHOD__ )->execute();
 			}
 		}
 
-		$services->getRestrictionStore()->flushRestrictions( $this->mTitle );
+		$this->getHookRunner()->onArticleProtectComplete( $this, $legacyUser, $limit, $reason );
 
 		InfoAction::invalidateCache( $this->mTitle );
 
@@ -2164,8 +2205,8 @@ class WikiPage implements Stringable, Page, PageRecord {
 		$logEntry->setComment( $reason );
 		$logEntry->setPerformer( $user );
 		$logEntry->setParameters( $params );
-		if ( $nullRevisionRecord !== null ) {
-			$logEntry->setAssociatedRevId( $nullRevisionRecord->getId() );
+		if ( $dummyRevisionRecord !== null ) {
+			$logEntry->setAssociatedRevId( $dummyRevisionRecord->getId() );
 		}
 		$logEntry->addTags( $tags );
 		if ( $logRelationsField !== null && count( $logRelationsValues ) ) {
@@ -2173,6 +2214,20 @@ class WikiPage implements Stringable, Page, PageRecord {
 		}
 		$logId = $logEntry->insert();
 		$logEntry->publish( $logId );
+
+		$event = new PageProtectionChangedEvent(
+			$this,
+			$restrictionMapBefore,
+			$restrictionMapAfter,
+			$expiry,
+			$cascade,
+			$user,
+			$reason,
+			$tags
+		);
+
+		$dispatcher = MediaWikiServices::getInstance()->getDomainEventDispatcher();
+		$dispatcher->dispatch( $event, $services->getConnectionProvider() );
 
 		return Status::newGood( $logId );
 	}
@@ -2207,7 +2262,8 @@ class WikiPage implements Stringable, Page, PageRecord {
 	}
 
 	/**
-	 * Insert a new null revision for this page.
+	 * Insert a new dummy revision (aka null revision) for this page,
+	 * to mark a change in page protection.
 	 *
 	 * @since 1.35
 	 *
@@ -2227,9 +2283,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 		string $reason,
 		UserIdentity $user
 	): ?RevisionRecord {
-		$dbw = MediaWikiServices::getInstance()->getConnectionProvider()->getPrimaryDatabase();
-
-		// Prepare a null revision to be added to the history
+		// Prepare a dummy revision to be added to the history
 		$editComment = wfMessage(
 			$revCommentMsg,
 			$this->mTitle->getPrefixedText(),
@@ -2251,28 +2305,9 @@ class WikiPage implements Stringable, Page, PageRecord {
 			)->inContentLanguage()->text();
 		}
 
-		$revStore = $this->getRevisionStore();
-		$comment = CommentStoreComment::newUnsavedComment( $editComment );
-		$nullRevRecord = $revStore->newNullRevision(
-			$dbw,
-			$this->getTitle(),
-			$comment,
-			true,
-			$user
-		);
-
-		if ( $nullRevRecord ) {
-			$inserted = $revStore->insertRevisionOn( $nullRevRecord, $dbw );
-
-			// Update page record and touch page
-			$oldLatest = $inserted->getParentId();
-
-			$this->updateRevisionOn( $dbw, $inserted, $oldLatest );
-
-			return $inserted;
-		} else {
-			return null;
-		}
+		return $this->newPageUpdater( $user )
+			->setCause( PageUpdater::CAUSE_PROTECTION_CHANGE )
+			->saveDummyRevision( $editComment, EDIT_SILENT | EDIT_MINOR );
 	}
 
 	/**
@@ -2366,12 +2401,14 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 * return value.  Callers must decide for themselves how to deal with this.  $safetyMargin
 	 * is provided as an unreliable but situationally useful help for some common cases.
 	 *
-	 * @deprecated since 1.37 Use DeletePage::isBatchedDelete instead.
+	 * @deprecated since 1.37 Use DeletePage::isBatchedDelete instead. Emits deprecation warnings
+	 * since 1.47.
 	 *
 	 * @param int $safetyMargin Added to the revision count when checking for batching
 	 * @return bool True if deletion would be batched, false otherwise
 	 */
 	public function isBatchedDelete( $safetyMargin = 0 ) {
+		wfDeprecated( __METHOD__, '1.37' );
 		$deleteRevisionsBatchSize = MediaWikiServices::getInstance()
 			->getMainConfig()->get( MainConfigNames::DeleteRevisionsBatchSize );
 
@@ -2406,7 +2443,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 * @param string[]|null $tags Tags to apply to the deletion action
 	 * @param string $logsubtype
 	 * @param bool $immediate false allows deleting over time via the job queue
-	 * @return Status Status object; if successful, $status->value is the log_id of the
+	 * @return Status<int> Status object; if successful, $status->value is the log_id of the
 	 *   deletion log entry. If the page couldn't be deleted because it wasn't
 	 *   found, $status is a non-fatal 'cannotdelete' error
 	 */
@@ -2433,6 +2470,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 			if ( $deletePage->deletionsWereScheduled()[DeletePage::PAGE_BASE] ) {
 				$status->warning( 'delete-scheduled', wfEscapeWikiText( $this->getTitle()->getPrefixedText() ) );
 			} else {
+				// @phan-suppress-next-line PhanTypeMismatchProperty Changing the type of the status parameter
 				$status->value = $deletePage->getSuccessfulDeletionsIDs()[DeletePage::PAGE_BASE];
 			}
 		}
@@ -2446,7 +2484,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 * @since 1.27
 	 */
 	public function lockAndGetLatest() {
-		$dbw = MediaWikiServices::getInstance()->getConnectionProvider()->getPrimaryDatabase();
+		$dbw = $this->getConnectionProvider()->getPrimaryDatabase();
 		return (int)$dbw->newSelectQueryBuilder()
 			->select( 'page_latest' )
 			->forUpdate()
@@ -2477,15 +2515,18 @@ class WikiPage implements Stringable, Page, PageRecord {
 	public static function onArticleCreate( Title $title, $maybeIsRedirect = true ) {
 		// TODO: move this into a PageEventEmitter service
 
-		// Update existence markers on article/talk tabs...
-		$other = $title->getOtherPage();
-
 		$services = MediaWikiServices::getInstance();
-		$hcu = $services->getHtmlCacheUpdater();
+		// Update existence markers on article/talk tabs...
+		$other = PageReferenceValue::localReference(
+			$services->getNamespaceInfo()->getAssociated( $title->getNamespace() ),
+			$title->getDBkey()
+		);
+
+		$hcu = $services->getHTMLCacheUpdater();
 		$hcu->purgeTitleUrls( [ $title, $other ], $hcu::PURGE_INTENT_TXROUND_REFLECTED );
 
 		$title->touchLinks();
-		$title->deleteTitleProtection();
+		$services->getRestrictionStore()->deleteCreateProtection( $title );
 
 		$services->getLinkCache()->invalidateTitle( $title );
 
@@ -2507,34 +2548,39 @@ class WikiPage implements Stringable, Page, PageRecord {
 	/**
 	 * Clears caches when article is deleted
 	 *
+	 * @internal for use by DeletePage and MovePage.
+	 * @todo pull this into DeletePage
+	 *
 	 * @param Title $title
 	 */
 	public static function onArticleDelete( Title $title ) {
 		// TODO: move this into a PageEventEmitter service
 
+		$services = MediaWikiServices::getInstance();
 		// Update existence markers on article/talk tabs...
-		$other = $title->getOtherPage();
+		$other = PageReferenceValue::localReference(
+			$services->getNamespaceInfo()->getAssociated( $title->getNamespace() ),
+			$title->getDBkey()
+		);
 
-		$hcu = MediaWikiServices::getInstance()->getHtmlCacheUpdater();
+		$hcu = $services->getHTMLCacheUpdater();
 		$hcu->purgeTitleUrls( [ $title, $other ], $hcu::PURGE_INTENT_TXROUND_REFLECTED );
 
 		$title->touchLinks();
 
-		$services = MediaWikiServices::getInstance();
 		$services->getLinkCache()->invalidateTitle( $title );
 
 		InfoAction::invalidateCache( $title );
-
-		// Messages
-		if ( $title->getNamespace() === NS_MEDIAWIKI ) {
-			$services->getMessageCache()->updateMessageOverride( $title, null );
-		}
 
 		// Invalidate caches of articles which include this page
 		DeferredUpdates::addCallableUpdate( static function () use ( $title ) {
 			self::queueBacklinksJobs( $title, true, true, 'delete-page' );
 		} );
 
+		// TODO: Move to ChangeTrackingEventIngress when ready,
+		// but make sure it happens on deletions and page moves by adding
+		// the appropriate assertions to ChangeTrackingEventIngressSpyTrait.
+		// Messages
 		// User talk pages
 		if ( $title->getNamespace() === NS_USER_TALK ) {
 			$user = User::newFromName( $title->getText(), false );
@@ -2545,6 +2591,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 			}
 		}
 
+		// TODO: Create MediaEventIngress and move this there.
 		// Image redirects
 		$services->getRepoGroup()->getLocalRepo()->invalidateImageRedirect( $title );
 
@@ -2584,7 +2631,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 		$services = MediaWikiServices::getInstance();
 		$services->getLinkCache()->invalidateTitle( $title );
 
-		$hcu = MediaWikiServices::getInstance()->getHtmlCacheUpdater();
+		$hcu = MediaWikiServices::getInstance()->getHTMLCacheUpdater();
 		$hcu->purgeTitleUrls( $title, $hcu::PURGE_INTENT_TXROUND_REFLECTED );
 
 		// Purge ?action=info cache
@@ -2598,7 +2645,7 @@ class WikiPage implements Stringable, Page, PageRecord {
 	}
 
 	private static function queueBacklinksJobs(
-		Title $title, $mainSlotChanged, $maybeRedirectChanged, $causeAction
+		Title $title, bool $mainSlotChanged, bool $maybeRedirectChanged, string $causeAction
 	) {
 		$services = MediaWikiServices::getInstance();
 		$backlinkCache = $services->getBacklinkCacheFactory()->getBacklinkCache( $title );
@@ -2642,8 +2689,6 @@ class WikiPage implements Stringable, Page, PageRecord {
 
 	/**
 	 * Purge the check key for cross-wiki cache entries referencing this page
-	 *
-	 * @param Title $title
 	 */
 	private static function purgeInterwikiCheckKey( Title $title ) {
 		$enableScaryTranscluding = MediaWikiServices::getInstance()->getMainConfig()->get(
@@ -2681,12 +2726,14 @@ class WikiPage implements Stringable, Page, PageRecord {
 			return $services->getTitleFactory()->newTitleArrayFromResult( new FakeResultWrapper( [] ) );
 		}
 
-		$dbr = $services->getConnectionProvider()->getReplicaDatabase();
+		$dbr = $services->getConnectionProvider()->getReplicaDatabase( CategoryLinksTable::VIRTUAL_DOMAIN );
 		$res = $dbr->newSelectQueryBuilder()
-			->select( [ 'page_title' => 'cl_to', 'page_namespace' => (string)NS_CATEGORY ] )
+			->select( [ 'page_title' => 'lt_title', 'page_namespace' => (string)NS_CATEGORY ] )
 			->from( 'categorylinks' )
+			->join( 'linktarget', null, [ 'cl_target_id = lt_id', 'lt_namespace = ' . NS_CATEGORY ] )
 			->where( [ 'cl_from' => $id ] )
-			->caller( __METHOD__ )->fetchResultSet();
+			->caller( __METHOD__ )
+			->fetchResultSet();
 
 		return $services->getTitleFactory()->newTitleArrayFromResult( $res );
 	}
@@ -2698,24 +2745,43 @@ class WikiPage implements Stringable, Page, PageRecord {
 	 * @return Title[]
 	 */
 	public function getHiddenCategories() {
-		$result = [];
 		$id = $this->getId();
 
 		if ( $id == 0 ) {
 			return [];
 		}
 
-		$dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
-		$res = $dbr->newSelectQueryBuilder()
-			->select( [ 'cl_to' ] )
+		$categoryLinksDb = $this->getConnectionProvider()->getReplicaDatabase( CategoryLinksTable::VIRTUAL_DOMAIN );
+		$categoryTitles = $categoryLinksDb->newSelectQueryBuilder()
+			->select( 'lt_title' )
 			->from( 'categorylinks' )
-			->join( 'page', null, 'page_title=cl_to' )
-			->join( 'page_props', null, 'pp_page=page_id' )
-			->where( [ 'cl_from' => $id, 'pp_propname' => 'hiddencat', 'page_namespace' => NS_CATEGORY ] )
-			->caller( __METHOD__ )->fetchResultSet();
+			->join( 'linktarget', null, 'cl_target_id = lt_id' )
+			->where( [ 'cl_from' => $id, 'lt_namespace' => NS_CATEGORY ] )
+			->caller( __METHOD__ )
+			->fetchFieldValues();
 
-		foreach ( $res as $row ) {
-			$result[] = Title::makeTitle( NS_CATEGORY, $row->cl_to );
+		if ( $categoryTitles === [] ) {
+			return [];
+		}
+
+		$dbr = $this->getConnectionProvider()->getReplicaDatabase();
+		$hiddenTitles = $dbr->newSelectQueryBuilder()
+			->select( [ 'page_title' ] )
+			->from( 'page_props' )
+			->join( 'page', null, 'page_id = pp_page' )
+			->where( [
+				'pp_propname' => 'hiddencat',
+				'page_namespace' => NS_CATEGORY,
+				'page_title' => $categoryTitles
+			] )
+			->caller( __METHOD__ )
+			->fetchFieldValues();
+
+		$result = [];
+		foreach ( $categoryTitles as $title ) {
+			if ( in_array( $title, $hiddenTitles ) ) {
+				$result[] = Title::makeTitle( NS_CATEGORY, $title );
+			}
 		}
 
 		return $result;
@@ -2724,107 +2790,11 @@ class WikiPage implements Stringable, Page, PageRecord {
 	/**
 	 * Auto-generates a deletion reason
 	 *
-	 * @param bool &$hasHistory Whether the page has a history
 	 * @return string|false String containing deletion reason or empty string, or boolean false
 	 *    if no revision occurred
 	 */
-	public function getAutoDeleteReason( &$hasHistory = false ) {
-		if ( func_num_args() === 1 ) {
-			wfDeprecated( __METHOD__ . ': $hasHistory parameter', '1.38' );
-			return $this->getContentHandler()->getAutoDeleteReason( $this->getTitle(), $hasHistory );
-		}
+	public function getAutoDeleteReason() {
 		return $this->getContentHandler()->getAutoDeleteReason( $this->getTitle() );
-	}
-
-	/**
-	 * Update all the appropriate counts in the category table, given that
-	 * we've added the categories $added and deleted the categories $deleted.
-	 *
-	 * This should only be called from deferred updates or jobs to avoid contention.
-	 *
-	 * @param string[] $added The names of categories that were added
-	 * @param string[] $deleted The names of categories that were deleted
-	 * @param int $id Page ID (this should be the original deleted page ID)
-	 */
-	public function updateCategoryCounts( array $added, array $deleted, $id = 0 ) {
-		$id = $id ?: $this->getId();
-		// Guard against data corruption T301433
-		$added = array_map( 'strval', $added );
-		$deleted = array_map( 'strval', $deleted );
-		$type = MediaWikiServices::getInstance()->getNamespaceInfo()->
-			getCategoryLinkType( $this->getTitle()->getNamespace() );
-
-		$addFields = [ 'cat_pages' => new RawSQLValue( 'cat_pages + 1' ) ];
-		$removeFields = [ 'cat_pages' => new RawSQLValue( 'cat_pages - 1' ) ];
-		if ( $type !== 'page' ) {
-			$addFields["cat_{$type}s"] = new RawSQLValue( "cat_{$type}s + 1" );
-			$removeFields["cat_{$type}s"] = new RawSQLValue( "cat_{$type}s - 1" );
-		}
-
-		$dbw = MediaWikiServices::getInstance()->getConnectionProvider()->getPrimaryDatabase();
-		$res = $dbw->newSelectQueryBuilder()
-			->select( [ 'cat_id', 'cat_title' ] )
-			->from( 'category' )
-			->where( [ 'cat_title' => array_merge( $added, $deleted ) ] )
-			->caller( __METHOD__ )
-			->fetchResultSet();
-		$existingCategories = [];
-		foreach ( $res as $row ) {
-			$existingCategories[$row->cat_id] = $row->cat_title;
-		}
-		$existingAdded = array_intersect( $existingCategories, $added );
-		$existingDeleted = array_intersect( $existingCategories, $deleted );
-		$missingAdded = array_diff( $added, $existingAdded );
-
-		// For category rows that already exist, do a plain
-		// UPDATE instead of INSERT...ON DUPLICATE KEY UPDATE
-		// to avoid creating gaps in the cat_id sequence.
-		if ( $existingAdded ) {
-			$dbw->newUpdateQueryBuilder()
-				->update( 'category' )
-				->set( $addFields )
-				->where( [ 'cat_id' => array_keys( $existingAdded ) ] )
-				->caller( __METHOD__ )->execute();
-		}
-
-		if ( $missingAdded ) {
-			$queryBuilder = $dbw->newInsertQueryBuilder()
-				->insertInto( 'category' )
-				->onDuplicateKeyUpdate()
-				->uniqueIndexFields( [ 'cat_title' ] )
-				->set( $addFields );
-			foreach ( $missingAdded as $cat ) {
-				$queryBuilder->row( [
-					'cat_title'   => $cat,
-					'cat_pages'   => 1,
-					'cat_subcats' => ( $type === 'subcat' ) ? 1 : 0,
-					'cat_files'   => ( $type === 'file' ) ? 1 : 0,
-				] );
-			}
-			$queryBuilder->caller( __METHOD__ )->execute();
-		}
-
-		if ( $existingDeleted ) {
-			$dbw->newUpdateQueryBuilder()
-				->update( 'category' )
-				->set( $removeFields )
-				->where( [ 'cat_id' => array_keys( $existingDeleted ) ] )
-				->caller( __METHOD__ )->execute();
-		}
-
-		foreach ( $added as $catName ) {
-			$cat = Category::newFromName( $catName );
-			$this->getHookRunner()->onCategoryAfterPageAdded( $cat, $this );
-		}
-
-		foreach ( $deleted as $catName ) {
-			$cat = Category::newFromName( $catName );
-			$this->getHookRunner()->onCategoryAfterPageRemoved( $cat, $this, $id );
-			// Refresh counts on categories that should be empty now (after commit, T166757)
-			DeferredUpdates::addCallableUpdate( static function () use ( $cat ) {
-				$cat->refreshCountsIfEmpty();
-			} );
-		}
 	}
 
 	/**
@@ -2874,10 +2844,23 @@ class WikiPage implements Stringable, Page, PageRecord {
 			MediaWikiServices::getInstance()->getJobQueueGroup()->lazyPush(
 				RefreshLinksJob::newPrioritized( $this->mTitle, $params )
 			);
-		} elseif ( !$config->get( MainConfigNames::MiserMode ) &&
-			$parserOutput->hasReducedExpiry()
+		} elseif (
+			(
+				// "Dynamic" content (eg time/random magic words)
+				!$config->get( MainConfigNames::MiserMode ) &&
+				$parserOutput->hasReducedExpiry()
+			)
+			||
+			(
+				// Asynchronous content
+				$config->get( MainConfigNames::ParserCacheAsyncRefreshJobs ) &&
+				$parserOutput->getOutputFlag( ParserOutputFlags::HAS_ASYNC_CONTENT ) &&
+				!$parserOutput->getOutputFlag( ParserOutputFlags::ASYNC_NOT_READY )
+			)
 		) {
-			// Assume the output contains "dynamic" time/random based magic words.
+			// Assume the output contains "dynamic" time/random based magic words
+			// or asynchronous content that wasn't "ready" the first time the
+			// page was parsed.
 			// Only update pages that expired due to dynamic content and NOT due to edits
 			// to referenced templates/files. When the cache expires due to dynamic content,
 			// page_touched is unchanged. We want to avoid triggering redundant jobs due to
@@ -3041,4 +3024,14 @@ class WikiPage implements Stringable, Page, PageRecord {
 		);
 	}
 
+	/**
+	 * @return \Wikimedia\Rdbms\IConnectionProvider
+	 */
+	private function getConnectionProvider(): \Wikimedia\Rdbms\IConnectionProvider {
+		return MediaWikiServices::getInstance()->getConnectionProvider();
+	}
+
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( WikiPage::class, 'WikiPage' );

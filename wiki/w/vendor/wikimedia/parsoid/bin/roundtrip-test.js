@@ -25,7 +25,10 @@ var MockEnv = require('../tests/MockEnv.js').MockEnv;
 
 var defaultContentVersion = '2.8.0';
 
-var MAX_RETRIES = 10;
+// T432282: Id for the body element, this is typically mwAA
+var bodyId = 'mwXXXXXXX';
+
+var MAX_RETRIES = 5;
 
 function displayDiff(type, count) {
 	var pad = (10 - type.length);  // Be positive!
@@ -509,6 +512,10 @@ var checkIfSignificant = function(offsets, data) {
 	var oldBody = dummyEnv.createDocument(data.oldHTML.body).body;
 	var newBody = dummyEnv.createDocument(data.newHTML.body).body;
 
+	// T432282: Associate the assigned dsr with the body
+	oldBody.setAttribute( 'id', bodyId );
+	newBody.setAttribute( 'id', bodyId );
+
 	// Merge pagebundles so that HTML nodes can be compared and diff'ed.
 	DOMDataUtils.applyPageBundle(oldBody.ownerDocument, {
 		parsoid: data.oldDp.body,
@@ -521,6 +528,14 @@ var checkIfSignificant = function(offsets, data) {
 
 	normalizeDocumentHTML(oldBody.ownerDocument.body);
 	normalizeDocumentHTML(newBody.ownerDocument.body);
+
+	/*
+	console.log("---------NEW RAW HTML---------\n" + data.newHTML.body);
+	console.log("---------NEW DP---------------\n" + JSON.stringify(data.newDp.body));
+
+	console.log("---------OLD DOC HTML---------\n" + oldBody.ownerDocument.body.innerHTML);
+	console.log("---------NEW DOC HTML---------\n" + newBody.ownerDocument.body.innerHTML);
+	*/
 
 	var i, offset;
 	var results = [];
@@ -560,11 +575,6 @@ var checkIfSignificant = function(offsets, data) {
 			// console.log(Diff.diffLines(normalizedOld, normalizedNew));
 		}
 	}
-
-	/*
-	console.log("---------OLD DOC HTML---------\n" + oldBody.ownerDocument.body.innerHTML);
-	console.log("---------NEW DOC HTML---------\n" + newBody.ownerDocument.body.innerHTML);
-	*/
 
 	// FIXME: In this code path below, the returned diffs might
 	// underreport syntactic diffs since these are based on
@@ -649,6 +659,9 @@ var parsoidPost = Promise.async(function *(profile, options) {
 	}
 	httpOptions.uri = uri;
 	httpOptions.proxy = options.proxy;
+	if (options.headers) {
+		Object.assign(httpOptions.headers, options.headers);
+	}
 
 	var result = yield issueRequest(httpOptions);
 	var body = result[1];
@@ -694,6 +707,14 @@ var roundTripDiff = Promise.async(function *(profile, parsoidOptions, data) {
 	data.oldLineLengths = genLineLengths(data.oldWt);
 	data.newLineLengths = genLineLengths(data.newWt);
 
+	/*
+	console.log("---------OLD WT---------\n" + data.oldWt);
+	console.log("---------NEW WT---------\n" + data.newWt);
+
+	console.log("---------OLD RAW HTML---------\n" + data.oldHTML.body);
+	console.log("---------OLD DP---------------\n" + JSON.stringify(data.oldDp.body));
+	*/
+
 	// Newline normalization to see if we can get to identical wt.
 	var wt1 = normalizeWikitext(data.oldWt, normOpts);
 	var wt2 = normalizeWikitext(data.newWt, normOpts);
@@ -721,6 +742,8 @@ var roundTripDiff = Promise.async(function *(profile, parsoidOptions, data) {
 	var body = yield parsoidPost(profile, options);
 	data.newHTML = body.html;
 	data.newDp = body['data-parsoid'];
+	// T432282: Add missing dsr for the body element
+	data.newDp.body.ids[bodyId] = { dsr: [ 0, data.newWt.length, 0, 0 ], tmp: {} };
 	data.newMw = body['data-mw'];
 	return checkIfSignificant(offsets, data);
 });
@@ -729,6 +752,8 @@ var roundTripDiff = Promise.async(function *(profile, parsoidOptions, data) {
 var httpClient;
 
 var issueRequest = function(httpOptions) {
+	// Avoid hanging forever on very large pages =(
+	httpOptions.timeout = 120 * 1000;
 	if (httpClient) {
 		return httpClient.request(httpOptions);
 	} else {
@@ -780,13 +805,15 @@ var runTests = Promise.async(function *(title, options, formatter) {
 	const uriOpts = options.parsoidURLOpts;
 	let uri = uriOpts.baseUrl;
 	let proxy;
+
+	// Replace DOMAIN placeholder
+	uri = uri.replace(/DOMAIN/, domain);
+
 	if (uriOpts.proxy) {
 		proxy = uriOpts.proxy.host;
 		if (uriOpts.proxy.port) {
 			proxy += ":" + uriOpts.proxy.port;
 		}
-		// Special support for the WMF cluster
-		uri = uri.replace(/DOMAIN/, domain);
 	}
 
 	// make sure the Parsoid URI ends on /
@@ -798,6 +825,7 @@ var runTests = Promise.async(function *(title, options, formatter) {
 		proxy: proxy,
 		title: encodeURIComponent(title),
 		outputContentVersion: options.outputContentVersion || defaultContentVersion,
+		headers: uriOpts.headers  || null,
 	};
 	var uri2 = parsoidOptions.uri + 'page/wikitext/' + parsoidOptions.title;
 	if (options.oldid) {
@@ -814,9 +842,7 @@ var runTests = Promise.async(function *(title, options, formatter) {
 			method: 'GET',
 			uri: uri2,
 			proxy: proxy,
-			headers: {
-				'User-Agent': UA,
-			},
+			headers: Object.assign({ 'User-Agent': UA }, uriOpts.headers || {} ),
 		});
 		profile.time.start = JSUtils.startTime();
 		// We may have been redirected to the latest revision.  Record the
@@ -844,6 +870,10 @@ var runTests = Promise.async(function *(title, options, formatter) {
 		data.oldHTML = body.html;
 		data.oldDp = body['data-parsoid'];
 		data.oldMw = body['data-mw'];
+
+		// T432282: Add missing dsr for the body element
+		data.oldDp.body.ids[bodyId] = { dsr: [ 0, data.oldWt.length, 0, 0 ], tmp: {} };
+
 		// Now, request the wikitext for the obtained HTML
 		opts = Object.assign({
 			html2wt: true,
@@ -919,6 +949,11 @@ if (require.main === module) {
 			boolean: true,
 			default: false,
 		},
+		json: {
+			description: 'Use json callback',
+			boolean: true,
+			default: false,
+		},
 		prefix: {
 			description: 'Deprecated.  Please provide a domain.',
 			boolean: false,
@@ -963,6 +998,11 @@ if (require.main === module) {
 			default: false,
 			alias: 'c',
 		},
+		headers: {
+			description: 'Extra HTTP headers as a JSON string, e.g. \'{"X-Foo":"bar"}\'',
+			boolean: false,
+			default: null,
+		},
 	};
 
 	Promise.async(function *() {
@@ -989,9 +1029,14 @@ if (require.main === module) {
 		if (argv.proxyURL) {
 			argv.parsoidURLOpts.proxy = { host: argv.proxyURL };
 		}
-		var formatter = ScriptUtils.booleanOption(argv.xml) ? xmlFormat : plainFormat;
+		if (argv.headers) {
+			argv.parsoidURLOpts.headers = JSON.parse(argv.headers);
+		}
+		const jsonArg = ScriptUtils.booleanOption(argv.json);
+		const xmlArg = ScriptUtils.booleanOption(argv.xml);
+		var formatter = jsonArg ? jsonFormat : xmlArg ? xmlFormat : plainFormat;
 		var r = yield runTests(title, argv, formatter);
-		console.log(r.output);
+		console.log(ScriptUtils.booleanOption(argv.json) ? JSON.stringify(r.output) : r.output);
 		if (argv.check) {
 			process.exit(r.exitCode);
 		}

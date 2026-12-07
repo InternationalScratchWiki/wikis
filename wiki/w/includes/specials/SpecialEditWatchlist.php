@@ -1,57 +1,39 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use EditWatchlistCheckboxSeriesField;
-use EditWatchlistNormalHTMLForm;
 use LogicException;
 use MediaWiki\Cache\GenderCache;
-use MediaWiki\Cache\LinkBatchFactory;
 use MediaWiki\Deferred\DeferredUpdates;
+use MediaWiki\Exception\UserNotLoggedIn;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\HTMLForm\OOUIHTMLForm;
-use MediaWiki\Linker\LinkRenderer;
-use MediaWiki\Linker\LinkTarget;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\LinkBatchFactory;
+use MediaWiki\Page\PageReference;
+use MediaWiki\Page\PageReferenceValue;
 use MediaWiki\Page\WikiPageFactory;
-use MediaWiki\Parser\Parser;
-use MediaWiki\Parser\ParserOutput;
-use MediaWiki\Parser\ParserOutputFlags;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\SpecialPage\UnlistedSpecialPage;
-use MediaWiki\Status\Status;
+use MediaWiki\Specials\Pager\EditWatchlistPager;
 use MediaWiki\Title\MalformedTitleException;
 use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleParser;
-use MediaWiki\Title\TitleValue;
-use MediaWiki\Watchlist\WatchedItemStore;
 use MediaWiki\Watchlist\WatchedItemStoreInterface;
+use MediaWiki\Watchlist\WatchlistLabelStore;
 use MediaWiki\Watchlist\WatchlistManager;
-use UserNotLoggedIn;
-use Wikimedia\Parsoid\Core\SectionMetadata;
-use Wikimedia\Parsoid\Core\TOCData;
+use MediaWiki\Watchlist\WatchlistSpecialPage;
+use Wikimedia\Codex\Component\HtmlSnippet;
+use Wikimedia\Codex\Localization\MediaWikiLocalization;
+use Wikimedia\Codex\Utility\Codex;
 
 /**
  * Users can edit their watchlist via this page.
@@ -61,65 +43,80 @@ use Wikimedia\Parsoid\Core\TOCData;
  * @author Rob Church <robchur@gmail.com>
  */
 class SpecialEditWatchlist extends UnlistedSpecialPage {
+
+	use WatchlistSpecialPage;
+
 	/**
 	 * Editing modes. EDIT_CLEAR is no longer used; the "Clear" link scared people
 	 * too much. Now it's passed on to the raw editor, from which it's very easy to clear.
 	 */
 	public const EDIT_CLEAR = 1;
 	public const EDIT_RAW = 2;
-	public const EDIT_NORMAL = 3;
+	public const EDIT = 3;
 	public const VIEW = 4;
+
+	public const WL_ITEM_CHECKBOX_NAME = 'wpTitles';
 
 	/** @var string|null */
 	protected $successMessage;
-
-	/** @var TOCData */
-	protected $tocData;
 
 	/** @var array[] */
 	private $badItems = [];
 
 	private TitleParser $titleParser;
 	private WatchedItemStoreInterface $watchedItemStore;
+	private WatchlistLabelStore $watchlistLabelStore;
 	private GenderCache $genderCache;
-	private LinkBatchFactory $linkBatchFactory;
+	protected LinkBatchFactory $linkBatchFactory;
 	private NamespaceInfo $nsInfo;
 	private WikiPageFactory $wikiPageFactory;
 	private WatchlistManager $watchlistManager;
+	protected EditWatchlistPager $pager;
 
-	/** @var int|false where the value is one of the EDIT_ prefixed constants (e.g. EDIT_NORMAL) */
-	private $currentMode;
-
-	/**
-	 * @param WatchedItemStoreInterface|null $watchedItemStore
-	 * @param TitleParser|null $titleParser
-	 * @param GenderCache|null $genderCache
-	 * @param LinkBatchFactory|null $linkBatchFactory
-	 * @param NamespaceInfo|null $nsInfo
-	 * @param WikiPageFactory|null $wikiPageFactory
-	 * @param WatchlistManager|null $watchlistManager
-	 */
 	public function __construct(
 		?WatchedItemStoreInterface $watchedItemStore = null,
+		?WatchlistLabelStore $watchlistLabelStore = null,
 		?TitleParser $titleParser = null,
 		?GenderCache $genderCache = null,
 		?LinkBatchFactory $linkBatchFactory = null,
 		?NamespaceInfo $nsInfo = null,
 		?WikiPageFactory $wikiPageFactory = null,
-		?WatchlistManager $watchlistManager = null
+		?WatchlistManager $watchlistManager = null,
 	) {
-		parent::__construct( 'EditWatchlist', 'editmywatchlist' );
+		parent::__construct( 'EditWatchlist' );
 		// This class is extended and therefor fallback to global state - T266065
 		$services = MediaWikiServices::getInstance();
 		$this->watchedItemStore = $watchedItemStore ?? $services->getWatchedItemStore();
+		$this->watchlistLabelStore = $watchlistLabelStore ?? $services->getWatchlistLabelStore();
 		$this->titleParser = $titleParser ?? $services->getTitleParser();
 		$this->genderCache = $genderCache ?? $services->getGenderCache();
 		$this->linkBatchFactory = $linkBatchFactory ?? $services->getLinkBatchFactory();
 		$this->nsInfo = $nsInfo ?? $services->getNamespaceInfo();
 		$this->wikiPageFactory = $wikiPageFactory ?? $services->getWikiPageFactory();
 		$this->watchlistManager = $watchlistManager ?? $services->getWatchlistManager();
+		$this->pager = $this->getDefaultPager(
+			(bool)$services->getMainConfig()->get( MainConfigNames::WatchlistExpiry )
+		);
 	}
 
+	/** @inheritDoc */
+	public function getRestriction(): string {
+		return 'editmywatchlist';
+	}
+
+	private function getDefaultPager( bool $expiryEnabled ): EditWatchlistPager {
+		return new EditWatchlistPager(
+			$this->getContext(),
+			$this->getPageTitle(),
+			$this->watchedItemStore,
+			$this->nsInfo,
+			$this->linkBatchFactory,
+			$this->getHookRunner(),
+			$expiryEnabled,
+		);
+	}
+
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
@@ -147,11 +144,24 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 		$this->outputHeader();
 		$out->addModuleStyles( [
 			'mediawiki.interface.helpers.styles',
-			'mediawiki.special'
+			'mediawiki.special.watchlistedit.styles',
 		] );
-		$out->addModules( [ 'mediawiki.special.watchlist' ] );
+		$out->addModules( [ 'mediawiki.special.watchlistedit' ] );
+		if ( $this->getConfig()->get( MainConfigNames::EnableWatchlistLabels ) ) {
+			$watchlistLabels = array_map(
+				static fn ( $label ) => [ 'id' => $label->getId(), 'name' => $label->getName() ],
+				$this->watchlistLabelStore->loadAllForUser( $this->getUser() )
+			);
+			$out->addJsConfigVars( 'watchlistLabels', $watchlistLabels );
+			if ( !$watchlistLabels ) {
+				$out->addJsConfigVars(
+					'SpecialWatchlistLabelsTitle',
+					SpecialPage::getTitleFor( 'WatchlistLabels' )->getFullText()
+				);
+			}
+		}
 
-		$mode = self::getMode( $this->getRequest(), $mode, self::EDIT_NORMAL );
+		$mode = self::getMode( $this->getRequest(), $mode, self::EDIT );
 		$this->currentMode = $mode;
 		$this->outputSubtitle();
 
@@ -177,7 +187,7 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 				}
 				break;
 
-			case self::EDIT_NORMAL:
+			case self::EDIT:
 			default:
 				$this->executeViewEditWatchlist();
 				break;
@@ -185,72 +195,141 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 	}
 
 	/**
-	 * Renders a subheader on the watchlist page.
+	 * @return HTMLForm
 	 */
-	protected function outputSubtitle() {
-		$out = $this->getOutput();
-		$skin = $this->getSkin();
-		// For legacy skins render the tabs in the subtitle
-		$subpageSubtitle = $skin->supportsMenu( 'associated-pages' ) ? '' :
-			' ' .
-				self::buildTools(
-					null,
-					$this->getLinkRenderer(),
-					$this->currentMode
-				);
-		$out->addSubtitle(
-			Html::element(
-				'span',
-				[
-					'class' => 'mw-watchlist-owner'
-				],
-				// Previously the watchlistfor2 message took 2 parameters.
-				// It now only takes 1 so empty string is passed.
-				// Empty string parameter can be removed when all messages
-				// are updated to not use $2
-				$this->msg( 'watchlistfor2', $this->getUser()->getName(), '' )->text()
-			) . $subpageSubtitle
-		);
-	}
-
-	/**
-	 * @inheritDoc
-	 */
-	public function getAssociatedNavigationLinks() {
-		return SpecialWatchlist::WATCHLIST_TAB_PATHS;
-	}
-
-	/**
-	 * @inheritDoc
-	 */
-	public function getShortDescription( string $path = '' ): string {
-		return SpecialWatchlist::getShortDescriptionHelper( $this, $path );
+	private function createWatchlistFilterForm(): HTMLForm {
+		$filterFormDescriptor = [
+			'search' => [
+				'type' => 'text',
+				'name' => 'search',
+				'id' => 'watchlist-search',
+				'label-message' => 'watchlistedit-search-label',
+				'placeholder-message' => 'watchlistedit-search-placeholder',
+				'default' => '',
+			],
+			'namespace' => [
+				'type' => 'namespaceselect',
+				'name' => 'namespace',
+				'id' => 'namespace-selector',
+				'label-message' => 'namespace',
+				'all' => '',
+				'default' => '',
+				'include' => array_merge( array_values( $this->nsInfo->getSubjectNamespaces() ) ),
+			],
+		];
+		$filterForm = HTMLForm::factory( 'codex', $filterFormDescriptor, $this->getContext() );
+		$filterForm
+			->setMethod( 'get' )
+			->setId( 'watchlist-filter-form' )
+			->setTitle( $this->getPageTitle() )
+			->setSubmitTextMsg( 'allpagessubmit' );
+		if ( $this->getRequest()->getInt( 'limit' ) ) {
+			$filterForm->addHiddenField( 'limit', $this->getRequest()->getInt( 'limit' ) );
+		}
+		return $filterForm->prepareForm();
 	}
 
 	/**
 	 * Executes an edit mode for the watchlist view, from which you can manage your watchlist
 	 */
 	protected function executeViewEditWatchlist() {
-		$out = $this->getOutput();
-		$out->setPageTitleMsg( $this->msg( 'watchlistedit-normal-title' ) );
+		$output = $this->getOutput();
+		$output->setPageTitleMsg( $this->msg( 'watchlistedit-normal-title' ) );
 
-		$form = $this->getNormalForm();
-		$form->prepareForm();
-
-		$result = $form->tryAuthorizedSubmit();
-		if ( $result === true || ( $result instanceof Status && $result->isGood() ) ) {
-			$out->addHTML( $this->successMessage );
-			$out->addReturnTo( SpecialPage::getTitleFor( 'Watchlist' ) );
-			return;
+		if ( $this->getRequest()->wasPosted() ) {
+			$this->handleEditWatchlistFormSubmission();
 		}
 
-		$pout = new ParserOutput;
-		$pout->setTOCData( $this->tocData );
-		$pout->setOutputFlag( ParserOutputFlags::SHOW_TOC );
-		$pout->setRawText( Parser::TOC_PLACEHOLDER );
-		$out->addParserOutput( $pout );
+		$this->createWatchlistFilterForm()->displayForm( '' );
+		$output->addHTML( $this->pager->getBody() );
+	}
 
-		$form->displayForm( $result );
+	/**
+	 * @return void
+	 */
+	private function handleEditWatchlistFormSubmission(): void {
+		if ( ( new HTMLForm( [], $this->getContext() ) )->requestIsAuthorized() ) {
+			$action = $this->getRequest()->getText( 'watchlistlabels-action', 'unwatch' );
+			switch ( $action ) {
+				case 'assign':
+					$this->assignLabelsFromFormSubmission();
+					break;
+				case 'unassign':
+					$this->unassignLabelsFromFormSubmission();
+					break;
+				case 'unwatch':
+					$this->unwatchItemsFromFormSubmission();
+			}
+
+		}
+	}
+
+	private function unwatchItemsFromFormSubmission() {
+		$removed = [];
+		$titles = $this->getRequest()->getArray( self::WL_ITEM_CHECKBOX_NAME );
+		if ( is_array( $titles ) ) {
+			$this->unwatchTitles( $titles );
+			$removed = array_merge( $removed, $titles );
+		}
+		if ( count( $removed ) > 0 ) {
+			$successMessage = Html::rawElement(
+				'div', [],
+				$this->msg( 'watchlistedit-normal-done' )
+					->numParams( count( $removed ) )->parse()
+			);
+			$successMessage .= $this->titlesAsHtmlListString( $removed );
+			$this->displayFormSubmitSuccessMessage( $successMessage );
+		}
+	}
+
+	private function assignLabelsFromFormSubmission() {
+		$titlesAndLabels = $this->getTitlesAndLabelsFromRequest();
+		if ( $titlesAndLabels !== null ) {
+			$this->watchedItemStore->addLabels(
+				$this->getUser(), $titlesAndLabels["titles"], $titlesAndLabels["labels"]
+			);
+			$this->displayFormSubmitSuccessMessage(
+				$this->msg( 'watchlistlabels-assign-labels-done' )
+					// Halve title count because both subject and talk pages are labelled.
+					->numParams( count( $titlesAndLabels["labels"] ), count( $titlesAndLabels["titles"] ) / 2 )->parse()
+			);
+		}
+	}
+
+	private function unassignLabelsFromFormSubmission() {
+		$titlesAndLabels = $this->getTitlesAndLabelsFromRequest();
+		if ( $titlesAndLabels !== null ) {
+			$this->watchedItemStore->removeLabels(
+				$this->getUser(), $titlesAndLabels["titles"], $titlesAndLabels["labels"]
+			);
+			$this->displayFormSubmitSuccessMessage(
+				$this->msg( 'watchlistlabels-unassign-labels-done' )
+					// Halve title count because both subject and talk pages are labelled.
+					->numParams( count( $titlesAndLabels["labels"] ), count( $titlesAndLabels["titles"] ) / 2 )->parse()
+			);
+		}
+	}
+
+	private function getTitlesAndLabelsFromRequest(): ?array {
+		$titleStrings = $this->getRequest()->getArray( self::WL_ITEM_CHECKBOX_NAME );
+		$labels = $this->getRequest()->getArray( 'watchlistlabels' );
+		if ( is_array( $titleStrings ) && count( $titleStrings ) > 0 && is_array( $labels ) && count( $labels ) > 0 ) {
+			$titles = $this->getExpandedTargets( $titleStrings );
+			if ( count( $titles ) > 0 ) {
+				return [ "titles" => $titles, "labels" => $labels ];
+			}
+		}
+		return null;
+	}
+
+	private function displayFormSubmitSuccessMessage( string $successMessage ) {
+		$output = $this->getOutput();
+		$msgHtml = ( new Codex( new MediaWikiLocalization( $this->getContext() ) ) )->message()
+			->setType( 'success' )
+			->setContentHtml( new HtmlSnippet( $successMessage ) )
+			->build()
+			->getHtml();
+		$output->addHTML( $msgHtml );
 	}
 
 	/**
@@ -273,7 +352,7 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 	 * (prefixed) strings; unwatchable titles are ignored
 	 *
 	 * @param string $list
-	 * @return array
+	 * @return string[]
 	 */
 	private function extractTitles( $list ) {
 		$list = explode( "\n", trim( $list ) );
@@ -282,7 +361,7 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 
 		foreach ( $list as $text ) {
 			$text = trim( $text );
-			if ( strlen( $text ) > 0 ) {
+			if ( $text !== '' ) {
 				$title = Title::newFromText( $text );
 				if ( $title instanceof Title && $this->watchlistManager->isWatchable( $title ) ) {
 					$titles[] = $title;
@@ -301,9 +380,13 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 		return array_unique( $list );
 	}
 
-	public function submitRaw( $data ) {
+	/**
+	 * @param array $data
+	 * @return bool
+	 */
+	private function submitRaw( $data ) {
 		$wanted = $this->extractTitles( $data['Titles'] );
-		$current = $this->getWatchlist();
+		$current = $this->getWatchlistFull();
 
 		if ( count( $wanted ) > 0 ) {
 			$toWatch = array_diff( $wanted, $current );
@@ -320,13 +403,13 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 			if ( $toWatch ) {
 				$this->successMessage .= ' ' . $this->msg( 'watchlistedit-raw-added' )
 					->numParams( count( $toWatch ) )->parse();
-				$this->showTitles( $toWatch, $this->successMessage );
+				$this->appendTitlesToString( $toWatch, $this->successMessage );
 			}
 
 			if ( $toUnwatch ) {
 				$this->successMessage .= ' ' . $this->msg( 'watchlistedit-raw-removed' )
 					->numParams( count( $toUnwatch ) )->parse();
-				$this->showTitles( $toUnwatch, $this->successMessage );
+				$this->appendTitlesToString( $toUnwatch, $this->successMessage );
 			}
 		} else {
 			if ( !$current ) {
@@ -334,7 +417,7 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 			}
 
 			$this->clearUserWatchedItems( 'raw' );
-			$this->showTitles( $current, $this->successMessage );
+			$this->appendTitlesToString( $current, $this->successMessage );
 		}
 
 		return true;
@@ -343,10 +426,9 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 	/**
 	 * Handler for the clear form submission
 	 *
-	 * @param array $data
 	 * @return bool
 	 */
-	public function submitClear( $data ): bool {
+	private function submitClear(): bool {
 		$this->clearUserWatchedItems( 'clear' );
 		return true;
 	}
@@ -371,7 +453,7 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 	 * @param string $messageFor 'raw' or 'clear'
 	 */
 	private function clearUserWatchedItemsNow( string $messageFor ): void {
-		$current = $this->getWatchlist();
+		$current = $this->getWatchlistFull();
 		if ( !$this->watchedItemStore->clearUserWatchedItems( $this->getUser() ) ) {
 			throw new LogicException(
 				__METHOD__ . ' should only be called when able to clear synchronously'
@@ -383,7 +465,7 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 		$this->successMessage .= ' ' . $this->msg( 'watchlistedit-' . $messageFor . '-removed' )
 				->numParams( count( $current ) )->parse();
 		$this->getUser()->invalidateCache();
-		$this->showTitles( $current, $this->successMessage );
+		$this->appendTitlesToString( $current, $this->successMessage );
 	}
 
 	/**
@@ -395,22 +477,27 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 	}
 
 	/**
-	 * Print out a list of linked titles
-	 *
-	 * $titles can be an array of strings or Title objects; the former
-	 * is preferred, since Titles are very memory-heavy
+	 * Transform a list of titles to a html list, and append to the passed-by-ref input string
 	 *
 	 * @param array $titles Array of strings, or Title objects
-	 * @param string &$output
+	 * @param string &$string
 	 */
-	private function showTitles( $titles, &$output ) {
+	private function appendTitlesToString( array $titles, string &$string ) {
+		$string .= $this->titlesAsHtmlListString( $titles ) . "\n";
+	}
+
+	/**
+	 * Transform a list of linked titles to a html list
+	 *
+	 * @param array $titles Array of strings, or Title objects
+	 */
+	private function titlesAsHtmlListString( array $titles ): string {
+		if ( count( $titles ) >= 100 ) {
+			return $this->msg( 'watchlistedit-too-many' )->parse();
+		}
 		$talk = $this->msg( 'talkpagelinktext' )->text();
 		// Do a batch existence check
 		$batch = $this->linkBatchFactory->newLinkBatch();
-		if ( count( $titles ) >= 100 ) {
-			$output = $this->msg( 'watchlistedit-too-many' )->parse();
-			return;
-		}
 		foreach ( $titles as $title ) {
 			if ( !$title instanceof Title ) {
 				$title = Title::newFromText( $title );
@@ -425,7 +512,7 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 		$batch->execute();
 
 		// Print out the list
-		$output .= "<ul>\n";
+		$string = "<ul>\n";
 
 		$linkRenderer = $this->getLinkRenderer();
 		foreach ( $titles as $title ) {
@@ -434,7 +521,7 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 			}
 
 			if ( $title instanceof Title ) {
-				$output .= '<li>' .
+				$string .= '<li>' .
 					$linkRenderer->makeLink( $title ) . ' ' .
 					$this->msg( 'parentheses' )->rawParams(
 						$linkRenderer->makeLink( $title->getTalkPage(), $talk )
@@ -443,23 +530,22 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 			}
 		}
 
-		$output .= "</ul>\n";
+		$string .= "</ul>\n";
+		return $string;
 	}
 
 	/**
-	 * Prepare a list of titles on a user's watchlist (excluding talk pages)
+	 * Prepare a list of ALL titles on a user's watchlist (excluding talk pages)
 	 * and return an array of (prefixed) strings
 	 *
 	 * @return array
 	 */
-	private function getWatchlist() {
+	private function getWatchlistFull(): array {
 		$list = [];
-
 		$watchedItems = $this->watchedItemStore->getWatchedItemsForUser(
 			$this->getUser(),
 			[ 'forWrite' => $this->getRequest()->wasPosted() ]
 		);
-
 		if ( $watchedItems ) {
 			/** @var Title[] $titles */
 			$titles = [];
@@ -474,52 +560,13 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 					$titles[] = $title;
 				}
 			}
-
 			$this->genderCache->doTitlesArray( $titles );
-
 			foreach ( $titles as $title ) {
 				$list[] = $title->getPrefixedText();
 			}
 		}
-
 		$this->cleanupWatchlist();
-
 		return $list;
-	}
-
-	/**
-	 * Get a list of titles on a user's watchlist, excluding talk pages,
-	 * and return as a two-dimensional array with namespace and title.
-	 *
-	 * @return array
-	 */
-	protected function getWatchlistInfo() {
-		$titles = [];
-		$options = [ 'sort' => WatchedItemStore::SORT_ASC ];
-
-		if ( $this->getConfig()->get( MainConfigNames::WatchlistExpiry ) ) {
-			$options[ 'sortByExpiry'] = true;
-		}
-
-		$watchedItems = $this->watchedItemStore->getWatchedItemsForUser(
-			$this->getUser(), $options
-		);
-
-		$lb = $this->linkBatchFactory->newLinkBatch();
-		$context = $this->getContext();
-
-		foreach ( $watchedItems as $watchedItem ) {
-			$namespace = $watchedItem->getTarget()->getNamespace();
-			$dbKey = $watchedItem->getTarget()->getDBkey();
-			$lb->add( $namespace, $dbKey );
-			if ( !$this->nsInfo->isTalk( $namespace ) ) {
-				$titles[$namespace][$dbKey] = $watchedItem->getExpiryInDaysText( $context );
-			}
-		}
-
-		$lb->execute();
-
-		return $titles;
 	}
 
 	/**
@@ -580,7 +627,7 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 	/**
 	 * Add a list of targets to a user's watchlist
 	 *
-	 * @param string[]|LinkTarget[] $targets
+	 * @param string[] $targets
 	 */
 	private function watchTitles( array $targets ): void {
 		if ( $targets &&
@@ -598,7 +645,7 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 	 * $titles can be an array of strings or Title objects; the former
 	 * is preferred, since Titles are very memory-heavy
 	 *
-	 * @param string[]|LinkTarget[] $targets
+	 * @param string[] $targets
 	 */
 	private function unwatchTitles( array $targets ): void {
 		if ( $targets &&
@@ -613,13 +660,11 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 	/**
 	 * @param string $action
 	 *   Can be "Watch" or "Unwatch"
-	 * @param string[]|LinkTarget[] $targets
+	 * @param string[] $targets
 	 */
 	private function runWatchUnwatchCompleteHook( string $action, array $targets ): void {
 		foreach ( $targets as $target ) {
-			$title = $target instanceof LinkTarget ?
-				Title::newFromLinkTarget( $target ) :
-				Title::newFromText( $target );
+			$title = Title::newFromText( $target );
 			$page = $this->wikiPageFactory->newFromTitle( $title );
 			$user = $this->getUser();
 			if ( $action === 'Watch' ) {
@@ -631,204 +676,32 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 	}
 
 	/**
-	 * @param string[]|LinkTarget[] $targets
-	 * @return TitleValue[]
+	 * @param string[] $targets
+	 * @return PageReference[]
 	 */
 	private function getExpandedTargets( array $targets ) {
 		$expandedTargets = [];
 		foreach ( $targets as $target ) {
-			if ( !$target instanceof LinkTarget ) {
-				try {
-					$target = $this->titleParser->parseTitle( $target, NS_MAIN );
-				} catch ( MalformedTitleException $e ) {
-					continue;
-				}
+			try {
+				$target = $this->titleParser->parseTitle( $target, NS_MAIN );
+			} catch ( MalformedTitleException ) {
+				continue;
 			}
 
 			$ns = $target->getNamespace();
 			$dbKey = $target->getDBkey();
 			$expandedTargets[] =
-				new TitleValue( $this->nsInfo->getSubject( $ns ), $dbKey );
+				PageReferenceValue::localReference(
+					$this->nsInfo->getSubject( $ns ),
+					$dbKey
+				);
 			$expandedTargets[] =
-				new TitleValue( $this->nsInfo->getTalk( $ns ), $dbKey );
+				PageReferenceValue::localReference(
+					$this->nsInfo->getTalk( $ns ),
+					$dbKey
+				);
 		}
 		return $expandedTargets;
-	}
-
-	public function submitNormal( $data ) {
-		$removed = [];
-
-		foreach ( $data as $titles ) {
-			// ignore the 'check all' checkbox, which is a boolean value
-			if ( is_array( $titles ) ) {
-				$this->unwatchTitles( $titles );
-				$removed = array_merge( $removed, $titles );
-			}
-		}
-
-		if ( count( $removed ) > 0 ) {
-			$this->successMessage = $this->msg( 'watchlistedit-normal-done'
-			)->numParams( count( $removed ) )->parse();
-			$this->showTitles( $removed, $this->successMessage );
-
-			return true;
-		} else {
-			return false;
-		}
-	}
-
-	/**
-	 * Get the standard watchlist editing form
-	 *
-	 * @return HTMLForm
-	 */
-	protected function getNormalForm() {
-		$fields = [];
-		$count = 0;
-
-		// Allow subscribers to manipulate the list of watched pages (or use it
-		// to preload lots of details at once)
-		$watchlistInfo = $this->getWatchlistInfo();
-		$this->getHookRunner()->onWatchlistEditorBeforeFormRender( $watchlistInfo );
-
-		foreach ( $watchlistInfo as $namespace => $pages ) {
-			$options = [];
-			foreach ( $pages as $dbkey => $expiryDaysText ) {
-				$title = Title::makeTitleSafe( $namespace, $dbkey );
-
-				if ( $this->checkTitle( $title, $namespace, $dbkey ) ) {
-					$text = $this->buildRemoveLine( $title, $expiryDaysText );
-					$options[$text] = $title->getPrefixedText();
-					$count++;
-				}
-			}
-
-			// checkTitle can filter some options out, avoid empty sections
-			if ( count( $options ) > 0 ) {
-				// add a checkbox to select all entries in namespace
-				$fields['CheckAllNs' . $namespace] = [
-					'cssclass' => 'mw-watchlistedit-checkall',
-					'type' => 'check',
-					'section' => "ns$namespace",
-					'label' => $this->msg( 'watchlistedit-normal-check-all' )->text()
-				];
-
-				$fields['TitlesNs' . $namespace] = [
-					'cssclass' => 'mw-watchlistedit-check',
-					'class' => EditWatchlistCheckboxSeriesField::class,
-					'options' => $options,
-					'section' => "ns$namespace",
-				];
-			}
-		}
-		$this->cleanupWatchlist();
-
-		$this->tocData = new TOCData();
-		if ( count( $fields ) > 1 && $count > 30 ) {
-			$tocLength = 0;
-			$contLang = $this->getContentLanguage();
-			foreach ( $fields as $key => $data ) {
-				// ignore the 'check all'  field
-				if ( str_starts_with( $key, 'CheckAllNs' ) ) {
-					continue;
-				}
-				# strip out the 'ns' prefix from the section name:
-				$ns = (int)substr( $data['section'], 2 );
-				$nsText = ( $ns === NS_MAIN )
-					? $this->msg( 'blanknamespace' )->text()
-					: $contLang->getFormattedNsText( $ns );
-				$anchor = "editwatchlist-{$data['section']}";
-				++$tocLength;
-				$this->tocData->addSection( new SectionMetadata(
-					1,
-					// This is supposed to be the heading level, e.g. 2 for a <h2> tag,
-					// but this page uses <legend> tags for the headings, so use a fake value
-					99,
-					htmlspecialchars( $nsText ),
-					$this->getLanguage()->formatNum( $tocLength ),
-					(string)$tocLength,
-					null,
-					null,
-					$anchor,
-					$anchor
-				) );
-			}
-		}
-
-		$form = new EditWatchlistNormalHTMLForm( $fields, $this->getContext() );
-		$form->setTitle( $this->getPageTitle() ); // Remove subpage
-		$form->setSubmitTextMsg( 'watchlistedit-normal-submit' );
-		$form->setSubmitDestructive();
-		# Used message keys:
-		# 'accesskey-watchlistedit-normal-submit', 'tooltip-watchlistedit-normal-submit'
-		$form->setSubmitTooltip( 'watchlistedit-normal-submit' );
-		$form->setWrapperLegendMsg( 'watchlistedit-normal-legend' );
-		$form->addHeaderHtml( $this->msg( 'watchlistedit-normal-explain' )->parse() );
-		$form->setSubmitCallback( [ $this, 'submitNormal' ] );
-
-		return $form;
-	}
-
-	/**
-	 * Build the label for a checkbox, with a link to the title, and various additional bits
-	 *
-	 * @param Title $title
-	 * @param string $expiryDaysText message shows the number of days a title has remaining in a user's watchlist.
-	 *               If this param is not empty then include a message that states the time remaining in a watchlist.
-	 * @return string
-	 */
-	private function buildRemoveLine( $title, string $expiryDaysText = '' ): string {
-		$linkRenderer = $this->getLinkRenderer();
-		$link = $linkRenderer->makeLink( $title );
-
-		$tools = [];
-		$tools['talk'] = $linkRenderer->makeLink(
-			$title->getTalkPage(),
-			$this->msg( 'talkpagelinktext' )->text()
-		);
-
-		if ( $title->exists() ) {
-			$tools['history'] = $linkRenderer->makeKnownLink(
-				$title,
-				$this->msg( 'history_small' )->text(),
-				[],
-				[ 'action' => 'history' ]
-			);
-		}
-
-		if ( $title->getNamespace() === NS_USER && !$title->isSubpage() ) {
-			$tools['contributions'] = $linkRenderer->makeKnownLink(
-				SpecialPage::getTitleFor( 'Contributions', $title->getText() ),
-				$this->msg( 'contribslink' )->text()
-			);
-		}
-
-		$this->getHookRunner()->onWatchlistEditorBuildRemoveLine(
-			$tools, $title, $title->isRedirect(), $this->getSkin(), $link );
-
-		if ( $title->isRedirect() ) {
-			// Linker already makes class mw-redirect, so this is redundant
-			$link = '<span class="watchlistredir">' . $link . '</span>';
-		}
-
-		$watchlistExpiringMessage = '';
-		if ( $this->getConfig()->get( MainConfigNames::WatchlistExpiry ) && $expiryDaysText ) {
-			$watchlistExpiringMessage = Html::element(
-				'span',
-				[ 'class' => 'mw-watchlistexpiry-msg' ],
-				$expiryDaysText
-			);
-		}
-
-		return $link . ' ' . Html::openElement( 'span', [ 'class' => 'mw-changeslist-links' ] ) .
-			implode(
-				'',
-				array_map( static function ( $tool ) {
-					return Html::rawElement( 'span', [], $tool );
-				}, $tools )
-			) .
-			Html::closeElement( 'span' ) .
-			$watchlistExpiringMessage;
 	}
 
 	/**
@@ -837,7 +710,7 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 	 * @return HTMLForm
 	 */
 	protected function getRawForm() {
-		$titles = implode( "\n", $this->getWatchlist() );
+		$titles = implode( "\n", $this->getWatchlistFull() );
 		$fields = [
 			'Titles' => [
 				'type' => 'textarea',
@@ -852,7 +725,7 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 		$form->setSubmitTooltip( 'watchlistedit-raw-submit' );
 		$form->setWrapperLegendMsg( 'watchlistedit-raw-legend' );
 		$form->addHeaderHtml( $this->msg( 'watchlistedit-raw-explain' )->parse() );
-		$form->setSubmitCallback( [ $this, 'submitRaw' ] );
+		$form->setSubmitCallback( $this->submitRaw( ... ) );
 
 		return $form;
 	}
@@ -870,7 +743,7 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 		$form->setSubmitTooltip( 'watchlistedit-clear-submit' );
 		$form->setWrapperLegendMsg( 'watchlistedit-clear-legend' );
 		$form->addHeaderHtml( $this->msg( 'watchlistedit-clear-explain' )->parse() );
-		$form->setSubmitCallback( [ $this, 'submitClear' ] );
+		$form->setSubmitCallback( $this->submitClear( ... ) );
 		$form->setSubmitDestructive();
 
 		return $form;
@@ -898,60 +771,15 @@ class SpecialEditWatchlist extends UnlistedSpecialPage {
 			case self::EDIT_RAW:
 				return self::EDIT_RAW;
 			case 'edit':
-			case self::EDIT_NORMAL:
-				return self::EDIT_NORMAL;
+			case self::EDIT:
+				return self::EDIT;
 			default:
 				return $defaultValue;
 		}
 	}
-
-	/**
-	 * Build a set of links for convenient navigation
-	 * between watchlist viewing and editing modes
-	 *
-	 * @param mixed $unused
-	 * @param LinkRenderer|null $linkRenderer
-	 * @param int|false $selectedMode result of self::getMode
-	 * @return string
-	 */
-	public static function buildTools( $unused, ?LinkRenderer $linkRenderer = null, $selectedMode = false ) {
-		if ( !$linkRenderer ) {
-			$linkRenderer = MediaWikiServices::getInstance()->getLinkRenderer();
-		}
-
-		$tools = [];
-		$modes = [
-			'view' => [ 'Watchlist', false, false ],
-			'edit' => [ 'EditWatchlist', false, self::EDIT_NORMAL ],
-			'raw' => [ 'EditWatchlist', 'raw', self::EDIT_RAW ],
-			'clear' => [ 'EditWatchlist', 'clear', self::EDIT_CLEAR ],
-		];
-
-		foreach ( $modes as $mode => $arr ) {
-			// can use messages 'watchlisttools-view', 'watchlisttools-edit', 'watchlisttools-raw'
-			$link = $linkRenderer->makeKnownLink(
-				SpecialPage::getTitleFor( $arr[0], $arr[1] ),
-				wfMessage( "watchlisttools-{$mode}" )->text()
-			);
-			$isSelected = $selectedMode === $arr[2];
-			$classes = [
-				'mw-watchlist-toollink',
-				'mw-watchlist-toollink-' . $mode,
-				$isSelected ? 'mw-watchlist-toollink-active' :
-					'mw-watchlist-toollink-inactive'
-			];
-			$tools[] = Html::rawElement( 'span', [
-				'class' => $classes,
-			], $link );
-		}
-
-		return Html::rawElement(
-			'span',
-			[ 'class' => 'mw-watchlist-toollinks mw-changeslist-links' ],
-			implode( '', $tools )
-		);
-	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialEditWatchlist::class, 'SpecialEditWatchlist' );
+// @codeCoverageIgnoreEnd

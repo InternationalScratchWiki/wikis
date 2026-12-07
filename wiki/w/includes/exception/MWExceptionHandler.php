@@ -1,30 +1,19 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Exception;
+
+use ErrorException;
 use MediaWiki\Debug\MWDebug;
 use MediaWiki\HookContainer\HookRunner;
-use MediaWiki\Json\FormatJson;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Request\WebRequest;
 use Psr\Log\LogLevel;
+use Throwable;
 use Wikimedia\NormalizedException\INormalizedException;
 use Wikimedia\Rdbms\DBError;
 use Wikimedia\Rdbms\DBQueryError;
@@ -106,22 +95,21 @@ class MWExceptionHandler {
 		//   Same as previous case, but more common to bubble to here instead of
 		//   caught locally because they tend to not be safe to recover from.
 		//   (e.g. argument TypeError, division by zero, etc.)
-		set_exception_handler( [ self::class, 'handleUncaughtException' ] );
+		set_exception_handler( self::handleUncaughtException( ... ) );
 
 		// This catches recoverable errors (e.g. PHP Notice, PHP Warning, PHP Error) that do not
 		// interrupt execution in any way. We log these in the background and then continue execution.
-		set_error_handler( [ self::class, 'handleError' ] );
+		set_error_handler( self::handleError( ... ) );
 
 		// This catches fatal errors for which no Throwable is thrown,
 		// including Out-Of-Memory and Timeout fatals.
 		// Reserve 16k of memory so we can report OOM fatals.
 		self::$reservedMemory = str_repeat( ' ', 16384 );
-		register_shutdown_function( [ self::class, 'handleFatalError' ] );
+		register_shutdown_function( self::handleFatalError( ... ) );
 	}
 
 	/**
 	 * Report a throwable to the user
-	 * @param Throwable $e
 	 */
 	protected static function report( Throwable $e ) {
 		try {
@@ -209,10 +197,7 @@ class MWExceptionHandler {
 		// Make sure we don't claim success on exit for CLI scripts (T177414)
 		if ( wfIsCLI() ) {
 			register_shutdown_function(
-				/**
-				 * @return never
-				 */
-				static function () {
+				static function (): never {
 					exit( 255 );
 				}
 			);
@@ -329,9 +314,7 @@ class MWExceptionHandler {
 		self::logError( $e, $severity, self::CAUGHT_BY_HANDLER );
 
 		// If $propagateErrors is true return false so PHP shows/logs the error normally.
-		// Ignore $propagateErrors if track_errors is set
-		// (which means someone is counting on regular PHP error handling behavior).
-		return !( self::$propagateErrors || ini_get( 'track_errors' ) );
+		return !self::$propagateErrors;
 	}
 
 	/**
@@ -346,16 +329,15 @@ class MWExceptionHandler {
 	 * Composer or other means.
 	 *
 	 * @since 1.25
-	 * @return bool Always returns false
 	 */
-	public static function handleFatalError() {
+	public static function handleFatalError(): void {
 		// Free reserved memory so that we have space to process OOM
 		// errors
 		self::$reservedMemory = null;
 
 		$lastError = error_get_last();
 		if ( $lastError === null ) {
-			return false;
+			return;
 		}
 
 		$level = $lastError['type'];
@@ -366,7 +348,7 @@ class MWExceptionHandler {
 		if ( !in_array( $level, self::FATAL_ERROR_TYPES ) ) {
 			// Only interested in fatal errors, others should have been
 			// handled by MWExceptionHandler::handleError
-			return false;
+			return;
 		}
 
 		$msgParts = [
@@ -395,8 +377,6 @@ TXT;
 		$e = new ErrorException( "PHP Fatal Error: {$message}", 0, $level, $file, $line );
 		$logger = LoggerFactory::getInstance( 'exception' );
 		$logger->error( $msg, self::getLogContext( $e, self::CAUGHT_BY_HANDLER ) );
-
-		return false;
 	}
 
 	/**
@@ -649,73 +629,6 @@ TXT;
 	}
 
 	/**
-	 * Serialize a Throwable object to JSON.
-	 *
-	 * The JSON object will have keys 'id', 'file', 'line', 'message', and
-	 * 'url'. These keys map to string values, with the exception of 'line',
-	 * which is a number, and 'url', which may be either a string URL or
-	 * null if the throwable did not occur in the context of serving a web
-	 * request.
-	 *
-	 * If $wgLogExceptionBacktrace is true, it will also have a 'backtrace'
-	 * key, mapped to the array return value of Throwable::getTrace, but with
-	 * each element in each frame's "args" array (if set) replaced with the
-	 * argument's class name (if the argument is an object) or type name (if
-	 * the argument is a PHP primitive).
-	 *
-	 * @par Sample JSON record ($wgLogExceptionBacktrace = false):
-	 * @code
-	 *  {
-	 *    "id": "c41fb419",
-	 *    "type": "Exception",
-	 *    "file": "/var/www/mediawiki/includes/cache/MessageCache.php",
-	 *    "line": 704,
-	 *    "message": "Example message",
-	 *    "url": "/wiki/Main_Page"
-	 *  }
-	 * @endcode
-	 *
-	 * @par Sample JSON record ($wgLogExceptionBacktrace = true):
-	 * @code
-	 *  {
-	 *    "id": "dc457938",
-	 *    "type": "Exception",
-	 *    "file": "/var/www/mediawiki/includes/cache/MessageCache.php",
-	 *    "line": 704,
-	 *    "message": "Example message",
-	 *    "url": "/wiki/Main_Page",
-	 *    "backtrace": [{
-	 *      "file": "/var/www/mediawiki/includes/OutputPage.php",
-	 *      "line": 80,
-	 *      "function": "get",
-	 *      "class": "MessageCache",
-	 *      "type": "->",
-	 *      "args": ["array"]
-	 *    }]
-	 *  }
-	 * @endcode
-	 *
-	 * @since 1.23
-	 * @param Throwable $e
-	 * @param bool $pretty Add non-significant whitespace to improve readability (default: false).
-	 * @param int $escaping Bitfield consisting of FormatJson::.*_OK class constants.
-	 * @param string $catcher CAUGHT_BY_* class constant indicating what caught the error
-	 * @return string|false JSON string if successful; false upon failure
-	 */
-	public static function jsonSerializeException(
-		Throwable $e,
-		$pretty = false,
-		$escaping = 0,
-		$catcher = self::CAUGHT_BY_OTHER
-	) {
-		return FormatJson::encode(
-			self::getStructuredExceptionData( $e, $catcher ),
-			$pretty,
-			$escaping
-		);
-	}
-
-	/**
 	 * Log a throwable to the exception log (if enabled).
 	 *
 	 * This method must not assume the throwable is an MWException,
@@ -741,12 +654,6 @@ TXT;
 				self::getLogNormalMessage( $e ),
 				$context
 			);
-
-			$json = self::jsonSerializeException( $e, false, FormatJson::ALL_OK, $catcher );
-			if ( $json !== false ) {
-				$logger = LoggerFactory::getInstance( 'exception-json' );
-				$logger->error( $json, [ 'private' => true ] );
-			}
 
 			self::callLogExceptionHook( $e, false );
 		}
@@ -808,8 +715,11 @@ TXT;
 
 			( new HookRunner( MediaWikiServices::getInstance()->getHookContainer() ) )
 				->onLogException( $e, $suppressed );
-		} catch ( RecursiveServiceDependencyException $e ) {
+		} catch ( RecursiveServiceDependencyException ) {
 			// An error from the HookContainer wiring will lead here (T379125)
 		}
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( MWExceptionHandler::class, 'MWExceptionHandler' );

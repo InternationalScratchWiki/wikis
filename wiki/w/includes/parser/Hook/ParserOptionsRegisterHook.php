@@ -1,12 +1,13 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Parser\Hook;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
  * Use the hook name "ParserOptionsRegister" to register handlers implementing this interface.
  *
  * @stable to implement
+ * @deprecated since 1.47 Use ParserOptionsDefaultsHook instead
  * @ingroup Hooks
  */
 interface ParserOptionsRegisterHook {
@@ -28,3 +29,6 @@ interface ParserOptionsRegisterHook {
 	 */
 	public function onParserOptionsRegister( &$defaults, &$inCacheKey, &$lazyLoad );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ParserOptionsRegisterHook::class, 'MediaWiki\\Hook\\ParserOptionsRegisterHook' );

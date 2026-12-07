@@ -2,26 +2,15 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
+use MediaWiki\Deferred\LinksUpdate\ImageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\PageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\TemplateLinksTable;
 use MediaWiki\Linker\LinksMigration;
 use MediaWiki\Title\Title;
 use Wikimedia\ParamValidator\ParamValidator;
@@ -35,17 +24,12 @@ use Wikimedia\ParamValidator\TypeDef\IntegerDef;
  *
  * @ingroup API
  */
-class ApiQueryBacklinks extends ApiQueryGeneratorBase {
+class ApiQueryBacklinks extends ApiQueryGeneratorBase implements ApiRestHybrid {
 
 	/**
 	 * @var Title
 	 */
 	private $rootTitle;
-
-	/**
-	 * @var LinksMigration
-	 */
-	private $linksMigration;
 
 	/** @var array */
 	private $params;
@@ -60,6 +44,8 @@ class ApiQueryBacklinks extends ApiQueryGeneratorBase {
 	private string $bl_table;
 	private string $bl_code;
 	private string $bl_title;
+	/** @var string|false */
+	private $virtual_domain;
 	private bool $hasNS;
 
 	/** @var string */
@@ -86,22 +72,29 @@ class ApiQueryBacklinks extends ApiQueryGeneratorBase {
 			'prefix' => 'pl',
 			'linktbl' => 'pagelinks',
 			'helpurl' => 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Backlinks',
+			'virtualdomain' => PageLinksTable::VIRTUAL_DOMAIN,
 		],
 		'embeddedin' => [
 			'code' => 'ei',
 			'prefix' => 'tl',
 			'linktbl' => 'templatelinks',
 			'helpurl' => 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Embeddedin',
+			'virtualdomain' => TemplateLinksTable::VIRTUAL_DOMAIN,
 		],
 		'imageusage' => [
 			'code' => 'iu',
 			'prefix' => 'il',
 			'linktbl' => 'imagelinks',
 			'helpurl' => 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Imageusage',
+			'virtualdomain' => ImageLinksTable::VIRTUAL_DOMAIN,
 		]
 	];
 
-	public function __construct( ApiQuery $query, string $moduleName, LinksMigration $linksMigration ) {
+	public function __construct(
+		ApiQuery $query,
+		string $moduleName,
+		private readonly LinksMigration $linksMigration,
+	) {
 		$settings = $this->backlinksSettings[$moduleName];
 		$prefix = $settings['prefix'];
 		$code = $settings['code'];
@@ -110,31 +103,28 @@ class ApiQueryBacklinks extends ApiQueryGeneratorBase {
 		parent::__construct( $query, $moduleName, $code );
 		$this->bl_table = $settings['linktbl'];
 		$this->hasNS = $moduleName !== 'imageusage';
-		$this->linksMigration = $linksMigration;
-		if ( isset( $this->linksMigration::$mapping[$this->bl_table] ) ) {
-			[ $this->bl_ns, $this->bl_title ] = $this->linksMigration->getTitleFields( $this->bl_table );
-		} else {
-			$this->bl_ns = $prefix . '_namespace';
-			if ( $this->hasNS ) {
-				$this->bl_title = $prefix . '_title';
-			} else {
-				$this->bl_title = $prefix . '_to';
-			}
-		}
+		[ $this->bl_ns, $this->bl_title ] = $this->linksMigration->getTitleFields( $this->bl_table );
 		$this->bl_from = $prefix . '_from';
 		$this->bl_from_ns = $prefix . '_from_namespace';
 		$this->bl_code = $code;
 		$this->helpUrl = $settings['helpurl'];
+		$this->virtual_domain = $settings['virtualdomain'];
+	}
+
+	public function initRestMode( ApiRestHelperContext $context ): ApiRestHelper {
+		return new ApiListRestHelper( $context, __DIR__ . '/Schema/Backlinks-item.json' );
 	}
 
 	public function execute() {
 		$this->run();
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		return 'public';
 	}
 
+	/** @inheritDoc */
 	public function executeGenerator( $resultPageSet ) {
 		$this->run( $resultPageSet );
 	}
@@ -153,16 +143,7 @@ class ApiQueryBacklinks extends ApiQueryGeneratorBase {
 		}
 		$this->addFields( [ 'page_is_redirect', 'from_ns' => 'page_namespace' ] );
 
-		if ( isset( $this->linksMigration::$mapping[$this->bl_table] ) ) {
-			$conds = $this->linksMigration->getLinksConditions( $this->bl_table, $this->rootTitle );
-			$this->addWhere( $conds );
-		} else {
-			$this->addWhereFld( $this->bl_title, $this->rootTitle->getDBkey() );
-			if ( $this->hasNS ) {
-				$this->addWhereFld( $this->bl_ns, $this->rootTitle->getNamespace() );
-			}
-		}
-
+		$this->addWhere( $this->linksMigration->getLinksConditions( $this->bl_table, $this->rootTitle ) );
 		$this->addWhereFld( $this->bl_from_ns, $this->params['namespace'] );
 
 		if ( count( $this->cont ) >= 2 ) {
@@ -196,7 +177,9 @@ class ApiQueryBacklinks extends ApiQueryGeneratorBase {
 		$this->addOption( 'ORDER BY', $orderBy );
 		$this->addOption( 'STRAIGHT_JOIN' );
 
+		$this->setVirtualDomain( $this->virtual_domain );
 		$res = $this->select( __METHOD__ );
+		$this->resetVirtualDomain();
 
 		if ( $resultPageSet === null ) {
 			$this->executeGenderCacheFromResultWrapper( $res, __METHOD__ );
@@ -244,15 +227,9 @@ class ApiQueryBacklinks extends ApiQueryGeneratorBase {
 	 */
 	private function runSecondQuery( $resultPageSet = null ) {
 		$db = $this->getDB();
-		if ( isset( $this->linksMigration::$mapping[$this->bl_table] ) ) {
-			$queryInfo = $this->linksMigration->getQueryInfo( $this->bl_table, $this->bl_table );
-			$this->addTables( $queryInfo['tables'] );
-			$this->addJoinConds( $queryInfo['joins'] );
-		} else {
-			$this->addTables( [ $this->bl_table ] );
-		}
-		$this->addTables( [ 'page' ] );
-		$this->addJoinConds( [ 'page' => [ 'JOIN', "{$this->bl_from}=page_id" ] ] );
+		$queryInfo = $this->linksMigration->getQueryInfo( $this->bl_table, $this->bl_table );
+		$this->addTables( [ ...$queryInfo['tables'], 'page' ] );
+		$this->addJoinConds( [ ...$queryInfo['joins'], 'page' => [ 'JOIN', "{$this->bl_from}=page_id" ] ] );
 
 		if ( $resultPageSet === null ) {
 			$this->addFields( [ 'page_id', 'page_title', 'page_namespace', 'page_is_redirect' ] );
@@ -491,7 +468,7 @@ class ApiQueryBacklinks extends ApiQueryGeneratorBase {
 				// It didn't fit. Add elements one by one until the
 				// result is full.
 				ksort( $this->resultArr );
-				// @phan-suppress-next-line PhanSuspiciousValueComparison
+				// @phan-suppress-next-line PhanRedundantValueComparison
 				if ( count( $this->cont ) >= 7 ) {
 					$startAt = $this->cont[6];
 				} else {
@@ -516,7 +493,7 @@ class ApiQueryBacklinks extends ApiQueryGeneratorBase {
 					$hasRedirs = false;
 					$redirLinks = isset( $arr['redirlinks'] ) ? (array)$arr['redirlinks'] : [];
 					ksort( $redirLinks );
-					// @phan-suppress-next-line PhanSuspiciousValueComparisonInLoop
+					// @phan-suppress-next-line PhanRedundantValueComparisonInLoop
 					if ( count( $this->cont ) >= 8 && $pageID == $startAt ) {
 						$redirStartAt = $this->cont[7];
 					} else {
@@ -560,6 +537,7 @@ class ApiQueryBacklinks extends ApiQueryGeneratorBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		$retval = [
 			'title' => [
@@ -605,6 +583,7 @@ class ApiQueryBacklinks extends ApiQueryGeneratorBase {
 		return $retval;
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		$title = Title::newMainPage()->getPrefixedText();
 		$mp = rawurlencode( $title );
@@ -632,6 +611,7 @@ class ApiQueryBacklinks extends ApiQueryGeneratorBase {
 		return $examples[$this->getModuleName()];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return $this->helpUrl;
 	}

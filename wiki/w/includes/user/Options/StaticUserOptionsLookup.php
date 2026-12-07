@@ -12,19 +12,14 @@ use Wikimedia\Rdbms\IDBAccessObject;
  */
 class StaticUserOptionsLookup extends UserOptionsLookup {
 
-	/** @var array[] */
-	private $userMap;
-
-	/** @var mixed[] */
-	private $defaults;
-
 	/**
 	 * @param array[] $userMap User options, username => [ option name => value ]
 	 * @param mixed[] $defaults Defaults for each option, option name => value
 	 */
-	public function __construct( array $userMap, array $defaults = [] ) {
-		$this->userMap = $userMap;
-		$this->defaults = $defaults;
+	public function __construct(
+		private readonly array $userMap,
+		private readonly array $defaults = [],
+	) {
 	}
 
 	/** @inheritDoc */
@@ -62,6 +57,15 @@ class StaticUserOptionsLookup extends UserOptionsLookup {
 			$userOptions += $this->defaults;
 		}
 		return $userOptions;
+	}
+
+	/** @inheritDoc */
+	public function getOptionBatchForUserNames( array $users, string $key ) {
+		$options = [];
+		foreach ( $users as $name ) {
+			$options[$name] = $this->userMap[$name][$key] ?? $this->defaults[$key] ?? '';
+		}
+		return $options;
 	}
 }
 

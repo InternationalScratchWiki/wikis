@@ -2,21 +2,7 @@
 /**
  * Copyright © 2016 Wikimedia Foundation and contributors
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @since 1.27
  */
@@ -34,15 +20,12 @@ use Wikimedia\ParamValidator\ParamValidator;
  */
 class ApiQueryAuthManagerInfo extends ApiQueryBase {
 
-	private AuthManager $authManager;
-
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
-		AuthManager $authManager
+		private readonly AuthManager $authManager,
 	) {
 		parent::__construct( $query, $moduleName, 'ami' );
-		$this->authManager = $authManager;
 	}
 
 	public function execute() {
@@ -78,7 +61,17 @@ class ApiQueryAuthManagerInfo extends ApiQueryBase {
 				];
 			}
 
-			$reqs = $this->authManager->getAuthenticationRequests( $action, $this->getUser() );
+			$options = [];
+			if ( $params['reauthenticate'] !== null ) {
+				if ( !$this->getUser()->isRegistered() ) {
+					$this->dieWithError( 'apierror-mustbeloggedin-reauthenticate' );
+				} elseif ( $action !== AuthManager::ACTION_LOGIN ) {
+					$this->dieWithError( $this->msg( 'apierror-invalidparammix-mustusewith',
+						'reauthenticate', 'requestsfor=login' ) );
+				}
+				$options['securityLevel'] = $params['reauthenticate'];
+			}
+			$reqs = $this->authManager->getAuthenticationRequests( $action, $this->getUser(), $options );
 
 			// Filter out blacklisted requests, depending on the action
 			switch ( $action ) {
@@ -100,10 +93,12 @@ class ApiQueryAuthManagerInfo extends ApiQueryBase {
 		$this->getResult()->addValue( [ 'query' ], $this->getModuleName(), $ret );
 	}
 
+	/** @inheritDoc */
 	public function isReadMode() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'securitysensitiveoperation' => null,
@@ -120,9 +115,13 @@ class ApiQueryAuthManagerInfo extends ApiQueryBase {
 					AuthManager::ACTION_UNLINK,
 				],
 			],
+			'reauthenticate' => [
+				ApiBase::PARAM_TYPE => 'string',
+			],
 		] + ApiAuthManagerHelper::getStandardParams( '', 'mergerequestfields', 'messageformat' );
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&meta=authmanagerinfo&amirequestsfor=' . urlencode( AuthManager::ACTION_LOGIN )
@@ -135,6 +134,7 @@ class ApiQueryAuthManagerInfo extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Authmanagerinfo';
 	}
