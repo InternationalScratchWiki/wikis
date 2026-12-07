@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Parser\Hook;
 
-use File;
+use MediaWiki\FileRepo\File\File;
 use MediaWiki\Parser\Parser;
 use MediaWiki\Title\Title;
 
@@ -28,3 +28,6 @@ interface ParserMakeImageParamsHook {
 	 */
 	public function onParserMakeImageParams( $title, $file, &$params, $parser );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ParserMakeImageParamsHook::class, 'MediaWiki\\Hook\\ParserMakeImageParamsHook' );

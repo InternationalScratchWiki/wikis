@@ -1,43 +1,29 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use LogEventsList;
-use LogPage;
-use ManualLogEntry;
 use MediaWiki\Api\ApiMessage;
 use MediaWiki\Content\IContentHandlerFactory;
 use MediaWiki\Context\IContextSource;
+use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
+use MediaWiki\Language\LanguageNameUtils;
 use MediaWiki\Language\RawMessage;
-use MediaWiki\Languages\LanguageNameUtils;
+use MediaWiki\Logging\LogEventsList;
+use MediaWiki\Logging\LogPage;
+use MediaWiki\Logging\ManualLogEntry;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Permissions\PermissionStatus;
+use MediaWiki\Search\SearchEngineFactory;
 use MediaWiki\SpecialPage\FormSpecialPage;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\MalformedTitleException;
 use MediaWiki\Title\Title;
-use MediaWiki\Xml\Xml;
-use SearchEngineFactory;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDatabase;
 
@@ -54,39 +40,32 @@ class SpecialPageLanguage extends FormSpecialPage {
 	 */
 	private $goToUrl;
 
-	private IContentHandlerFactory $contentHandlerFactory;
-	private LanguageNameUtils $languageNameUtils;
-	private IConnectionProvider $dbProvider;
-	private SearchEngineFactory $searchEngineFactory;
-
-	/**
-	 * @param IContentHandlerFactory $contentHandlerFactory
-	 * @param LanguageNameUtils $languageNameUtils
-	 * @param IConnectionProvider $dbProvider
-	 * @param SearchEngineFactory $searchEngineFactory
-	 */
 	public function __construct(
-		IContentHandlerFactory $contentHandlerFactory,
-		LanguageNameUtils $languageNameUtils,
-		IConnectionProvider $dbProvider,
-		SearchEngineFactory $searchEngineFactory
+		private readonly IContentHandlerFactory $contentHandlerFactory,
+		private readonly LanguageNameUtils $languageNameUtils,
+		private readonly IConnectionProvider $dbProvider,
+		private readonly SearchEngineFactory $searchEngineFactory,
 	) {
-		parent::__construct( 'PageLanguage', 'pagelang' );
-		$this->contentHandlerFactory = $contentHandlerFactory;
-		$this->languageNameUtils = $languageNameUtils;
-		$this->dbProvider = $dbProvider;
-		$this->searchEngineFactory = $searchEngineFactory;
+		parent::__construct( 'PageLanguage' );
 	}
 
+	/** @inheritDoc */
+	public function getRestriction(): string {
+		return 'pagelang';
+	}
+
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	protected function preHtml() {
 		$this->getOutput()->addModules( 'mediawiki.misc-authed-ooui' );
 		return parent::preHtml();
 	}
 
+	/** @inheritDoc */
 	protected function getFormFields() {
 		// Get default from the subpage of Special page
 		$defaultName = $this->par;
@@ -122,18 +101,11 @@ class SpecialPageLanguage extends FormSpecialPage {
 		];
 
 		// Building a language selector
-		$userLang = $this->getLanguage()->getCode();
-		$languages = $this->languageNameUtils->getLanguageNames( $userLang, LanguageNameUtils::SUPPORTED );
-		$options = [];
-		foreach ( $languages as $code => $name ) {
-			$options["$code - $name"] = $code;
-		}
-
 		$page['language'] = [
 			'id' => 'mw-pl-languageselector',
 			'cssclass' => 'mw-languageselector',
-			'type' => 'select',
-			'options' => $options,
+			'type' => 'language',
+			'useCodex' => true,
 			'label-message' => 'pagelang-language',
 			'default' => $title ?
 				$title->getPageLanguage()->getCode() :
@@ -149,6 +121,7 @@ class SpecialPageLanguage extends FormSpecialPage {
 		return $page;
 	}
 
+	/** @inheritDoc */
 	protected function postHtml() {
 		if ( $this->par ) {
 			return $this->showLogFragment( $this->par );
@@ -156,13 +129,15 @@ class SpecialPageLanguage extends FormSpecialPage {
 		return '';
 	}
 
+	/** @inheritDoc */
 	protected function getDisplayFormat() {
 		return 'ooui';
 	}
 
 	public function alterForm( HTMLForm $form ) {
 		$this->getHookRunner()->onLanguageSelector( $this->getOutput(), 'mw-languageselector' );
-		$form->setSubmitTextMsg( 'pagelang-submit' );
+		$form->setId( 'mw-pagelanguage-form' )
+			->setSubmitTextMsg( 'pagelang-submit' );
 	}
 
 	/**
@@ -271,14 +246,16 @@ class SpecialPageLanguage extends FormSpecialPage {
 		$logNew = $newLanguage ?: $defLang . '[def]';
 
 		// Writing new page language to database
-		$dbw->newUpdateQueryBuilder()
+		$pageUpdate = $dbw->newUpdateQueryBuilder()
 			->update( 'page' )
 			->set( [ 'page_lang' => $newLanguage ] )
 			->where( [
 				'page_id' => $pageId,
 				'page_lang' => $oldLanguage,
 			] )
-			->caller( __METHOD__ )->execute();
+			->caller( __METHOD__ );
+		$pageUpdate->execute();
+		MediaWikiServices::getInstance()->getLinkWriteDuplicator()->duplicate( $pageUpdate );
 
 		if ( !$dbw->affectedRows() ) {
 			return Status::newFatal( 'pagelang-db-failed' );
@@ -314,11 +291,11 @@ class SpecialPageLanguage extends FormSpecialPage {
 		$this->getOutput()->redirect( $this->goToUrl );
 	}
 
-	private function showLogFragment( $title ) {
+	private function showLogFragment( string $title ): string {
 		$moveLogPage = new LogPage( 'pagelang' );
-		$out1 = Xml::element( 'h2', null, $moveLogPage->getName()->text() );
+		$out1 = Html::element( 'h2', [], $moveLogPage->getName()->text() );
 		$out2 = '';
-		LogEventsList::showLogExtract( $out2, 'pagelang', $title );
+		LogEventsList::showLogExtract( $out2, 'pagelang', $title, '', [], $this->getContext() );
 		return $out1 . $out2;
 	}
 
@@ -334,13 +311,16 @@ class SpecialPageLanguage extends FormSpecialPage {
 		return $this->prefixSearchString( $search, $limit, $offset, $this->searchEngineFactory );
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'pagetools';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialPageLanguage::class, 'SpecialPageLanguage' );
+// @codeCoverageIgnoreEnd

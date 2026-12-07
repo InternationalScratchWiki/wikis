@@ -1,26 +1,21 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\EditPage\Constraint;
 
-use StatusValue;
+use MediaWiki\Logging\DatabaseLogEntry;
+use MediaWiki\Logging\LogFormatterFactory;
+use MediaWiki\Logging\LogPage;
+use MediaWiki\Message\Message;
+use MediaWiki\PageEdit\PageEditStatus;
+use MediaWiki\Title\Title;
+use Wikimedia\Message\MessageSpecifier;
+use Wikimedia\Message\MessageValue;
+use Wikimedia\Rdbms\IConnectionProvider;
+use Wikimedia\Rdbms\SelectQueryBuilder;
 
 /**
  * Make sure user doesn't accidentally recreate a page deleted after they started editing
@@ -29,36 +24,82 @@ use StatusValue;
  * @internal
  * @author DannyS712
  */
-class AccidentalRecreationConstraint implements IEditConstraint {
+class AccidentalRecreationConstraint extends EditConstraint {
 
-	private bool $deletedSinceLastEdit;
-	private bool $allowRecreation;
+	public function __construct(
+		private readonly IConnectionProvider $connectionProvider,
+		private readonly LogFormatterFactory $logFormatterFactory,
+		private readonly Title $title,
+		private readonly bool $allowRecreation,
+		private readonly ?string $startTime,
+		private readonly ?MessageSpecifier $submitButtonLabel,
+	) {
+	}
+
+	public function checkConstraint(): PageEditStatus {
+		if ( $this->allowRecreation ) {
+			return PageEditStatus::newGood();
+		}
+		$deletion = $this->getDeletionSinceLastEdit();
+		if ( $deletion ) {
+			if ( $this->submitButtonLabel ) {
+				$logFormatter = $this->logFormatterFactory->newFromEntry( $deletion );
+				$username = $deletion->isDeleted( LogPage::DELETED_USER )
+					? MessageValue::new( 'rev-deleted-user' )
+					: $deletion->getPerformerIdentity()->getName();
+				$commentHtml = $logFormatter->getComment();
+
+				return PageEditStatus::newGood( self::AS_ARTICLE_WAS_DELETED )
+					->setOK( false )
+					->warning(
+						$commentHtml === ''
+							? 'edit-constraint-confirmrecreate-noreason'
+							: 'edit-constraint-confirmrecreate',
+						$username,
+						Message::rawParam( $commentHtml ),
+						$this->submitButtonLabel,
+					);
+			} else {
+				return PageEditStatus::newGood( self::AS_ARTICLE_WAS_DELETED )
+					->setOK( false )
+					->warning( 'deletedwhileediting' );
+			}
+		}
+		return PageEditStatus::newGood();
+	}
 
 	/**
-	 * @param bool $deletedSinceLastEdit
-	 * @param bool $allowRecreation
+	 * Check if a page was deleted while the user was editing it.
+	 * @return ?DatabaseLogEntry The log entry of the deletion, or null if the page wasn't deleted.
 	 */
-	public function __construct(
-		bool $deletedSinceLastEdit,
-		bool $allowRecreation
-	) {
-		$this->deletedSinceLastEdit = $deletedSinceLastEdit;
-		$this->allowRecreation = $allowRecreation;
+	private function getDeletionSinceLastEdit(): ?DatabaseLogEntry {
+		if ( !$this->title->exists() && $this->title->hasDeletedEdits() ) {
+			$lastDelete = $this->getLastDelete();
+			if ( $lastDelete && $lastDelete->getTimestamp() > $this->startTime ) {
+				return $lastDelete;
+			}
+		}
+		return null;
 	}
 
-	public function checkConstraint(): string {
-		if ( $this->deletedSinceLastEdit && !$this->allowRecreation ) {
-			return self::CONSTRAINT_FAILED;
-		}
-		return self::CONSTRAINT_PASSED;
-	}
+	/**
+	 * Get the last log record of this page being deleted, if ever. This is
+	 * used to detect whether a delete occurred during editing.
+	 */
+	private function getLastDelete(): ?DatabaseLogEntry {
+		$dbr = $this->connectionProvider->getReplicaDatabase();
+		$row = DatabaseLogEntry::newSelectQueryBuilder( $dbr )
+			->where( [
+				'log_namespace' => $this->title->getNamespace(),
+				'log_title' => $this->title->getDBkey(),
+				'log_type' => 'delete',
+				'log_action' => 'delete',
+			] )
+			->orderBy( [ 'log_timestamp', 'log_id' ], SelectQueryBuilder::SORT_DESC )
+			->caller( __METHOD__ )
+			->fetchRow();
 
-	public function getLegacyStatus(): StatusValue {
-		$statusValue = StatusValue::newGood();
-		if ( $this->deletedSinceLastEdit && !$this->allowRecreation ) {
-			$statusValue->setResult( false, self::AS_ARTICLE_WAS_DELETED );
-		}
-		return $statusValue;
+		return $row ? DatabaseLogEntry::newFromRow( $row ) : null;
 	}
 
 }

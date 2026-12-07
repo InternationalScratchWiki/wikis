@@ -1,8 +1,12 @@
 <?php
 
+namespace MediaWiki\Import;
+
+use MediaWiki\FileRepo\File\OldLocalFile;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\User\User;
 use Psr\Log\LoggerInterface;
+use StatusValue;
 use Wikimedia\FileBackend\FSFile\TempFSFile;
 use Wikimedia\Rdbms\IDBAccessObject;
 
@@ -11,21 +15,16 @@ use Wikimedia\Rdbms\IDBAccessObject;
  */
 class ImportableUploadRevisionImporter implements UploadRevisionImporter {
 
-	private bool $enableUploads;
-	private LoggerInterface $logger;
-
 	private bool $shouldCreateNullRevision = true;
 
 	public function __construct(
-		$enableUploads,
-		LoggerInterface $logger
+		private readonly bool $enableUploads,
+		private readonly LoggerInterface $logger,
 	) {
-		$this->enableUploads = $enableUploads;
-		$this->logger = $logger;
 	}
 
 	/**
-	 * Setting this to false will deactivate the creation of a null revision as part of the upload
+	 * Setting this to false will deactivate the creation of a dummy revision as part of the upload
 	 * process logging in LocalFile::recordUpload3, see T193621
 	 *
 	 * @param bool $shouldCreateNullRevision
@@ -71,11 +70,11 @@ class ImportableUploadRevisionImporter implements UploadRevisionImporter {
 		# Get the file source or download if necessary
 		$source = $importableRevision->getFileSrc();
 		$autoDeleteSource = $importableRevision->isTempSrc();
-		if ( !strlen( $source ) ) {
+		if ( $source === '' ) {
 			$source = $this->downloadSource( $importableRevision );
 			$autoDeleteSource = true;
 		}
-		if ( !strlen( $source ) ) {
+		if ( $source === '' ) {
 			$this->logger->debug( __METHOD__ . ": Could not fetch remote file." );
 			return $this->newNotOkStatus();
 		}
@@ -162,3 +161,6 @@ class ImportableUploadRevisionImporter implements UploadRevisionImporter {
 	}
 
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ImportableUploadRevisionImporter::class, 'ImportableUploadRevisionImporter' );

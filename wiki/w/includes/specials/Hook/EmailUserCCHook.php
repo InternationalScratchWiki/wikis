@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Specials\Hook;
 
-use MailAddress;
+use MediaWiki\Mail\MailAddress;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -25,3 +25,6 @@ interface EmailUserCCHook {
 	 */
 	public function onEmailUserCC( &$to, &$from, &$subject, &$text );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( EmailUserCCHook::class, 'MediaWiki\\Hook\\EmailUserCCHook' );

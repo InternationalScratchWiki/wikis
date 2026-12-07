@@ -2,24 +2,15 @@
 /**
  * Dump a the list of files uploaded, for feeding to tar or similar.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Maintenance
  */
+
+use MediaWiki\Deferred\LinksUpdate\ImageLinksTable;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\MainConfigNames;
+use MediaWiki\Maintenance\Maintenance;
 
 // @codeCoverageIgnoreStart
 require_once __DIR__ . '/Maintenance.php';
@@ -35,6 +26,8 @@ class DumpUploads extends Maintenance {
 	/** @var string */
 	private $mBasePath;
 
+	private int $fileMigrationStage;
+
 	public function __construct() {
 		parent::__construct();
 		$this->addDescription( 'Generates list of uploaded files which can be fed to tar or similar.
@@ -43,11 +36,12 @@ By default, outputs relative paths against the parent directory of $wgUploadDire
 		$this->addOption( 'local', 'List all local files, used or not. No shared files included' );
 		$this->addOption( 'used', 'Skip local images that are not used' );
 		$this->addOption( 'shared', 'Include images used from shared repository' );
+
+		$this->fileMigrationStage = $this->getConfig()->get( MainConfigNames::FileSchemaMigrationStage );
 	}
 
 	public function execute() {
-		global $IP;
-		$this->mBasePath = $this->getOption( 'base', $IP );
+		$this->mBasePath = $this->getOption( 'base', MW_INSTALL_PATH );
 		$shared = false;
 		$sharedSupplement = false;
 
@@ -80,18 +74,38 @@ By default, outputs relative paths against the parent directory of $wgUploadDire
 	 * @param bool $shared True to pass shared-dir settings to hash func
 	 */
 	private function fetchUsed( $shared ) {
-		$dbr = $this->getReplicaDB();
-
-		$result = $dbr->newSelectQueryBuilder()
-			->select( [ 'il_to', 'img_name' ] )
+		$imageLinksTargetTitles = $this->getReplicaDB( ImageLinksTable::VIRTUAL_DOMAIN )
+			->newSelectQueryBuilder()
+			->select( 'lt_title' )
 			->distinct()
 			->from( 'imagelinks' )
-			->leftJoin( 'image', null, 'il_to=img_name' )
+			->join( 'linktarget', null, 'il_target_id = lt_id' )
 			->caller( __METHOD__ )
-			->fetchResultSet();
+			->fetchFieldValues();
+
+		$dbr = $this->getReplicaDB();
+
+		if ( $this->fileMigrationStage & SCHEMA_COMPAT_READ_OLD ) {
+			$result = $dbr->newSelectQueryBuilder()
+				->select( [ 'name' => 'img_name' ] )
+				->from( 'image' )
+				->where( [ 'img_name' => $imageLinksTargetTitles ] )
+				->caller( __METHOD__ )
+				->fetchResultSet();
+		} else {
+			$result = $dbr->newSelectQueryBuilder()
+				->select( [ 'name' => 'file_name' ] )
+				->from( 'file' )
+				->where( [
+					'file_name' => $imageLinksTargetTitles,
+					'file_deleted' => 0
+				] )
+				->caller( __METHOD__ )
+				->fetchResultSet();
+		}
 
 		foreach ( $result as $row ) {
-			$this->outputItem( $row->il_to, $shared );
+			$this->outputItem( $row->name, $shared );
 		}
 	}
 
@@ -102,18 +116,28 @@ By default, outputs relative paths against the parent directory of $wgUploadDire
 	 */
 	private function fetchLocal( $shared ) {
 		$dbr = $this->getReplicaDB();
-		$result = $dbr->newSelectQueryBuilder()
-			->select( 'img_name' )
-			->from( 'image' )
-			->caller( __METHOD__ )
-			->fetchResultSet();
+
+		if ( $this->fileMigrationStage & SCHEMA_COMPAT_READ_OLD ) {
+			$result = $dbr->newSelectQueryBuilder()
+				->select( 'img_name' )
+				->from( 'image' )
+				->caller( __METHOD__ )
+				->fetchResultSet();
+		} else {
+			$result = $dbr->newSelectQueryBuilder()
+				->select( 'file_name' )
+				->from( 'file' )
+				->where( [ 'file_deleted' => 0 ] )
+				->caller( __METHOD__ )
+				->fetchResultSet();
+		}
 
 		foreach ( $result as $row ) {
-			$this->outputItem( $row->img_name, $shared );
+			$this->outputItem( $row->img_name ?? $row->file_name, $shared );
 		}
 	}
 
-	private function outputItem( $name, $shared ) {
+	private function outputItem( string $name, bool $shared ) {
 		$file = $this->getServiceContainer()->getRepoGroup()->findFile( $name );
 		if ( $file && $this->filterItem( $file, $shared ) ) {
 			$filename = $file->getLocalRefPath();
@@ -124,7 +148,7 @@ By default, outputs relative paths against the parent directory of $wgUploadDire
 		}
 	}
 
-	private function filterItem( $file, $shared ) {
+	private function filterItem( File $file, bool $shared ): bool {
 		return $shared || $file->isLocal();
 	}
 }

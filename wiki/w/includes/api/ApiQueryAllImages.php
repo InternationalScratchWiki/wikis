@@ -6,34 +6,20 @@
  * Copyright © 2008 Vasiliev Victor vasilvv@gmail.com,
  * based on ApiQueryAllPages.php
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use File;
-use LocalFile;
-use LocalRepo;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\File\FileSelectQueryBuilder;
+use MediaWiki\FileRepo\LocalRepo;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\MainConfigNames;
 use MediaWiki\ParamValidator\TypeDef\UserDef;
 use MediaWiki\Permissions\GroupPermissionsLookup;
 use MediaWiki\Title\Title;
-use RepoGroup;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
 use Wikimedia\Rdbms\IExpression;
@@ -52,17 +38,14 @@ class ApiQueryAllImages extends ApiQueryGeneratorBase {
 	 */
 	protected $mRepo;
 
-	private GroupPermissionsLookup $groupPermissionsLookup;
-
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
 		RepoGroup $repoGroup,
-		GroupPermissionsLookup $groupPermissionsLookup
+		private readonly GroupPermissionsLookup $groupPermissionsLookup,
 	) {
 		parent::__construct( $query, $moduleName, 'ai' );
 		$this->mRepo = $repoGroup->getLocalRepo();
-		$this->groupPermissionsLookup = $groupPermissionsLookup;
 	}
 
 	/**
@@ -80,6 +63,7 @@ class ApiQueryAllImages extends ApiQueryGeneratorBase {
 		$this->run();
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		return 'public';
 	}
@@ -115,10 +99,23 @@ class ApiQueryAllImages extends ApiQueryGeneratorBase {
 		// Table and return fields
 		$prop = array_fill_keys( $params['prop'], true );
 
-		$fileQuery = LocalFile::getQueryInfo();
+		$migrationStage = $this->getConfig()->get( MainConfigNames::FileSchemaMigrationStage );
+		$fileOptions = [];
+		if ( ( $migrationStage & SCHEMA_COMPAT_READ_NEW ) && $params['sort'] == 'timestamp' ) {
+			// Force an index matching the timestamp sort. With a user filter, use
+			// fr_actor_timestamp so the scan is bounded by that user's revisions
+			// instead of walking the whole fr_timestamp index.
+			$fileOptions['force-index'] = $params['user'] !== null ? 'fr_actor_timestamp' : 'fr_timestamp';
+		}
+
+		$fileQuery = FileSelectQueryBuilder::newForFile( $db, $fileOptions )->getQueryInfo();
 		$this->addTables( $fileQuery['tables'] );
 		$this->addFields( $fileQuery['fields'] );
-		$this->addJoinConds( $fileQuery['joins'] );
+		$this->addJoinConds( $fileQuery['join_conds'] );
+
+		$secondarySortField = ( $migrationStage & SCHEMA_COMPAT_READ_NEW )
+			? 'img_filerevision_id'
+			: 'img_name';
 
 		$ascendingOrder = true;
 		if ( $params['dir'] == 'descending' || $params['dir'] == 'older' ) {
@@ -203,28 +200,37 @@ class ApiQueryAllImages extends ApiQueryGeneratorBase {
 				$params['end']
 			);
 			// Include in ORDER BY for uniqueness
-			$this->addWhereRange( 'img_name', $ascendingOrder ? 'newer' : 'older', null, null );
+			$this->addWhereRange( $secondarySortField, $ascendingOrder ? 'newer' : 'older', null, null );
 
 			if ( $params['continue'] !== null ) {
 				$cont = $this->parseContinueParamOrDie( $params['continue'], [ 'timestamp', 'string' ] );
 				$op = ( $ascendingOrder ? '>=' : '<=' );
 				$this->addWhere( $db->buildComparison( $op, [
 					'img_timestamp' => $db->timestamp( $cont[0] ),
-					'img_name' => $cont[1],
+					$secondarySortField => $cont[1],
 				] ) );
 			}
 
 			// Image filters
 			if ( $params['user'] !== null ) {
-				$this->addWhereFld( $fileQuery['fields']['img_user_text'], $params['user'] );
+				if ( isset( $fileQuery['fields']['img_user_text'] ) ) {
+					$this->addWhereFld( $fileQuery['fields']['img_user_text'], $params['user'] );
+				} else {
+					// file read new
+					$this->addWhereFld( 'img_user_text', $params['user'] );
+				}
+
 			}
 			if ( $params['filterbots'] != 'all' ) {
+				// With file read new, the actor table is inside the subquery
+				// and only reachable through the img_user alias
+				$userIdField = $fileQuery['fields']['img_user'] ?? 'img_user';
 				$this->addTables( 'user_groups' );
 				$this->addJoinConds( [ 'user_groups' => [
 					'LEFT JOIN',
 					[
 						'ug_group' => $this->groupPermissionsLookup->getGroupsWithPermission( 'bot' ),
-						'ug_user = actor_user',
+						"ug_user = $userIdField",
 						$db->expr( 'ug_expiry', '=', null )->or( 'ug_expiry', '>=', $db->timestamp() )
 					]
 				] ] );
@@ -295,15 +301,16 @@ class ApiQueryAllImages extends ApiQueryGeneratorBase {
 				if ( $params['sort'] == 'name' ) {
 					$this->setContinueEnumParameter( 'continue', $row->img_name );
 				} else {
-					$this->setContinueEnumParameter( 'continue', "$row->img_timestamp|$row->img_name" );
+					$secondaryValue = $row->$secondarySortField;
+					$this->setContinueEnumParameter( 'continue', "$row->img_timestamp|$secondaryValue" );
 				}
 				break;
 			}
 
 			if ( $resultPageSet === null ) {
 				$file = $repo->newFileFromRow( $row );
-				$info = array_merge( [ 'name' => $row->img_name ],
-					ApiQueryImageInfo::getInfo( $file, $prop, $result ) );
+				$info = ApiQueryImageInfo::getInfo( $file, $prop, $result ) +
+					[ 'name' => $row->img_name ];
 				self::addTitleInfo( $info, $file->getTitle() );
 
 				$fit = $result->addValue( [ 'query', $this->getModuleName() ], null, $info );
@@ -311,7 +318,8 @@ class ApiQueryAllImages extends ApiQueryGeneratorBase {
 					if ( $params['sort'] == 'name' ) {
 						$this->setContinueEnumParameter( 'continue', $row->img_name );
 					} else {
-						$this->setContinueEnumParameter( 'continue', "$row->img_timestamp|$row->img_name" );
+						$secondaryValue = $row->$secondarySortField;
+						$this->setContinueEnumParameter( 'continue', "$row->img_timestamp|$secondaryValue" );
 					}
 					break;
 				}
@@ -327,6 +335,7 @@ class ApiQueryAllImages extends ApiQueryGeneratorBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		$ret = [
 			'sort' => [
@@ -408,6 +417,7 @@ class ApiQueryAllImages extends ApiQueryGeneratorBase {
 
 	private const PROPERTY_FILTER = [ 'archivename', 'thumbmime', 'uploadwarning' ];
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&list=allimages&aifrom=B'
@@ -423,6 +433,7 @@ class ApiQueryAllImages extends ApiQueryGeneratorBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Allimages';
 	}

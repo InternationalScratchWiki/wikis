@@ -2,33 +2,27 @@
 /**
  * Contains a class for dealing with database log entries
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author Niklas Laxström
  * @license GPL-2.0-or-later
  * @since 1.19
  */
 
+namespace MediaWiki\Logging;
+
+use InvalidArgumentException;
+use MediaWiki\DAO\WikiAwareEntity;
 use MediaWiki\Logger\LoggerFactory;
-use MediaWiki\Logging\LoggingSelectQueryBuilder;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\PageReference;
+use MediaWiki\Page\PageReferenceValue;
 use MediaWiki\User\UserIdentity;
-use Wikimedia\AtEase\AtEase;
+use MediaWiki\WikiMap\WikiMap;
+use stdClass;
 use Wikimedia\Rdbms\IReadableDatabase;
+use Wikimedia\Timestamp\TimestampException;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * A value class to process existing log entries. In other words, this class caches a log
@@ -56,14 +50,12 @@ class DatabaseLogEntry extends LogEntryBase {
 	public static function getSelectQueryData() {
 		$commentQuery = MediaWikiServices::getInstance()->getCommentStore()->getJoin( 'log_comment' );
 
-		$tables = array_merge(
-			[
-				'logging',
-				'logging_actor' => 'actor',
-				'user'
-			],
-			$commentQuery['tables']
-		);
+		$tables = [
+			'logging',
+			'logging_actor' => 'actor',
+			'user',
+			...$commentQuery['tables'],
+		];
 		$fields = [
 			'log_id', 'log_type', 'log_action', 'log_timestamp',
 			'log_namespace', 'log_title', // unused log_page
@@ -90,7 +82,7 @@ class DatabaseLogEntry extends LogEntryBase {
 		];
 	}
 
-	public static function newSelectQueryBuilder( IReadableDatabase $db ) {
+	public static function newSelectQueryBuilder( IReadableDatabase $db ): LoggingSelectQueryBuilder {
 		return new LoggingSelectQueryBuilder( $db );
 	}
 
@@ -99,15 +91,16 @@ class DatabaseLogEntry extends LogEntryBase {
 	 * Supports rows from both logging and recentchanges table.
 	 *
 	 * @param stdClass|array $row
-	 * @return DatabaseLogEntry
+	 * @param string|false $wikiId Wiki from which this row was loaded (since 1.46)
+	 * @return self
 	 */
-	public static function newFromRow( $row ) {
+	public static function newFromRow( $row, string|false $wikiId = WikiAwareEntity::LOCAL ) {
 		$row = (object)$row;
 		if ( isset( $row->rc_logid ) ) {
-			return new RCDatabaseLogEntry( $row );
-		} else {
-			return new self( $row );
+			return new RCDatabaseLogEntry( $row, $wikiId );
 		}
+
+		return new self( $row, $wikiId );
 	}
 
 	/**
@@ -115,16 +108,18 @@ class DatabaseLogEntry extends LogEntryBase {
 	 *
 	 * @param int $id
 	 * @param IReadableDatabase $db
-	 * @return DatabaseLogEntry|null
+	 * @return self|null
 	 */
 	public static function newFromId( $id, IReadableDatabase $db ) {
+		$wikiId = WikiMap::getWikiIdFromDbDomain( $db->getDomainID() );
+		$wikiId = $wikiId === WikiMap::getCurrentWikiId() ? WikiAwareEntity::LOCAL : $wikiId;
 		$row = self::newSelectQueryBuilder( $db )
 			->where( [ 'log_id' => $id ] )
 			->caller( __METHOD__ )->fetchRow();
 		if ( !$row ) {
 			return null;
 		}
-		return self::newFromRow( $row );
+		return self::newFromRow( $row, $wikiId );
 	}
 
 	/** @var stdClass Database result row. */
@@ -133,7 +128,7 @@ class DatabaseLogEntry extends LogEntryBase {
 	/** @var UserIdentity */
 	protected $performer;
 
-	/** @var array Parameters for log entry */
+	/** @var array|null Parameters for log entry */
 	protected $params;
 
 	/** @var int A rev id associated to the log entry */
@@ -142,7 +137,11 @@ class DatabaseLogEntry extends LogEntryBase {
 	/** @var bool Whether the parameters for this log entry are stored in new or old format. */
 	protected $legacy;
 
-	protected function __construct( $row ) {
+	/**
+	 * @param stdClass $row
+	 * @param string|false $wikiId Wiki from which this row was loaded
+	 */
+	protected function __construct( $row, protected string|false $wikiId = false ) {
 		$this->row = $row;
 	}
 
@@ -165,29 +164,35 @@ class DatabaseLogEntry extends LogEntryBase {
 		return $this->row->log_params;
 	}
 
-	public function isLegacy() {
+	/** @inheritDoc */
+	public function isLegacy(): bool {
 		// This extracts the property
 		$this->getParameters();
 		return $this->legacy;
 	}
 
+	/** @inheritDoc */
 	public function getType() {
 		return $this->row->log_type;
 	}
 
+	/** @inheritDoc */
 	public function getSubtype() {
 		return $this->row->log_action;
 	}
 
+	/** @inheritDoc */
 	public function getParameters() {
-		if ( !isset( $this->params ) ) {
+		if ( $this->params === null ) {
 			$blob = $this->getRawParameters();
-			AtEase::suppressWarnings();
 			$params = LogEntryBase::extractParams( $blob, $this->getFullType() );
-			AtEase::restoreWarnings();
 			if ( $params !== false ) {
 				$this->params = $params;
 				$this->legacy = false;
+				if ( isset( $this->params['_legacy_'] ) ) {
+					unset( $this->params['_legacy_'] );
+					$this->legacy = true;
+				}
 			} else {
 				$this->params = LogPage::extractParams( $blob );
 				$this->legacy = true;
@@ -202,15 +207,17 @@ class DatabaseLogEntry extends LogEntryBase {
 		return $this->params;
 	}
 
+	/** @return int */
 	public function getAssociatedRevId() {
 		// This extracts the property
 		$this->getParameters();
 		return $this->revId;
 	}
 
+	/** @inheritDoc */
 	public function getPerformerIdentity(): UserIdentity {
 		if ( !$this->performer ) {
-			$actorStore = MediaWikiServices::getInstance()->getActorStore();
+			$actorStore = MediaWikiServices::getInstance()->getActorStoreFactory()->getActorStore( $this->wikiId );
 			try {
 				$this->performer = $actorStore->newActorFromRowFields(
 					$this->row->user_id ?? 0,
@@ -230,22 +237,66 @@ class DatabaseLogEntry extends LogEntryBase {
 		return $this->performer;
 	}
 
+	/** @inheritDoc */
 	public function getTarget() {
 		$namespace = $this->row->log_namespace;
 		$page = $this->row->log_title;
 		return MediaWikiServices::getInstance()->getTitleFactory()->makeTitle( $namespace, $page );
 	}
 
-	public function getTimestamp() {
-		return wfTimestamp( TS_MW, $this->row->log_timestamp );
+	public function getTargetPage(): PageReference {
+		$namespace = $this->row->log_namespace;
+		$page = $this->row->log_title;
+		return new PageReferenceValue( $namespace, $page, $this->wikiId );
 	}
 
+	/** @inheritDoc */
+	public function getTimestamp() {
+		return wfTimestamp( TS::MW, $this->row->log_timestamp );
+	}
+
+	/** @inheritDoc */
 	public function getComment() {
 		return MediaWikiServices::getInstance()->getCommentStore()
 			->getComment( 'log_comment', $this->row )->text;
 	}
 
+	/** @inheritDoc */
 	public function getDeleted() {
 		return $this->row->log_deleted;
 	}
+
+	/**
+	 * Get an immutable value object representing this log entry.
+	 *
+	 * Unlike this class, the returned object is not bound to the database schema
+	 * and is safe to use outside the context of LogFormatter, e.g. as part of a
+	 * domain event.
+	 *
+	 * @note This method is a stopgap until a LogStore service is available to
+	 *       construct LogRecord objects directly.
+	 *
+	 * @throws TimestampException
+	 * @since 1.47
+	 * @unstable
+	 */
+	public function getAsLogRecord(): LogRecord {
+		return new LogRecord(
+			$this->getId(),
+			$this->getType(),
+			$this->getSubtype(),
+			$this->getPerformerIdentity(),
+			$this->getTargetPage(),
+			$this->getTimestamp(),
+			$this->getComment(),
+			$this->getParameters(),
+			$this->getDeleted(),
+			$this->getAssociatedRevId(),
+			$this->isLegacy(),
+			$this->wikiId
+		);
+	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( DatabaseLogEntry::class, 'DatabaseLogEntry' );

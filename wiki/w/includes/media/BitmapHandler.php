@@ -2,28 +2,21 @@
 /**
  * Generic handler for bitmap images.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
 
+namespace MediaWiki\Media;
+
+use Imagick;
+use ImagickException;
+use ImagickPixel;
+use MediaWiki\FileRepo\File\File;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Shell\Shell;
+use UnexpectedValueException;
 
 /**
  * Generic handler for bitmap images
@@ -83,7 +76,7 @@ class BitmapHandler extends TransformationalImageHandler {
 	 */
 	public function makeParamString( $params ) {
 		$res = parent::makeParamString( $params );
-		if ( isset( $params['interlace'] ) && $params['interlace'] ) {
+		if ( $res && isset( $params['interlace'] ) && $params['interlace'] ) {
 			return "interlaced-$res";
 		}
 		return $res;
@@ -206,22 +199,28 @@ class BitmapHandler extends TransformationalImageHandler {
 			if ( $params['interlace'] ) {
 				$animation_post = [ '-interlace', 'PNG' ];
 			}
-		} elseif ( $params['mimeType'] === 'image/webp' ) {
-			$quality = [ '-quality', '95' ]; // zlib 9, adaptive filtering
-		} elseif ( $params['mimeType'] === 'image/gif' ) {
-			if ( $this->getImageArea( $image ) > $maxAnimatedGifArea ) {
+		} elseif ( $params['mimeType'] === 'image/webp' || $params['mimeType'] === 'image/gif' ) {
+			if ( $params['mimeType'] === 'image/webp' ) {
+				$quality = [ '-quality', '95' ];
+				$canAnimate = $this->canAnimateThumbnail( $image );
+			} else {
+				$canAnimate = $this->getImageArea( $image ) <= $maxAnimatedGifArea;
+			}
+			if ( !$canAnimate ) {
 				// Extract initial frame only; we're so big it'll
 				// be a total drag. :P
 				$scene = 0;
 			} elseif ( $this->isAnimatedImage( $image ) ) {
-				// Coalesce is needed to scale animated GIFs properly (T3017).
+				// Coalesce is needed to scale animated images properly (T3017).
 				$animation_pre = [ '-coalesce' ];
 
 				// We optimize the output, but -optimize is broken,
 				// use optimizeTransparency instead (T13822). Version >= IM 6.3.5
 				$animation_post = [ '-fuzz', '5%', '-layers', 'optimizeTransparency' ];
 			}
-			if ( $params['interlace'] && !$this->isAnimatedImage( $image ) ) {
+			if ( $params['mimeType'] === 'image/gif' &&
+				$params['interlace'] && !$this->isAnimatedImage( $image )
+			) {
 				// Version >= IM 6.3.4
 				// interlacing animated GIFs is a bad idea
 				$animation_post[] = '-interlace';
@@ -242,13 +241,19 @@ class BitmapHandler extends TransformationalImageHandler {
 		}
 
 		// Use one thread only, to avoid deadlock bugs on OOM
-		$env = [ 'OMP_NUM_THREADS' => 1 ];
+		$env = [ 'OMP_NUM_THREADS' => '1' ];
 		if ( (string)$imageMagickTempDir !== '' ) {
-			$env['MAGICK_TMPDIR'] = $imageMagickTempDir;
+			$env['MAGICK_TMPDIR'] = (string)$imageMagickTempDir;
 		}
 
 		$rotation = isset( $params['disableRotation'] ) ? 0 : $this->getRotation( $image );
 		[ $width, $height ] = $this->extractPreRotationDimensions( $params, $rotation );
+		$mirroring = isset( $params['disableRotation'] ) ? null : $this->getMirrored( $image );
+		$mirrored = match ( $mirroring ) {
+			'horizontal' => [ '-flop' ],
+			'vertical' => [ '-flip' ],
+			default => [],
+		};
 
 		$cmd = Shell::escape( ...array_merge(
 			[ $imageMagickConvertCommand ],
@@ -272,13 +277,15 @@ class BitmapHandler extends TransformationalImageHandler {
 			[ '-depth', 8 ],
 			$sharpen,
 			[ '-rotate', "-$rotation" ],
+			$mirrored,
 			$subsampling,
 			$animation_post,
 			[ $this->escapeMagickOutput( $params['dstPath'] ) ] ) );
 
 		wfDebug( __METHOD__ . ": running ImageMagick: $cmd" );
-		$retval = 0;
-		$err = wfShellExecWithStderr( $cmd, $retval, $env );
+		$shell = Shell::command()->unsafeCommand( $cmd )->environment( $env )->execute();
+		$retval = $shell->getExitCode();
+		$err = $shell->getStderr();
 
 		if ( $retval !== 0 ) {
 			$this->logErrorForExternalProcess( $retval, $err, $cmd );
@@ -318,7 +325,7 @@ class BitmapHandler extends TransformationalImageHandler {
 					[ $radius, $sigma ] = explode( 'x', $sharpenParameter, 2 );
 					$im->sharpenImage( (float)$radius, (float)$sigma );
 				}
-				$qualityVal = isset( $params['quality'] ) ? (string)$params['quality'] : null;
+				$qualityVal = isset( $params['quality'] ) ? (int)$params['quality'] : null;
 				$im->setCompressionQuality( $qualityVal ?: $jpegQuality );
 				if ( $params['interlace'] ) {
 					$im->setInterlaceScheme( Imagick::INTERLACE_JPEG );
@@ -332,18 +339,30 @@ class BitmapHandler extends TransformationalImageHandler {
 				if ( $params['interlace'] ) {
 					$im->setInterlaceScheme( Imagick::INTERLACE_PNG );
 				}
-			} elseif ( $params['mimeType'] === 'image/gif' ) {
-				if ( $this->getImageArea( $image ) > $maxAnimatedGifArea ) {
+			} elseif ( $params['mimeType'] === 'image/webp' || $params['mimeType'] === 'image/gif' ) {
+				if ( $params['mimeType'] === 'image/webp' ) {
+					$im->setCompressionQuality( 95 );
+					$canAnimate = $this->canAnimateThumbnail( $image );
+				} else {
+					$canAnimate = $this->getImageArea( $image ) <= $maxAnimatedGifArea;
+				}
+
+				if ( !$canAnimate ) {
 					// Extract initial frame only; we're so big it'll
 					// be a total drag. :P
-					$im->setImageScene( 0 );
+					$im->setIteratorIndex( 0 );
+					$firstFrame = $im->getImage();
+					$im->clear();
+					$im->addImage( $firstFrame );
 				} elseif ( $this->isAnimatedImage( $image ) ) {
-					// Coalesce is needed to scale animated GIFs properly (T3017).
+					// Coalesce is needed to scale animated images properly (T3017).
 					$im = $im->coalesceImages();
 				}
-				// GIF interlacing is only available since 6.3.4
-				if ( $params['interlace'] ) {
-					$im->setInterlaceScheme( Imagick::INTERLACE_GIF );
+				if ( $params['mimeType'] === 'image/gif' ) {
+					// GIF interlacing is only available since 6.3.4
+					if ( $params['interlace'] ) {
+						$im->setInterlaceScheme( Imagick::INTERLACE_GIF );
+					}
 				}
 			}
 
@@ -364,9 +383,19 @@ class BitmapHandler extends TransformationalImageHandler {
 				return $this->getMediaTransformError( $params, "Error rotating $rotation degrees" );
 			}
 
-			if ( $this->isAnimatedImage( $image ) ) {
+			if ( !isset( $params['disableRotation'] ) ) {
+				switch ( $this->getMirrored( $image ) ) {
+					case 'horizontal':
+						$im->flopImage();
+						break;
+					case 'vertical':
+						$im->flipImage();
+						break;
+				}
+			}
+
+			if ( $this->isAnimatedImage( $image ) && $im->getNumberImages() > 1 ) {
 				wfDebug( __METHOD__ . ": Writing animated thumbnail" );
-				// This is broken somehow... can't find out how to fix it
 				$result = $im->writeImages( $params['dstPath'], true );
 			} else {
 				$result = $im->writeImage( $params['dstPath'] );
@@ -404,8 +433,9 @@ class BitmapHandler extends TransformationalImageHandler {
 			'%h' => Shell::escape( $params['physicalHeight'] ),
 		] );
 		wfDebug( __METHOD__ . ": Running custom convert command $cmd" );
-		$retval = 0;
-		$err = wfShellExecWithStderr( $cmd, $retval );
+		$shell = Shell::command()->unsafeCommand( $cmd )->execute();
+		$retval = $shell->getExitCode();
+		$err = $shell->getStderr();
 
 		if ( $retval !== 0 ) {
 			$this->logErrorForExternalProcess( $retval, $err, $cmd );
@@ -430,12 +460,15 @@ class BitmapHandler extends TransformationalImageHandler {
 		# input routine for this.
 
 		$typemap = [
-			'image/gif' => [ 'imagecreatefromgif', 'palette', false, 'imagegif' ],
+			'image/gif' => [ 'imagecreatefromgif', 'palette', false, imagegif( ... ) ],
 			'image/jpeg' => [ 'imagecreatefromjpeg', 'truecolor', true,
-				[ __CLASS__, 'imageJpegWrapper' ] ],
-			'image/png' => [ 'imagecreatefrompng', 'bits', false, 'imagepng' ],
-			'image/vnd.wap.wbmp' => [ 'imagecreatefromwbmp', 'palette', false, 'imagewbmp' ],
-			'image/xbm' => [ 'imagecreatefromxbm', 'palette', false, 'imagexbm' ],
+				self::imageJpegWrapper( ... ) ],
+			'image/png' => [ 'imagecreatefrompng', 'bits', false, imagepng( ... ) ],
+			'image/webp' => [ 'imagecreatefromwebp', 'bits', false, imagepng( ... ) ],
+			'image/x-ms-bmp' => [ 'imagecreatefrombmp', 'bits', false, imagepng( ... ) ],
+			'image/x-bmp' => [ 'imagecreatefrombmp', 'bits', false, imagepng( ... ) ],
+			'image/vnd.wap.wbmp' => [ 'imagecreatefromwbmp', 'palette', false, imagewbmp( ... ) ],
+			'image/xbm' => [ 'imagecreatefromxbm', 'palette', false, imagexbm( ... ) ],
 		];
 
 		if ( !isset( $typemap[$params['mimeType']] ) ) {
@@ -499,8 +532,19 @@ class BitmapHandler extends TransformationalImageHandler {
 				imagesx( $src_image ), imagesy( $src_image ) );
 		}
 
-		if ( $rotation % 360 !== 0 && $rotation % 90 === 0 ) {
+		if ( $rotation % 360 !== 0 ) {
 			$dst_image = imagerotate( $dst_image, $rotation, 0 );
+		}
+
+		if ( !isset( $params['disableRotation'] ) ) {
+			switch ( $this->getMirrored( $image ) ) {
+				case 'horizontal':
+					imageflip( $dst_image, IMG_FLIP_HORIZONTAL );
+					break;
+				case 'vertical':
+					imageflip( $dst_image, IMG_FLIP_VERTICAL );
+					break;
+			}
 		}
 
 		imagesavealpha( $dst_image, true );
@@ -576,7 +620,7 @@ class BitmapHandler extends TransformationalImageHandler {
 	/**
 	 * @stable to override
 	 * @param File $file
-	 * @param array $params Rotate parameters.
+	 * @param array{rotation:int,srcPath:string,dstPath:string} $params Rotate parameters.
 	 *   'rotation' clockwise rotation in degrees, allowed are multiples of 90
 	 * @since 1.21
 	 * @return MediaTransformError|false
@@ -596,8 +640,9 @@ class BitmapHandler extends TransformationalImageHandler {
 					" -rotate " . Shell::escape( "-$rotation" ) . " " .
 					Shell::escape( $this->escapeMagickOutput( $params['dstPath'] ) );
 				wfDebug( __METHOD__ . ": running ImageMagick: $cmd" );
-				$retval = 0;
-				$err = wfShellExecWithStderr( $cmd, $retval );
+				$shell = Shell::command()->unsafeCommand( $cmd )->execute();
+				$err = $shell->getStderr();
+				$retval = $shell->getExitCode();
 				if ( $retval !== 0 ) {
 					$this->logErrorForExternalProcess( $retval, $err, $cmd );
 
@@ -625,3 +670,6 @@ class BitmapHandler extends TransformationalImageHandler {
 		}
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( BitmapHandler::class, 'BitmapHandler' );

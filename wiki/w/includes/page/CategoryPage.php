@@ -1,46 +1,21 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Page;
+
 use MediaWiki\Category\CategoryViewer;
-use MediaWiki\Title\Title;
-use Wikimedia\LightweightObjectStore\ExpirationAwareness;
 
 /**
  * Special handling for category description pages.
  *
  * This displays category members: subcategories, pages, and files categorised here.
- *
- * @method WikiCategoryPage getPage() Set by overwritten newPage() in this class
  */
 class CategoryPage extends Article {
-	/** @var string Subclasses can change this to override the viewer class. */
+	/** @var class-string<CategoryViewer> Subclasses can change this to override the viewer class. */
 	protected $mCategoryViewerClass = CategoryViewer::class;
-
-	/**
-	 * @param Title $title
-	 * @return WikiCategoryPage
-	 */
-	protected function newPage( Title $title ) {
-		// Overload mPage with a category-specific page
-		return new WikiCategoryPage( $title );
-	}
 
 	public function view() {
 		$request = $this->getContext()->getRequest();
@@ -70,7 +45,7 @@ class CategoryPage extends Article {
 		$outputPage = $this->getContext()->getOutput();
 		$outputPage->adaptCdnTTL(
 			$this->getPage()->getTouched(),
-			ExpirationAwareness::TTL_MINUTE
+			60
 		);
 	}
 
@@ -84,7 +59,7 @@ class CategoryPage extends Article {
 		$oldFrom = $request->getVal( 'from' );
 		$oldUntil = $request->getVal( 'until' );
 
-		$reqArray = $request->getValues();
+		$reqArray = $request->getQueryValues();
 
 		$from = $until = [];
 		foreach ( [ 'page', 'subcat', 'file' ] as $type ) {
@@ -115,3 +90,6 @@ class CategoryPage extends Article {
 		$this->addHelpLink( 'Help:Categories' );
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( CategoryPage::class, 'CategoryPage' );

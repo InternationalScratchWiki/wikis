@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup FileBackend
  */
@@ -22,38 +8,26 @@
 /**
  * File system based backend.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup FileBackend
  */
 
+// @phan-file-suppress UnusedPluginSuppression,UnusedPluginFileSuppression False positive on Windows only
+
 namespace Wikimedia\FileBackend;
 
-use MapCacheLRU;
 use Shellbox\Command\BoxedCommand;
 use Shellbox\Shellbox;
 use StatusValue;
-use Wikimedia\AtEase\AtEase;
 use Wikimedia\FileBackend\FileIteration\FSFileBackendDirList;
 use Wikimedia\FileBackend\FileIteration\FSFileBackendFileList;
 use Wikimedia\FileBackend\FileOpHandle\FSFileOpHandle;
 use Wikimedia\FileBackend\FSFile\FSFile;
 use Wikimedia\FileBackend\FSFile\TempFSFile;
+use Wikimedia\ObjectCache\MapCacheLRU;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * @brief Class for a file system (FS) based file backend.
@@ -87,14 +61,13 @@ class FSFileBackend extends FileBackendStore {
 	protected $fileMode;
 	/** @var string Required OS username to own files */
 	protected $fileOwner;
-
-	/** @var string Simpler version of PHP_OS_FAMILY */
-	protected $os;
 	/** @var string OS username running this script */
 	protected $currentUser;
 
 	/** @var bool[] Map of (stack index => whether a warning happened) */
 	private $warningTrapStack = [];
+	/** @var bool Simpler version of PHP_OS_FAMILY */
+	private $isWindows;
 
 	/**
 	 * @see FileBackendStore::__construct()
@@ -109,13 +82,6 @@ class FSFileBackend extends FileBackendStore {
 	public function __construct( array $config ) {
 		parent::__construct( $config );
 
-		if ( PHP_OS_FAMILY === 'Windows' ) {
-			$this->os = 'Windows';
-		} elseif ( PHP_OS_FAMILY === 'BSD' || PHP_OS_FAMILY === 'Darwin' ) {
-			$this->os = 'BSD';
-		} else {
-			$this->os = 'Linux';
-		}
 		// Remove any possible trailing slash from directories
 		if ( isset( $config['basePath'] ) ) {
 			$this->basePath = rtrim( $config['basePath'], '/' ); // remove trailing slash
@@ -128,8 +94,8 @@ class FSFileBackend extends FileBackendStore {
 			$this->containerPaths[$container] = rtrim( $fsPath, '/' ); // remove trailing slash
 		}
 
-		$this->fileMode = $config['fileMode'] ?? 0644;
-		$this->dirMode = $config['directoryMode'] ?? 0777;
+		$this->fileMode = $config['fileMode'] ?? 0o644;
+		$this->dirMode = $config['directoryMode'] ?? 0o777;
 		if ( isset( $config['fileOwner'] ) && function_exists( 'posix_getuid' ) ) {
 			$this->fileOwner = $config['fileOwner'];
 			// Cache this, assuming it doesn't change
@@ -137,15 +103,18 @@ class FSFileBackend extends FileBackendStore {
 		}
 
 		$this->usableDirCache = new MapCacheLRU( self::CACHE_CHEAP_SIZE );
+		$this->isWindows = ( PHP_OS_FAMILY === 'Windows' );
 	}
 
+	/** @inheritDoc */
 	public function getFeatures() {
 		return self::ATTR_UNICODE_PATHS;
 	}
 
+	/** @inheritDoc */
 	protected function resolveContainerPath( $container, $relStoragePath ) {
 		// Check that container has a root directory
-		if ( isset( $this->containerPaths[$container] ) || isset( $this->basePath ) ) {
+		if ( isset( $this->containerPaths[$container] ) || $this->basePath !== null ) {
 			// Check for sensible relative paths (assume the base paths are OK)
 			if ( $this->isLegalRelPath( $relStoragePath ) ) {
 				return $relStoragePath;
@@ -166,7 +135,7 @@ class FSFileBackend extends FileBackendStore {
 		if ( preg_match( '![^/]{256}!', $fsPath ) ) { // ext3/NTFS
 			return false;
 		}
-		if ( $this->os === 'Windows' ) { // NTFS
+		if ( $this->isWindows ) { // NTFS
 			return !preg_match( '![:*?"<>|]!', $fsPath );
 		} else {
 			return true;
@@ -184,7 +153,7 @@ class FSFileBackend extends FileBackendStore {
 	protected function containerFSRoot( $shortCont, $fullCont ) {
 		if ( isset( $this->containerPaths[$shortCont] ) ) {
 			return $this->containerPaths[$shortCont];
-		} elseif ( isset( $this->basePath ) ) {
+		} elseif ( $this->basePath !== null ) {
 			return "{$this->basePath}/{$fullCont}";
 		}
 
@@ -211,6 +180,7 @@ class FSFileBackend extends FileBackendStore {
 		return $fsPath;
 	}
 
+	/** @inheritDoc */
 	public function isPathUsableInternal( $storagePath ) {
 		$fsPath = $this->resolveToFSPath( $storagePath );
 		if ( $fsPath === null ) {
@@ -225,15 +195,15 @@ class FSFileBackend extends FileBackendStore {
 		$fsDirectory = dirname( $fsPath );
 		$usable = $this->usableDirCache->get( $fsDirectory, MapCacheLRU::TTL_PROC_SHORT );
 		if ( $usable === null ) {
-			AtEase::suppressWarnings();
-			$usable = is_dir( $fsDirectory ) && is_writable( $fsDirectory );
-			AtEase::restoreWarnings();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			$usable = @is_dir( $fsDirectory ) && @is_writable( $fsDirectory );
 			$this->usableDirCache->set( $fsDirectory, $usable ? 1 : 0 );
 		}
 
 		return $usable;
 	}
 
+	/** @inheritDoc */
 	protected function doCreateInternal( array $params ) {
 		$status = $this->newStatus();
 
@@ -253,7 +223,7 @@ class FSFileBackend extends FileBackendStore {
 			}
 			$cmd = $this->makeCopyCommand( $tempFile->getPath(), $fsDstPath, false );
 			$handler = function ( $errors, StatusValue $status, array $params, $cmd ) {
-				if ( $errors !== '' && !( $this->os === 'Windows' && $errors[0] === " " ) ) {
+				if ( $errors !== '' && !( $this->isWindows && $errors[0] === " " ) ) {
 					$status->fatal( 'backend-fail-create', $params['dst'] );
 					trigger_error( "$cmd\n$errors", E_USER_WARNING ); // command output
 				}
@@ -286,6 +256,7 @@ class FSFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doStoreInternal( array $params ) {
 		$status = $this->newStatus();
 
@@ -306,7 +277,7 @@ class FSFileBackend extends FileBackendStore {
 		if ( !empty( $params['async'] ) ) { // deferred
 			$cmd = $this->makeCopyCommand( $fsSrcPath, $fsDstPath, false );
 			$handler = function ( $errors, StatusValue $status, array $params, $cmd ) {
-				if ( $errors !== '' && !( $this->os === 'Windows' && $errors[0] === " " ) ) {
+				if ( $errors !== '' && !( $this->isWindows && $errors[0] === " " ) ) {
 					$status->fatal( 'backend-fail-store', $params['src'], $params['dst'] );
 					trigger_error( "$cmd\n$errors", E_USER_WARNING ); // command output
 				}
@@ -342,6 +313,7 @@ class FSFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doCopyInternal( array $params ) {
 		$status = $this->newStatus();
 
@@ -368,7 +340,7 @@ class FSFileBackend extends FileBackendStore {
 		if ( !empty( $params['async'] ) ) { // deferred
 			$cmd = $this->makeCopyCommand( $fsSrcPath, $fsDstPath, $ignoreMissing );
 			$handler = function ( $errors, StatusValue $status, array $params, $cmd ) {
-				if ( $errors !== '' && !( $this->os === 'Windows' && $errors[0] === " " ) ) {
+				if ( $errors !== '' && !( $this->isWindows && $errors[0] === " " ) ) {
 					$status->fatal( 'backend-fail-copy', $params['src'], $params['dst'] );
 					trigger_error( "$cmd\n$errors", E_USER_WARNING ); // command output
 				}
@@ -406,6 +378,7 @@ class FSFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doMoveInternal( array $params ) {
 		$status = $this->newStatus();
 
@@ -432,7 +405,7 @@ class FSFileBackend extends FileBackendStore {
 		if ( !empty( $params['async'] ) ) { // deferred
 			$cmd = $this->makeMoveCommand( $fsSrcPath, $fsDstPath, $ignoreMissing );
 			$handler = function ( $errors, StatusValue $status, array $params, $cmd ) {
-				if ( $errors !== '' && !( $this->os === 'Windows' && $errors[0] === " " ) ) {
+				if ( $errors !== '' && !( $this->isWindows && $errors[0] === " " ) ) {
 					$status->fatal( 'backend-fail-move', $params['src'], $params['dst'] );
 					trigger_error( "$cmd\n$errors", E_USER_WARNING ); // command output
 				}
@@ -455,6 +428,7 @@ class FSFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doDeleteInternal( array $params ) {
 		$status = $this->newStatus();
 
@@ -470,7 +444,7 @@ class FSFileBackend extends FileBackendStore {
 		if ( !empty( $params['async'] ) ) { // deferred
 			$cmd = $this->makeUnlinkCommand( $fsSrcPath, $ignoreMissing );
 			$handler = function ( $errors, StatusValue $status, array $params, $cmd ) {
-				if ( $errors !== '' && !( $this->os === 'Windows' && $errors[0] === " " ) ) {
+				if ( $errors !== '' && !( $this->isWindows && $errors[0] === " " ) ) {
 					$status->fatal( 'backend-fail-delete', $params['src'] );
 					trigger_error( "$cmd\n$errors", E_USER_WARNING ); // command output
 				}
@@ -500,16 +474,18 @@ class FSFileBackend extends FileBackendStore {
 		$fsDirectory = ( $dirRel != '' ) ? "{$contRoot}/{$dirRel}" : $contRoot;
 		// Create the directory and its parents as needed...
 		$created = false;
-		AtEase::suppressWarnings();
-		$alreadyExisted = is_dir( $fsDirectory ); // already there?
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$alreadyExisted = @is_dir( $fsDirectory ); // already there?
 		if ( !$alreadyExisted ) {
-			$created = mkdir( $fsDirectory, $this->dirMode, true );
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			$created = @mkdir( $fsDirectory, $this->dirMode, true );
 			if ( !$created ) {
-				$alreadyExisted = is_dir( $fsDirectory ); // another thread made it?
+				// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+				$alreadyExisted = @is_dir( $fsDirectory ); // another thread made it?
 			}
 		}
-		$isWritable = $created ?: is_writable( $fsDirectory ); // assume writable if created here
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$isWritable = $created ?: @is_writable( $fsDirectory ); // assume writable if created here
 		if ( !$alreadyExisted && !$created ) {
 			$this->logger->error( __METHOD__ . ": cannot create directory $fsDirectory" );
 			$status->fatal( 'directorycreateerror', $params['dir'] ); // fails on races
@@ -529,6 +505,7 @@ class FSFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doSecureInternal( $fullCont, $dirRel, array $params ) {
 		$status = $this->newStatus();
 		[ , $shortCont, ] = FileBackend::splitStoragePath( $params['dir'] );
@@ -545,9 +522,8 @@ class FSFileBackend extends FileBackendStore {
 		}
 		// Add a .htaccess file to the root of the container...
 		if ( !empty( $params['noAccess'] ) && !is_file( "{$contRoot}/.htaccess" ) ) {
-			AtEase::suppressWarnings();
-			$bytes = file_put_contents( "{$contRoot}/.htaccess", $this->htaccessPrivate() );
-			AtEase::restoreWarnings();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			$bytes = @file_put_contents( "{$contRoot}/.htaccess", $this->htaccessPrivate() );
 			if ( $bytes === false ) {
 				$storeDir = "mwstore://{$this->name}/{$shortCont}";
 				$status->fatal( 'backend-fail-create', "{$storeDir}/.htaccess" );
@@ -557,6 +533,7 @@ class FSFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doPublishInternal( $fullCont, $dirRel, array $params ) {
 		$status = $this->newStatus();
 		[ , $shortCont, ] = FileBackend::splitStoragePath( $params['dir'] );
@@ -581,6 +558,7 @@ class FSFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doCleanInternal( $fullCont, $dirRel, array $params ) {
 		$status = $this->newStatus();
 		[ , $shortCont, ] = FileBackend::splitStoragePath( $params['dir'] );
@@ -592,6 +570,7 @@ class FSFileBackend extends FileBackendStore {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function doGetFileStat( array $params ) {
 		$fsSrcPath = $this->resolveToFSPath( $params['src'] );
 		if ( $fsSrcPath === null ) {
@@ -606,7 +585,7 @@ class FSFileBackend extends FileBackendStore {
 			$ct = new ConvertibleTimestamp( $stat['mtime'] );
 
 			return [
-				'mtime' => $ct->getTimestamp( TS_MW ),
+				'mtime' => $ct->getTimestamp( TS::MW ),
 				'size' => $stat['size']
 			];
 		}
@@ -614,6 +593,7 @@ class FSFileBackend extends FileBackendStore {
 		return $hadError ? self::RES_ERROR : self::RES_ABSENT;
 	}
 
+	/** @inheritDoc */
 	protected function doClearCache( ?array $paths = null ) {
 		if ( is_array( $paths ) ) {
 			foreach ( $paths as $path ) {
@@ -629,6 +609,7 @@ class FSFileBackend extends FileBackendStore {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function doDirectoryExists( $fullCont, $dirRel, array $params ) {
 		[ , $shortCont, ] = FileBackend::splitStoragePath( $params['dir'] );
 		$contRoot = $this->containerFSRoot( $shortCont, $fullCont ); // must be valid
@@ -657,7 +638,7 @@ class FSFileBackend extends FileBackendStore {
 		$error = $list->getLastError();
 		if ( $error !== null ) {
 			if ( $this->isFileNotFoundError( $error ) ) {
-				$this->logger->info( __METHOD__ . ": non-existant directory: '$fsDirectory'" );
+				$this->logger->info( __METHOD__ . ": non-existent directory: '$fsDirectory'" );
 
 				return []; // nothing under this dir
 			} elseif ( is_dir( $fsDirectory ) ) {
@@ -709,6 +690,7 @@ class FSFileBackend extends FileBackendStore {
 		return $list;
 	}
 
+	/** @inheritDoc */
 	protected function doGetLocalReferenceMulti( array $params ) {
 		$fsFiles = []; // (path => FSFile)
 
@@ -735,6 +717,7 @@ class FSFileBackend extends FileBackendStore {
 		return $fsFiles;
 	}
 
+	/** @inheritDoc */
 	protected function doGetLocalCopyMulti( array $params ) {
 		$tmpFiles = []; // (path => TempFSFile)
 
@@ -772,6 +755,7 @@ class FSFileBackend extends FileBackendStore {
 		return $tmpFiles;
 	}
 
+	/** @inheritDoc */
 	public function addShellboxInputFile( BoxedCommand $command, string $boxedName,
 		array $params
 	) {
@@ -783,6 +767,7 @@ class FSFileBackend extends FileBackendStore {
 		return $this->newStatus();
 	}
 
+	/** @inheritDoc */
 	protected function directoriesAreVirtual() {
 		return false;
 	}
@@ -844,7 +829,7 @@ class FSFileBackend extends FileBackendStore {
 		$encSrc = Shellbox::escape( $this->cleanPathSlashes( $fsSrcPath ) );
 		$encStage = Shellbox::escape( $this->cleanPathSlashes( $fsStagePath ) );
 		$encDst = Shellbox::escape( $this->cleanPathSlashes( $fsDstPath ) );
-		if ( $this->os === 'Windows' ) {
+		if ( $this->isWindows ) {
 			// https://docs.microsoft.com/en-us/windows-server/administration/windows-commands/copy
 			// https://docs.microsoft.com/en-us/windows-server/administration/windows-commands/move
 			$cmdWrite = "COPY /B /Y $encSrc $encStage 2>&1 && MOVE /Y $encStage $encDst 2>&1";
@@ -875,7 +860,7 @@ class FSFileBackend extends FileBackendStore {
 		// https://docs.microsoft.com/en-us/windows-server/administration/windows-commands/move
 		$encSrc = Shellbox::escape( $this->cleanPathSlashes( $fsSrcPath ) );
 		$encDst = Shellbox::escape( $this->cleanPathSlashes( $fsDstPath ) );
-		if ( $this->os === 'Windows' ) {
+		if ( $this->isWindows ) {
 			$writeCmd = "MOVE /Y $encSrc $encDst 2>&1";
 			$cmd = $ignoreMissing ? "IF EXIST $encSrc $writeCmd" : $writeCmd;
 		} else {
@@ -895,7 +880,7 @@ class FSFileBackend extends FileBackendStore {
 		// https://manpages.debian.org/buster/coreutils/rm.1.en.html
 		// https://docs.microsoft.com/en-us/windows-server/administration/windows-commands/del
 		$encSrc = Shellbox::escape( $this->cleanPathSlashes( $fsPath ) );
-		if ( $this->os === 'Windows' ) {
+		if ( $this->isWindows ) {
 			$writeCmd = "DEL /Q $encSrc 2>&1";
 			$cmd = $ignoreMissing ? "IF EXIST $encSrc $writeCmd" : $writeCmd;
 		} else {
@@ -912,13 +897,12 @@ class FSFileBackend extends FileBackendStore {
 	 * @return bool Success
 	 */
 	protected function chmod( $fsPath ) {
-		if ( $this->os === 'Windows' ) {
+		if ( $this->isWindows ) {
 			return true;
 		}
 
-		AtEase::suppressWarnings();
-		$ok = chmod( $fsPath, $this->fileMode );
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$ok = @chmod( $fsPath, $this->fileMode );
 
 		return $ok;
 	}
@@ -930,9 +914,8 @@ class FSFileBackend extends FileBackendStore {
 	 * @return bool Success
 	 */
 	protected function unlink( $fsPath ) {
-		AtEase::suppressWarnings();
-		$ok = unlink( $fsPath );
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$ok = @unlink( $fsPath );
 		clearstatcache( true, $fsPath );
 
 		return $ok;
@@ -945,9 +928,8 @@ class FSFileBackend extends FileBackendStore {
 	 * @return bool Success
 	 */
 	protected function rmdir( $fsDirectory ) {
-		AtEase::suppressWarnings();
-		$ok = rmdir( $fsDirectory ); // remove directory if empty
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$ok = @rmdir( $fsDirectory ); // remove directory if empty
 		clearstatcache( true, $fsDirectory );
 
 		return $ok;
@@ -963,11 +945,10 @@ class FSFileBackend extends FileBackendStore {
 			return null;
 		}
 
-		AtEase::suppressWarnings();
-		if ( file_put_contents( $tempFile->getPath(), $params['content'] ) === false ) {
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		if ( @file_put_contents( $tempFile->getPath(), $params['content'] ) === false ) {
 			$tempFile = null;
 		}
-		AtEase::restoreWarnings();
 
 		return $tempFile;
 	}
@@ -998,7 +979,7 @@ class FSFileBackend extends FileBackendStore {
 	 * @return string
 	 */
 	protected function cleanPathSlashes( $fsPath ) {
-		return ( $this->os === 'Windows' ) ? strtr( $fsPath, '/', '\\' ) : $fsPath;
+		return ( $this->isWindows ) ? strtr( $fsPath, '/', '\\' ) : $fsPath;
 	}
 
 	/**
@@ -1045,7 +1026,7 @@ class FSFileBackend extends FileBackendStore {
 		if ( $regex === null ) {
 			// "No such file or directory": string literal in spl_directory.c etc.
 			$alternatives = [ ': No such file or directory' ];
-			if ( $this->os === 'Windows' ) {
+			if ( $this->isWindows ) {
 				// 2 = The system cannot find the file specified.
 				// 3 = The system cannot find the path specified.
 				$alternatives[] = ' \(code: [23]\)';
@@ -1053,6 +1034,7 @@ class FSFileBackend extends FileBackendStore {
 			if ( function_exists( 'pcntl_strerror' ) ) {
 				$alternatives[] = preg_quote( ': ' . pcntl_strerror( 2 ), '/' );
 			} elseif ( function_exists( 'socket_strerror' ) && defined( 'SOCKET_ENOENT' ) ) {
+				// @phan-suppress-next-line PhanTypeMismatchArgumentNullableInternal False positive on Windows only
 				$alternatives[] = preg_quote( ': ' . socket_strerror( SOCKET_ENOENT ), '/' );
 			}
 			$regex = '/(' . implode( '|', $alternatives ) . ')$/';

@@ -2,17 +2,27 @@
 
 namespace MediaWiki\Deferred\LinksUpdate;
 
-use Collation;
-use MediaWiki\DAO\WikiAwareEntity;
+use MediaWiki\Category\Category;
+use MediaWiki\Collation\Collation;
+use MediaWiki\Config\Config;
+use MediaWiki\HookContainer\HookContainer;
+use MediaWiki\HookContainer\HookRunner;
+use MediaWiki\JobQueue\JobQueueGroup;
+use MediaWiki\JobQueue\Jobs\CategoryCountUpdateJob;
+use MediaWiki\JobQueue\Utils\PurgeJobUtils;
 use MediaWiki\Language\ILanguageConverter;
-use MediaWiki\Languages\LanguageConverterFactory;
+use MediaWiki\Language\LanguageConverterFactory;
+use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\Page\PageReferenceValue;
 use MediaWiki\Page\WikiPageFactory;
 use MediaWiki\Parser\ParserOutput;
+use MediaWiki\Parser\ParserOutputLinkTypes;
 use MediaWiki\Parser\Sanitizer;
+use MediaWiki\Storage\NameTableStore;
 use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
-use PurgeJobUtils;
+use Wikimedia\ObjectCache\WANObjectCache;
+use Wikimedia\Rdbms\ILBFactory;
 
 /**
  * categorylinks
@@ -25,14 +35,14 @@ use PurgeJobUtils;
  */
 class CategoryLinksTable extends TitleLinksTable {
 	/**
-	 * @var array Associative array of new links, with the category name in the
-	 *   key. The value is a list consisting of the sort key prefix and the sort
-	 *   key.
+	 * @var array<string,array{0: string, 1: string}> Associative array of new links, with the
+	 *  category name in the key. The value is a list consisting of the sort key prefix and the sort
+	 *  key.
 	 */
 	private $newLinks = [];
 
 	/**
-	 * @var array|null Associative array of existing links, or null if it has
+	 * @var array<string,string>|null Associative array of existing links, or null if it has
 	 *   not been loaded yet
 	 */
 	private $existingLinks;
@@ -46,7 +56,7 @@ class CategoryLinksTable extends TitleLinksTable {
 	/** @var ILanguageConverter */
 	private $languageConverter;
 
-	/** @var \Collation */
+	/** @var Collation */
 	private $collation;
 
 	/** @var string The collation name for cl_collation */
@@ -67,10 +77,19 @@ class CategoryLinksTable extends TitleLinksTable {
 	/** @var WikiPageFactory */
 	private $wikiPageFactory;
 
+	private NameTableStore $collationNameStore;
+	private JobQueueGroup $jobQueueGroup;
+	private HookRunner $hookRunner;
+
 	/**
 	 * @param LanguageConverterFactory $converterFactory
 	 * @param NamespaceInfo $namespaceInfo
 	 * @param WikiPageFactory $wikiPageFactory
+	 * @param ILBFactory $lbFactory
+	 * @param WANObjectCache $WANObjectCache
+	 * @param Config $config
+	 * @param JobQueueGroup $jobQueueGroup
+	 * @param HookContainer $hookContainer
 	 * @param Collation $collation
 	 * @param string $collationName
 	 * @param string $tableName
@@ -80,6 +99,11 @@ class CategoryLinksTable extends TitleLinksTable {
 		LanguageConverterFactory $converterFactory,
 		NamespaceInfo $namespaceInfo,
 		WikiPageFactory $wikiPageFactory,
+		ILBFactory $lbFactory,
+		WANObjectCache $WANObjectCache,
+		Config $config,
+		JobQueueGroup $jobQueueGroup,
+		HookContainer $hookContainer,
 		Collation $collation,
 		$collationName,
 		$tableName,
@@ -89,9 +113,26 @@ class CategoryLinksTable extends TitleLinksTable {
 		$this->namespaceInfo = $namespaceInfo;
 		$this->wikiPageFactory = $wikiPageFactory;
 		$this->collation = $collation;
+		$this->jobQueueGroup = $jobQueueGroup;
+		$this->hookRunner = new HookRunner( $hookContainer );
 		$this->collationName = $collationName;
 		$this->tableName = $tableName;
 		$this->isTempTable = $isTempTable;
+
+		// Get the actual database domain ID from a connection to the virtual domain
+		$dbr = $lbFactory->getReplicaDatabase( self::VIRTUAL_DOMAIN );
+		$dbDomain = $dbr->getDomainID();
+
+		$this->collationNameStore = new NameTableStore(
+			$lbFactory->getLoadBalancer( self::VIRTUAL_DOMAIN ),
+			$WANObjectCache,
+			LoggerFactory::getInstance( 'SecondaryDataUpdate' ),
+			'collation',
+			'collation_id',
+			'collation_name',
+			null,
+			$dbDomain
+		);
 	}
 
 	/**
@@ -106,8 +147,10 @@ class CategoryLinksTable extends TitleLinksTable {
 		$this->newLinks = [];
 		$sourceTitle = Title::castFromPageIdentity( $this->getSourcePage() );
 		$sortKeyInputs = [];
-		foreach ( $parserOutput->getCategoryNames() as $name ) {
-			$sortKey = $parserOutput->getCategorySortKey( $name );
+		foreach (
+			$parserOutput->getLinkList( ParserOutputLinkTypes::CATEGORY )
+			as [ 'link' => $targetTitle, 'sort' => $sortKey ]
+		) {
 			'@phan-var string $sortKey'; // sort key will never be null
 
 			if ( $sortKey == '' ) {
@@ -124,10 +167,11 @@ class CategoryLinksTable extends TitleLinksTable {
 			// categories, causing T27254.
 			$sortKeyPrefix = mb_strcut( $sortKey, 0, 255 );
 
-			$targetTitle = Title::makeTitle( NS_CATEGORY, $name );
+			$name = $targetTitle->getDBkey();
+			$targetTitle = Title::castFromLinkTarget( $targetTitle );
 			$this->languageConverter->findVariantLink( $name, $targetTitle, true );
 			// Ignore the returned text, DB key should be used for links (T328477).
-			$name = $targetTitle->getDBKey();
+			$name = $targetTitle->getDBkey();
 
 			// Treat custom sort keys as a prefix, so that if multiple
 			// things are forced to sort as '*' or something, they'll
@@ -142,19 +186,29 @@ class CategoryLinksTable extends TitleLinksTable {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function getTableName() {
 		return $this->tableName;
 	}
 
+	/** @inheritDoc */
 	protected function getFromField() {
 		return 'cl_from';
 	}
 
+	/** @inheritDoc */
+	protected function getTargetIdField() {
+		return 'cl_target_id';
+	}
+
+	/** @inheritDoc */
 	protected function getExistingFields() {
-		$fields = [ 'cl_to', 'cl_sortkey_prefix' ];
+		$fields = [ 'lt_title', 'cl_sortkey_prefix' ];
+
 		if ( $this->needForcedLinkRefresh() ) {
 			$fields[] = 'cl_timestamp';
 		}
+
 		return $fields;
 	}
 
@@ -162,7 +216,7 @@ class CategoryLinksTable extends TitleLinksTable {
 	 * Get the new link IDs. The link ID is a list with the name in the first
 	 * element and the sort key prefix in the second element.
 	 *
-	 * @return iterable<array>
+	 * @return iterable<array{0: string, 1: string}>
 	 */
 	protected function getNewLinkIDs() {
 		foreach ( $this->newLinks as $name => [ $prefix, ] ) {
@@ -178,9 +232,9 @@ class CategoryLinksTable extends TitleLinksTable {
 		$this->savedTimestamps = [];
 		$force = $this->needForcedLinkRefresh();
 		foreach ( $this->fetchExistingRows() as $row ) {
-			$this->existingLinks[$row->cl_to] = $row->cl_sortkey_prefix;
+			$this->existingLinks[$row->lt_title] = $row->cl_sortkey_prefix;
 			if ( $force ) {
-				$this->savedTimestamps[$row->cl_to] = $row->cl_timestamp;
+				$this->savedTimestamps[$row->lt_title] = $row->cl_timestamp;
 			}
 		}
 	}
@@ -189,7 +243,7 @@ class CategoryLinksTable extends TitleLinksTable {
 	 * Get the existing links as an associative array, with the category name
 	 * in the key and the sort key prefix in the value.
 	 *
-	 * @return array
+	 * @return array<string,string>
 	 */
 	private function getExistingLinks() {
 		if ( $this->existingLinks === null ) {
@@ -198,7 +252,7 @@ class CategoryLinksTable extends TitleLinksTable {
 		return $this->existingLinks;
 	}
 
-	private function getSavedTimestamps() {
+	private function getSavedTimestamps(): array {
 		if ( $this->savedTimestamps === null ) {
 			$this->fetchExistingLinks();
 		}
@@ -214,18 +268,21 @@ class CategoryLinksTable extends TitleLinksTable {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function isExisting( $linkId ) {
 		$links = $this->getExistingLinks();
 		[ $name, $prefix ] = $linkId;
 		return \array_key_exists( $name, $links ) && $links[$name] === $prefix;
 	}
 
+	/** @inheritDoc */
 	protected function isInNewSet( $linkId ) {
 		[ $name, $prefix ] = $linkId;
 		return \array_key_exists( $name, $this->newLinks )
 			&& $this->newLinks[$name][0] === $prefix;
 	}
 
+	/** @inheritDoc */
 	protected function insertLink( $linkId ) {
 		[ $name, $prefix ] = $linkId;
 		$sortKey = $this->newLinks[$name][1];
@@ -234,33 +291,48 @@ class CategoryLinksTable extends TitleLinksTable {
 		// Preserve cl_timestamp in the case of a forced refresh
 		$timestamp = $this->getDB()->timestamp( $savedTimestamps[$name] ?? 0 );
 
-		$this->insertRow( [
-			'cl_to' => $name,
+		$targetFields = [];
+		$targetFields['cl_target_id'] = $this->linkTargetLookup->acquireLinkTargetId(
+			$this->makeTitle( $linkId ),
+			$this->getDB()
+		);
+		$targetFields['cl_collation_id'] = $this->collationNameStore->acquireId( $this->collationName );
+
+		$this->insertRow( $targetFields + [
 			'cl_sortkey' => $sortKey,
 			'cl_timestamp' => $timestamp,
 			'cl_sortkey_prefix' => $prefix,
-			'cl_collation' => $this->collationName,
 			'cl_type' => $this->categoryType,
 		] );
 	}
 
+	/** @inheritDoc */
 	protected function deleteLink( $linkId ) {
-		$this->deleteRow( [ 'cl_to' => $linkId[0] ] );
+		$this->deleteRow( [
+			'cl_target_id' => $this->linkTargetLookup->acquireLinkTargetId(
+				$this->makeTitle( $linkId ),
+				$this->getDB()
+			)
+		] );
 	}
 
+	/** @inheritDoc */
 	protected function needForcedLinkRefresh() {
 		// cl_sortkey and possibly cl_type will change if it is a page move
 		return $this->isMove();
 	}
 
+	/** @inheritDoc */
 	protected function makePageReferenceValue( $linkId ): PageReferenceValue {
-		return new PageReferenceValue( NS_CATEGORY, $linkId[0], WikiAwareEntity::LOCAL );
+		return PageReferenceValue::localReference( NS_CATEGORY, $linkId[0] );
 	}
 
+	/** @inheritDoc */
 	protected function makeTitle( $linkId ): Title {
 		return Title::makeTitle( NS_CATEGORY, $linkId[0] );
 	}
 
+	/** @inheritDoc */
 	protected function deduplicateLinkIds( $linkIds ) {
 		$seen = [];
 		foreach ( $linkIds as $linkId ) {
@@ -285,7 +357,28 @@ class CategoryLinksTable extends TitleLinksTable {
 		$deletedLinks = array_diff( $allDeletedLinks, $allInsertedLinks );
 
 		$this->invalidateCategories( $insertedLinks, $deletedLinks );
-		$this->updateCategoryCounts( $insertedLinks, $deletedLinks );
+		if ( $insertedLinks || $deletedLinks ) {
+			$this->jobQueueGroup->lazyPush(
+				CategoryCountUpdateJob::newSpec(
+					$this->getSourcePage(),
+					$insertedLinks,
+					$deletedLinks,
+					$this->getBatchSize()
+				)
+			);
+		}
+
+		$wp = $this->wikiPageFactory->newFromTitle( $this->getSourcePage() );
+
+		foreach ( $insertedLinks as $catName ) {
+			$cat = Category::newFromName( $catName );
+			$this->hookRunner->onCategoryAfterPageAdded( $cat, $wp );
+		}
+
+		foreach ( $deletedLinks as $catName ) {
+			$cat = Category::newFromName( $catName );
+			$this->hookRunner->onCategoryAfterPageRemoved( $cat, $wp, $this->getSourcePage()->getId() );
+		}
 	}
 
 	private function invalidateCategories( array $insertedLinks, array $deletedLinks ) {
@@ -297,47 +390,8 @@ class CategoryLinksTable extends TitleLinksTable {
 			$this->getDB(), NS_CATEGORY, $changedCategoryNames );
 	}
 
-	/**
-	 * Update all the appropriate counts in the category table.
-	 * @param array $insertedLinks
-	 * @param array $deletedLinks
-	 */
-	private function updateCategoryCounts( array $insertedLinks, array $deletedLinks ) {
-		if ( !$insertedLinks && !$deletedLinks ) {
-			return;
-		}
-
-		$domainId = $this->getDB()->getDomainID();
-		$wp = $this->wikiPageFactory->newFromTitle( $this->getSourcePage() );
-		$lbf = $this->getLBFactory();
-		$size = $this->getBatchSize();
-		// T163801: try to release any row locks to reduce contention
-		$lbf->commitAndWaitForReplication( __METHOD__, $this->getTransactionTicket() );
-
-		if ( count( $insertedLinks ) + count( $deletedLinks ) < $size ) {
-			$wp->updateCategoryCounts(
-				$insertedLinks,
-				$deletedLinks,
-				$this->getSourcePageId()
-			);
-			$lbf->commitAndWaitForReplication( __METHOD__, $this->getTransactionTicket() );
-		} else {
-			$addedChunks = array_chunk( $insertedLinks, $size );
-			foreach ( $addedChunks as $chunk ) {
-				$wp->updateCategoryCounts( $chunk, [], $this->getSourcePageId() );
-				if ( count( $addedChunks ) > 1 ) {
-					$lbf->commitAndWaitForReplication( __METHOD__, $this->getTransactionTicket() );
-				}
-			}
-
-			$deletedChunks = array_chunk( $deletedLinks, $size );
-			foreach ( $deletedChunks as $chunk ) {
-				$wp->updateCategoryCounts( [], $chunk, $this->getSourcePageId() );
-				if ( count( $deletedChunks ) > 1 ) {
-					$lbf->commitAndWaitForReplication( __METHOD__, $this->getTransactionTicket() );
-				}
-			}
-
-		}
+	/** @inheritDoc */
+	protected function virtualDomain(): string {
+		return self::VIRTUAL_DOMAIN;
 	}
 }

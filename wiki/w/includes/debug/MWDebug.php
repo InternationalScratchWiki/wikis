@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -24,6 +10,7 @@ use LogicException;
 use MediaWiki\Api\ApiResult;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Html\Html;
+use MediaWiki\Json\FormatJson;
 use MediaWiki\Logger\LegacyLogger;
 use MediaWiki\Output\OutputPage;
 use MediaWiki\Parser\Sanitizer;
@@ -243,9 +230,9 @@ class MWDebug {
 	 * @since 1.36
 	 * @see deprecatedMsg()
 	 *
-	 * phpcs:ignore MediaWiki.Commenting.FunctionComment.ObjectTypeHintParam
+	 * @phpcs:ignore MediaWiki.Commenting.FunctionComment.ObjectTypeHintParam
 	 * @param object $instance Object on which to detect deprecated overrides (typically $this).
-	 * @param string $class Class declaring the deprecated method (typically __CLASS__ )
+	 * @param class-string $class Class declaring the deprecated method (typically __CLASS__ )
 	 * @param string $method The name of the deprecated method.
 	 * @param string|false $version Version in which the method was deprecated.
 	 *   Does not issue deprecation warnings if false.
@@ -396,7 +383,7 @@ class MWDebug {
 	public static function filterDeprecationForTest(
 		string $regex, ?callable $callback = null
 	): void {
-		if ( !defined( 'MW_PHPUNIT_TEST' ) && !defined( 'MW_PARSER_TEST' ) ) {
+		if ( !defined( 'MW_PHPUNIT_TEST' ) ) {
 			throw new LogicException( __METHOD__ . ' can only be used in tests' );
 		}
 		self::$deprecationFilters[$regex] = $callback;
@@ -463,7 +450,8 @@ class MWDebug {
 	 *
 	 * @internal For use by MWExceptionHandler to override 'exception.file' in error logs.
 	 * @param string $msg Formatted message from formatCallerDescription() and getCallerDescription()
-	 * @return null|array<string,string> Null if unable to recognise all parts, or array with:
+	 * @return null|array{file:string,line:int,func:string,message:string} Null if unable to recognise all parts,
+	 *  or array with:
 	 *  - 'file': string of file path
 	 *  - 'line': string of line number
 	 *  - 'func': string of function or method name
@@ -478,7 +466,7 @@ class MWDebug {
 				'message' => "{$match[1]} [Called from {$match[2]}]",
 				'func' => $match[2],
 				'file' => $match[3],
-				'line' => $match[4],
+				'line' => (int)$match[4],
 			];
 		} else {
 			return null;
@@ -573,9 +561,10 @@ class MWDebug {
 	 * @param string $function
 	 * @param float $runTime Query run time
 	 * @param string $dbhost
+	 * @param int $rows
 	 * @return bool True if debugger is enabled, false otherwise
 	 */
-	public static function query( $sql, $function, $runTime, $dbhost ) {
+	public static function query( $sql, $function, $runTime, $dbhost, $rows ) {
 		if ( !self::$enabled ) {
 			return false;
 		}
@@ -609,6 +598,7 @@ class MWDebug {
 			'sql' => "$dbhost: $sql",
 			'function' => $function,
 			'time' => $runTime,
+			'rows' => $rows,
 		];
 
 		return true;
@@ -660,7 +650,9 @@ class MWDebug {
 			// Cannot use OutputPage::addJsConfigVars because those are already outputted
 			// by the time this method is called.
 			$html[] = ResourceLoader::makeInlineScript(
-				ResourceLoader::makeConfigSetScript( [ 'debugInfo' => $debugInfo ] )
+				'mw.config.set('
+					. FormatJson::encode( [ 'debugInfo' => $debugInfo ] )
+					. ');'
 			);
 		}
 

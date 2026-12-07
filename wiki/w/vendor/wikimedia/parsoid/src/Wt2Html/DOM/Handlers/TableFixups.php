@@ -4,21 +4,26 @@ declare( strict_types = 1 );
 namespace Wikimedia\Parsoid\Wt2Html\DOM\Handlers;
 
 use Wikimedia\Assert\Assert;
+use Wikimedia\Assert\UnreachableException;
 use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\Sanitizer;
+use Wikimedia\Parsoid\Core\Source;
+use Wikimedia\Parsoid\Core\SourceRange;
 use Wikimedia\Parsoid\DOM\Comment;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\DOM\Text;
 use Wikimedia\Parsoid\NodeData\DataMw;
+use Wikimedia\Parsoid\NodeData\DataParsoid;
 use Wikimedia\Parsoid\NodeData\TempData;
 use Wikimedia\Parsoid\NodeData\TemplateInfo;
 use Wikimedia\Parsoid\Utils\DiffDOMUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\DTState;
 use Wikimedia\Parsoid\Utils\PHPUtils;
+use Wikimedia\Parsoid\Utils\PipelineUtils;
 use Wikimedia\Parsoid\Utils\Utils;
 use Wikimedia\Parsoid\Utils\WTUtils;
 use Wikimedia\Parsoid\Wt2Html\Frame;
@@ -32,20 +37,23 @@ use Wikimedia\Parsoid\Wt2Html\PegTokenizer;
 class TableFixups {
 
 	private static function isSimpleTemplatedSpan( Node $node ): bool {
-		return DOMCompat::nodeName( $node ) === 'span' &&
-			DOMUtils::hasTypeOf( $node, 'mw:Transclusion' ) &&
+		return DOMUtils::nodeName( $node ) === 'span' &&
+			// This check only works because it is called from a context
+			// where we are tracking templates.
+			$node instanceof Element && /* make phan happy */
+			DOMCompat::getAttribute( $node, 'about' ) !== null &&
 			DOMUtils::allChildrenAreTextOrComments( $node );
 	}
 
 	/**
 	 * @param list<string|TemplateInfo> &$parts
-	 * @param Frame $frame
+	 * @param Source $source
 	 * @param int $offset1
 	 * @param int $offset2
 	 */
-	private static function fillDSRGap( array &$parts, Frame $frame, int $offset1, int $offset2 ): void {
+	private static function fillDSRGap( array &$parts, Source $source, int $offset1, int $offset2 ): void {
 		if ( $offset1 < $offset2 ) {
-			$parts[] = PHPUtils::safeSubstr( $frame->getSrcText(), $offset1, $offset2 - $offset1 );
+			$parts[] = PHPUtils::safeSubstr( $source->getSrcText(), $offset1, $offset2 - $offset1 );
 		}
 	}
 
@@ -73,17 +81,24 @@ class TableFixups {
 		$lastTpl = null;
 		$prevDp = null;
 		$frame = $dtState->options['frame'];
+		$aboutIdArray = [];
 
 		$index = 0;
-		foreach ( $transclusions as $i => $tpl ) {
+		foreach ( $transclusions as $tpl ) {
+			$aboutIdArray[] = DOMCompat::getAttribute( $tpl, 'about' );
+
 			$tplDp = DOMDataUtils::getDataParsoid( $tpl );
 			Assert::invariant( Utils::isValidDSR( $tplDp->dsr ?? null ), 'Expected valid DSR' );
 
 			// Plug DSR gaps between transclusions
 			if ( !$prevDp ) {
-				self::fillDSRGap( $parts, $frame, $tdDp->dsr->start, $tplDp->dsr->start );
+				self::fillDSRGap(
+					$parts, $tdDp->dsr->source ?? $frame->getSource(),
+					$tdDp->dsr->start, $tplDp->dsr->start );
 			} else {
-				self::fillDSRGap( $parts, $frame, $prevDp->dsr->end, $tplDp->dsr->start );
+				self::fillDSRGap(
+					$parts, $prevDp->dsr->source ?? $frame->getSource(),
+					$prevDp->dsr->end, $tplDp->dsr->start );
 			}
 
 			// Assimilate $tpl's data-mw and data-parsoid pi info
@@ -115,7 +130,7 @@ class TableFixups {
 		$td->setAttribute( 'about', $aboutId );
 
 		// Add wikitext for the table cell content following $lastTpl
-		self::fillDSRGap( $parts, $frame, $prevDp->dsr->end, $tdDp->dsr->end );
+		self::fillDSRGap( $parts, $prevDp->dsr->source ?? $frame->getSource(), $prevDp->dsr->end, $tdDp->dsr->end );
 
 		// Save the new data-mw on the td
 		$dmw = new DataMw( [] );
@@ -129,34 +144,27 @@ class TableFixups {
 		// for additional fixups (|| Boo || Baz) by potentially
 		// invoking 'reparseTemplatedAttributes' on split cells
 		// with some modifications.
-		$child = $lastTpl;
-
-		// Transclusions may be nested in elements in some ugly wikitext so
-		// make sure we're starting at a direct descendant of td
-		while ( $child->parentNode !== $td ) {
-			$child = $child->parentNode;
-		}
-
-		while ( $child ) {
-			if (
-				DOMCompat::nodeName( $child ) === 'span' &&
-				DOMCompat::getAttribute( $child, 'about' ) === $aboutId
-			) {
-				// Remove the encapsulation attributes. If there are no more attributes left,
-				// the span wrapper is useless and can be removed.
-				$child->removeAttribute( 'about' );
-				$child->removeAttribute( 'typeof' );
-				if ( DOMDataUtils::noAttrs( $child ) ) {
-					$next = $child->firstChild ?: $child->nextSibling;
-					DOMUtils::migrateChildren( $child, $td, $child );
-					$child->parentNode->removeChild( $child );
-					$child = $next;
-				} else {
-					$child = $child->nextSibling;
+		$cell = $td;
+		while ( $cell instanceof Element && DOMCompat::getAttribute( $cell, 'about' ) === $aboutId ) {
+			$child = $cell->firstChild;
+			while ( $child ) {
+				$next = $child->nextSibling;
+				if ( $child instanceof Element &&
+					in_array( DOMCompat::getAttribute( $child, 'about' ), $aboutIdArray, true )
+				) {
+					// Remove the encapsulation attributes.
+					$child->removeAttribute( 'about' );
+					DOMUtils::removeTypeOf( $child, 'mw:Transclusion' );
+					// If there are no more attributes left, useless spans wrapper can be removed.
+					if ( DOMDataUtils::getDataParsoid( $child )->getTempFlag( TempData::WRAPPER ) ) {
+						$next = $child->firstChild ?: $child->nextSibling;
+						DOMUtils::migrateChildren( $child, $cell, $child );
+						$child->parentNode->removeChild( $child );
+					}
 				}
-			} else {
-				$child = $child->nextSibling;
+				$child = $next;
 			}
+			$cell = $cell->nextSibling;
 		}
 
 		// $dtState->tplInfo can be null when information is hoisted
@@ -181,13 +189,13 @@ class TableFixups {
 	 * @param Env $env
 	 * @param Element $cell known to be <td> / <th>
 	 * @param ?Element $templateWrapper
-	 * @return ?array
+	 * @return ?array{txt: string, frags: list<?string>, transclusions: list<Element>}
 	 */
 	public static function collectAttributishContent(
 		Env $env, Element $cell, ?Element $templateWrapper
 	): ?array {
 		$buf = [];
-		$nowikis = [];
+		$frags = [];
 		$transclusions = $templateWrapper ? [ $templateWrapper ] : [];
 
 		// Some of this logic could be replaced by DSR-based recovery of
@@ -196,7 +204,7 @@ class TableFixups {
 		// same logic uniformly.
 
 		$traverse = static function ( ?Node $child ) use (
-			&$traverse, &$buf, &$nowikis, &$transclusions
+			&$traverse, &$buf, &$frags, &$transclusions
 		): bool {
 			while ( $child ) {
 				if ( $child instanceof Comment ) {
@@ -215,28 +223,18 @@ class TableFixups {
 						$transclusions[] = $child;
 					}
 
-					if ( WTUtils::isFirstExtensionWrapperNode( $child ) ) {
-						// "|" chars in extension content don't trigger table-cell parsing
-						// since they have higher precedence in tokenization. The extension
-						// content will simply be dropped (but any side effects it had will
-						// continue to apply. Ex: <ref> tags might leave an orphaned ref in
-						// the <references> section).
-						$child = WTUtils::skipOverEncapsulatedContent( $child );
-						continue;
-					} elseif ( DOMUtils::hasTypeOf( $child, 'mw:Entity' ) ) {
+					if ( DOMUtils::hasTypeOf( $child, 'mw:Entity' ) ) {
 						// Get entity's wikitext source, not rendered content.
 						// "&#10;" is "\n" which breaks attribute parsing!
 						$buf[] = DOMDataUtils::getDataParsoid( $child )->src ?? $child->textContent;
-					} elseif ( DOMUtils::hasTypeOf( $child, 'mw:Nowiki' ) ) {
-						// Nowiki span were added to protect otherwise
-						// meaningful wikitext chars used in attributes.
-						// Save the content and add in a marker to splice out later.
-						$nowikis[] = $child->textContent;
-						$buf[] = '<nowiki-marker>';
-					} elseif ( DOMUtils::hasRel( $child, 'mw:WikiLink' ) ||
-						WTUtils::isGeneratedFigure( $child )
-					) {
-						// Wikilinks/images abort attribute parsing
+					} elseif ( DOMUtils::hasTypeOf( $child, 'mw:DOMFragment' ) ) {
+						$fragDOM = WTUtils::getDOMFragmentContents( $child );
+						// FIXME: This is correct only for nowikis.
+						// For everything else, we need to figure out what needs to happen
+						// here wrt the extension opening & closing tags.
+						$frags[] = $fragDOM->firstChild->textContent;
+						$buf[] = '<frag-marker>';
+					} elseif ( self::shouldAbortAttr( $child ) ) {
 						return true;
 					} else {
 						if ( $traverse( $child->firstChild ) ) {
@@ -254,7 +252,7 @@ class TableFixups {
 		if ( $traverse( $cell->firstChild ) ) {
 			return [
 				'txt' => implode( '', $buf ),
-				'nowikis' => $nowikis,
+				'frags' => $frags,
 				'transclusions' => $transclusions,
 			];
 		} else {
@@ -292,7 +290,6 @@ class TableFixups {
 		DTState $dtState, Element $cell, ?Element $templateWrapper
 	): void {
 		$env = $dtState->env;
-		$frame = $dtState->options['frame'];
 		// Collect attribute content and examine it
 		$attributishContent = self::collectAttributishContent( $env, $cell, $templateWrapper );
 		if ( !$attributishContent ) {
@@ -309,7 +306,7 @@ class TableFixups {
 		 * // template boundaries. So, if templates aren't involved,
 		 * // no reason to reparse.
 		 * if ( count( $attributishContent['transclusions'] ) === 0 &&
-		 * 	!WTUtils::fromEncapsulatedContent( $cell )
+		 * 	!WTUtils::fromTemplatedContent( $cell )
 		 * ) {
 		 * 	return;
 		 * }
@@ -321,19 +318,19 @@ class TableFixups {
 		}
 		$attributishPrefix = $matches[1];
 
-		// Splice in nowiki content.  We added in <nowiki> markers to prevent the
-		// above regexps from matching on nowiki-protected chars.
-		if ( str_contains( $attributishPrefix, '<nowiki-marker>' ) ) {
+		// Splice in fragment content. We added in <frag-marker> markers to prevent
+		// the above regexps from matching protected chars.
+		if ( str_contains( $attributishPrefix, '<frag-marker>' ) ) {
 			$attributishPrefix = preg_replace_callback(
-				'/<nowiki-marker>/',
+				'/<frag-marker>/',
 				static function ( $unused ) use ( &$attributishContent ) {
 					// This is a little tricky. We want to use the content from the
-					// nowikis to reparse the string to key/val pairs but the rule,
+					// fragments to reparse the string to key/val pairs but the rule,
 					// single_cell_table_args, will invariably get tripped up on
-					// newlines which, to this point, were shuttled through in the
-					// nowiki. Core sanitizer will do this replacement in attr vals
+					// newlines which, to this point, were shuttled through the fragment.
+					// Core sanitizer will do this replacement in attr vals
 					// so it's a safe normalization to do here.
-					return preg_replace( '/\s+/', ' ', array_shift( $attributishContent['nowikis'] ) );
+					return preg_replace( '/\s+/', ' ', array_shift( $attributishContent['frags'] ) );
 				},
 				$attributishPrefix
 			);
@@ -359,8 +356,8 @@ class TableFixups {
 		$cellDp = DOMDataUtils::getDataParsoid( $cell );
 		// Reparsed cells start off as non-mergeable-table cells
 		// and preserve that property after reparsing
-		$cellDp->setTempFlag( TempData::NON_MERGEABLE_TABLE_CELL );
-		$cellDp->setTempFlag( TempData::NO_ATTRS, false );
+		$cellDp->setTempFlag( TempData::MERGED_TABLE_CELL );
+		$cellDp->setTempFlag( TempData::TABLE_CELL_WITH_NO_ATTRIBUTE_SYNTAX, false );
 
 		// If the transclusion node was embedded within the td node,
 		// lift up the about group to the td node.
@@ -418,222 +415,523 @@ class TableFixups {
 	}
 
 	/**
-	 * Possibilities:
-	 * - $cell and $prev are both <td>s (or both <th>s)
-	 *   - Common case
-	 *   - Ex: "|align=left {{tpl returning | foobar}}"
-	 *     So, "|align=left |foobar" is the combined string
-	 *   - Combined cell is a <td> (will be <th> if both were <th>s)
-	 *   - We assign new attributes to $cell and drop $prev
-	 * - $cell is <td> and $prev is <th>
-	 *   - Ex: "!align=left {{tpl returning | foobar}}"
-	 *     So, "!align=left |foobar" is the combined string
-	 *   - The combined cell will be a <th> with attributes "align=left"
-	 *     and content "foobar"
-	 * - $cell is <th> and $prev is <td>
-	 *    - Ex: "|align=left {{tpl returning !scope=row | foobar}}"
-	 *      So "|align=left !scope=row | foobar" is the combined string
-	 *      and we need to drop the th-attributes entirely after combining
-	 *   - The combined cell will be a <td>
-	 *   - $cell's attribute is dropped
-	 *   - $prev's content is dropped
+	 * $cell's last character is known to be a '|' (for <td>) or '!' (for <th>)
+	 */
+	private static function stripTrailingPipe( Element $cell ): ?string {
+		$lc = $cell->lastChild;
+		while ( $lc && !( $lc instanceof Text ) ) {
+			$lc = $lc->lastChild;
+		}
+
+		if ( !$lc ) {
+			// FIXME: Is this code reachable?
+			return null;
+		}
+
+		$lastChar = substr( $lc->textContent, -1 );
+		$lc->textContent = substr( $lc->textContent, 0, -1 );
+		return $lastChar;
+	}
+
+	private const PARSOID_ATTRIBUTES = [
+		'data-object-id', 'typeof', 'about', 'data-parsoid', 'data-mw'
+	];
+
+	/**
+	 * Ths is called in two cases:
+	 * (a) when two cells are merged, source is transferred from source
+	 *     to target cell.
 	 *
-	 * FIXME: There are a number of other merge possibilities that end up
-	 * in this function that aren't accounted for yet! Couple of them are
-	 * in the unsupported scenario 1/2 buckets below.
+	 *     This is called from mergeCells( .. )
+	 *
+	 * (b) when a pipe (| for td, ! for th) is being transferred from one cell
+	 *     to another making the recepient cell a 'row' syntax cell. In this
+	 *     case, the pipe char could come from content (when the cell has content)
+	 *     OR from the attribute-terminator (when the cell has no content).
+	 *     In the attribute-terminator case, the pipe transfer requires that
+	 *     the openWidth dsr property be decremented by 1 for the source cell.
+	 *
+	 *     This is called from reparseWithPreviousCell( .. )
+	 */
+	private static function transferSourceBetweenCells(
+		string $src, Element $from, Element $to, bool $emptyFromContent
+	): void {
+		if ( DOMUtils::hasTypeOf( $to, 'mw:Transclusion' ) ) {
+			$dataMW = DOMDataUtils::getDataMw( $to );
+			array_unshift( $dataMW->parts, $src );
+		}
+
+		$rowSyntaxChar = DOMUtils::nodeName( $to ) === 'td' ? '|' : '!';
+		$fromDp = DOMDataUtils::getDataParsoid( $from );
+		if ( $rowSyntaxChar === '|' ) {
+			unset( $fromDp->startTagSrc );
+			unset( $fromDp->attrSepSrc );
+		}
+
+		$hasRowSyntax = false;
+		$toDp = DOMDataUtils::getDataParsoid( $to );
+		if ( str_ends_with( $src, $rowSyntaxChar ) ) {
+			$hasRowSyntax = true;
+			$toDp->stx = 'row';
+		}
+
+		$srcLen = strlen( $src );
+		$toDSR = $toDp->dsr ?? null;
+		if ( $toDSR ) {
+			if ( $toDSR->start ) {
+				$toDSR->start -= $srcLen;
+			}
+			if ( $hasRowSyntax && $toDSR->openWidth ) {
+				$toDSR->openWidth += 1;
+			}
+		}
+
+		$fromDSR = $fromDp->dsr ?? null;
+		if ( $fromDSR ) {
+			if ( $fromDSR->end ) {
+				$fromDSR->end -= $srcLen;
+			}
+			if ( $hasRowSyntax && $fromDSR->openWidth && $emptyFromContent ) {
+				$fromDSR->openWidth -= 1;
+			}
+		}
+	}
+
+	private static function mergeCells( string $fromSrc, Element $from, Element $to ): void {
+		// Update data-mw, DSR if $to is an encapsulation wrapper
+		self::transferSourceBetweenCells( $fromSrc, $from, $to, false );
+
+		$identicalCellTypes = DOMUtils::nodeName( $from ) === DOMUtils::nodeName( $to );
+		[ $src, $tgt ] = $identicalCellTypes ? [ $from, $to ] : [ $to, $from ];
+		// For non-identical cell types, $from is the authoritative cell but
+		// $to has transclusion attributes. So, we need to migrate data-mw,
+		// data-parsoid, etc. as well to the $tgt ($from in this case).
+		$ignoreParsoidAttributes = $identicalCellTypes;
+
+		foreach ( $src->attributes as $attr ) {
+			if ( !$ignoreParsoidAttributes || !in_array( $attr->name, self::PARSOID_ATTRIBUTES, true ) ) {
+				$tgt->setAttribute( $attr->name, $attr->value );
+			}
+		}
+
+		DOMUtils::migrateChildren( $src, $tgt, $identicalCellTypes ? $tgt->firstChild : null );
+		$src->parentNode->removeChild( $src );
+
+		// Combined cells don't merge further
+		$tgtDp = DOMDataUtils::getDataParsoid( $tgt );
+		$tgtDp->setTempFlag( TempData::MERGED_TABLE_CELL );
+		$tgtDp->setTempFlag( TempData::TABLE_CELL_WITH_NO_ATTRIBUTE_SYNTAX, false );
+	}
+
+	/**
+	 * Reprocess attribute source as a WT -> HTML transform
+	 * - If $cell's attributes were templated (mw:ExpandedAttrs typeof),
+	 *   we would have already processed these in AttributeExpander and
+	 *   stuffed it in data-mw. Just pull it out of there.
+	 * - If not, extract attribute source from the $cell and process it
+	 *   in a wikitext-to-fragment pipeline.
+	 */
+	private static function convertAttribsToContent(
+		Env $env, Frame $frame, Element $cell, bool $leadingPipe, bool $trailingPipe
+	): void {
+		$doc = $cell->ownerDocument;
+		$cellDp = DOMDataUtils::getDataParsoid( $cell );
+		$cellAttrSrc = $cellDp->getTemp()->attrSrc ?? null;
+
+		if ( DOMUtils::matchTypeOf( $cell, "/\bmw:ExpandedAttrs\b/" ) ) {
+			DOMUtils::removeTypeOf( $cell, 'mw:ExpandedAttrs' );
+			$dataMw = DOMDataUtils::getDataMw( $cell );
+			unset( $dataMw->attribs );
+		}
+
+		// Process attribute wikitext as HTML
+		$leadingPipeChar = DOMUtils::nodeName( $cell ) === 'td' ? '|' : '!';
+		$fromTpl = WTUtils::fromTemplatedContent( $cell );
+		if ( !preg_match( "#['[{<]#", $cellAttrSrc ) ) {
+			// Optimization:
+			// - SOL constructs like =-*# won't be found here
+			// - If no non-sol wikitext constructs, this will just a plain string
+			$str = ( $leadingPipe ? $leadingPipeChar : '' ) .
+				$cellAttrSrc .
+				( $cellAttrSrc && $trailingPipe ? '|' : '' );
+			$children = [ $doc->createTextNode( $str ) ];
+		} else {
+			if ( isset( $cellDp->startTagSrc ) ) {
+				$attrSrcOffset = strlen( $cellDp->startTagSrc );
+			} elseif ( ( $cellDp->stx ?? '' ) === 'row' ) {
+				$attrSrcOffset = 2;
+			} else {
+				$attrSrcOffset = 1;
+			}
+			$frag = PipelineUtils::processContentInPipeline(
+				$env, $frame, $cellAttrSrc, [
+					'sol' => false,
+					'toplevel' => !$fromTpl,
+					'srcOffsets' => $fromTpl ? null : new SourceRange(
+						$cellDp->tsr->start + $attrSrcOffset, $cellDp->tsr->end - 1
+					),
+					'pipelineType' => 'wikitext-to-fragment',
+					'pipelineOpts' => [ 'inTemplate' => $fromTpl, 'inlineContext' => true ]
+				]
+			);
+
+			if ( $leadingPipe ) {
+				$fc = $frag->firstChild;
+				if ( $fc instanceof Text ) {
+					$fc->textContent = $leadingPipeChar . $fc->textContent;
+				} else {
+					$frag->insertBefore( $doc->createTextNode( $leadingPipeChar ), $fc );
+				}
+			}
+			if ( $trailingPipe ) {
+				$lc = $frag->lastChild;
+				if ( $lc instanceof Text ) {
+					$lc->textContent .= '|';
+				} else {
+					$frag->appendChild( $doc->createTextNode( '|' ) );
+				}
+			}
+			$children = DOMUtils::childNodes( $frag );
+		}
+
+		// Append new children
+		$sentinel = $cell->firstChild;
+		foreach ( $children as $c ) {
+			$cell->insertBefore( $c, $sentinel );
+		}
+
+		// Remove $cell's attributes
+		foreach ( iterator_to_array( $cell->attributes ) as $attr ) {
+			if ( !in_array( $attr->name, self::PARSOID_ATTRIBUTES, true ) ) {
+				$cell->removeAttribute( $attr->name );
+			}
+		}
+
+		// Remove shadow attributes to suppress them from wt2wt output!
+		unset( $cellDp->a );
+		unset( $cellDp->sa );
+
+		// Update DSR
+		if ( !$fromTpl ) {
+			$excessDP = strlen( $cellAttrSrc ) + (int)$leadingPipe + (int)$trailingPipe;
+			$cellDp->dsr->openWidth -= $excessDP;
+		}
+
+		// This has no attributes now
+		$cellDp->setTempFlag( TempData::TABLE_CELL_WITH_NO_ATTRIBUTE_SYNTAX );
+	}
+
+	/**
+	 * Given: $cell is not a NON_MERGEABLE_TABLE_CELL
+	 * => $cell syntax is of the form: "|..." or "|..|.." (if <td>)
+	 *                             or: "!..." or "!..|.." (if <th>)
+	 *
+	 * Examine combined $prev and $cell syntax to see how it should
+	 * have actually parsed and fix up $prev & $cell appropriately.
+	 *
+	 * Reparse always succeeds except in one case.
+	 *
+	 * When cells are merged, this returns the merged cell's next sibling.
+	 * This effectively skips further TableFixups processing on the merged cell
+	 * and its children. This is acceptable because the only way for this cell
+	 * to have td/th cells in it is via nested tables. In that case, we wouldn't
+	 * have table-fixup situations because Parsoid doesn't support nested templates.
 	 *
 	 * @param DTState $dtState
 	 * @param Element $cell
-	 * @return bool
+	 * @return ?Node|bool
 	 */
-	private static function combineAttrsWithPreviousCell( DTState $dtState, Element $cell ): bool {
-		// UNSUPPORTED SCENARIO 1:
-		// In this cell-combining scenario, $prev can have attributes only if it
-		// also had content. See example below:
-		//     Ex: |class="foo"|bar{{1x|1={{!}}foo}}
-		//         should parse as <td class="foo">bar|foo</td>
-		// In this case, the attributes/content of $cell would end up as the
-		// content of the combined cell.
-		//
-		// UNSUPPORTED SCENARIO 2:
-		// The template produced attributes as well as maybe a new cell.
-		//     Ex: |class="foo"{{1x| foo}} and |class="foo"{{1x|&nbsp;foo}}
-		// We let the more general 'reparseTemplatedAttributes' code handle
-		// this scenario for now.
-		$prev = $cell->previousSibling;
-		DOMUtils::assertElt( $prev );
-		$prevDp = DOMDataUtils::getDataParsoid( $prev );
+	private static function reparseWithPreviousCell( DTState $dtState, Element $cell ) {
+		// NOTE: The comments in this method always assume
+		// <td> && '|', but sometimes <th> & '!' are involved.
 
-		// If $prevDp has attributes already, we don't want to reparse content
-		// as the attributes.  However, we might be in unsupported scenario 1
-		// above, but that's definitionally still unsupported so bail for now.
-		if ( !$prevDp->getTempFlag( TempData::NO_ATTRS ) ) {
-			return false;
-		}
-
-		// Build the attribute string
-		$frame = $dtState->options['frame'];
-		$prevCellSrc = PHPUtils::safeSubstr(
-			$frame->getSrcText(), $prevDp->dsr->start, $prevDp->dsr->length()
-		);
-		$reparseSrc = substr( $prevCellSrc, $prevDp->dsr->openWidth );
-
-		// The previous cell had NO_ATTRS, from the check above, but the cell
-		// ends in a vertical bar.  This isn't a scenario where we'll combine
-		// the cell content to form attributes, so there's no sense in trying
-		// to tokenize them below; they probably already failed during the
-		// original tokenizing  However, the trailing vertical probably does
-		// want to be hoisted into the next cell, to combine to form row syntax.
-		if ( substr( $reparseSrc, -1 ) === "|" ) {
-			return false;
-		}
-
-		// "|" or "!", but doesn't matter since we discard that anyway
-		$reparseSrc .= "|";
-
-		// Reparse the attributish prefix
 		$env = $dtState->env;
-		if ( !$dtState->tokenizer ) {
-			$dtState->tokenizer = new PegTokenizer( $env );
-		}
-		$attributeTokens = $dtState->tokenizer->tokenizeTableCellAttributes( $reparseSrc, false );
-		if ( !is_array( $attributeTokens ) ) {
-			$env->log( "error/wt2html",
-				"TableFixups: Failed to successfully reparse $reparseSrc as table cell attributes" );
-			return false;
-		}
+		$frame = $dtState->options['frame'];
 
-		// Update data-mw, DSR if $cell is an encapsulation wrapper
+		$prev = $cell->previousSibling;
+		'@phan-var Element $prev'; // @var Element $prev
+
+		$prevIsTd = DOMUtils::nodeName( $prev ) === 'td';
+		$prevDp = DOMDataUtils::getDataParsoid( $prev );
+		$prevHasAttrs = !$prevDp->getTempFlag( TempData::TABLE_CELL_WITH_NO_ATTRIBUTE_SYNTAX );
+
+		$cellIsTd = DOMUtils::nodeName( $cell ) === 'td';
 		$cellDp = DOMDataUtils::getDataParsoid( $cell );
-		if ( DOMUtils::hasTypeOf( $cell, 'mw:Transclusion' ) ) {
-			$dataMW = DOMDataUtils::getDataMw( $cell );
-			array_unshift( $dataMW->parts, $prevCellSrc );
-			$cellDSR = $cellDp->dsr ?? null;
-			if ( $cellDSR && $cellDSR->start ) {
-				$cellDSR->start -= strlen( $prevCellSrc );
-			}
-		}
+		$cellHasAttrs = !$cellDp->getTempFlag( TempData::TABLE_CELL_WITH_NO_ATTRIBUTE_SYNTAX );
 
-		$parent = $cell->parentNode;
-		if ( DOMCompat::nodeName( $cell ) === DOMCompat::nodeName( $prev ) ) {
-			// Matching cell types
-			$combinedCell = $cell;
-			$combinedCellDp = $cellDp;
-			$parent->removeChild( $prev );
+		// Even though we have valid dsr for $prev as a condition of entering
+		// here, use tsr start because dsr computation may have expanded the range
+		// to include fostered content
+		$prevDsr = clone $prevDp->dsr;
+		$prevDsr->start = $prevDp->tsr->start;
+
+		$prevCellSrc = $prevDsr->substr( $frame->getSource() );
+
+		// $prevCellContent = substr( $prevCellSrc, $prevDp->dsr->openWidth );
+		// The following is equivalent because td/th has zero end-tag width
+		$prevCellContent = $prevDsr->innerSubstr( $frame->getSource() );
+
+		// Parsoid currently doesn't support parsing "|<--cmt-->|" as
+		// a "||" which legacy parser does. We won't support this.
+		//
+		// FIXME: $prev content could have a {{..}} that ended in a "|"
+		// and that check is missing here. For now, we won't support this
+		// use case unless necessary.
+		$prevHasTrailingPipe =
+			( $cellIsTd && str_ends_with( $prevCellContent, "|" ) ) ||
+			( !$cellIsTd && !$prevIsTd && str_ends_with( $prevCellContent, "!" ) );
+
+		$next = $cell->nextSibling;
+		if ( $prevHasTrailingPipe ) {
+			// $prev is of form "..|"
+			// => no cell merging
+			//    strip "|" from $prev
+			//    migrate "|" to $cell
+			$strippedChar = self::stripTrailingPipe( $prev );
+			if ( !$strippedChar ) {
+				// We saw these in T384737, it's worth keeping around these conservative
+				// checks for the time being
+				$env->log( "error/wt2html", "TableFixups: stripTrailingPipe failed." );
+				return false;
+			} else {
+				self::transferSourceBetweenCells(
+					// $prevHasTrailingPipe => $prevCellContent !== '' => last arg is false
+					$strippedChar, $prev, $cell, false /* emptyFromContent */
+				);
+				return true;
+			}
+		} elseif ( $prevIsTd &&
+			$prevDp->getTempFlag( TempData::NON_MERGEABLE_TABLE_CELL )
+			&& ( $prevDp->stx ?? '' ) !== 'row'
+		) {
+			if ( $prevCellContent !== '' ) {
+				// $prev is of form "||.." in SOL position, no attributes, some content
+				// Combined wikitext is "||..|.."
+				// => <td>..|..</td>
+				self::convertAttribsToContent( $env, $frame, $cell, true, true );
+				self::mergeCells( $prevCellSrc, $prev, $cell );
+				return $next;
+			} else {
+				// $prev is of form "||" in SOL position, no attributes, no content
+				// Combined wikitext is "|||.."
+				// => <td></td><td..>..</td>
+				//    migrate "|" to $cell
+				self::transferSourceBetweenCells( '|', $prev, $cell, true /* emptyFromContent */ ); // '!'
+				return true;
+			}
+		} elseif ( !$prevHasAttrs ) {
+			// $prev has no attributes and is of form "|.." in SOL posn OR "||.." in non-SOL posn
+			// => merge $prev into $cell
+			//    if $cell had attributes, those become $cell's leading content with a trailing pipe
+			if ( $cellIsTd && $cellHasAttrs ) {
+				self::convertAttribsToContent( $env, $frame, $cell, false, true );
+			}
+
+			// If $cell is a <th>, we need a pipe for us to reprocess $prev's content
+			// as $cell's attributes. So, <th> without attributes need special handling.
+			if ( !$cellIsTd && !$cellHasAttrs ) {
+				// $cell's "!" char should become content now when $prev
+				// and $cell are merged below. This code is equivalent to
+				// calling convertAttribsToContent( $env, $frame, $cell, true, false )
+				$pipe = $cell->ownerDocument->createTextNode( '!' );
+				$cell->insertBefore( $pipe, $cell->firstChild );
+			} elseif ( $prevCellContent !== '' ) {
+				// If $prev cell had content, those become $cell's attributes
+				$reparseSrc = $prevCellContent . '|';
+
+				// Reparse the attributish prefix
+				if ( !$dtState->tokenizer ) {
+					$dtState->tokenizer = new PegTokenizer( $env );
+				}
+				$attributeTokens = $dtState->tokenizer->tokenizeTableCellAttributes( $reparseSrc, false );
+				if ( is_array( $attributeTokens ) ) {
+					// Note that `row_syntax_table_args` (the rule used for tokenizing above)
+					// returns an array consisting of [table_attributes, spaces, pipe]
+					$attrs = $attributeTokens[0];
+					Sanitizer::applySanitizedArgs( $env->getSiteConfig(), $cell, $attrs );
+
+					// Remove all $prev's children
+					DOMCompat::replaceChildren( $prev );
+				} else {
+					// FIXME: Why would this happen?
+					//        For now, should we just log errors to better understand this?
+					//
+					// Failed to successfully reparse $reparseSrc as table cell attributes
+					// We'll let the cells merge, but we have to convert cell's attributes to content as well
+					if ( $cellIsTd ) {
+						// The leading pipe should become content since we skipped it
+						// in the call to convertAttribsToContent above.
+						$pipe = $cell->ownerDocument->createTextNode( '|' );
+						$cell->insertBefore( $pipe, $cell->firstChild );
+					} elseif ( $cellHasAttrs ) {
+						// We skipped <th> above
+						self::convertAttribsToContent( $env, $frame, $cell, true, true );
+					}
+				}
+			}
+
+			// Merge cells
+			self::mergeCells( $prevCellSrc, $prev, $cell );
+			return $next;
+		} elseif ( $prevCellContent === '' ) {
+			// $prev has attributes and is of form "|..|" in SOL or "||..|" in non-SOL
+			// => no cell merging,
+			//    $prev's attributes are actually its contents
+			//    migrate "|" to $cell
+			self::convertAttribsToContent( $env, $frame, $prev, false, false );
+			self::transferSourceBetweenCells( '|', $prev, $cell, true /* emptyFromContent */ );
+			return true;
 		} else {
-			// Different cell types
-			$combinedCell = $prev;
-
-			// Remove all content on $prev which will
-			// become the new combined cell
-			while ( $prev->firstChild ) {
-				$prev->removeChild( $prev->firstChild );
-			}
-			// Note that this implicitly migrates data-mw and data-parsoid
-			foreach ( DOMUtils::attributes( $cell ) as $k => $v ) {
-				$combinedCell->setAttribute( $k, $v );
-			}
-			DOMUtils::migrateChildren( $cell, $combinedCell );
-			$parent->removeChild( $cell );
-
-			$combinedCellDp = DOMDataUtils::getDataParsoid( $combinedCell );
+			// $prev has attributes and is of form "|..|.." in SOL or "||..|.." in non-SOL
+			// => $cell merges into $prev (its attrs & pipes become content)
+			self::convertAttribsToContent( $env, $frame, $cell, true, true );
+			self::mergeCells( $prevCellSrc, $prev, $cell );
+			return $next;
 		}
 
-		// Note that `row_syntax_table_args` (the rule used for tokenizing above)
-		// returns an array consisting of [table_attributes, spaces, pipe]
-		$attrs = $attributeTokens[0];
-		Sanitizer::applySanitizedArgs( $env->getSiteConfig(), $combinedCell, $attrs );
-		// Combined cells don't merge further
-		$combinedCellDp->setTempFlag( TempData::NON_MERGEABLE_TABLE_CELL );
-		$combinedCellDp->setTempFlag( TempData::NO_ATTRS, false );
-
-		return true;
+		// Should not get here. The throw ensures that code refactors that forget
+		// to handle the missing scenario will log errors vs. silently failing.
+		// @phan-suppress-next-line PhanPluginUnreachableCode
+		throw new UnreachableException( 'TableFixups:reparseWithPreviousCell: Unexpected scenario!' );
 	}
 
-	private const NO_REPARSING = 0;
-	private const COMBINE_WITH_PREV_CELL = 1;
-	private const OTHER_REPARSE = 2;
-
 	/**
-	 * $cell is known to be <td>/<th>
+	 * The legacy parser naively aborts attributes on '/\[\[|-\{/'
+	 * Wikilinks and language converter constructs should follow suit
 	 */
-	private static function getReparseType( Element $cell, DTState $dtState ): int {
-		$inTplContent = $dtState->tplInfo !== null;
-		$dp = DOMDataUtils::getDataParsoid( $cell );
-		if ( !$dp->getTempFlag( TempData::NON_MERGEABLE_TABLE_CELL ) &&
-			!$dp->getTempFlag( TempData::FAILED_REPARSE ) &&
-			// This is a good proxy for what we need: "Is $cell a template wrapper?".
-			// That info won't be available for nested templates unless we want
-			// to use a more expensive hacky check.
-			// "inTplContent" is sufficient because we won't have mergeable
-			// cells for wikitext that doesn't get any part of its content from
-			// templates because NON_MERGEABLE_TABLE_CELL prevents such merges.
-			$inTplContent
-		) {
-			// Look for opportunities where table cells could combine. This requires
-			// $cell to be a templated cell. But, we don't support combining
-			// templated cells with other templated cells. So, previous sibling
-			// cannot be templated.
-			//
-			// So, bail out of scenarios where prevDp comes from a template (the checks
-			// for isValidDSR( $prevDp-> dsr ) and valid opening tag width catch this.
-			$prev = $cell->previousSibling;
-			$prevDp = $prev instanceof Element ? DOMDataUtils::getDataParsoid( $prev ) : null;
-			if ( $prevDp &&
-				!WTUtils::hasLiteralHTMLMarker( $prevDp ) &&
-				Utils::isValidDSR( $prevDp->dsr ?? null, true ) &&
-				!DOMUtils::hasTypeOf( $prev, 'mw:Transclusion' ) &&
-				!str_contains( DOMCompat::getInnerHTML( $prev ), "\n" )
-			) {
-				return self::COMBINE_WITH_PREV_CELL;
-			}
-		}
+	private static function shouldAbortAttr( Element $child ): bool {
+		return DOMUtils::matchRel( $child, WTUtils::WIKILINK_SYNTAX_CONSTRUCTS_REGEXP ) ||
+			WTUtils::isGeneratedFigure( $child );
+	}
 
-		$cellIsTd = DOMCompat::nodeName( $cell ) === 'td';
-		$testRE = $cellIsTd ? '/[|]/' : '/[!|]/';
-		$child = $cell->firstChild;
+	private static function pipeStatusInContent(
+		Element $node, string $testRE, bool $inTplContent, bool $noAttrReparsing = false
+	): ReparseScenario {
+		$about = null;
+		$child = $node->firstChild;
 		while ( $child ) {
-			if ( !$inTplContent && DOMUtils::hasTypeOf( $child, 'mw:Transclusion' ) ) {
-				$inTplContent = true;
-			}
-
 			if ( $inTplContent &&
 				$child instanceof Text &&
 				preg_match( $testRE, $child->textContent )
 			) {
-				return self::OTHER_REPARSE;
+				return $noAttrReparsing ? ReparseScenario::MAYBE_SPLIT_CELL : ReparseScenario::MAYBE_REPARSE_ATTRS;
 			}
 
 			if ( $child instanceof Element ) {
-				if ( WTUtils::isFirstExtensionWrapperNode( $child ) ) {
+				if ( $about && DOMCompat::getAttribute( $child, 'about' ) !== $about ) {
+					$inTplContent = false;
+					$about = null;
+				}
+
+				if ( !$inTplContent && DOMUtils::hasTypeOf( $child, 'mw:Transclusion' ) ) {
+					$inTplContent = true;
+					$about = DOMCompat::getAttribute( $child, 'about' );
+				}
+
+				// FIXME: Extlinks can hide pipes in dom fragments, but we are not handling that
+				// right now -- it is likely an edge case and it is icky to deal with it.
+				// There can be other sources of dom fragments (parser functions returning HTML,)
+				// that could hide pipes but it is unclear we need to support that form of
+				// string gluing here. For now, we treat that as unsupported behavior unless
+				// we find real uses that need to be dealt with.
+				if ( !DOMUtils::hasTypeOf( $child, 'mw:DOMFragment' ) ) {
 					// "|" chars in extension/language variant content don't trigger
 					// table-cell parsing since they have higher precedence in tokenization
-					$child = WTUtils::skipOverEncapsulatedContent( $child );
-				} else {
-					if ( DOMUtils::hasRel( $child, 'mw:WikiLink' ) ||
-						WTUtils::isGeneratedFigure( $child )
-					) {
-						// Wikilinks/images abort attribute parsing
-						return self::NO_REPARSING;
+					if ( self::shouldAbortAttr( $child ) ) {
+						$noAttrReparsing = true;
 					}
-					// FIXME: Ugly for now
-					$outerHTML = DOMCompat::getOuterHTML( $child );
-					if ( preg_match( $testRE, $outerHTML ) &&
-						( $inTplContent || preg_match( '/"mw:Transclusion"/', $outerHTML ) )
-					) {
-						// A "|" char in the HTML will trigger table cell tokenization.
-						// Ex: "| foobar <div> x | y </div>" will split the <div>
-						// in table-cell tokenization context.
-						return self::OTHER_REPARSE;
+
+					// A "|" char in the HTML will trigger table cell tokenization.
+					// Ex: "| foobar <div> x | y </div>" will split the <div>
+					// in table-cell tokenization context.
+					$status = self::pipeStatusInContent(
+						$child, $testRE, $inTplContent, $noAttrReparsing );
+					if ( $status !== ReparseScenario::NOT_NEEDED ) {
+						return $status;
 					}
-					$child = $child->nextSibling;
+
+					// Continue with next sibling to keep looking for reparse opportunities
 				}
-			} else {
-				$child = $child->nextSibling;
 			}
+
+			$child = $child->nextSibling;
 		}
 
-		return self::NO_REPARSING;
+		return ReparseScenario::NOT_NEEDED;
+	}
+
+	/**
+	 * Does this table cell put next sibling in a SOL state?
+	 * If the cell's content effectively ends in a newline, it creates
+	 * SOL context in the source markup for the following table cell
+	 */
+	private static function putsNextSiblingInSOLState( Element $cell ): bool {
+		return (bool)preg_match(
+			"/\n(?:" . Utils::COMMENT_REGEXP_FRAGMENT . ")*\s*$/",
+			DOMCompat::getInnerHTML( $cell )
+		);
+	}
+
+	/**
+	 * $cell is known to be <td>/<th>, and known to be a wikitext tag, not HTML tag.
+	 * $prev is $cell's previous sibling.
+	 *
+	 * Here are the requirements:
+	 * 1. $prev should not be a HTML cell
+	 * 2. $prev should have valid DSR
+	 * 3. $cell should come from a template
+	 *    Template wrapping, which happens prior to this pass, may have combined
+	 *    various regions. The important indicator of whether we want to try
+	 *    to combine is if the $cell was the first node of a template.
+	 * 4. $cell should not be an already merged cell (we can revisit this if necessary)
+	 *    OR we should not have attempted and failed a merge.
+	 * 5. $cell should not be marked unmergeable (td-td, th-th, th-td scenarios)
+	 *    OR we are in a td-th scenario (even if $prev, a $td, is marked unmergable)
+	 * 6. $prev & $cell shouldn't be on different syntactic lines
+	 */
+	private static function getReparseType( Element $cell, DTState $dtState ): ReparseScenario {
+		$cellIsTd = DOMUtils::nodeName( $cell ) === 'td';
+		$dp = DOMDataUtils::getDataParsoid( $cell );
+		$prev = $cell->previousSibling;
+		$prevDp = $prev instanceof Element ? DOMDataUtils::getDataParsoid( $prev ) : null;
+		if (
+			$prevDp !== null &&
+			// Condition 3
+			$dp->getTempFlag( TempData::AT_SRC_START ) &&
+			// Condition 4
+			!$dp->getTempFlag( TempData::MERGED_TABLE_CELL ) &&
+			!$dp->getTempFlag( TempData::FAILED_REPARSE ) &&
+			// Conditions 1 & 2 (moved below the above cheaper checks)
+			!WTUtils::hasLiteralHTMLMarker( $prevDp ) &&
+			Utils::isValidDSR( $prevDp->dsr ?? null, true ) &&
+			// Condition 5
+			(
+				!$dp->getTempFlag( TempData::NON_MERGEABLE_TABLE_CELL ) ||
+				( DOMUtils::nodeName( $prev ) === 'td' && !$cellIsTd /* th */ )
+			) &&
+			// Condition 6
+			!self::putsNextSiblingInSOLState( $prev )
+		) {
+			return ReparseScenario::MAYBE_COMBINE_WITH_PREV_CELL;
+		}
+
+		// FIXME: We're traversing with the outermost encapsulation, but encapsulations
+		// can be nested (ie. template in extension content) so the check is insufficient.
+		$inTplContent = $dtState->tplInfo !== null &&
+			DOMUtils::hasTypeOf( $dtState->tplInfo->first, 'mw:Transclusion' );
+
+		$testRE = $cellIsTd ? '/[|]/' : '/[!|]/';
+		$noAttrReparsing = !$dp->getTempFlag( TempData::TABLE_CELL_WITH_NO_ATTRIBUTE_SYNTAX ) ||
+			// In TokenizerUtils::buildTableTokens(), we have a special case to add the
+			// no attribute syntax flag to || found in SOL position, since, coming from a
+			// template, we don't have the context of whether the cell is truly at SOL
+			// or if this should be interpreted as row syntax
+			( $dp->getTempFlag( TempData::NON_MERGEABLE_TABLE_CELL ) &&
+				// Alternatively, we can check for SOL
+				// ( $cell->previousSibling instanceof Text &&
+				// 	preg_match( '/\n/', $cell->previousSibling->nodeValue ?? '' ) ) );
+				( $dp->stx ?? '' ) !== 'row' );
+		return self::pipeStatusInContent( $cell, $testRE, $inTplContent, $noAttrReparsing );
 	}
 
 	/**
@@ -647,7 +945,7 @@ class TableFixups {
 	 * This impacts parsing of tables when some cells are templated since
 	 * Parsoid parses template content independent of top-level content
 	 * (without any preceding context). This means that Parsoid's table-cell
-	 * parsing in templated contexts might be incorrect
+	 * parsing in templated contexts might be incorrect.
 	 *
 	 * To deal with this, Parsoid implements this table-fixups pass that
 	 * has to deal with cell-merging and cell-reparsing scenarios.
@@ -659,44 +957,70 @@ class TableFixups {
 	 * piggyback on top of DOMTraverser since the DOM can be significantly
 	 * mutated in these handlers.
 	 *
-	 * @param Element $cell $cell is known to be <td>/<th>
+	 * @param Element $tableOrCell If a cell, $cell is known to be <td>/<th>
 	 * @param DTState $dtState
 	 * @return mixed
 	 */
-	public static function handleTableCellTemplates( Element $cell, DTState $dtState ) {
+	public static function handleTableCellTemplates( Element $tableOrCell, DTState $dtState ) {
+		$cellName = $nodeName = DOMUtils::nodeName( $tableOrCell );
+		$isTemplatedCell = $isTemplatedNode = DOMUtils::hasTypeOf( $tableOrCell, 'mw:Transclusion' );
+		if ( $nodeName === 'table' ) {
+			// If the table is templated and is from a well-balanced template, individual cells
+			// had been expanded in the preprocessor and there is no need to examine individual
+			// cells for reparsing. Skip the entire table.
+			if ( $isTemplatedNode && DOMDataUtils::getDataMw( $tableOrCell )->fromWellBalancedTemplate() ) {
+				return $tableOrCell->nextSibling;
+			}
+			return true;
+		}
+
+		$cell = $tableOrCell;
 		if ( WTUtils::isLiteralHTMLNode( $cell ) ) {
 			return true;
 		}
 
+		$cellDp = DOMDataUtils::getDataParsoid( $cell );
+		if ( isset( $cellDp->getTemp()->cellAttrTerminatorSeen ) ) {
+			self::convertAttribsToContent( $dtState->env, $dtState->options['frame'], $cell, false, true );
+			unset( $cellDp->getTemp()->cellAttrTerminatorSeen );
+			// Reprocess $cell in case this round makes it suitable
+			// for additional processing.
+			return $cell;
+		}
+		$reparseType = self::getReparseType( $cell, $dtState );
+
 		// Deal with <th> special case where "!! foo" is parsed as <th>! foo</th>
-		// but should have been parsed as <th>foo</th> when not the first child
-		if ( DOMCompat::nodeName( $cell ) === 'th' &&
-			DOMUtils::hasTypeOf( $cell, 'mw:Transclusion' ) &&
-			// This is checking that previous sibling is not "\n" which would
-			// signal that this <th> is on a fresh line and the "!" shouldn't be stripped.
-			// If this weren't template output, we would check for "stx" === 'row'.
-			// FIXME: Note that ths check is fragile and doesn't work always, but this is
-			// the price we pay for Parsoid's independent template parsing!
-			$cell->previousSibling instanceof Element
+		// but should have been parsed as <th>foo</th>.
+		if ( $cellName === 'th' && $isTemplatedCell &&
+			// Nothing to do here if it is going to be merged with previous cell
+			$reparseType !== ReparseScenario::MAYBE_COMBINE_WITH_PREV_CELL &&
+			// The ! wouldn't be the first content char if attrs were present
+			$cellDp->getTempFlag( TempData::TABLE_CELL_WITH_NO_ATTRIBUTE_SYNTAX ) &&
+			// Previous cell shouldn't put $cell in SOL context
+			(
+				$cell->previousSibling instanceof Element &&
+				!self::putsNextSiblingInSOLState( $cell->previousSibling )
+			)
 		) {
 			$fc = DiffDOMUtils::firstNonSepChild( $cell );
 			if ( $fc instanceof Text ) {
 				$leadingText = $fc->nodeValue;
 				if ( str_starts_with( $leadingText, "!" ) ) {
 					$fc->nodeValue = substr( $leadingText, 1 );
+					$cellDp->stx = 'row';
+					$cellDp->setTempFlag( TempData::NON_MERGEABLE_TABLE_CELL );
 				}
 			}
 		}
 
-		$reparseType = self::getReparseType( $cell, $dtState );
-		if ( $reparseType === self::NO_REPARSING ) {
+		if ( $reparseType === ReparseScenario::NOT_NEEDED ) {
 			return true;
 		}
 
-		$cellDp = DOMDataUtils::getDataParsoid( $cell );
-		if ( $reparseType === self::COMBINE_WITH_PREV_CELL ) {
-			if ( self::combineAttrsWithPreviousCell( $dtState, $cell ) ) {
-				return true;
+		if ( $reparseType === ReparseScenario::MAYBE_COMBINE_WITH_PREV_CELL ) {
+			$res = self::reparseWithPreviousCell( $dtState, $cell );
+			if ( $res !== false ) { // common case
+				return $res;
 			} else {
 				// Clear property and retry $cell for other reparses
 				// The DOMTraverser will resume the handler on the
@@ -707,9 +1031,11 @@ class TableFixups {
 		}
 
 		// If the cell didn't have attrs, extract and reparse templated attrs
-		if ( $cellDp->getTempFlag( TempData::NO_ATTRS ) ) {
-			$frame = $dtState->options['frame'];
-			$templateWrapper = DOMUtils::hasTypeOf( $cell, 'mw:Transclusion' ) ? $cell : null;
+		if (
+			$reparseType === ReparseScenario::MAYBE_REPARSE_ATTRS &&
+			$cellDp->getTempFlag( TempData::TABLE_CELL_WITH_NO_ATTRIBUTE_SYNTAX )
+		) {
+			$templateWrapper = $isTemplatedCell ? $cell : null;
 			self::reparseTemplatedAttributes( $dtState, $cell, $templateWrapper );
 		}
 
@@ -718,30 +1044,48 @@ class TableFixups {
 		//
 		// DOMTraverser will process the new cell and invoke
 		// handleTableCellTemplates on it which ensures that
-		// if any addition attribute fixup or splits are required,
+		// if any additional attribute fixup or splits are required,
 		// they will get done.
+		$origCell = $cell;
 		$newCell = null;
-		$isTd = DOMCompat::nodeName( $cell ) === 'td';
+		$newCellInsertPosn = $cell->nextSibling;
 		$ownerDoc = $cell->ownerDocument;
+		$tplStart = null;
+		$tplAbout = null;
+		$transclusions = [];
+		$needsTplInfoHoisted = false;
+		$isTd = $cellName === 'td';
 		$child = $cell->firstChild;
 		while ( $child ) {
 			$next = $child->nextSibling;
 
 			if ( $newCell ) {
 				$newCell->appendChild( $child );
-			} elseif ( $child instanceof Text || self::isSimpleTemplatedSpan( $child ) ) {
+				$cell = $newCell;
+			}
+
+			if ( DOMUtils::hasTypeOf( $child, 'mw:Transclusion' ) ) {
+				'@phan-var Element $child'; // @var Element $child
+				$tplStart = $child;
+				$transclusions[] = $child;
+				$tplAbout = DOMCompat::getAttribute( $child, 'about' );
+			} elseif ( !$child instanceof Element || DOMCompat::getAttribute( $child, 'about' ) !== $tplAbout ) {
+				$tplStart = null;
+				$tplAbout = null;
+			}
+
+			if ( $child instanceof Text || ( $tplStart !== null && self::isSimpleTemplatedSpan( $child ) ) ) {
 				// FIXME: This skips over scenarios like <div>foo||bar</div>.
-				$cellName = DOMCompat::nodeName( $cell );
 				$hasSpanWrapper = !( $child instanceof Text );
-				$match = $match1 = $match2 = null;
+				$match1 = $match2 = null;
 
 				// Find the first match of ||
-				preg_match( '/^((?:[^|]*(?:\|[^|])?)*)\|\|([^|].*)?$/D', $child->textContent, $match1 );
+				preg_match( '/^((?:[^|]*(?:\|[^|])?)*)\|\|(.*)$/D', $child->textContent, $match1 );
 				if ( $isTd ) {
 					$match = $match1;
 				} else {
 					// Find the first match !!
-					preg_match( '/^((?:[^!]*(?:\![^!])?)*)\!\!([^!].*)?$/D', $child->textContent, $match2 );
+					preg_match( '/^((?:[^!]*(?:\![^!])?)*)\!\!(.*)$/D', $child->textContent, $match2 );
 
 					// Pick the shortest match
 					if ( $match1 && $match2 ) {
@@ -754,23 +1098,32 @@ class TableFixups {
 				}
 
 				if ( $match ) {
+					// Adjust $child's content & create $newCell
 					$child->textContent = $match[1] ?? '';
 
-					$newCell = $ownerDoc->createElement( $cellName );
+					$newCell = $ownerDoc->createElement( DOMUtils::nodeName( $cell ) );
+					$newCell->appendChild( $ownerDoc->createTextNode( $match[2] ?? '' ) );
+
+					$newCellDp = new DataParsoid;
+					// This new cell has 'row' stx (would be set if the tokenizer had parsed it)
+					$newCellDp->stx = 'row';
+					$newCellDp->setTempFlag( TempData::TABLE_CELL_WITH_NO_ATTRIBUTE_SYNTAX );
+					// It is important to set this so that when $newCell is processed by this pass,
+					// it won't accidentally recombine again with the previous cell!
+					$newCellDp->setTempFlag( TempData::NON_MERGEABLE_TABLE_CELL );
+					DOMDataUtils::setDataParsoid( $newCell, $newCellDp );
+
+					$origCell->parentNode->insertBefore( $newCell, $newCellInsertPosn );
+
 					if ( $hasSpanWrapper ) {
-						/**
-						 * $hasSpanWrapper above ensures $child is a span.
-						 *
-						 * @var Element $child
-						 */
-						'@phan-var Element $child';
-						// Fix up transclusion wrapping
+						// $hasSpanWrapper above ensures $child is a span.
+						'@phan-var Element $child'; // @var Element $child
 						$about = DOMCompat::getAttribute( $child, 'about' );
-						self::hoistTransclusionInfo( $dtState, [ $child ], $cell );
+						$needsTplInfoHoisted = true;
 					} else {
 						// Refetch the about attribute since 'reparseTemplatedAttributes'
 						// might have added one to it.
-						$about = DOMCompat::getAttribute( $cell, 'about' );
+						$about = DOMCompat::getAttribute( $origCell, 'about' );
 					}
 
 					// about may not be present if the cell was inside
@@ -778,25 +1131,22 @@ class TableFixups {
 					// of the outermost wrapper.
 					if ( $about !== null ) {
 						$newCell->setAttribute( 'about', $about );
-						if ( $dtState->tplInfo && $dtState->tplInfo->last === $cell ) {
+						// This update is necessary to prevent DOMTraverser
+						// from clearing dtState->tplInfo prematurely.
+						if ( $dtState->tplInfo?->last === $cell ) {
 							$dtState->tplInfo->last = $newCell;
 						}
 					}
-					$newCell->appendChild( $ownerDoc->createTextNode( $match[2] ?? '' ) );
-					$cell->parentNode->insertBefore( $newCell, $cell->nextSibling );
-
-					// Set data-parsoid noAttrs flag
-					$newCellDp = DOMDataUtils::getDataParsoid( $newCell );
-					// This new cell has 'row' stx (would be set if the tokenizer had parsed it)
-					$newCellDp->stx = 'row';
-					$newCellDp->setTempFlag( TempData::NO_ATTRS );
-					// It is important to set this so that when $newCell is processed by this pass,
-					// it won't accidentally recombine again with the previous cell!
-					$newCellDp->setTempFlag( TempData::NON_MERGEABLE_TABLE_CELL );
 				}
 			}
 
 			$child = $next;
+		}
+
+		// Fix up transclusion wrapping (but only if we created new cells)
+		if ( $needsTplInfoHoisted ) {
+			self::hoistTransclusionInfo( $dtState, $transclusions, $origCell );
+			$dtState->tplInfo->last = $newCell;
 		}
 
 		return true;

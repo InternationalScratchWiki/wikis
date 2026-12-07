@@ -1,4 +1,5 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Shellbox\Command;
 
@@ -10,8 +11,7 @@ use Psr\Log\NullLogger;
  * UnboxedExecutor to implement restrictions.
  */
 abstract class Wrapper {
-	/** @var LoggerInterface */
-	protected $logger;
+	protected LoggerInterface $logger;
 
 	public function __construct() {
 		$this->logger = new NullLogger;
@@ -22,7 +22,7 @@ abstract class Wrapper {
 	 *
 	 * @param LoggerInterface $logger
 	 */
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
 	}
 

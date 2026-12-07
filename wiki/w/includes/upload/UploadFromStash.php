@@ -2,27 +2,19 @@
 /**
  * Backend for uploading files from previously stored file.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Upload
  */
 
+namespace MediaWiki\Upload;
+
+use LogicException;
+use MediaWiki\FileRepo\LocalRepo;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Request\WebRequest;
+use MediaWiki\Upload\Exception\UploadStashBadPathException;
+use MediaWiki\Upload\Exception\UploadStashException;
 use MediaWiki\User\UserIdentity;
 
 /**
@@ -42,13 +34,14 @@ class UploadFromStash extends UploadBase {
 	/** @var UploadStash */
 	private $stash;
 
-	/** @var FileRepo */
+	/** @var LocalRepo */
 	private $repo;
 
 	/**
-	 * @param UserIdentity|null $user Default: null Sometimes this won't exist, as when running from cron.
-	 * @param UploadStash|false $stash Default: false
-	 * @param FileRepo|false $repo Default: false
+	 * @param UserIdentity|null $user This should always be non-null. It is
+	 *  nullable for historical reasons.
+	 * @param UploadStash|false $stash The UploadStash, or false to create one.
+	 * @param LocalRepo|false $repo The repo, or false to get one from services.
 	 */
 	public function __construct( ?UserIdentity $user = null, $stash = false, $repo = false ) {
 		if ( $repo ) {
@@ -68,6 +61,7 @@ class UploadFromStash extends UploadBase {
 
 			$this->stash = new UploadStash( $this->repo, $user );
 		}
+		parent::__construct();
 	}
 
 	/**
@@ -75,7 +69,6 @@ class UploadFromStash extends UploadBase {
 	 * @return bool
 	 */
 	public static function isValidKey( $key ) {
-		// this is checked in more detail in UploadStash
 		return (bool)preg_match( UploadStash::KEY_FORMAT_REGEX, $key );
 	}
 
@@ -84,9 +77,7 @@ class UploadFromStash extends UploadBase {
 	 * @return bool
 	 */
 	public static function isValidRequest( $request ) {
-		// this passes wpSessionKey to getText() as a default when wpFileKey isn't set.
-		// wpSessionKey has no default which guarantees failure if both are missing
-		// (though that should have been caught earlier)
+		// Get the stash key from wpFileKey or wpSessionKey.
 		return self::isValidKey( $request->getText( 'wpFileKey', $request->getText( 'wpSessionKey' ) ) );
 	}
 
@@ -94,17 +85,19 @@ class UploadFromStash extends UploadBase {
 	 * @param string $key
 	 * @param string $name
 	 * @param bool $initTempFile
+	 * @throws UploadStashException
 	 */
 	public function initialize( $key, $name = 'upload_file', $initTempFile = true ) {
-		/**
-		 * Confirming a temporarily stashed upload.
-		 * We don't want path names to be forged, so we keep
-		 * them in the session on the server and just give
-		 * an opaque key to the user agent.
-		 */
+		// Confirm that the file key is valid.
+		// We don't want path names to be forged, so we keep them in the
+		// uploadstash table and just give an opaque key to the user agent.
 		$metadata = $this->stash->getMetadata( $key );
+		$tempPath = $initTempFile ? $this->getRealPath( $metadata['us_path'] ) : null;
+		if ( $tempPath === false ) {
+			throw new UploadStashBadPathException( wfMessage( 'uploadstash-bad-path' ) );
+		}
 		$this->initializePathInfo( $name,
-			$initTempFile ? $this->getRealPath( $metadata['us_path'] ) : false,
+			$tempPath,
 			$metadata['us_size'],
 			false
 		);
@@ -113,16 +106,18 @@ class UploadFromStash extends UploadBase {
 		$this->mVirtualTempPath = $metadata['us_path'];
 		$this->mFileProps = $this->stash->getFileProps( $key );
 		$this->mSourceType = $metadata['us_source_type'];
+		$this->mStashFile = $this->stash->getFile( $key );
 	}
 
 	/**
 	 * @param WebRequest &$request
 	 */
 	public function initializeFromRequest( &$request ) {
-		// sends wpSessionKey as a default when wpFileKey is missing
+		// Get the stash key from wpFileKey or wpSessionKey.
+		// All callers apparently use wpSessionKey.
 		$fileKey = $request->getText( 'wpFileKey', $request->getText( 'wpSessionKey' ) );
 
-		// chooses one of wpDestFile, wpUploadFile, filename in that order.
+		// Get the dest name from wpDestFile, wpUploadFile or filename in that order.
 		$desiredDestName = $request->getText(
 			'wpDestFile',
 			$request->getText( 'wpUploadFile', $request->getText( 'filename' ) )
@@ -158,6 +153,7 @@ class UploadFromStash extends UploadBase {
 	 * @return bool Success
 	 */
 	public function unsaveUploadedFile() {
+		$this->mStashFile = null;
 		return $this->stash->removeFile( $this->mFileKey );
 	}
 
@@ -169,3 +165,6 @@ class UploadFromStash extends UploadBase {
 		$this->unsaveUploadedFile();
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( UploadFromStash::class, 'UploadFromStash' );

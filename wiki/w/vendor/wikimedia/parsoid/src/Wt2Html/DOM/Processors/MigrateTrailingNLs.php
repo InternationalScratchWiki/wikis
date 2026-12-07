@@ -10,7 +10,6 @@ use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\DOM\Text;
 use Wikimedia\Parsoid\NodeData\DataParsoid;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
@@ -18,7 +17,7 @@ use Wikimedia\Parsoid\Utils\WTUtils;
 use Wikimedia\Parsoid\Wt2Html\Wt2HtmlDOMProcessor;
 
 class MigrateTrailingNLs implements Wt2HtmlDOMProcessor {
-	private static $nodesToMigrateFrom;
+	private static ?array $nodesToMigrateFrom = null;
 
 	private function nodeEndsLineInWT( Node $node, DataParsoid $dp ): bool {
 		// These nodes either end a line in wikitext (tr, li, dd, ol, ul, dl, caption,
@@ -30,23 +29,23 @@ class MigrateTrailingNLs implements Wt2HtmlDOMProcessor {
 		self::$nodesToMigrateFrom ??= PHPUtils::makeSet( [
 			'pre', 'th', 'td', 'tr', 'li', 'dd', 'ol', 'ul', 'dl', 'caption', 'p'
 		] );
-		return isset( self::$nodesToMigrateFrom[DOMCompat::nodeName( $node )] ) &&
+		return isset( self::$nodesToMigrateFrom[DOMUtils::nodeName( $node )] ) &&
 			!WTUtils::hasLiteralHTMLMarker( $dp );
 	}
 
 	private function getTableParent( Node $node ): ?Node {
-		$nodeName = DOMCompat::nodeName( $node );
+		$nodeName = DOMUtils::nodeName( $node );
 		if ( in_array( $nodeName, [ 'td', 'th' ], true ) ) {
 			$node = $node->parentNode;
-			$nodeName = DOMCompat::nodeName( $node );
+			$nodeName = DOMUtils::nodeName( $node );
 		}
 		if ( $nodeName === 'tr' ) {
 			$node = $node->parentNode;
-			$nodeName = DOMCompat::nodeName( $node );
+			$nodeName = DOMUtils::nodeName( $node );
 		}
 		if ( in_array( $nodeName, [ 'tbody', 'thead', 'tfoot', 'caption' ], true ) ) {
 			$node = $node->parentNode;
-			$nodeName = DOMCompat::nodeName( $node );
+			$nodeName = DOMUtils::nodeName( $node );
 		}
 		return ( $nodeName === 'table' ) ? $node : null;
 	}
@@ -58,11 +57,11 @@ class MigrateTrailingNLs implements Wt2HtmlDOMProcessor {
 	 * and hasn't been fostered out of a table.
 	 * (3) It is the rightmost node in the DOM subtree rooted at a node
 	 * that ends a line in wikitext
-	 * @param Node $node
+	 * @param Element|DocumentFragment $node
 	 * @return bool
 	 */
 	private function canMigrateNLOutOfNode( Node $node ): bool {
-		if ( DOMCompat::nodeName( $node ) === 'table' || DOMUtils::atTheTop( $node ) ) {
+		if ( DOMUtils::nodeName( $node ) === 'table' || DOMUtils::atTheTop( $node ) ) {
 			return false;
 		}
 
@@ -77,7 +76,6 @@ class MigrateTrailingNLs implements Wt2HtmlDOMProcessor {
 			}
 		}
 
-		DOMUtils::assertElt( $node );
 		$dp = DOMDataUtils::getDataParsoid( $node );
 		return empty( $dp->fostered ) &&
 			( $this->nodeEndsLineInWT( $node, $dp ) ||
@@ -149,7 +147,7 @@ class MigrateTrailingNLs implements Wt2HtmlDOMProcessor {
 				$n = $n->previousSibling;
 			}
 
-			$isTdTh = DOMCompat::nodeName( $elt ) === 'td' || DOMCompat::nodeName( $elt ) === 'th';
+			$isTdTh = DOMUtils::nodeName( $elt ) === 'td' || DOMUtils::nodeName( $elt ) === 'th';
 
 			// Find nodes that need to be migrated out:
 			// - a sequence of comment and newline nodes that is preceded by
@@ -213,7 +211,7 @@ class MigrateTrailingNLs implements Wt2HtmlDOMProcessor {
 				while ( $n ) {
 					// TSR is guaranteed to exist and be valid
 					// (checked by hasZeroWidthWT above)
-					DOMUtils::assertElt( $n );
+					'@phan-var Element $n'; // @var Element $n
 					$dp = DOMDataUtils::getDataParsoid( $n );
 					$dp->tsr = $dp->tsr->offset( -$tsrCorrection );
 					$n = $n->nextSibling;

@@ -369,5 +369,7 @@
 	"exif-usepanoramaviewer-false": "ไม่",
 	"exif-exposurelockused": "ใช้การล็อกแสง",
 	"exif-exposurelockused-true": "ใช่",
-	"exif-exposurelockused-false": "ไม่"
+	"exif-exposurelockused-false": "ไม่",
+	"exif-digitalsourcetype-computationalcapture": "กล้องดิจิทัลหรือเครื่องบันทึกภาพ (รวมหลายเฟรม)",
+	"exif-digitalsourcetype-softwareimage": "สร้างขึ้นโดยซอฟต์แวร์"
 }

@@ -1,21 +1,7 @@
 <?php
 
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Installer
  */
@@ -23,7 +9,6 @@
 namespace MediaWiki\Installer;
 
 use MediaWiki\Html\Html;
-use MediaWiki\Xml\Xml;
 
 /**
  * Abstract class to define pages for the web installer.
@@ -45,9 +30,6 @@ abstract class WebInstallerPage {
 	 */
 	abstract public function execute();
 
-	/**
-	 * @param WebInstaller $parent
-	 */
 	public function __construct( WebInstaller $parent ) {
 		$this->parent = $parent;
 	}
@@ -98,7 +80,7 @@ abstract class WebInstallerPage {
 		if ( $continue ) {
 			// Fake submit button for enter keypress (T28267)
 			// Messages: config-continue, config-restart, config-regenerate
-			$s .= Xml::submitButton(
+			$s .= Html::submitButton(
 				wfMessage( "config-$continue" )->text(),
 				[
 					'name' => "enter-$continue",
@@ -109,24 +91,24 @@ abstract class WebInstallerPage {
 
 		if ( $back ) {
 			// Message: config-back
-			$s .= Xml::submitButton(
+			$s .= Html::submitButton(
 				wfMessage( "config-$back" )->text(),
 				[
 					'name' => "submit-$back",
 					'tabindex' => $this->parent->nextTabIndex(),
-					'class' => 'cdx-button cdx-button--action-destructive'
+					'class' => [ 'cdx-button', 'cdx-button--action-default' ]
 				]
 			) . "\n";
 		}
 
 		if ( $continue ) {
 			// Messages: config-continue, config-restart, config-regenerate
-			$s .= Xml::submitButton(
+			$s .= Html::submitButton(
 				wfMessage( "config-$continue" )->text(),
 				[
 					'name' => "submit-$continue",
 					'tabindex' => $this->parent->nextTabIndex(),
-					'class' => 'cdx-button cdx-button--action-progressive'
+					'class' => [ 'cdx-button', 'cdx-button--action-progressive' ]
 				]
 			) . "\n";
 		}
@@ -175,8 +157,8 @@ abstract class WebInstallerPage {
 	 * @return string
 	 */
 	protected function getFieldsetStart( $legend ) {
-		return "\n<span class=\"cdx-card\"><span class=\"cdx-card__text\"><span class=\"cdx-card__text__title\">" .
-			wfMessage( $legend )->escaped() . "</span><span class=\"cdx-card__text__description\">\n";
+		return "\n<div class=\"cdx-card\"><div class=\"cdx-card__text\"><div class=\"cdx-card__text__title\">" .
+			wfMessage( $legend )->escaped() . "</div><div class=\"cdx-card__text__description\">\n";
 	}
 
 	/**
@@ -185,7 +167,7 @@ abstract class WebInstallerPage {
 	 * @return string
 	 */
 	protected function getFieldsetEnd() {
-		return "</span></span></span>\n";
+		return "</div></div></div>\n";
 	}
 
 	/**
@@ -195,7 +177,7 @@ abstract class WebInstallerPage {
 		$this->addHTML(
 			'<div id="config-spinner" style="display:none;">' .
 			'<img src="images/ajax-loader.gif" /></div>' .
-			'<script>jQuery( "#config-spinner" ).show();</script>' .
+			$this->inlineScript( 'jQuery( "#config-spinner" ).show();' ) .
 			'<div id="config-live-log">' .
 			'<textarea name="LiveLog" rows="10" cols="30" readonly="readonly">'
 		);
@@ -206,9 +188,21 @@ abstract class WebInstallerPage {
 	 * Opposite to WebInstallerPage::startLiveBox
 	 */
 	protected function endLiveBox() {
-		$this->addHTML( '</textarea></div>
-<script>jQuery( "#config-spinner" ).hide()</script>' );
+		$this->addHTML(
+			'</textarea></div>' .
+			$this->inlineScript( 'jQuery( "#config-spinner" ).hide()' )
+		);
 		$this->parent->output->flush();
 	}
 
+	/**
+	 * Javascript to include inline. Handles addings CSP nonce.
+	 *
+	 * @since 1.45
+	 * @param string $script Script, not including <script> tag
+	 * @return string HTML to output
+	 */
+	protected function inlineScript( $script ) {
+		return Html::inlineScript( $script, $this->parent->output->getCSPNonce() );
+	}
 }

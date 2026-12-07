@@ -2,21 +2,7 @@
 /**
  * Copyright © 2007 Roan Kattouw <roan.kattouw@gmail.com>
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -28,9 +14,11 @@ use MediaWiki\Page\UndeletePageFactory;
 use MediaWiki\Page\WikiPageFactory;
 use MediaWiki\Title\Title;
 use MediaWiki\User\Options\UserOptionsLookup;
+use MediaWiki\Watchlist\WatchedItemStoreInterface;
 use MediaWiki\Watchlist\WatchlistManager;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\Rdbms\IDBAccessObject;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * @ingroup API
@@ -39,16 +27,14 @@ class ApiUndelete extends ApiBase {
 
 	use ApiWatchlistTrait;
 
-	private UndeletePageFactory $undeletePageFactory;
-	private WikiPageFactory $wikiPageFactory;
-
 	public function __construct(
 		ApiMain $mainModule,
 		string $moduleName,
 		WatchlistManager $watchlistManager,
+		WatchedItemStoreInterface $watchedItemStore,
 		UserOptionsLookup $userOptionsLookup,
-		UndeletePageFactory $undeletePageFactory,
-		WikiPageFactory $wikiPageFactory
+		private readonly UndeletePageFactory $undeletePageFactory,
+		private readonly WikiPageFactory $wikiPageFactory,
 	) {
 		parent::__construct( $mainModule, $moduleName );
 
@@ -57,9 +43,8 @@ class ApiUndelete extends ApiBase {
 		$this->watchlistMaxDuration =
 			$this->getConfig()->get( MainConfigNames::WatchlistExpiryMaxDuration );
 		$this->watchlistManager = $watchlistManager;
+		$this->watchedItemStore = $watchedItemStore;
 		$this->userOptionsLookup = $userOptionsLookup;
-		$this->undeletePageFactory = $undeletePageFactory;
-		$this->wikiPageFactory = $wikiPageFactory;
 	}
 
 	public function execute() {
@@ -89,7 +74,7 @@ class ApiUndelete extends ApiBase {
 			$params['timestamps'] = [ $params['timestamps'] ];
 		}
 		foreach ( $params['timestamps'] as $i => $ts ) {
-			$params['timestamps'][$i] = wfTimestamp( TS_MW, $ts );
+			$params['timestamps'][$i] = wfTimestamp( TS::MW, $ts );
 		}
 
 		$undeletePage = $this->undeletePageFactory->newUndeletePage(
@@ -126,7 +111,7 @@ class ApiUndelete extends ApiBase {
 				$this->getUser(), $params['reason'] );
 		}
 
-		$watchlistExpiry = $this->getExpiryFromParams( $params );
+		$watchlistExpiry = $this->getExpiryFromParams( $params, $titleObj, $user );
 		$this->setWatch( $params['watchlist'], $titleObj, $user, null, $watchlistExpiry );
 
 		$info = [
@@ -138,14 +123,17 @@ class ApiUndelete extends ApiBase {
 		$this->getResult()->addValue( null, $this->getModuleName(), $info );
 	}
 
+	/** @inheritDoc */
 	public function mustBePosted() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isWriteMode() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'title' => [
@@ -169,10 +157,12 @@ class ApiUndelete extends ApiBase {
 		] + $this->getWatchlistParams();
 	}
 
+	/** @inheritDoc */
 	public function needsToken() {
 		return 'csrf';
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		$title = Title::newMainPage()->getPrefixedText();
 		$mp = rawurlencode( $title );
@@ -186,6 +176,7 @@ class ApiUndelete extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Undelete';
 	}

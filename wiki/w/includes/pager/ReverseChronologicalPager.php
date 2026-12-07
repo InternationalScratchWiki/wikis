@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -24,6 +10,7 @@ use DateTime;
 use MediaWiki\Html\Html;
 use MediaWiki\Utils\MWTimestamp;
 use Wikimedia\Timestamp\TimestampException;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * IndexPager with a formatted navigation bar.
@@ -47,10 +34,6 @@ abstract class ReverseChronologicalPager extends IndexPager {
 	/** @var string */
 	protected $endOffset;
 
-	/**
-	 * @param string $date
-	 * @return string
-	 */
 	protected function getHeaderRow( string $date ): string {
 		$headingClass = $this->isFirstHeaderRow() ?
 			// We use mw-index-pager- prefix here on the anticipation that this method will
@@ -161,6 +144,9 @@ abstract class ReverseChronologicalPager extends IndexPager {
 	 * @inheritDoc
 	 */
 	protected function getFooter(): string {
+		if ( !$this->mGroupByDate ) {
+			return '';
+		}
 		return $this->getEndGroup();
 	}
 
@@ -173,7 +159,7 @@ abstract class ReverseChronologicalPager extends IndexPager {
 			return '';
 		}
 
-		if ( isset( $this->mNavigationBar ) ) {
+		if ( $this->mNavigationBar !== null ) {
 			return $this->mNavigationBar;
 		}
 
@@ -214,7 +200,7 @@ abstract class ReverseChronologicalPager extends IndexPager {
 
 		try {
 			// The timestamp used for DB queries is at midnight of the *next* day after the selected date.
-			$selectedDate = new DateTime( $timestamp->getTimestamp( TS_ISO_8601 ) );
+			$selectedDate = new DateTime( $timestamp->getTimestamp( TS::ISO_8601 ) );
 			$selectedDate = $selectedDate->modify( '-1 day' );
 
 			$this->mYear = (int)$selectedDate->format( 'Y' );
@@ -222,7 +208,7 @@ abstract class ReverseChronologicalPager extends IndexPager {
 			$this->mDay = (int)$selectedDate->format( 'd' );
 			// Don't mess with mOffset which IndexPager uses
 			$this->endOffset = $this->mDb->timestamp( $timestamp->getTimestamp() );
-		} catch ( TimestampException $e ) {
+		} catch ( TimestampException ) {
 			// Invalid user provided timestamp (T149257)
 			return null;
 		}
@@ -292,6 +278,13 @@ abstract class ReverseChronologicalPager extends IndexPager {
 			$month = 1;
 			$day = 1;
 			$year++;
+		}
+
+		// T402541 Do not overflow beyond end of the year 9999
+		if ( $year > 9999 ) {
+			$year = 9999;
+			$month = 12;
+			$day = 31;
 		}
 
 		$ymd = sprintf( "%04d%02d%02d", $year, $month, $day );

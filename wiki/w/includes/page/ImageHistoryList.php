@@ -1,24 +1,13 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Page;
+
 use MediaWiki\Context\ContextSource;
+use MediaWiki\FileRepo\File\File;
 use MediaWiki\HookContainer\ProtectedHookAccessorTrait;
 use MediaWiki\Html\Html;
 use MediaWiki\Linker\Linker;
@@ -26,6 +15,7 @@ use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Builds the image revision log shown on image pages
@@ -119,7 +109,7 @@ class ImageHistoryList extends ContextSource {
 		$user = $this->getUser();
 		$lang = $this->getLanguage();
 		$linkRenderer = MediaWikiServices::getInstance()->getLinkRenderer();
-		$timestamp = wfTimestamp( TS_MW, $file->getTimestamp() );
+		$timestamp = wfTimestamp( TS::MW, $file->getTimestamp() );
 		// @phan-suppress-next-line PhanUndeclaredMethod
 		$img = $iscur ? $file->getName() : $file->getArchiveName();
 		$uploader = $file->getUploader( File::FOR_THIS_USER, $user );
@@ -237,7 +227,7 @@ class ImageHistoryList extends ContextSource {
 
 		// Image dimensions + size
 		$row .= Html::openElement( 'td' );
-		$row .= htmlspecialchars( $file->getDimensionsString() );
+		$row .= htmlspecialchars( $file->getDimensionsString( $lang ) );
 		$row .= $this->msg( 'word-separator' )->escaped();
 		$row .= Html::element( 'span', [ 'style' => 'white-space: nowrap;' ],
 			$this->msg( 'parentheses' )->sizeParams( $file->getSize() )->text()
@@ -250,9 +240,7 @@ class ImageHistoryList extends ContextSource {
 		if ( $uploader ) {
 			$row .= Linker::userLink( $uploader->getId(), $uploader->getName() );
 			if ( $local ) {
-				$row .= Html::rawElement( 'span', [ 'style' => 'white-space: nowrap;' ],
-					Linker::userToolLinks( $uploader->getId(), $uploader->getName() )
-				);
+				$row .= Linker::userToolLinks( $uploader->getId(), $uploader->getName() );
 			}
 		} else {
 			$row .= Html::element( 'span', [ 'class' => 'history-deleted' ],
@@ -305,7 +293,7 @@ class ImageHistoryList extends ContextSource {
 		}
 
 		$lang = $this->getLanguage();
-		$timestamp = wfTimestamp( TS_MW, $file->getTimestamp() );
+		$timestamp = wfTimestamp( TS::MW, $file->getTimestamp() );
 		$alt = $this->msg(
 			'filehist-thumbtext',
 			$lang->userTimeAndDate( $timestamp, $user ),
@@ -338,3 +326,6 @@ class ImageHistoryList extends ContextSource {
 		return $this->preventClickjacking;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ImageHistoryList::class, 'ImageHistoryList' );

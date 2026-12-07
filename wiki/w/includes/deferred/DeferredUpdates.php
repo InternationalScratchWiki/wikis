@@ -1,32 +1,20 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Deferred;
 
-use ErrorPageError;
 use LogicException;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Exception\MWExceptionHandler;
 use MediaWiki\Logger\LoggerFactory;
-use MWExceptionHandler;
 use Throwable;
+use Wikimedia\Http\HttpHeader;
 use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\ScopedCallback;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
 
 /**
  * Defer callable updates to run later in the PHP process
@@ -115,9 +103,6 @@ class DeferredUpdates {
 	 */
 	private static $preventOpportunisticUpdates = 0;
 
-	/**
-	 * @return DeferredUpdatesScopeStack
-	 */
 	private static function getScopeStack(): DeferredUpdatesScopeStack {
 		self::$scopeStack ??= new DeferredUpdatesScopeMediaWikiStack();
 		return self::$scopeStack;
@@ -199,7 +184,7 @@ class DeferredUpdates {
 
 		$updateException = null;
 
-		$startTime = microtime( true );
+		$startTime = ConvertibleTimestamp::hrtime();
 		try {
 			self::attemptUpdate( $update );
 		} catch ( Throwable $updateException ) {
@@ -213,7 +198,7 @@ class DeferredUpdates {
 			);
 			self::getScopeStack()->onRunUpdateFailed( $update );
 		} finally {
-			$walltime = microtime( true ) - $startTime;
+			$walltime = ( ConvertibleTimestamp::hrtime() - $startTime ) / 1e9;
 			$logger->debug( "DeferredUpdates::run: ended $type #{updateId}, processing time: {walltime}", [
 				'updateId' => $updateId,
 				'walltime' => $walltime,
@@ -254,6 +239,7 @@ class DeferredUpdates {
 	 * inside an outer execution loop). In that case, it will instead operate on the sub-queue
 	 * of the innermost in-progress update on the stack.
 	 *
+	 * @throws ErrorPageError
 	 * @internal For use by MediaWiki, Maintenance, JobRunner, JobExecutor
 	 * @param int $stage Which updates to process. One of
 	 *  (DeferredUpdates::PRESEND, DeferredUpdates::POSTSEND, DeferredUpdates::ALL)
@@ -261,8 +247,10 @@ class DeferredUpdates {
 	public static function doUpdates( $stage = self::ALL ) {
 		/** @var ErrorPageError $guiError First presentable client-level error thrown */
 		$guiError = null;
+		'@phan-var ErrorPageError $guiError';
 		/** @var Throwable $exception First of any error thrown */
 		$exception = null;
+		'@phan-var Throwable $exception';
 
 		$scope = self::getScopeStack()->current();
 
@@ -294,7 +282,7 @@ class DeferredUpdates {
 					// Any addUpdate() calls between descend() and ascend() used the sub-queue.
 					// In rare cases, DeferrableUpdate::doUpdates() will process them by calling
 					// doUpdates() itself. In any case, process remaining updates in the subqueue.
-					// them, enqueueing them, or transferring them to the parent scope
+					// them, enqueuing them, or transferring them to the parent scope
 					// queues as appropriate...
 					$childScope->processUpdates(
 						$activeStage,
@@ -313,6 +301,7 @@ class DeferredUpdates {
 		// VW-style hack to work around T190178, so we can make sure
 		// PageMetaDataUpdater doesn't throw exceptions.
 		if ( $exception && defined( 'MW_PHPUNIT_TEST' ) ) {
+			// @phan-suppress-next-line PhanThrowTypeMismatch
 			throw $exception;
 		}
 
@@ -320,7 +309,7 @@ class DeferredUpdates {
 		// callers should check permissions *before* enqueueing updates. If the main transaction
 		// round actions succeed but some deferred updates fail due to permissions errors then
 		// there is a risk that some secondary data was not properly updated.
-		if ( $guiError && $stage === self::PRESEND && !headers_sent() ) {
+		if ( $guiError && $stage === self::PRESEND && !HttpHeader::headersSent() ) {
 			throw $guiError;
 		}
 	}
@@ -334,7 +323,7 @@ class DeferredUpdates {
 	 * Maintenance scripts that would otherwise grow an excessively large queue, which increases
 	 * memory use, and risks losing all updates if the script ends early or crashes.
 	 *
-	 * The folllowing conditions are required for updates to run early in CLI mode:
+	 * The following conditions are required for updates to run early in CLI mode:
 	 *
 	 * - No update is already in progress (ensure linear flow, recursion guard).
 	 * - LBFactory indicates that we don't have any "busy" database connections, i.e.
@@ -344,9 +333,11 @@ class DeferredUpdates {
 	 *
 	 * How this works:
 	 *
-	 * - When a maintenance script commits a change or waits for replication, such as
-	 *   via IConnectionProvider::commitAndWaitForReplication, then ILBFactory calls
-	 *   tryOpportunisticExecute(). This is injected via MWLBFactory::applyGlobalState.
+	 * - When a maintenance script calls {@link Maintenance::commitTransaction()},
+	 *   tryOpportunisticExecute() will be called after commit.
+	 *
+	 * - When a maintenance script calls {@link Maintenance::commitTransactionRound()},
+	 *   tryOpportunisticExecute() will be called after all the commits.
 	 *
 	 * - For maintenance scripts that don't do much with the database, we also call
 	 *   tryOpportunisticExecute() after every addUpdate() call.
@@ -381,10 +372,9 @@ class DeferredUpdates {
 	/**
 	 * Prevent opportunistic updates until the returned ScopedCallback is
 	 * consumed.
-	 *
-	 * @return ScopedCallback
 	 */
-	public static function preventOpportunisticUpdates() {
+	#[\NoDiscard]
+	public static function preventOpportunisticUpdates(): ScopedCallback {
 		self::$preventOpportunisticUpdates++;
 		return new ScopedCallback( static function () {
 			self::$preventOpportunisticUpdates--;

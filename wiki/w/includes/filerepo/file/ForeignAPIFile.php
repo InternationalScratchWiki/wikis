@@ -1,28 +1,21 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\FileRepo\File;
+
+use MediaWiki\FileRepo\ForeignAPIRepo;
+use MediaWiki\Media\MediaHandler;
+use MediaWiki\Media\MediaTransformError;
+use MediaWiki\Media\MediaTransformOutput;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityValue;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Foreign file accessible through api.php requests.
@@ -217,7 +210,7 @@ class ForeignAPIFile extends File {
 					break;
 				}
 			}
-			'@phan-var string $thumburl';
+
 			wfDebug( 'ForeignAPIRepo got remote thumb ' . $thumburl );
 			$result = [
 				'timestamp' => $info['timestamp']
@@ -257,8 +250,10 @@ class ForeignAPIFile extends File {
 
 	/**
 	 * @return string|false
+	 * @deprecated since 1.37 use getMetadataArray()
 	 */
 	public function getMetadata() {
+		wfDeprecated( __METHOD__, '1.47' );
 		if ( isset( $this->mInfo['metadata'] ) ) {
 			return serialize( self::parseMetadata( $this->mInfo['metadata'] ) );
 		}
@@ -266,9 +261,6 @@ class ForeignAPIFile extends File {
 		return false;
 	}
 
-	/**
-	 * @return array
-	 */
 	public function getMetadataArray(): array {
 		if ( isset( $this->mInfo['metadata'] ) ) {
 			return self::parseMetadata( $this->mInfo['metadata'] );
@@ -333,25 +325,6 @@ class ForeignAPIFile extends File {
 		return isset( $this->mInfo['url'] ) ? strval( $this->mInfo['url'] ) : null;
 	}
 
-	/**
-	 * Get short description URL for a file based on the foreign API response,
-	 * or if unavailable, the short URL is constructed from the foreign page ID.
-	 *
-	 * @return null|string
-	 * @since 1.27
-	 */
-	public function getDescriptionShortUrl() {
-		if ( isset( $this->mInfo['descriptionshorturl'] ) ) {
-			return $this->mInfo['descriptionshorturl'];
-		} elseif ( isset( $this->mInfo['pageid'] ) ) {
-			$url = $this->repo->makeUrl( [ 'curid' => $this->mInfo['pageid'] ] );
-			if ( $url !== false ) {
-				return $url;
-			}
-		}
-		return null;
-	}
-
 	public function getUploader( int $audience = self::FOR_PUBLIC, ?Authority $performer = null ): ?UserIdentity {
 		if ( isset( $this->mInfo['user'] ) ) {
 			return UserIdentityValue::newExternal( $this->getRepoName(), $this->mInfo['user'] );
@@ -373,7 +346,7 @@ class ForeignAPIFile extends File {
 	 */
 	public function getSha1() {
 		return isset( $this->mInfo['sha1'] )
-			? Wikimedia\base_convert( strval( $this->mInfo['sha1'] ), 16, 36, 31 )
+			? \Wikimedia\base_convert( strval( $this->mInfo['sha1'] ), 16, 36, 31 )
 			: null;
 	}
 
@@ -381,7 +354,7 @@ class ForeignAPIFile extends File {
 	 * @return string|false
 	 */
 	public function getTimestamp() {
-		return wfTimestamp( TS_MW,
+		return wfTimestamp( TS::MW,
 			isset( $this->mInfo['timestamp'] )
 				? strval( $this->mInfo['timestamp'] )
 				: null
@@ -394,7 +367,7 @@ class ForeignAPIFile extends File {
 	public function getMimeType() {
 		if ( !isset( $this->mInfo['mime'] ) ) {
 			$magic = MediaWikiServices::getInstance()->getMimeAnalyzer();
-			$this->mInfo['mime'] = $magic->getMimeTypeFromExtensionOrNull( $this->getExtension() );
+			$this->mInfo['mime'] = $magic->getMimeTypeFromExtensionOrNull( $this->getExtension() ) ?? 'unknown/unknown';
 		}
 
 		return $this->mInfo['mime'];
@@ -417,6 +390,26 @@ class ForeignAPIFile extends File {
 	 */
 	public function getDescriptionUrl() {
 		return $this->mInfo['descriptionurl'] ?? false;
+	}
+
+	/**
+	 * Get short description URL for a file based on the foreign API response,
+	 * or if unavailable, the short URL is constructed from the foreign page ID.
+	 *
+	 * @return null|string
+	 * @since 1.27
+	 */
+	public function getDescriptionShortUrl() {
+		if ( isset( $this->mInfo['descriptionshorturl'] ) ) {
+			return $this->mInfo['descriptionshorturl'];
+		} elseif ( isset( $this->mInfo['pageid'] ) ) {
+			// T122439: For remote wikis < 1.27
+			$url = $this->repo->makeUrl( [ 'curid' => $this->mInfo['pageid'] ] );
+			if ( $url !== false ) {
+				return $url;
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -453,6 +446,7 @@ class ForeignAPIFile extends File {
 		return $files;
 	}
 
+	/** @inheritDoc */
 	public function purgeCache( $options = [] ) {
 		$this->purgeThumbnails( $options );
 		$this->purgeDescriptionPage();
@@ -460,7 +454,7 @@ class ForeignAPIFile extends File {
 
 	private function purgeDescriptionPage() {
 		$services = MediaWikiServices::getInstance();
-		$langCode = $services->getContentLanguage()->getCode();
+		$langCode = $services->getContentLanguageCode()->toString();
 
 		// Key must match File::getDescriptionText
 		$key = $this->repo->getLocalCacheKey( 'file-remote-description', $langCode, md5( $this->getName() ) );
@@ -502,3 +496,6 @@ class ForeignAPIFile extends File {
 		return false;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ForeignAPIFile::class, 'ForeignAPIFile' );

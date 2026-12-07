@@ -2,27 +2,12 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use MapCacheLRU;
 use MediaWiki\CommentFormatter\CommentFormatter;
 use MediaWiki\Content\Content;
 use MediaWiki\Content\IContentHandlerFactory;
@@ -45,11 +30,14 @@ use MediaWiki\Revision\SlotRoleRegistry;
 use MediaWiki\Title\Title;
 use MediaWiki\User\TempUser\TempUserCreator;
 use MediaWiki\User\UserFactory;
+use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserNameUtils;
 use stdClass;
+use Wikimedia\ObjectCache\MapCacheLRU;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\EnumDef;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * A base class for functions common to producing a list of revisions.
@@ -175,6 +163,7 @@ abstract class ApiQueryRevisionsBase extends ApiQueryGeneratorBase {
 		$this->run();
 	}
 
+	/** @inheritDoc */
 	public function executeGenerator( $resultPageSet ) {
 		$this->run( $resultPageSet );
 	}
@@ -267,7 +256,6 @@ abstract class ApiQueryRevisionsBase extends ApiQueryGeneratorBase {
 				if ( !$difftoRev ) {
 					$this->dieWithError( [ 'apierror-nosuchrevid', $params['diffto'] ] );
 				}
-				// @phan-suppress-next-line PhanTypeMismatchArgumentNullable T240141
 				$revDel = $this->checkRevDel( $difftoRev, RevisionRecord::DELETED_TEXT );
 				if ( $revDel & self::CANNOT_VIEW ) {
 					$this->addWarning( [ 'apiwarn-difftohidden', $difftoRev->getId() ] );
@@ -316,16 +304,6 @@ abstract class ApiQueryRevisionsBase extends ApiQueryGeneratorBase {
 
 		$this->needSlots = $this->fetchContent || $this->fld_contentmodel ||
 			$this->fld_slotsize || $this->fld_slotsha1;
-		if ( $this->needSlots && $this->slotRoles === null ) {
-			$encParam = $this->encodeParamName( 'slots' );
-			$name = $this->getModuleName();
-			$parent = $this->getParent();
-			$parentParam = $parent->encodeParamName( $parent->getModuleManager()->getModuleGroup( $name ) );
-			$this->addDeprecation(
-				[ 'apiwarn-deprecation-missingparam', $encParam ],
-				"action=query&{$parentParam}={$name}&!{$encParam}"
-			);
-		}
 	}
 
 	/**
@@ -410,13 +388,13 @@ abstract class ApiQueryRevisionsBase extends ApiQueryGeneratorBase {
 		}
 
 		if ( $this->fld_timestamp ) {
-			$vals['timestamp'] = wfTimestamp( TS_ISO_8601, $revision->getTimestamp() );
+			$vals['timestamp'] = wfTimestamp( TS::ISO_8601, $revision->getTimestamp() );
 		}
 
 		if ( $this->fld_size ) {
 			try {
 				$vals['size'] = (int)$revision->getSize();
-			} catch ( RevisionAccessException $e ) {
+			} catch ( RevisionAccessException ) {
 				// Back compat: If there's no size, return 0.
 				// @todo: Gergő says to mention T198099 as a "todo" here.
 				$vals['size'] = 0;
@@ -432,7 +410,7 @@ abstract class ApiQueryRevisionsBase extends ApiQueryGeneratorBase {
 			if ( !( $revDel & self::CANNOT_VIEW ) ) {
 				try {
 					$vals['sha1'] = \Wikimedia\base_convert( $revision->getSha1(), 36, 16, 40 );
-				} catch ( RevisionAccessException $e ) {
+				} catch ( RevisionAccessException ) {
 					// Back compat: If there's no sha1, return empty string.
 					// @todo: Gergő says to mention T198099 as a "todo" here.
 					$vals['sha1'] = '';
@@ -479,7 +457,7 @@ abstract class ApiQueryRevisionsBase extends ApiQueryGeneratorBase {
 
 				if ( $this->fld_parsedcomment ) {
 					$vals['parsedcomment'] = $this->commentFormatter->format(
-						$comment, Title::newFromLinkTarget( $revision->getPageAsLinkTarget() )
+						$comment, $revision->getPageAsLinkTarget()
 					);
 				}
 			}
@@ -517,7 +495,7 @@ abstract class ApiQueryRevisionsBase extends ApiQueryGeneratorBase {
 		if ( $this->slotRoles === null ) {
 			try {
 				$slot = $revision->getSlot( SlotRecord::MAIN, RevisionRecord::RAW );
-			} catch ( RevisionAccessException $e ) {
+			} catch ( RevisionAccessException ) {
 				// Back compat: If there's no slot, there's no content, so set 'textmissing'
 				// @todo: Gergő says to mention T198099 as a "todo" here.
 				$vals['textmissing'] = true;
@@ -549,7 +527,7 @@ abstract class ApiQueryRevisionsBase extends ApiQueryGeneratorBase {
 			foreach ( $roles as $role ) {
 				try {
 					$slot = $revision->getSlot( $role, RevisionRecord::RAW );
-				} catch ( RevisionAccessException $e ) {
+				} catch ( RevisionAccessException ) {
 					// Don't error out here so the client can still process other slots/revisions.
 					// @todo: Gergő says to mention T198099 as a "todo" here.
 					$vals['slots'][$role]['missing'] = true;
@@ -630,7 +608,7 @@ abstract class ApiQueryRevisionsBase extends ApiQueryGeneratorBase {
 			if ( !( $revDel & self::CANNOT_VIEW ) ) {
 				try {
 					$content = $slot->getContent();
-				} catch ( RevisionAccessException $e ) {
+				} catch ( RevisionAccessException ) {
 					// @todo: Gergő says to mention T198099 as a "todo" here.
 					$vals['textmissing'] = true;
 				}
@@ -657,7 +635,7 @@ abstract class ApiQueryRevisionsBase extends ApiQueryGeneratorBase {
 	 */
 	private function extractDeprecatedContent( Content $content, RevisionRecord $revision ) {
 		$vals = [];
-		$title = Title::newFromLinkTarget( $revision->getPageAsLinkTarget() );
+		$title = Title::newFromPageIdentity( $revision->getPage() );
 
 		if ( !$this->getAuthority()->authorizeRead( 'read', $title ) ) {
 			return [];
@@ -676,7 +654,6 @@ abstract class ApiQueryRevisionsBase extends ApiQueryGeneratorBase {
 					Parser::OT_PREPROCESS
 				);
 				$dom = $parser->preprocessToDom( $t );
-				// @phan-suppress-next-line PhanUndeclaredMethodInCallable
 				if ( is_callable( [ $dom, 'saveXML' ] ) ) {
 					// @phan-suppress-next-line PhanUndeclaredMethod
 					$xml = $dom->saveXML();
@@ -815,7 +792,7 @@ abstract class ApiQueryRevisionsBase extends ApiQueryGeneratorBase {
 		return $vals;
 	}
 
-	private function getUserForPreview() {
+	private function getUserForPreview(): UserIdentity {
 		$user = $this->getUser();
 		if ( $this->tempUserCreator->shouldAutoCreate( $user, 'edit' ) ) {
 			return $this->userFactory->newUnsavedTempUser(
@@ -834,6 +811,15 @@ abstract class ApiQueryRevisionsBase extends ApiQueryGeneratorBase {
 	public function getCacheMode( $params ) {
 		if ( $this->userCanSeeRevDel() ) {
 			return 'private';
+		}
+
+		// The 'tags' output and the 'tag'-filtered row set both vary by the
+		// viewer's rights when restricted tags are configured; the mode must
+		// not depend on configuration.
+		if ( ( isset( $params['prop'] ) && in_array( 'tags', $params['prop'], true ) )
+			|| isset( $params['tag'] )
+		) {
+			return 'anon-public-user-private';
 		}
 
 		return 'public';

@@ -65,7 +65,7 @@ class PageConfig extends IPageConfig {
 		$this->title = $opts['title'];
 		$this->revid = $opts['revid'] ?? null;
 		# pageLanguage can/should be passed as a Bcp47Code object
-		$this->pagelanguage = !empty( $opts['pageLanguage'] ) ?
+		$this->pagelanguage = isset( $opts['pageLanguage'] ) ?
 			Utils::mwCodeToBcp47( $opts['pageLanguage'] ) : null;
 		$this->pagelanguageDir = $opts['pageLanguageDir'] ?? null;
 
@@ -91,7 +91,6 @@ class PageConfig extends IPageConfig {
 		$this->page = [
 			'title' => $this->title->getPrefixedText(),
 			'ns' => $this->title->getNamespace(),
-			'pageid' => -1,
 			'pagelanguage' => $opts['pageLanguage'] ?? 'en',
 			'pagelanguagedir' => $opts['pageLanguageDir'] ?? 'ltr',
 		];
@@ -102,7 +101,7 @@ class PageConfig extends IPageConfig {
 		}
 	}
 
-	private function loadData() {
+	private function loadData(): void {
 		if ( $this->page !== null ) {
 			return;
 		}
@@ -114,7 +113,7 @@ class PageConfig extends IPageConfig {
 			'rvslots' => '*',
 		];
 
-		if ( !empty( $this->revid ) ) {
+		if ( $this->revid !== null ) {
 			$params['revids'] = $this->revid;
 		} else {
 			$params['titles'] = $this->title->getPrefixedDBKey();
@@ -155,12 +154,6 @@ class PageConfig extends IPageConfig {
 	}
 
 	/** @inheritDoc */
-	public function getPageId(): int {
-		$this->loadData();
-		return $this->page['pageid'] ?? 0;
-	}
-
-	/** @inheritDoc */
 	public function getPageLanguageBcp47(): Bcp47Code {
 		$this->loadData();
 		# Note that 'en' is a last-resort fail-safe fallback; it shouldn't
@@ -189,40 +182,10 @@ class PageConfig extends IPageConfig {
 	}
 
 	/** @inheritDoc */
-	public function getRevisionTimestamp(): ?string {
-		$this->loadData();
-		return $this->rev['timestamp'] ?? null;
-	}
-
-	/** @inheritDoc */
-	public function getRevisionUser(): ?string {
-		$this->loadData();
-		return $this->rev['user'] ?? null;
-	}
-
-	/** @inheritDoc */
-	public function getRevisionUserId(): ?int {
-		$this->loadData();
-		return $this->rev['userid'] ?? null;
-	}
-
-	/** @inheritDoc */
-	public function getRevisionSha1(): ?string {
-		$this->loadData();
-		return $this->rev['sha1'] ?? null;
-	}
-
-	/** @inheritDoc */
-	public function getRevisionSize(): ?int {
-		$this->loadData();
-		return $this->rev['size'] ?? null;
-	}
-
-	/** @inheritDoc */
 	public function getRevisionContent(): ?PageContent {
 		$this->loadData();
 		if ( $this->rev && !$this->content ) {
-			$this->content = new MockPageContent( $this->rev['slots'] );
+			$this->content = new MockPageContent( $this->rev['slots'], $this->getLinkTarget(), $this->getRevisionId() );
 		}
 		return $this->content;
 	}

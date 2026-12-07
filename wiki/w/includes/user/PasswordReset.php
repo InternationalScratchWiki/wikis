@@ -1,22 +1,6 @@
 <?php
 /**
- * User password reset helper for MediaWiki.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -24,7 +8,6 @@ namespace MediaWiki\User;
 
 use Iterator;
 use LogicException;
-use MapCacheLRU;
 use MediaWiki\Auth\AuthManager;
 use MediaWiki\Auth\TemporaryPasswordAuthenticationRequest;
 use MediaWiki\Config\ServiceOptions;
@@ -40,9 +23,10 @@ use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerAwareTrait;
 use Psr\Log\LoggerInterface;
 use StatusValue;
+use Wikimedia\ObjectCache\MapCacheLRU;
 
 /**
- * Helper class for the password reset functionality shared by the web UI and the API.
+ * Password reset helper for functionality shared by the web UI and the API.
  *
  * Requires the TemporaryPasswordPrimaryAuthenticationProvider and the
  * EmailNotificationSecondaryAuthenticationProvider (or something providing equivalent
@@ -51,19 +35,13 @@ use StatusValue;
 class PasswordReset implements LoggerAwareInterface {
 	use LoggerAwareTrait;
 
-	private ServiceOptions $config;
-	private AuthManager $authManager;
-	private HookRunner $hookRunner;
-	private UserIdentityLookup $userIdentityLookup;
-	private UserFactory $userFactory;
-	private UserNameUtils $userNameUtils;
-	private UserOptionsLookup $userOptionsLookup;
+	private readonly HookRunner $hookRunner;
 
 	/**
 	 * In-process cache for isAllowed lookups, by username.
 	 * Contains a StatusValue object
 	 */
-	private MapCacheLRU $permissionCache;
+	private readonly MapCacheLRU $permissionCache;
 
 	/**
 	 * @internal For use by ServiceWiring
@@ -75,37 +53,21 @@ class PasswordReset implements LoggerAwareInterface {
 
 	/**
 	 * This class is managed by MediaWikiServices, don't instantiate directly.
-	 *
-	 * @param ServiceOptions $config
-	 * @param LoggerInterface $logger
-	 * @param AuthManager $authManager
-	 * @param HookContainer $hookContainer
-	 * @param UserIdentityLookup $userIdentityLookup
-	 * @param UserFactory $userFactory
-	 * @param UserNameUtils $userNameUtils
-	 * @param UserOptionsLookup $userOptionsLookup
 	 */
 	public function __construct(
-		ServiceOptions $config,
+		private readonly ServiceOptions $config,
 		LoggerInterface $logger,
-		AuthManager $authManager,
+		private readonly AuthManager $authManager,
 		HookContainer $hookContainer,
-		UserIdentityLookup $userIdentityLookup,
-		UserFactory $userFactory,
-		UserNameUtils $userNameUtils,
-		UserOptionsLookup $userOptionsLookup
+		private readonly UserIdentityLookup $userIdentityLookup,
+		private readonly UserFactory $userFactory,
+		private readonly UserNameUtils $userNameUtils,
+		private readonly UserOptionsLookup $userOptionsLookup,
 	) {
 		$config->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
 
-		$this->config = $config;
 		$this->logger = $logger;
-
-		$this->authManager = $authManager;
 		$this->hookRunner = new HookRunner( $hookContainer );
-		$this->userIdentityLookup = $userIdentityLookup;
-		$this->userFactory = $userFactory;
-		$this->userNameUtils = $userNameUtils;
-		$this->userOptionsLookup = $userOptionsLookup;
 
 		$this->permissionCache = new MapCacheLRU( 1 );
 	}
@@ -127,7 +89,6 @@ class PasswordReset implements LoggerAwareInterface {
 
 	/**
 	 * @since 1.42
-	 * @return StatusValue
 	 */
 	public function isEnabled(): StatusValue {
 		$resetRoutes = $this->config->get( MainConfigNames::PasswordResetRoutes );
@@ -150,10 +111,6 @@ class PasswordReset implements LoggerAwareInterface {
 		return StatusValue::newGood();
 	}
 
-	/**
-	 * @param User $user
-	 * @return StatusValue
-	 */
 	private function computeIsAllowed( User $user ): StatusValue {
 		$enabledStatus = $this->isEnabled();
 		if ( !$enabledStatus->isGood() ) {
@@ -312,7 +269,7 @@ class PasswordReset implements LoggerAwareInterface {
 			'requestingUser' => $performingUser->getName(),
 			'targetUsername' => $username,
 			'targetEmail' => $email,
-		];
+		] + $performingUser->getRequest()->getSecurityLogContext();
 
 		if ( !$result->isGood() ) {
 			$this->logger->info(
@@ -333,13 +290,11 @@ class PasswordReset implements LoggerAwareInterface {
 	/**
 	 * Check whether the user is blocked.
 	 * Ignores certain types of system blocks that are only meant to force users to log in.
-	 * @param User $user
-	 * @return bool
 	 * @since 1.30
 	 */
-	private function isBlocked( User $user ) {
+	private function isBlocked( User $user ): bool {
 		$block = $user->getBlock();
-		return $block && $block->appliesToPasswordReset();
+		return (bool)$block?->appliesToPasswordReset();
 	}
 
 	/**

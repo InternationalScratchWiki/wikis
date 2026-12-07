@@ -1,48 +1,31 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-namespace MediaWiki\Languages;
+namespace MediaWiki\Language;
 
-use BanConverter;
-use CrhConverter;
-use EnConverter;
-use GanConverter;
-use IuConverter;
-use KuConverter;
 use MediaWiki\Config\ServiceOptions;
-use MediaWiki\Language\ILanguageConverter;
-use MediaWiki\Language\Language;
+use MediaWiki\Language\Converters\BanConverter;
+use MediaWiki\Language\Converters\CrhConverter;
+use MediaWiki\Language\Converters\EnConverter;
+use MediaWiki\Language\Converters\GanConverter;
+use MediaWiki\Language\Converters\IuConverter;
+use MediaWiki\Language\Converters\KuConverter;
+use MediaWiki\Language\Converters\MniConverter;
+use MediaWiki\Language\Converters\ShConverter;
+use MediaWiki\Language\Converters\ShiConverter;
+use MediaWiki\Language\Converters\SrConverter;
+use MediaWiki\Language\Converters\TgConverter;
+use MediaWiki\Language\Converters\TlyConverter;
+use MediaWiki\Language\Converters\UzConverter;
+use MediaWiki\Language\Converters\WuuConverter;
+use MediaWiki\Language\Converters\ZghConverter;
+use MediaWiki\Language\Converters\ZhConverter;
 use MediaWiki\MainConfigNames;
 use MediaWiki\StubObject\StubUserLang;
-use MniConverter;
-use ShConverter;
-use ShiConverter;
-use SrConverter;
-use TgConverter;
-use TlyConverter;
-use TrivialLanguageConverter;
-use UzConverter;
 use Wikimedia\ObjectFactory\ObjectFactory;
-use WuuConverter;
-use ZghConverter;
-use ZhConverter;
 
 /**
  * An interface for creating language converters.
@@ -56,6 +39,7 @@ class LanguageConverterFactory {
 	private $cache = [];
 	/**
 	 * @var array
+	 * @phpcs-require-sorted-array
 	 */
 	private $converterList = [
 		'ban' => [
@@ -76,11 +60,11 @@ class LanguageConverterFactory {
 		'mni' => [
 			'class' => MniConverter::class,
 		],
-		'shi' => [
-			'class' => ShiConverter::class,
-		],
 		'sh' => [
 			'class' => ShConverter::class,
+		],
+		'shi' => [
+			'class' => ShiConverter::class,
 		],
 		'sr' => [
 			'class' => SrConverter::class,
@@ -164,8 +148,6 @@ class LanguageConverterFactory {
 	private function instantiateConverter( $lang ): ILanguageConverter {
 		$code = mb_strtolower( $lang->getCode() );
 		$spec = $this->converterList[$code] ?? self::DEFAULT_CONVERTER;
-		// ObjectFactory::createObject accepts an array, not just a callable (phan bug)
-		// @phan-suppress-next-line PhanTypeInvalidCallableArrayKey, PhanTypeInvalidCallableArraySize
 		return $this->objectFactory->createObject(
 			$spec,
 			[
@@ -215,3 +197,6 @@ class LanguageConverterFactory {
 			$this->options->get( MainConfigNames::DisableTitleConversion );
 	}
 }
+
+/** @deprecated class alias since 1.45 */
+class_alias( LanguageConverterFactory::class, 'MediaWiki\\Languages\\LanguageConverterFactory' );

@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Logging\Hook;
 
-use LogEventsList;
+use MediaWiki\Logging\LogEventsList;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -29,3 +29,6 @@ interface LogEventsListGetExtraInputsHook {
 		&$formDescriptor
 	);
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( LogEventsListGetExtraInputsHook::class, 'MediaWiki\\Hook\\LogEventsListGetExtraInputsHook' );

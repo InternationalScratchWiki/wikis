@@ -5,21 +5,7 @@
  *
  * Copyright © 2012 Wikimedia Foundation and contributors
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -33,6 +19,7 @@ use MediaWiki\Watchlist\WatchedItemStoreInterface;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDBAccessObject;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * API interface for setting the wl_notificationtimestamp field
@@ -43,28 +30,16 @@ class ApiSetNotificationTimestamp extends ApiBase {
 	/** @var ApiPageSet|null */
 	private $mPageSet = null;
 
-	private RevisionStore $revisionStore;
-	private IConnectionProvider $dbProvider;
-	private WatchedItemStoreInterface $watchedItemStore;
-	private TitleFormatter $titleFormatter;
-	private TitleFactory $titleFactory;
-
 	public function __construct(
 		ApiMain $main,
 		string $action,
-		IConnectionProvider $dbProvider,
-		RevisionStore $revisionStore,
-		WatchedItemStoreInterface $watchedItemStore,
-		TitleFormatter $titleFormatter,
-		TitleFactory $titleFactory
+		private readonly IConnectionProvider $dbProvider,
+		private readonly RevisionStore $revisionStore,
+		private readonly WatchedItemStoreInterface $watchedItemStore,
+		private readonly TitleFormatter $titleFormatter,
+		private readonly TitleFactory $titleFactory,
 	) {
 		parent::__construct( $main, $action );
-
-		$this->dbProvider = $dbProvider;
-		$this->revisionStore = $revisionStore;
-		$this->watchedItemStore = $watchedItemStore;
-		$this->titleFormatter = $titleFormatter;
-		$this->titleFactory = $titleFactory;
 	}
 
 	public function execute() {
@@ -154,7 +129,7 @@ class ApiSetNotificationTimestamp extends ApiBase {
 
 			$result['notificationtimestamp'] = $timestamp === null
 				? ''
-				: wfTimestamp( TS_ISO_8601, $timestamp );
+				: wfTimestamp( TS::ISO_8601, $timestamp );
 		} else {
 			// First, log the invalid titles
 			foreach ( $pageSet->getInvalidTitlesAndReasons() as $r ) {
@@ -162,18 +137,18 @@ class ApiSetNotificationTimestamp extends ApiBase {
 				$result[] = $r;
 			}
 			foreach ( $pageSet->getMissingPageIDs() as $p ) {
-				$page = [];
-				$page['pageid'] = $p;
-				$page['missing'] = true;
-				$page['notwatched'] = true;
-				$result[] = $page;
+				$result[] = [
+					'pageid' => $p,
+					'missing' => true,
+					'notwatched' => true,
+				];
 			}
 			foreach ( $pageSet->getMissingRevisionIDs() as $r ) {
-				$rev = [];
-				$rev['revid'] = $r;
-				$rev['missing'] = true;
-				$rev['notwatched'] = true;
-				$result[] = $rev;
+				$result[] = [
+					'revid' => $r,
+					'missing' => true,
+					'notwatched' => true,
+				];
 			}
 
 			$pages = $pageSet->getPages();
@@ -212,7 +187,7 @@ class ApiSetNotificationTimestamp extends ApiBase {
 					) {
 						$r['notificationtimestamp'] = '';
 						if ( $timestamps[$ns][$dbkey] !== null ) {
-							$r['notificationtimestamp'] = wfTimestamp( TS_ISO_8601, $timestamps[$ns][$dbkey] );
+							$r['notificationtimestamp'] = wfTimestamp( TS::ISO_8601, $timestamps[$ns][$dbkey] );
 						}
 					} else {
 						$r['notwatched'] = true;
@@ -239,18 +214,22 @@ class ApiSetNotificationTimestamp extends ApiBase {
 		return $this->mPageSet;
 	}
 
+	/** @inheritDoc */
 	public function mustBePosted() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isWriteMode() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function needsToken() {
 		return 'csrf';
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams( $flags = 0 ) {
 		$result = [
 			'entirewatchlist' => [
@@ -276,6 +255,7 @@ class ApiSetNotificationTimestamp extends ApiBase {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		$title = Title::newMainPage()->getPrefixedText();
 		$mp = rawurlencode( $title );
@@ -293,6 +273,7 @@ class ApiSetNotificationTimestamp extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:SetNotificationTimestamp';
 	}

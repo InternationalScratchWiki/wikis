@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -24,10 +10,9 @@ use LogicException;
 use MediaWiki\Title\Title;
 
 /**
- * Shortcut to construct a special page alias.
+ * Base class for redirect shortcuts.
  *
  * @stable to extend
- *
  * @ingroup SpecialPage
  */
 abstract class RedirectSpecialPage extends UnlistedSpecialPage {
@@ -76,18 +61,14 @@ abstract class RedirectSpecialPage extends UnlistedSpecialPage {
 	 * @return array|false
 	 */
 	public function getRedirectQuery( $subpage ) {
-		$params = [];
-		$request = $this->getRequest();
+		$queryParams = $this->getRequest()->getQueryValues();
+		$keepParams = array_merge(
+			$this->mAllowedRedirectParams,
+			// parameters which can be passed to all pages
+			[ 'uselang', 'useskin', 'useformat', 'variant', 'debug', 'safemode' ]
+		);
 
-		foreach ( array_merge( $this->mAllowedRedirectParams,
-				[ 'uselang', 'useskin', 'variant', 'debug', 'safemode' ] // parameters which can be passed to all pages
-			) as $arg ) {
-			if ( $request->getVal( $arg, null ) !== null ) {
-				$params[$arg] = $request->getVal( $arg );
-			} elseif ( $request->getArray( $arg, null ) !== null ) {
-				$params[$arg] = $request->getArray( $arg );
-			}
-		}
+		$params = array_intersect_key( $queryParams, array_fill_keys( $keepParams, true ) );
 
 		foreach ( $this->mAddedRedirectParams as $arg => $val ) {
 			$params[$arg] = $val;
@@ -103,6 +84,7 @@ abstract class RedirectSpecialPage extends UnlistedSpecialPage {
 	 * a particular user of this wiki (e.g., if the redirect is to the
 	 * user page of a User). See T109724.
 	 *
+	 * @codeCoverageIgnore Merely declarative
 	 * @stable to override
 	 * @since 1.27
 	 * @return bool
@@ -120,5 +102,7 @@ abstract class RedirectSpecialPage extends UnlistedSpecialPage {
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( RedirectSpecialPage::class, 'RedirectSpecialPage' );
+// @codeCoverageIgnoreEnd

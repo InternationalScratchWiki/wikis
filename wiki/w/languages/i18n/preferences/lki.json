@@ -3,11 +3,11 @@
 		"authors": [
 			"Arash71",
 			"Hosseinblue",
+			"Huji",
 			"Iriman",
 			"Lakzon",
 			"Mjbmr",
-			"Process cq",
-			"Huji"
+			"Process cq"
 		]
 	},
 	"preferences": "تمارزووەل(ترجیحات)",
@@ -165,6 +165,7 @@
 	"prefs-watchlist-token": "رمز فهرست پی‌گیری:",
 	"prefs-searchoptions": "مِنِی کِردِن(گێردین)",
 	"prefs-advancedsearchoptions": "گزینه‌های پیشرفته",
+	"prefs-misc": "متفرقه",
 	"prefs-reset-intro": "شما می‌توانید از این صفحه برای بازگرداندن تنظیمات خود به پیش‌فرض تارنما استفاده کنید.\nاین کار بازگشت‌ناپذیر است.",
 	"restoreprefs": "برگرداندن تمام تنظیمات پیش‌فرض (در تمامی قسمت‌ها)"
 }

@@ -1,24 +1,31 @@
 <?php
+declare( strict_types = 1 );
 
 namespace MediaWiki\Parser\Parsoid;
 
+use MediaWiki\Category\TrackingCategories;
 use MediaWiki\Content\TextContent;
 use MediaWiki\Content\WikitextContent;
-use MediaWiki\Languages\LanguageConverterFactory;
+use MediaWiki\Context\RequestContext;
+use MediaWiki\Language\LanguageConverterFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageReference;
-use MediaWiki\Parser\ParserFactory;
 use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Parser\ParserOutput;
+use MediaWiki\Parser\ParserOutputFlags;
+use MediaWiki\Parser\Parsoid\Config\DataAccess;
 use MediaWiki\Parser\Parsoid\Config\PageConfigFactory;
 use MediaWiki\Revision\MutableRevisionRecord;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\SlotRecord;
+use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
 use MediaWiki\WikiMap\WikiMap;
 use Wikimedia\Assert\Assert;
 use Wikimedia\Parsoid\Config\PageConfig;
+use Wikimedia\Parsoid\Config\SiteConfig;
+use Wikimedia\Parsoid\Fragments\PFragment;
 use Wikimedia\Parsoid\Parsoid;
 
 /**
@@ -28,40 +35,34 @@ use Wikimedia\Parsoid\Parsoid;
  *
  * @since 1.41
  * @unstable since 1.41; see T236809 for plan.
+ *
+ * This class can generate the following messages through the Parsoid library.
+ * Although they are not used within MediaWiki core, their translations should be kept:
+ * - apierror-imagelimitexceeded
  */
 class ParsoidParser /* eventually this will extend \Parser */ {
 	/**
-	 * @unstable
-	 * This should not be used widely right now since this may go away.
-	 * This is being added to support DiscussionTools with Parsoid HTML
-	 * and after initial exploration, this may be implemented differently.
+	 * Extension data key. It is set on the ParserOutput of a parse
+	 * whose lints were not sent to the ParserLogLinterData hook,
+	 * because the revision ID was not known.
+	 * @internal For use by the Linter extension until T393717 is done.
 	 */
-	public const PARSOID_TITLE_KEY = "parsoid:title-dbkey";
-	private Parsoid $parsoid;
-	private PageConfigFactory $pageConfigFactory;
-	private LanguageConverterFactory $languageConverterFactory;
-	private ParserFactory $legacyParserFactory;
+	public const LINTS_NOT_LOGGED = 'core:parsoid-lints-not-logged';
 
-	/**
-	 * @param Parsoid $parsoid
-	 * @param PageConfigFactory $pageConfigFactory
-	 * @param LanguageConverterFactory $languageConverterFactory
-	 * @param ParserFactory $legacyParserFactory
-	 */
 	public function __construct(
-		Parsoid $parsoid,
-		PageConfigFactory $pageConfigFactory,
-		LanguageConverterFactory $languageConverterFactory,
-		ParserFactory $legacyParserFactory
+		private Parsoid $parsoid,
+		private readonly PageConfigFactory $pageConfigFactory,
+		private readonly LanguageConverterFactory $languageConverterFactory,
+		private readonly SiteConfig $siteConfig,
+		private readonly DataAccess $dataAccess,
+		private readonly NamespaceInfo $namespaceInfo,
+		private readonly TrackingCategories $trackingCategories,
+		private readonly PageBundleParserOutputConverter $pageBundleParserOutputConverter,
 	) {
-		$this->parsoid = $parsoid;
-		$this->pageConfigFactory = $pageConfigFactory;
-		$this->languageConverterFactory = $languageConverterFactory;
-		$this->legacyParserFactory = $legacyParserFactory;
 	}
 
 	/**
-	 * Internal helper to avoid code deuplication across two methods
+	 * Internal helper
 	 *
 	 * @param PageConfig $pageConfig
 	 * @param ParserOptions $options
@@ -76,7 +77,7 @@ class ParsoidParser /* eventually this will extend \Parser */ {
 		// But, ensure that any option use by extensions, parser functions,
 		// recursive parses, or (in the unlikely future scenario) Parsoid itself
 		// are recorded as used.
-		$options->registerWatcher( [ $parserOutput, 'recordOption' ] );
+		$options->registerWatcher( $parserOutput->recordOption( ... ) );
 
 		// The enable/disable logic here matches that in Parser::internalParseHalfParsed(),
 		// although __NOCONTENTCONVERT__ is handled internal to Parsoid.
@@ -107,7 +108,8 @@ class ParsoidParser /* eventually this will extend \Parser */ {
 			// 3. Additionally, Parsoid's callers will have to set targetLanguage in ParserOptions
 			//    to mimic the logic in Parser.php (missing right now).
 			$langCode = $pageConfig->getPageLanguageBcp47();
-			if ( $options->getRenderReason() === 'page-view' ) { // TEMPORARY HACK
+			// TEMPORARY HACK
+			if ( $options->getRenderReason() === 'page_view' || $options->getRenderReason() === 'page_view_old' ) {
 				$langFactory = MediaWikiServices::getInstance()->getLanguageFactory();
 				$lang = $langFactory->getLanguage( $langCode );
 				$langConv = $this->languageConverterFactory->getLanguageConverter( $lang );
@@ -128,31 +130,36 @@ class ParsoidParser /* eventually this will extend \Parser */ {
 		if ( $doSample && $previousOutput !== null && $previousOutput->getCacheRevisionId() ) {
 			// Allow fetching the old wikitext corresponding to the
 			// $previousOutput
-			$oldPageConfig = $this->pageConfigFactory->create(
+			$oldPageConfig = $this->pageConfigFactory->createFromParserOptions(
+				$options,
 				Title::newFromLinkTarget( $pageConfig->getLinkTarget() ),
-				$options->getUserIdentity(),
-				$previousOutput->getCacheRevisionId(),
-				null,
-				$previousOutput->getLanguage(),
+				$previousOutput->getCacheRevisionId()
 			);
 			$oldPageBundle =
-				PageBundleParserOutputConverter::pageBundleFromParserOutput(
-					$previousOutput
+				$this->pageBundleParserOutputConverter->htmlPageBundleFromParserOutput(
+					$previousOutput, bodyOnly: false,
 				);
 		}
-
 		$defaultOptions = [
 			'pageBundle' => true,
 			'wrapSections' => true,
 			'logLinterData' => true,
-			'body_only' => false,
+			// The canonical ParserOutput form is body-only; Parsoid emits the
+			// body fragment and the full document is reconstructed on demand
+			// from an HtmlPageBundle (getPageBundle()). Legacy full-document
+			// cache entries are still handled by the lazy strip in ContentHolder.
+			'body_only' => true,
 			'htmlVariantLanguage' => $htmlVariantLanguage,
+			// We're doing language conversion in postprocessing now.
+			'skipLanguageConversionPass' => true,
 			'offsetType' => 'byte',
 			'outputContentVersion' => Parsoid::defaultHTMLVersion(),
 			'previousOutput' => $oldPageBundle,
 			'previousInput' => $oldPageConfig,
+			// The following are passed for metrics & labelling
 			'sampleStats' => $doSample,
 			'renderReason' => $options->getRenderReason(),
+			'userAgent' => RequestContext::getMain()->getRequest()->getHeader( 'User-Agent' ),
 		];
 
 		$parserOutput->resetParseStartTime();
@@ -165,23 +172,30 @@ class ParsoidParser /* eventually this will extend \Parser */ {
 			$headers,
 			$parserOutput );
 
-		$parserOutput = PageBundleParserOutputConverter::parserOutputFromPageBundle( $pageBundle, $parserOutput );
-
-		// Record the page title in dbkey form so that post-cache transforms
-		// have access to the title.
-		$parserOutput->setExtensionData(
-			self::PARSOID_TITLE_KEY,
-			Title::newFromLinkTarget( $pageConfig->getLinkTarget() )->getPrefixedDBkey()
+		$parserOutput = $this->pageBundleParserOutputConverter->parserOutputFromPageBundle(
+			$pageBundle,
+			isParsoidContent: true,
+			originalParserOutput: $parserOutput,
+			title: $pageConfig->getLinkTarget(),
 		);
 
 		// Register a watcher again because the $parserOutput arg
 		// and $parserOutput return value above are different objects!
-		$options->registerWatcher( [ $parserOutput, 'recordOption' ] );
+		$options->registerWatcher( $parserOutput->recordOption( ... ) );
 
 		$parserOutput->setFromParserOptions( $options );
 
 		$parserOutput->recordTimeProfile();
-		$this->makeLimitReport( $options, $parserOutput );
+		$this->dataAccess->makeLimitReport( $pageConfig, $options, $parserOutput );
+
+		if ( $this->siteConfig->linterEnabled() && $pageConfig->getRevisionId() === null ) {
+			// DataAccess::logLinterData() does not send the lints of a parse
+			// without a revision ID. Core can reuse this output after it saves
+			// the revision, for example from an edit stash. Record that the
+			// lints were not sent, so that the Linter extension can lint the
+			// saved revision.
+			$parserOutput->setExtensionData( self::LINTS_NOT_LOGGED, true );
+		}
 
 		// T371713: Collect statistics on parsing time -vs- presence of
 		// $previousOutput
@@ -190,6 +204,12 @@ class ParsoidParser /* eventually this will extend \Parser */ {
 			'type' => $previousOutput === null ? 'full' : 'selective',
 			'wiki' => WikiMap::getCurrentWikiId(),
 			'reason' => $options->getRenderReason() ?: 'unknown',
+			'has_async_content' =>
+				$parserOutput->getOutputFlag( ParserOutputFlags::HAS_ASYNC_CONTENT )
+				? 'true' : 'false',
+			'async_not_ready' =>
+				$parserOutput->getOutputFlag( ParserOutputFlags::ASYNC_NOT_READY )
+				? 'true' : 'false',
 		];
 		$stats
 			->getCounter( 'Parsoid_parse_cpu_seconds' )
@@ -200,8 +220,40 @@ class ParsoidParser /* eventually this will extend \Parser */ {
 			->setLabels( $labels )
 			->increment();
 
-		// Add Parsoid skinning module
-		$parserOutput->addModuleStyles( [ 'mediawiki.skinning.content.parsoid' ] );
+		return $this->addMetadata( $parserOutput, $pageConfig );
+	}
+
+	/**
+	 * Add Parsoid-specific metadata to the final ParserOutput. This is
+	 * split into its own function to allow it to be invoked by
+	 * ParserTestRunner.
+	 *
+	 * @internal
+	 */
+	public function addMetadata( ParserOutput $parserOutput, PageConfig $pageConfig ): ParserOutput {
+		// (T10068) Allow control over whether robots index a page.
+		# __NOINDEX__ always overrides __INDEX__, see T16899
+		foreach ( [ 'noindex', 'index' ] as $indexSwitch ) {
+			if (
+				$parserOutput->getPageProperty( $indexSwitch ) !== null &&
+				$this->namespaceInfo->canUseNoindex(
+					$pageConfig->getLinkTarget()->getNamespace()
+				)
+			) {
+				$parserOutput->setIndexPolicy( $indexSwitch );
+				// Tracking categories are 'index-category', 'noindex-category'
+				$this->trackingCategories->addTrackingCategory(
+					$parserOutput,
+					$indexSwitch . '-category',
+					Title::newFromLinkTarget( $pageConfig->getLinkTarget() ),
+				);
+			}
+		}
+
+		// Record base uri
+		$parserOutput->setExtensionData(
+			'core:base-uri', $this->siteConfig->baseURI()
+		);
 
 		// Record Parsoid version in extension data; this allows
 		// us to use the onRejectParserCacheValue hook to selectively
@@ -211,6 +263,16 @@ class ParsoidParser /* eventually this will extend \Parser */ {
 		);
 		$parserOutput->setExtensionData(
 			'core:html-version', Parsoid::defaultHTMLVersion()
+		);
+		// Export Parsoid HTML version to client gadgets as well
+		$parserOutput->setJsConfigVar(
+			'wgParsoidHtmlVersion', Parsoid::defaultHTMLVersion()
+		);
+		// TEMPORARY during transition to new LanguageConverter
+		// Ensure we can distinguish ParserOutputs created using the
+		// older language converter implementation.
+		$parserOutput->setExtensionData(
+			'core:parsoid-languageconverter', 'postprocess'
 		);
 
 		return $parserOutput;
@@ -226,10 +288,10 @@ class ParsoidParser /* eventually this will extend \Parser */ {
 	 * @param ParserOptions $options
 	 * @param bool $linestart
 	 * @param bool $clearState
-	 * @param int|null $revId ID of the revision being rendered. This is used to render
-	 *  REVISION* magic words. 0 means that any current revision will be used. Null means
-	 *  that {{REVISIONID}}/{{REVISIONUSER}} will be empty and {{REVISIONTIMESTAMP}} will
-	 *  use the current timestamp.
+	 * @param int|RevisionRecord|null $revision Revision (or ID of) being rendered.
+	 *  This is used to render REVISION* magic words. 0 means that any current revision
+	 *  will be used. Null means that {{REVISIONID}}/{{REVISIONUSER}} will be empty and
+	 *  {{REVISIONTIMESTAMP}} will use the current timestamp.
 	 * @param ?ParserOutput $previousOutput The (optional) result of a
 	 *  previous parse of this page, which can be used for selective update.
 	 * @return ParserOutput
@@ -238,29 +300,26 @@ class ParsoidParser /* eventually this will extend \Parser */ {
 	 */
 	public function parse(
 		$text, PageReference $page, ParserOptions $options,
-		bool $linestart = true, bool $clearState = true, ?int $revId = null,
+		bool $linestart = true, bool $clearState = true,
+		int|RevisionRecord|null $revision = null,
 		?ParserOutput $previousOutput = null
 	): ParserOutput {
 		Assert::invariant( $linestart, '$linestart=false is not yet supported' );
 		Assert::invariant( $clearState, '$clearState=false is not yet supported' );
 		$title = Title::newFromPageReference( $page );
-		$lang = $options->getTargetLanguage();
-		if ( $lang === null && $options->getInterfaceMessage() ) {
-			$lang = $options->getUserLangObj();
-		}
-		$pageConfig = $revId === null || $revId === 0 ? null : $this->pageConfigFactory->create(
+		$pageConfig = ( $revision ) ? $this->pageConfigFactory->createFromParserOptions(
+			$options, // T392113: transfers current revision record callback
 			$title,
-			$options->getUserIdentity(),
-			$revId,
-			null, // unused
-			$lang // defaults to title page language if null
-		);
+			$revision
+		) : null;
+
 		$content = null;
 		if ( $text instanceof TextContent ) {
 			$content = $text;
 			$text = $content->getText();
 		}
 		if ( !( $pageConfig && $pageConfig->getPageMainContent() === $text ) ) {
+			$revId = ( $revision instanceof RevisionRecord ) ? $revision->getId() : $revision;
 			// This is a bit awkward! But we really need to parse $text, which
 			// may or may not correspond to the $revId provided!
 			// T332928 suggests one solution: splitting the "have revid"
@@ -275,12 +334,10 @@ class ParsoidParser /* eventually this will extend \Parser */ {
 					$content ?? new WikitextContent( $text )
 				)
 			);
-			$pageConfig = $this->pageConfigFactory->create(
+			$pageConfig = $this->pageConfigFactory->createFromParserOptions(
+				$options,
 				$title,
-				$options->getUserIdentity(),
-				$revisionRecord,
-				null, // unused
-				$lang // defaults to title page language if null
+				$revisionRecord
 			);
 		}
 
@@ -288,68 +345,24 @@ class ParsoidParser /* eventually this will extend \Parser */ {
 	}
 
 	/**
-	 * @internal
+	 * Wrapper for preprocess()
 	 *
-	 * Convert custom wikitext (stored in main slot of the $fakeRev arg) to HTML.
-	 * Callers are expected NOT to stuff the result into ParserCache.
-	 *
-	 * @param RevisionRecord $fakeRev Revision to parse
-	 * @param PageReference $page
+	 * @param string $text The text to preprocess
 	 * @param ParserOptions $options
-	 * @return ParserOutput
-	 * @unstable since 1.41
+	 * @param ?PageReference $page The context page
+	 * @return string
 	 */
-	public function parseFakeRevision(
-		RevisionRecord $fakeRev, PageReference $page, ParserOptions $options
-	): ParserOutput {
-		wfDeprecated( __METHOD__, '1.43' );
-		$title = Title::newFromPageReference( $page );
-		$lang = $options->getTargetLanguage();
-		if ( $lang === null && $options->getInterfaceMessage() ) {
-			$lang = $options->getUserLangObj();
+	public function transformMsg(
+		$text, ParserOptions $options, ?PageReference $page = null
+	): string {
+		$title = ( $page !== null ) ?
+			Title::newFromPageReference( $page ) :
+			Title::makeTitle( NS_SPECIAL, 'Badtitle/Missing' );
+		$pageConfig = $this->pageConfigFactory->createFromParserOptions( $options, $title );
+		$result = $this->dataAccess->preprocessWikitext( $pageConfig, new ParserOutput(), $text );
+		if ( $result instanceof PFragment ) {
+			$result = $result->killMarkers();
 		}
-		$pageConfig = $this->pageConfigFactory->create(
-			$title,
-			$options->getUserIdentity(),
-			$fakeRev,
-			null, // unused
-			$lang // defaults to title page language if null
-		);
-
-		return $this->genParserOutput( $pageConfig, $options, null );
+		return $result;
 	}
-
-	/**
-	 * Set the limit report data in the current ParserOutput.
-	 * This is ported from Parser::makeLimitReport() and should eventually
-	 * use the method from the superclass directly.
-	 */
-	protected function makeLimitReport(
-		ParserOptions $parserOptions, ParserOutput $parserOutput
-	) {
-		$maxIncludeSize = $parserOptions->getMaxIncludeSize();
-
-		$cpuTime = $parserOutput->getTimeProfile( 'cpu' );
-		if ( $cpuTime !== null ) {
-			$parserOutput->setLimitReportData( 'limitreport-cputime',
-				sprintf( "%.3f", $cpuTime )
-			);
-		}
-
-		$wallTime = $parserOutput->getTimeProfile( 'wall' );
-		$parserOutput->setLimitReportData( 'limitreport-walltime',
-			sprintf( "%.3f", $wallTime )
-		);
-
-		$parserOutput->setLimitReportData( 'limitreport-timingprofile', [ 'not yet supported' ] );
-
-		// Add other cache related metadata
-		$parserOutput->setLimitReportData( 'cachereport-timestamp',
-			$parserOutput->getCacheTime() );
-		$parserOutput->setLimitReportData( 'cachereport-ttl',
-			$parserOutput->getCacheExpiry() );
-		$parserOutput->setLimitReportData( 'cachereport-transientcontent',
-			$parserOutput->hasReducedExpiry() );
-	}
-
 }

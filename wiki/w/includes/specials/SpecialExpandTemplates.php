@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -34,7 +20,6 @@ use MediaWiki\Status\Status;
 use MediaWiki\Tidy\TidyDriverBase;
 use MediaWiki\Title\Title;
 use MediaWiki\User\Options\UserOptionsLookup;
-use MediaWiki\Xml\Xml;
 
 /**
  * A special page to enter wikitext and expands its templates, parser functions,
@@ -48,24 +33,12 @@ class SpecialExpandTemplates extends SpecialPage {
 	/** @var int Maximum size in bytes to include. 50 MB allows fixing those huge pages */
 	private const MAX_INCLUDE_SIZE = 50_000_000;
 
-	private ParserFactory $parserFactory;
-	private UserOptionsLookup $userOptionsLookup;
-	private TidyDriverBase $tidy;
-
-	/**
-	 * @param ParserFactory $parserFactory
-	 * @param UserOptionsLookup $userOptionsLookup
-	 * @param TidyDriverBase $tidy
-	 */
 	public function __construct(
-		ParserFactory $parserFactory,
-		UserOptionsLookup $userOptionsLookup,
-		TidyDriverBase $tidy
+		private readonly ParserFactory $parserFactory,
+		private readonly UserOptionsLookup $userOptionsLookup,
+		private readonly TidyDriverBase $tidy,
 	) {
 		parent::__construct( 'ExpandTemplates' );
-		$this->parserFactory = $parserFactory;
-		$this->userOptionsLookup = $userOptionsLookup;
-		$this->tidy = $tidy;
 	}
 
 	/**
@@ -79,7 +52,7 @@ class SpecialExpandTemplates extends SpecialPage {
 		$request = $this->getRequest();
 		$input = $request->getText( 'wpInput' );
 
-		if ( strlen( $input ) ) {
+		if ( $input !== '' ) {
 			$removeComments = $request->getBool( 'wpRemoveComments', false );
 			$removeNowiki = $request->getBool( 'wpRemoveNowiki', false );
 			$generateXML = $request->getBool( 'wpGenerateXml' );
@@ -88,6 +61,7 @@ class SpecialExpandTemplates extends SpecialPage {
 			$options = ParserOptions::newFromContext( $this->getContext() );
 			$options->setRemoveComments( $removeComments );
 			$options->setMaxIncludeSize( self::MAX_INCLUDE_SIZE );
+			$options->setSuppressSectionEditLinks();
 
 			$titleStr = $request->getText( 'wpContextTitle' );
 			$title = Title::newFromText( $titleStr );
@@ -114,7 +88,7 @@ class SpecialExpandTemplates extends SpecialPage {
 			$this->makeForm();
 
 			$out = $this->getOutput();
-			if ( $generateXML && strlen( $output ) > 0 ) {
+			if ( $generateXML ) {
 				// @phan-suppress-next-line PhanPossiblyUndeclaredVariable xml is set when used
 				$out->addHTML( $this->makeOutput( $xml, 'expand_templates_xml_output' ) );
 			}
@@ -136,12 +110,12 @@ class SpecialExpandTemplates extends SpecialPage {
 			$pout = $parser->parse( $output, $title, $options );
 			// TODO T371008 consider if using the Content framework makes sense instead of creating the pipeline
 			$rawhtml = MediaWikiServices::getInstance()->getDefaultOutputPipeline()
-				->run( $pout, $options, [ 'enableSectionEditLinks' => false ] )->getContentHolderText();
-			if ( $generateRawHtml && strlen( $rawhtml ) > 0 ) {
+				->run( $pout, $options, [] )->getContentHolderText();
+			if ( $generateRawHtml && $rawhtml !== '' ) {
 				$out->addHTML( $this->makeOutput( $rawhtml, 'expand_templates_html_output' ) );
 			}
 
-			$this->showHtmlPreview( $title, $pout, $out );
+			$this->showHtmlPreview( $pout, $options, $out );
 		} else {
 			$this->makeForm();
 		}
@@ -155,9 +129,9 @@ class SpecialExpandTemplates extends SpecialPage {
 	 * @param array $values The values submitted to the HTMLForm
 	 * @return Status
 	 */
-	public function onSubmitInput( array $values ) {
+	private function onSubmitInput( array $values ) {
 		$status = Status::newGood();
-		if ( !strlen( $values['Input'] ) ) {
+		if ( $values['Input'] === '' ) {
 			$status = Status::newFatal( 'expand_templates_input_missing' );
 		}
 		return $status;
@@ -211,7 +185,7 @@ class SpecialExpandTemplates extends SpecialPage {
 			->setSubmitTextMsg( 'expand_templates_ok' )
 			->setWrapperLegendMsg( 'expandtemplates' )
 			->setHeaderHtml( $this->msg( 'expand_templates_intro' )->parse() )
-			->setSubmitCallback( [ $this, 'onSubmitInput' ] )
+			->setSubmitCallback( $this->onSubmitInput( ... ) )
 			->showAlways();
 	}
 
@@ -224,13 +198,14 @@ class SpecialExpandTemplates extends SpecialPage {
 	 */
 	private function makeOutput( $output, $heading = 'expand_templates_output' ) {
 		$out = "<h2>" . $this->msg( $heading )->escaped() . "</h2>\n";
-		$out .= Xml::textarea(
+		$out .= Html::textarea(
 			'output',
 			$output,
-			10,
-			10,
 			[
-				'id' => 'output',
+				// #output is used by CodeMirror (T384148)
+				'id' => $heading === 'expand_templates_output' ? 'output' : $heading,
+				'cols' => 10,
+				'rows' => 10,
 				'readonly' => 'readonly',
 				'class' => 'mw-editfont-' . $this->userOptionsLookup->getOption( $this->getUser(), 'editfont' )
 			]
@@ -242,11 +217,11 @@ class SpecialExpandTemplates extends SpecialPage {
 	/**
 	 * Wraps the provided html code in a div and outputs it to the page
 	 *
-	 * @param Title $title
 	 * @param ParserOutput $pout
+	 * @param ParserOptions $popts
 	 * @param OutputPage $out
 	 */
-	private function showHtmlPreview( Title $title, ParserOutput $pout, OutputPage $out ) {
+	private function showHtmlPreview( ParserOutput $pout, ParserOptions $popts, OutputPage $out ) {
 		$out->addHTML( "<h2>" . $this->msg( 'expand_templates_preview' )->escaped() . "</h2>\n" );
 
 		if ( $this->getConfig()->get( MainConfigNames::RawHtml ) ) {
@@ -277,14 +252,17 @@ class SpecialExpandTemplates extends SpecialPage {
 			}
 		}
 
-		$out->addParserOutputContent( $pout, [ 'enableSectionEditLinks' => false ] );
+		$out->addParserOutputContent( $pout, $popts );
 		$out->addCategoryLinks( $pout->getCategoryMap() );
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'wiki';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialExpandTemplates::class, 'SpecialExpandTemplates' );
+// @codeCoverageIgnoreEnd

@@ -2,38 +2,32 @@
 /**
  * Edit rollback user interface
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Actions
  */
+
+namespace MediaWiki\Actions;
 
 use MediaWiki\CommentFormatter\CommentFormatter;
 use MediaWiki\Config\ConfigException;
 use MediaWiki\Content\IContentHandlerFactory;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Deferred\DeferredUpdates;
+use MediaWiki\Exception\BadRequestError;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Exception\ReadOnlyError;
+use MediaWiki\Exception\ThrottledError;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\Linker\Linker;
 use MediaWiki\MainConfigNames;
-use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
+use MediaWiki\Page\Article;
 use MediaWiki\Page\RollbackPageFactory;
+use MediaWiki\Profiler\Profiler;
 use MediaWiki\Revision\RevisionRecord;
-use MediaWiki\Revision\SlotRecord;
 use MediaWiki\User\Options\UserOptionsLookup;
+use MediaWiki\User\UserFactory;
 use MediaWiki\Watchlist\WatchlistManager;
 
 /**
@@ -43,62 +37,50 @@ use MediaWiki\Watchlist\WatchlistManager;
  */
 class RollbackAction extends FormAction {
 
-	private IContentHandlerFactory $contentHandlerFactory;
-	private RollbackPageFactory $rollbackPageFactory;
-	private UserOptionsLookup $userOptionsLookup;
-	private WatchlistManager $watchlistManager;
-	private CommentFormatter $commentFormatter;
-
-	/**
-	 * @param Article $article
-	 * @param IContextSource $context
-	 * @param IContentHandlerFactory $contentHandlerFactory
-	 * @param RollbackPageFactory $rollbackPageFactory
-	 * @param UserOptionsLookup $userOptionsLookup
-	 * @param WatchlistManager $watchlistManager
-	 * @param CommentFormatter $commentFormatter
-	 */
 	public function __construct(
 		Article $article,
 		IContextSource $context,
-		IContentHandlerFactory $contentHandlerFactory,
-		RollbackPageFactory $rollbackPageFactory,
-		UserOptionsLookup $userOptionsLookup,
-		WatchlistManager $watchlistManager,
-		CommentFormatter $commentFormatter
+		private readonly IContentHandlerFactory $contentHandlerFactory,
+		private readonly RollbackPageFactory $rollbackPageFactory,
+		private readonly UserFactory $userFactory,
+		private readonly UserOptionsLookup $userOptionsLookup,
+		private readonly WatchlistManager $watchlistManager,
+		private readonly CommentFormatter $commentFormatter,
 	) {
 		parent::__construct( $article, $context );
-		$this->contentHandlerFactory = $contentHandlerFactory;
-		$this->rollbackPageFactory = $rollbackPageFactory;
-		$this->userOptionsLookup = $userOptionsLookup;
-		$this->watchlistManager = $watchlistManager;
-		$this->commentFormatter = $commentFormatter;
 	}
 
+	/** @inheritDoc */
 	public function getName() {
 		return 'rollback';
 	}
 
+	/** @inheritDoc */
 	public function getRestriction() {
 		return 'rollback';
 	}
 
+	/** @inheritDoc */
 	protected function usesOOUI() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	protected function getDescription() {
 		return '';
 	}
 
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function onSuccess() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function onSubmit( $data ) {
 		return false;
 	}
@@ -175,8 +157,7 @@ class RollbackAction extends FormAction {
 			if ( $this->getAuthority()->isAllowedAny( 'suppressrevision', 'viewsuppressed' ) ) {
 				$revUser = $rev->getUser( RevisionRecord::RAW );
 			} else {
-				$userFactory = MediaWikiServices::getInstance()->getUserFactory();
-				$revUser = $userFactory->newFromName( $this->context->msg( 'rev-deleted-user' )->plain() );
+				$revUser = $this->userFactory->newFromName( $this->context->msg( 'rev-deleted-user' )->plain() );
 			}
 		}
 
@@ -205,18 +186,21 @@ class RollbackAction extends FormAction {
 			}
 
 			if (
-				( $rollbackResult->hasMessage( 'alreadyrolled' ) || $rollbackResult->hasMessage( 'cantrollback' ) )
+				( $rollbackResult->hasMessage( 'alreadyrolled' ) ||
+				  $rollbackResult->hasMessage( 'cantrollback' ) ||
+				  $rollbackResult->hasMessage( 'rollback-nochange' ) )
 				&& isset( $data['current-revision-record'] )
 			) {
 				/** @var RevisionRecord $current */
 				$current = $data['current-revision-record'];
+				$comment = $current->getComment()?->text;
 
-				if ( $current->getComment() != null ) {
+				if ( $comment !== null && $comment !== '' ) {
 					$this->getOutput()->addWikiMsg(
 						'editcomment',
 						Message::rawParam(
 							$this->commentFormatter
-								->format( $current->getComment()->text )
+								->format( $comment )
 						)
 					);
 				}
@@ -237,6 +221,7 @@ class RollbackAction extends FormAction {
 
 		$currentUser = $current->getUser( RevisionRecord::FOR_THIS_USER, $user );
 		$targetUser = $target->getUser( RevisionRecord::FOR_THIS_USER, $user );
+		$userOptionsLookup = $this->userOptionsLookup;
 		$this->getOutput()->addHTML(
 			$this->msg( 'rollback-success' )
 				->rawParams( $old, $new )
@@ -256,17 +241,20 @@ class RollbackAction extends FormAction {
 			'wgPostEditConfirmationDisabled' => true,
 		] );
 
-		if ( $this->userOptionsLookup->getBoolOption( $user, 'watchrollback' ) ) {
-			$this->watchlistManager->addWatchIgnoringRights( $user, $this->getTitle() );
+		// Watch the page for the user-chosen period of time, unless the page is already watched.
+		if ( $userOptionsLookup->getBoolOption( $user, 'watchrollback' ) &&
+			!$this->watchlistManager->isWatchedIgnoringRights( $user, $this->getTitle() )
+		) {
+			$this->watchlistManager->addWatchIgnoringRights( $user, $this->getTitle(),
+				$userOptionsLookup->getOption( $user, 'watchrollback-expiry' ) );
 		}
 
 		$this->getOutput()->returnToMain( false, $this->getTitle() );
 
 		if ( !$request->getBool( 'hidediff', false ) &&
-			!$this->userOptionsLookup->getBoolOption( $this->getUser(), 'norollbackdiff' )
+			!$userOptionsLookup->getBoolOption( $this->getUser(), 'norollbackdiff' )
 		) {
-			$contentModel = $current->getSlot( SlotRecord::MAIN, RevisionRecord::RAW )
-				->getModel();
+			$contentModel = $current->getMainContentModel();
 			$contentHandler = $this->contentHandlerFactory->getContentHandler( $contentModel );
 			$de = $contentHandler->createDifferenceEngine(
 				$this->getContext(),
@@ -309,6 +297,7 @@ class RollbackAction extends FormAction {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function getFormFields() {
 		return [
 			'intro' => [
@@ -319,3 +308,6 @@ class RollbackAction extends FormAction {
 		];
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( RollbackAction::class, 'RollbackAction' );

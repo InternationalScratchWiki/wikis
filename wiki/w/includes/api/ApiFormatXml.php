@@ -2,28 +2,12 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use MediaWiki\MainConfigNames;
-use MediaWiki\Title\Title;
 use MediaWiki\Xml\Xml;
 use Wikimedia\ParamValidator\ParamValidator;
 
@@ -39,26 +23,21 @@ class ApiFormatXml extends ApiFormatBase {
 	public static $namespace = 'http://www.mediawiki.org/xml/api/';
 	/** @var bool */
 	private $mIncludeNamespace = false;
-	/** @var string|null */
-	private $mXslt = null;
 
+	/** @inheritDoc */
 	public function getMimeType() {
 		return 'text/xml';
 	}
 
-	public function setRootElement( $rootElemName ) {
+	public function setRootElement( string $rootElemName ) {
 		$this->mRootElemName = $rootElemName;
 	}
 
 	public function execute() {
 		$params = $this->extractRequestParams();
 		$this->mIncludeNamespace = $params['includexmlnamespace'];
-		$this->mXslt = $params['xslt'];
 
 		$this->printText( '<?xml version="1.0"?>' );
-		if ( $this->mXslt !== null ) {
-			$this->addXslt();
-		}
 
 		$result = $this->getResult();
 		if ( $this->mIncludeNamespace && $result->getResultData( 'xmlns' ) === null ) {
@@ -185,7 +164,7 @@ class ApiFormatXml extends ApiFormatBase {
 					$retval .= $indstr . Xml::element( $name, $attributes, $content );
 				} else {
 					if ( $name !== null ) {
-						$retval .= $indstr . Xml::element( $name, $attributes, null );
+						$retval .= $indstr . Xml::openElement( $name, $attributes );
 					}
 					$retval .= static::recXmlPrint( null, $content, $indent );
 					if ( $name !== null ) {
@@ -198,7 +177,7 @@ class ApiFormatXml extends ApiFormatBase {
 				}
 			} else {
 				if ( $name !== null ) {
-					$retval .= $indstr . Xml::element( $name, $attributes, null );
+					$retval .= $indstr . Xml::openElement( $name, $attributes );
 				}
 				foreach ( $subelements as $k => $v ) {
 					$retval .= static::recXmlPrint( $k, $v, $indent );
@@ -267,36 +246,9 @@ class ApiFormatXml extends ApiFormatBase {
 		);
 	}
 
-	protected function addXslt() {
-		if ( !$this->getConfig()->get( MainConfigNames::EnableUnsafeXsltOption ) ) {
-			$this->addWarning( 'apiwarn-xslt-disabled' );
-			return;
-		}
-		$nt = Title::newFromText( $this->mXslt );
-		if ( $nt === null || !$nt->exists() ) {
-			$this->addWarning( 'apiwarn-invalidxmlstylesheet' );
-
-			return;
-		}
-		if ( $nt->getNamespace() !== NS_MEDIAWIKI ) {
-			$this->addWarning( 'apiwarn-invalidxmlstylesheetns' );
-
-			return;
-		}
-		if ( !str_ends_with( $nt->getText(), '.xsl' ) ) {
-			$this->addWarning( 'apiwarn-invalidxmlstylesheetext' );
-
-			return;
-		}
-		$this->printText( '<?xml-stylesheet href="' .
-			htmlspecialchars( $nt->getLocalURL( 'action=raw' ) ) . '" type="text/xsl" ?>' );
-	}
-
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return parent::getAllowedParams() + [
-			'xslt' => [
-				ApiBase::PARAM_HELP_MSG => 'apihelp-xml-param-xslt',
-			],
 			'includexmlnamespace' => [
 				ParamValidator::PARAM_DEFAULT => false,
 				ApiBase::PARAM_HELP_MSG => 'apihelp-xml-param-includexmlnamespace',

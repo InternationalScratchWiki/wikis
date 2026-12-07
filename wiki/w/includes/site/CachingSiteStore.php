@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -23,8 +9,9 @@ namespace MediaWiki\Site;
 use Wikimedia\ObjectCache\BagOStuff;
 
 /**
- * Hold a configured list of sites (SiteList), with a caching layer.
+ * Wrap SiteList with an in-process cache and (optionally) a local-server cache.
  *
+ * @deprecated since 1.47
  * @internal For use by core ServiceWiring only. The public interface is SiteStore
  * @ingroup Site
  * @author Jeroen De Dauw < jeroendedauw@gmail.com >
@@ -35,16 +22,11 @@ class CachingSiteStore implements SiteStore {
 	private $siteStore;
 	/** @var BagOStuff */
 	private $cache;
-
 	/** @var string|null */
 	private $cacheKey = null;
 	/** @var SiteList|null */
 	private $sites = null;
 
-	/**
-	 * @param SiteStore $siteStore
-	 * @param BagOStuff $cache
-	 */
 	public function __construct(
 		SiteStore $siteStore,
 		BagOStuff $cache
@@ -67,7 +49,7 @@ class CachingSiteStore implements SiteStore {
 	 *
 	 * @return string The cache key.
 	 */
-	private function getCacheKey() {
+	private function getCacheKey(): string {
 		if ( $this->cacheKey === null ) {
 			$version = SiteList::getSerialVersionId();
 			$this->cacheKey = $this->cache->makeKey( 'site-SiteList', $version );
@@ -82,7 +64,7 @@ class CachingSiteStore implements SiteStore {
 	 * @since 1.25
 	 * @return SiteList
 	 */
-	public function getSites() {
+	public function getSites(): SiteList {
 		if ( $this->sites === null ) {
 			$this->sites = $this->cache->getWithSetCallback(
 				$this->getCacheKey(),
@@ -100,10 +82,8 @@ class CachingSiteStore implements SiteStore {
 	 * @see SiteStore::getSite
 	 *
 	 * @since 1.25
-	 * @param string $globalId
-	 * @return Site|null
 	 */
-	public function getSite( $globalId ) {
+	public function getSite( string $globalId ): ?Site {
 		$sites = $this->getSites();
 
 		return $sites->hasSite( $globalId ) ? $sites->getSite( $globalId ) : null;
@@ -116,7 +96,7 @@ class CachingSiteStore implements SiteStore {
 	 * @param Site $site
 	 * @return bool Success indicator
 	 */
-	public function saveSite( Site $site ) {
+	public function saveSite( Site $site ): bool {
 		return $this->saveSites( [ $site ] );
 	}
 
@@ -127,7 +107,7 @@ class CachingSiteStore implements SiteStore {
 	 * @param Site[] $sites
 	 * @return bool Success indicator
 	 */
-	public function saveSites( array $sites ) {
+	public function saveSites( array $sites ): bool {
 		if ( !$sites ) {
 			return true;
 		}
@@ -146,7 +126,7 @@ class CachingSiteStore implements SiteStore {
 	 *
 	 * @since 1.25
 	 */
-	public function reset() {
+	public function reset(): void {
 		$this->cache->delete( $this->getCacheKey() );
 		$this->sites = null;
 	}
@@ -159,12 +139,10 @@ class CachingSiteStore implements SiteStore {
 	 * which is per-server, so the cache reset would not apply to any other web servers.
 	 *
 	 * @see SiteStore::clear()
-	 * @return bool Success
 	 */
-	public function clear() {
+	public function clear(): void {
 		$this->reset();
-
-		return $this->siteStore->clear();
+		$this->siteStore->clear();
 	}
 
 }

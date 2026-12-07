@@ -21,14 +21,17 @@ class RemexCompatMunger implements TreeHandler {
 		"abbr" => true,
 		"acronym" => true,
 		"applet" => true,
+		"audio" => true,
 		"b" => true,
 		"basefont" => true,
+		"bdi" => true,
 		"bdo" => true,
 		"big" => true,
 		"br" => true,
 		"button" => true,
 		"cite" => true,
 		"code" => true,
+		"data" => true,
 		"del" => true,
 		"dfn" => true,
 		"em" => true,
@@ -42,6 +45,10 @@ class RemexCompatMunger implements TreeHandler {
 		"label" => true,
 		"legend" => true,
 		"map" => true,
+		"mark" => true,
+		"math" => true,
+		/* Bug: T429711 */
+		"default:math" => true,
 		"object" => true,
 		"param" => true,
 		"q" => true,
@@ -55,22 +62,20 @@ class RemexCompatMunger implements TreeHandler {
 		"samp" => true,
 		"select" => true,
 		"small" => true,
+		"source" => true,
 		"span" => true,
 		"strike" => true,
 		"strong" => true,
 		"sub" => true,
 		"sup" => true,
 		"textarea" => true,
+		"time" => true,
+		"track" => true,
 		"tt" => true,
 		"u" => true,
 		"var" => true,
-		// Those defined in tidy.conf
 		"video" => true,
-		"audio" => true,
-		"bdi" => true,
-		"data" => true,
-		"time" => true,
-		"mark" => true,
+		"wbr" => true,
 	];
 
 	/**
@@ -121,6 +126,7 @@ class RemexCompatMunger implements TreeHandler {
 		$this->trace = $trace;
 	}
 
+	/** @inheritDoc */
 	public function startDocument( $fragmentNamespace, $fragmentName ) {
 		$this->serializer->startDocument( $fragmentNamespace, $fragmentName );
 		$root = $this->serializer->getRootNode();
@@ -128,11 +134,12 @@ class RemexCompatMunger implements TreeHandler {
 		$root->snData->needsPWrapping = true;
 	}
 
+	/** @inheritDoc */
 	public function endDocument( $pos ) {
 		$this->serializer->endDocument( $pos );
 	}
 
-	private function getParentForInsert( $preposition, $refElement ) {
+	private function getParentForInsert( int $preposition, ?Element $refElement ): array {
 		if ( $preposition === TreeBuilder::ROOT ) {
 			return [ $this->serializer->getRootNode(), null ];
 		} elseif ( $preposition === TreeBuilder::BEFORE ) {
@@ -178,6 +185,7 @@ class RemexCompatMunger implements TreeHandler {
 		return $pWrap->userData;
 	}
 
+	/** @inheritDoc */
 	public function characters( $preposition, $refElement, $text, $start, $length,
 		$sourceStart, $sourceLength
 	) {
@@ -208,7 +216,7 @@ class RemexCompatMunger implements TreeHandler {
 			$length, $sourceStart, $sourceLength );
 	}
 
-	private function trace( $msg ) {
+	private function trace( string $msg ) {
 		if ( $this->trace ) {
 			wfDebug( "[RCM] $msg" );
 		}
@@ -274,7 +282,10 @@ class RemexCompatMunger implements TreeHandler {
 		$parentData = $parent->snData;
 		$elementName = $element->htmlName;
 
-		$inline = isset( self::ONLY_INLINE_ELEMENTS[$elementName] );
+		// <math> is phrasing content, also with display="block", which only sets its CSS display.
+		// Its children must not end the p-wrap around it.
+		$inline = isset( self::ONLY_INLINE_ELEMENTS[$elementName] )
+			|| $element->namespace === HTMLData::NS_MATHML;
 		$under = $preposition === TreeBuilder::UNDER;
 
 		if ( isset( self::METADATA_ELEMENTS[$elementName] )
@@ -404,7 +415,7 @@ class RemexCompatMunger implements TreeHandler {
 			$node = $wrapBase;
 		}
 
-		for ( $i = count( $nodes ) - 1; $i >= 0; $i-- ) {
+		for ( $i = count( $nodes ); $i--; ) {
 			$oldNode = $nodes[$i];
 			$oldData = $oldNode->snData;
 			$nodeParent = $node;
@@ -471,6 +482,7 @@ class RemexCompatMunger implements TreeHandler {
 		$newParent->snData->childPElement = null;
 	}
 
+	/** @inheritDoc */
 	public function endTag( Element $element, $sourceStart, $sourceLength ) {
 		$data = $element->userData->snData;
 		if ( $data->childPElement ) {
@@ -481,28 +493,34 @@ class RemexCompatMunger implements TreeHandler {
 		$element->userData = null;
 	}
 
+	/** @inheritDoc */
 	public function doctype( $name, $public, $system, $quirks, $sourceStart, $sourceLength ) {
 		$this->serializer->doctype( $name, $public, $system, $quirks,
 			$sourceStart, $sourceLength );
 	}
 
+	/** @inheritDoc */
 	public function comment( $preposition, $refElement, $text, $sourceStart, $sourceLength ) {
 		[ , $refNode ] = $this->getParentForInsert( $preposition, $refElement );
 		$this->serializer->comment( $preposition, $refNode, $text, $sourceStart, $sourceLength );
 	}
 
+	/** @inheritDoc */
 	public function error( $text, $pos ) {
 		$this->serializer->error( $text, $pos );
 	}
 
+	/** @inheritDoc */
 	public function mergeAttributes( Element $element, Attributes $attrs, $sourceStart ) {
 		$this->serializer->mergeAttributes( $element, $attrs, $sourceStart );
 	}
 
+	/** @inheritDoc */
 	public function removeNode( Element $element, $sourceStart ) {
 		$this->serializer->removeNode( $element, $sourceStart );
 	}
 
+	/** @inheritDoc */
 	public function reparentChildren( Element $element, Element $newParent, $sourceStart ) {
 		$self = $element->userData;
 		if ( $self->snData->childPElement ) {

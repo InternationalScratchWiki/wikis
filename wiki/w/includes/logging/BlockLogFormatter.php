@@ -2,25 +2,13 @@
 /**
  * Formatter for block log entries.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @license GPL-2.0-or-later
  * @since 1.25
  */
+
+namespace MediaWiki\Logging;
 
 use MediaWiki\Api\ApiResult;
 use MediaWiki\Language\Language;
@@ -28,8 +16,12 @@ use MediaWiki\Linker\Linker;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Message\Message;
 use MediaWiki\SpecialPage\SpecialPage;
+use MediaWiki\Title\MalformedTitleException;
+use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
+use MediaWiki\Title\TitleParser;
 use MediaWiki\User\User;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * This class formats block log entries.
@@ -37,11 +29,25 @@ use MediaWiki\User\User;
  * @since 1.25
  */
 class BlockLogFormatter extends LogFormatter {
+	private TitleParser $titleParser;
+	private NamespaceInfo $namespaceInfo;
+
+	public function __construct(
+		LogEntry $entry,
+		TitleParser $titleParser,
+		NamespaceInfo $namespaceInfo
+	) {
+		parent::__construct( $entry );
+		$this->titleParser = $titleParser;
+		$this->namespaceInfo = $namespaceInfo;
+	}
+
+	/** @inheritDoc */
 	protected function getMessageParameters() {
 		$params = parent::getMessageParameters();
 
 		$title = $this->entry->getTarget();
-		if ( substr( $title->getText(), 0, 1 ) === '#' ) {
+		if ( str_starts_with( $title->getText(), '#' ) ) {
 			// autoblock - no user link possible
 			$params[2] = $title->getText();
 			$params[3] = ''; // no user name for gender use
@@ -65,20 +71,17 @@ class BlockLogFormatter extends LogFormatter {
 			// in English to help visitors from other wikis.
 			// The lrm is needed to make sure that the number
 			// is shown on the correct side of the tooltip text.
-			// @phan-suppress-next-line SecurityCheck-DoubleEscaped
 			$durationTooltip = '&lrm;' . htmlspecialchars( $params[4] );
 			$blockExpiry = $this->context->getLanguage()->translateBlockExpiry(
 				$params[4],
 				$this->context->getUser(),
-				(int)wfTimestamp( TS_UNIX, $this->entry->getTimestamp() )
+				(int)wfTimestamp( TS::UNIX, $this->entry->getTimestamp() )
 			);
 			if ( $this->plaintext ) {
-				// @phan-suppress-next-line SecurityCheck-XSS Unlikely positive, only if language format is bad
-				$params[4] = Message::rawParam( $blockExpiry );
+				$params[4] = $blockExpiry;
 			} else {
 				$params[4] = Message::rawParam(
 					"<span class=\"blockExpiry\" title=\"$durationTooltip\">" .
-					// @phan-suppress-next-line SecurityCheck-DoubleEscaped language class does not escape
 					htmlspecialchars( $blockExpiry ) .
 					'</span>'
 				);
@@ -120,6 +123,26 @@ class BlockLogFormatter extends LogFormatter {
 					$actions[] = $this->msg( 'ipb-action-' . $action )->escaped();
 				}
 
+				$rawCreatePageNamespaces = $params[6]['createpagenamespaces'] ?? [];
+				$createPageNamespaces = [];
+				foreach ( $rawCreatePageNamespaces as $ns ) {
+					$text = (int)$ns === NS_MAIN
+						? $this->msg( 'blanknamespace' )->escaped()
+						: htmlspecialchars( $this->context->getLanguage()->getFormattedNsText( $ns ) );
+					if ( $this->plaintext ) {
+						// Because the plaintext cannot link to the Special:AllPages
+						// link that is linked to in non-plaintext mode, just return
+						// the name of the namespace.
+						$createPageNamespaces[] = $text;
+					} else {
+						$createPageNamespaces[] = $this->makePageLink(
+							SpecialPage::getTitleFor( 'Allpages' ),
+							[ 'namespace' => $ns ],
+							$text
+						);
+					}
+				}
+
 				$restrictions = [];
 				if ( $pageLinks ) {
 					$restrictions[] = $this->msg( 'logentry-partialblock-block-page' )
@@ -132,12 +155,16 @@ class BlockLogFormatter extends LogFormatter {
 						->numParams( count( $namespaces ) )
 						->rawParams( $this->context->getLanguage()->listToText( $namespaces ) )->escaped();
 				}
-				$enablePartialActionBlocks = $this->context->getConfig()
-					->get( MainConfigNames::EnablePartialActionBlocks );
-				if ( $actions && $enablePartialActionBlocks ) {
+				if ( $actions ) {
 					$restrictions[] = $this->msg( 'logentry-partialblock-block-action' )
 						->numParams( count( $actions ) )
 						->rawParams( $this->context->getLanguage()->listToText( $actions ) )->escaped();
+				}
+				if ( $createPageNamespaces ) {
+					$restrictions[] = $this->msg( 'logentry-partialblock-block-createpage-ns' )
+						->numParams( count( $createPageNamespaces ) )
+						->rawParams( $this->context->getLanguage()->listToText( $createPageNamespaces ) )
+						->escaped();
 				}
 
 				$params[6] = Message::rawParam( $this->context->getLanguage()->listToText( $restrictions ) );
@@ -147,6 +174,7 @@ class BlockLogFormatter extends LogFormatter {
 		return $params;
 	}
 
+	/** @inheritDoc */
 	protected function extractParameters() {
 		$params = parent::extractParameters();
 		// Legacy log params returning the params in index 3 and 4, moved to 4 and 5
@@ -160,45 +188,83 @@ class BlockLogFormatter extends LogFormatter {
 		return $params;
 	}
 
+	/** @inheritDoc */
 	public function getPreloadTitles() {
 		$title = $this->entry->getTarget();
 		$preload = [];
 		// Preload user page for non-autoblocks
 		if ( substr( $title->getText(), 0, 1 ) !== '#' && $title->canExist() ) {
-			$preload[] = $title->getTalkPage();
+			$preload[] = $this->namespaceInfo->getTalkPage( $title );
 		}
 		// Preload page restriction
 		$params = $this->extractParameters();
 		if ( isset( $params[6]['pages'] ) ) {
 			foreach ( $params[6]['pages'] as $page ) {
-				$preload[] = Title::newFromText( $page );
+				try {
+					$preload[] = $this->titleParser->parseTitle( $page );
+				} catch ( MalformedTitleException ) {
+				}
 			}
 		}
 		return $preload;
 	}
 
+	/** @inheritDoc */
 	public function getActionLinks() {
 		$subtype = $this->entry->getSubtype();
 		$linkRenderer = $this->getLinkRenderer();
-		if ( $this->entry->isDeleted( LogPage::DELETED_ACTION ) // Action is hidden
+
+		// Don't show anything if the action is hidden
+		if ( $this->entry->isDeleted( LogPage::DELETED_ACTION )
 			|| !( $subtype === 'block' || $subtype === 'reblock' )
 			|| !$this->context->getAuthority()->isAllowed( 'block' )
 		) {
 			return '';
 		}
 
-		// Show unblock/change block link
 		$title = $this->entry->getTarget();
-		$links = [
-			$linkRenderer->makeKnownLink(
-				SpecialPage::getTitleFor( 'Unblock', $title->getDBkey() ),
-				$this->msg( 'unblocklink' )->text()
-			),
-			$linkRenderer->makeKnownLink(
-				SpecialPage::getTitleFor( 'Block', $title->getDBkey() ),
-				$this->msg( 'change-blocklink' )->text()
-			)
-		];
+		if ( $this->context->getConfig()->get( MainConfigNames::UseCodexSpecialBlock ) ) {
+			$params = $this->entry->getParameters();
+			if ( isset( $params['blockId'] ) ) {
+				// If we have a block ID, show remove/change links
+				$query = isset( $params['blockId'] ) ? [ 'id' => $params['blockId'] ] : [];
+				$links = [
+					$linkRenderer->makeKnownLink(
+						SpecialPage::getTitleFor( 'Block', $title->getDBkey() ),
+						$this->msg( 'remove-blocklink' )->text(),
+						[],
+						$query + [ 'remove' => '1' ]
+					),
+					$linkRenderer->makeKnownLink(
+						SpecialPage::getTitleFor( 'Block', $title->getDBkey() ),
+						$this->msg( 'change-blocklink' )->text(),
+						[],
+						$query
+					)
+				];
+			} else {
+				// For legacy log entries, just show "manage blocks" since the
+				// Codex block page doesn't have an "unblock by target" mode
+				$links = [
+					$linkRenderer->makeKnownLink(
+						SpecialPage::getTitleFor( 'Block', $title->getDBkey() ),
+						$this->msg( 'manage-blocklink' )->text(),
+					),
+				];
+			}
+		} else {
+			// Show unblock/change links
+			$links = [
+				$linkRenderer->makeKnownLink(
+					SpecialPage::getTitleFor( 'Unblock', $title->getDBkey() ),
+					$this->msg( 'unblocklink' )->text()
+				),
+				$linkRenderer->makeKnownLink(
+					SpecialPage::getTitleFor( 'Block', $title->getDBkey() ),
+					$this->msg( 'change-blocklink' )->text()
+				)
+			];
+		}
 
 		return $this->msg( 'parentheses' )->rawParams(
 			$this->context->getLanguage()->pipeList( $links ) )->escaped();
@@ -259,6 +325,7 @@ class BlockLogFormatter extends LogFormatter {
 		return $messages[$flag];
 	}
 
+	/** @inheritDoc */
 	protected function getParametersForApi() {
 		$entry = $this->entry;
 		$params = $entry->getParameters();
@@ -289,7 +356,6 @@ class BlockLogFormatter extends LogFormatter {
 			];
 
 			if ( !is_array( $params['6:array:flags'] ) ) {
-				// @phan-suppress-next-line PhanSuspiciousValueComparison
 				$params['6:array:flags'] = $params['6:array:flags'] === ''
 					? []
 					: explode( ',', $params['6:array:flags'] );
@@ -298,12 +364,15 @@ class BlockLogFormatter extends LogFormatter {
 			if ( wfIsInfinity( $params['5::duration'] ) ) {
 				// Normalize all possible values to one for pre-T241709 rows
 				$params['5::duration'] = 'infinity';
+				$params[':plain:duration-l10n'] = $this->msg( 'infiniteblock' )->plain();
 			} else {
-				$ts = (int)wfTimestamp( TS_UNIX, $entry->getTimestamp() );
+				$ts = (int)wfTimestamp( TS::UNIX, $entry->getTimestamp() );
 				$expiry = strtotime( $params['5::duration'], $ts );
 				if ( $expiry !== false && $expiry > 0 ) {
 					$params[':timestamp:expiry'] = $expiry;
 				}
+				$params[':plain:duration-l10n'] = $this->context->getLanguage()
+					->formatDurationBetweenTimestamps( $ts, $expiry );
 			}
 		}
 
@@ -332,13 +401,21 @@ class BlockLogFormatter extends LogFormatter {
 			ApiResult::setIndexedTagName( $ret['restrictions']['namespaces'], 'ns' );
 		}
 
+		if ( isset( $ret['restrictions']['createpagenamespaces'] ) ) {
+			// @phan-suppress-next-line PhanTypeMismatchArgument False positive
+			ApiResult::setIndexedTagName( $ret['restrictions']['createpagenamespaces'], 'ns' );
+		}
+
 		return $ret;
 	}
 
+	/** @inheritDoc */
 	protected function getMessageKey() {
 		$type = $this->entry->getType();
 		$subtype = $this->entry->getSubtype();
-		$sitewide = $this->entry->getParameters()['sitewide'] ?? true;
+		$params = $this->entry->getParameters();
+		$sitewide = $params['sitewide'] ?? true;
+		$count = $params['finalTargetCount'] ?? 0;
 
 		$key = "logentry-$type-$subtype";
 		if ( ( $subtype === 'block' || $subtype === 'reblock' ) && !$sitewide ) {
@@ -354,7 +431,15 @@ class BlockLogFormatter extends LogFormatter {
 				$key = "logentry-non-editing-$type-$subtype";
 			}
 		}
+		if ( $subtype === 'block' && $count > 1 ) {
+			// logentry-block-block-multi, logentry-partialblock-block-multi,
+			// logentry-non-editing-block-block-multi
+			$key .= '-multi';
+		}
 
 		return $key;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( BlockLogFormatter::class, 'BlockLogFormatter' );

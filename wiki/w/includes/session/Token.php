@@ -1,35 +1,20 @@
 <?php
 /**
- * MediaWiki session token
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Session
  */
 
 namespace MediaWiki\Session;
 
 use Stringable;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Value object representing a CSRF token
  *
- * @ingroup Session
  * @since 1.27
+ * @ingroup Session
  */
 class Token implements Stringable {
 	/** CSRF token suffix. Plus and terminal backslash are included to stop
@@ -95,7 +80,7 @@ class Token implements Stringable {
 	 * @return string
 	 */
 	public function toString() {
-		return $this->toStringAtTimestamp( (int)wfTimestamp( TS_UNIX ) );
+		return $this->toStringAtTimestamp( (int)ConvertibleTimestamp::now( TS::UNIX ) );
 	}
 
 	public function __toString() {
@@ -116,7 +101,7 @@ class Token implements Stringable {
 		if ( $timestamp === null ) {
 			return false;
 		}
-		if ( $maxAge !== null && $timestamp < (int)wfTimestamp( TS_UNIX ) - $maxAge ) {
+		if ( $maxAge !== null && $timestamp < (int)ConvertibleTimestamp::now( TS::UNIX ) - $maxAge ) {
 			// Expired token
 			return false;
 		}
@@ -126,7 +111,8 @@ class Token implements Stringable {
 	}
 
 	/**
-	 * Indicate whether this token was just created
+	 * Indicate whether this token was created during the current request (true)
+	 * or loaded from existing session data (false)
 	 * @return bool
 	 */
 	public function wasNew() {

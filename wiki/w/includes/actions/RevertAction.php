@@ -2,20 +2,7 @@
 /**
  * File reversion user interface
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Actions
  * @ingroup Media
@@ -23,14 +10,24 @@
  * @author Rob Church <robchur@gmail.com>
  */
 
+namespace MediaWiki\Actions;
+
 use MediaWiki\Context\IContextSource;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Exception\PermissionsError;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\File\LocalFile;
+use MediaWiki\FileRepo\File\OldLocalFile;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\Language\Language;
-use MediaWiki\MediaWikiServices;
 use MediaWiki\Output\OutputPage;
+use MediaWiki\Page\Article;
+use MediaWiki\Page\WikiFilePage;
 use MediaWiki\Status\Status;
 use MediaWiki\User\User;
 use MediaWiki\Utils\MWTimestamp;
+use MediaWiki\Utils\UrlUtils;
 
 /**
  * File reversion user interface
@@ -41,24 +38,14 @@ use MediaWiki\Utils\MWTimestamp;
  */
 class RevertAction extends FormAction {
 
-	private Language $contentLanguage;
-	private RepoGroup $repoGroup;
-
-	/**
-	 * @param Article $article
-	 * @param IContextSource $context
-	 * @param Language $contentLanguage
-	 * @param RepoGroup $repoGroup
-	 */
 	public function __construct(
 		Article $article,
 		IContextSource $context,
-		Language $contentLanguage,
-		RepoGroup $repoGroup
+		private readonly Language $contentLanguage,
+		private readonly RepoGroup $repoGroup,
+		private readonly UrlUtils $urlUtils,
 	) {
 		parent::__construct( $article, $context );
-		$this->contentLanguage = $contentLanguage;
-		$this->repoGroup = $repoGroup;
 	}
 
 	/**
@@ -66,15 +53,18 @@ class RevertAction extends FormAction {
 	 */
 	protected $oldFile;
 
+	/** @inheritDoc */
 	public function getName() {
 		return 'revert';
 	}
 
+	/** @inheritDoc */
 	public function getRestriction() {
 		// Required permissions of revert are complicated, will be checked below.
 		return 'upload';
 	}
 
+	/** @inheritDoc */
 	protected function checkCanExecute( User $user ) {
 		if ( $this->getTitle()->getNamespace() !== NS_FILE ) {
 			throw new ErrorPageError( $this->msg( 'nosuchaction' ), $this->msg( 'nosuchactiontext' ) );
@@ -93,8 +83,8 @@ class RevertAction extends FormAction {
 
 		$oldimage = $this->getRequest()->getText( 'oldimage' );
 		if ( strlen( $oldimage ) < 16
-			|| strpos( $oldimage, '/' ) !== false
-			|| strpos( $oldimage, '\\' ) !== false
+			|| str_contains( $oldimage, '/' )
+			|| str_contains( $oldimage, '\\' )
 		) {
 			throw new ErrorPageError( 'internalerror', 'unexpected', [ 'oldimage', $oldimage ] );
 		}
@@ -107,6 +97,7 @@ class RevertAction extends FormAction {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function usesOOUI() {
 		return true;
 	}
@@ -118,6 +109,7 @@ class RevertAction extends FormAction {
 		$form->setTokenSalt( [ 'revert', $this->getTitle()->getPrefixedDBkey() ] );
 	}
 
+	/** @inheritDoc */
 	protected function getFormFields() {
 		$timestamp = $this->oldFile->getTimestamp();
 
@@ -138,7 +130,7 @@ class RevertAction extends FormAction {
 				'raw' => true,
 				'default' => $this->msg( 'filerevert-intro',
 					$this->getTitle()->getText(), $userDate, $userTime,
-					(string)MediaWikiServices::getInstance()->getUrlUtils()->expand(
+					(string)$this->urlUtils->expand(
 						$this->getFile()
 							->getArchiveUrl(
 								$this->getRequest()->getText( 'oldimage' )
@@ -155,6 +147,7 @@ class RevertAction extends FormAction {
 		];
 	}
 
+	/** @inheritDoc */
 	public function onSubmit( $data ) {
 		$this->useTransactionalTimeLimit();
 
@@ -186,6 +179,7 @@ class RevertAction extends FormAction {
 		);
 	}
 
+	/** @inheritDoc */
 	public function onSuccess() {
 		$timestamp = $this->oldFile->getTimestamp();
 		$user = $this->getUser();
@@ -195,7 +189,7 @@ class RevertAction extends FormAction {
 
 		$this->getOutput()->addWikiMsg( 'filerevert-success', $this->getTitle()->getText(),
 			$userDate, $userTime,
-			(string)MediaWikiServices::getInstance()->getUrlUtils()->expand(
+			(string)$this->urlUtils->expand(
 				$this->getFile()
 					->getArchiveUrl(
 						$this->getRequest()->getText( 'oldimage' )
@@ -205,14 +199,17 @@ class RevertAction extends FormAction {
 		$this->getOutput()->returnToMain( false, $this->getTitle() );
 	}
 
+	/** @inheritDoc */
 	protected function getPageTitle() {
 		return $this->msg( 'filerevert' )->plaintextParams( $this->getTitle()->getText() );
 	}
 
+	/** @inheritDoc */
 	protected function getDescription() {
 		return OutputPage::buildBacklinkSubtitle( $this->getTitle() )->escaped();
 	}
 
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
@@ -222,9 +219,12 @@ class RevertAction extends FormAction {
 	 * @return File
 	 */
 	private function getFile(): File {
-		/** @var \WikiFilePage $wikiPage */
+		/** @var WikiFilePage $wikiPage */
 		$wikiPage = $this->getWikiPage();
 		// @phan-suppress-next-line PhanUndeclaredMethod
 		return $wikiPage->getFile();
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( RevertAction::class, 'RevertAction' );

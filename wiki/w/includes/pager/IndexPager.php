@@ -1,26 +1,11 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Pager;
 
-use HtmlArmor;
 use MediaWiki\Context\ContextSource;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Html\Html;
@@ -29,6 +14,7 @@ use MediaWiki\MediaWikiServices;
 use MediaWiki\Navigation\PagerNavigationBuilder;
 use MediaWiki\Request\WebRequest;
 use stdClass;
+use Wikimedia\HtmlArmor\HtmlArmor;
 use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\IResultWrapper;
 
@@ -94,7 +80,7 @@ abstract class IndexPager extends ContextSource implements Pager {
 	public $mRequest;
 	/** @var int[] List of default entry limit options to be presented to clients */
 	public $mLimitsShown = [ 20, 50, 100, 250, 500 ];
-	/** @var int The default entry limit choosen for clients */
+	/** @var int The default entry limit chosen for clients */
 	public $mDefaultLimit = 50;
 	/** @var mixed The starting point to enumerate entries */
 	public $mOffset;
@@ -134,7 +120,7 @@ abstract class IndexPager extends ContextSource implements Pager {
 	 *
 	 * Like $mIndexField, $mDefaultDirection will be a single value even if the
 	 * class supports multiple default directions for different order types.
-	 * @var bool
+	 * @var bool|null
 	 */
 	public $mDefaultDirection;
 	/** @var bool */
@@ -151,9 +137,10 @@ abstract class IndexPager extends ContextSource implements Pager {
 	protected $mFirstShown;
 	/** @var array */
 	protected $mPastTheEndIndex;
-	/** @var array */
+	/** @var array|null */
 	protected $mDefaultQuery;
-	/** @var string */
+	protected ?PagerNavigationBuilder $navigationBuilder = null;
+	/** @var string|null */
 	protected $mNavigationBar;
 
 	/**
@@ -200,7 +187,7 @@ abstract class IndexPager extends ContextSource implements Pager {
 				->getLimitOffsetForUser( $this->getUser() );
 		}
 
-		$this->mIsBackwards = ( $this->mRequest->getVal( 'dir' ) == 'prev' );
+		$this->mIsBackwards = ( $this->mRequest->getRawVal( 'dir' ) === 'prev' );
 		// Let the subclass set the DB here; otherwise use a replica DB for the current wiki
 		if ( !$this->mDb ) {
 			$this->mDb = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
@@ -237,7 +224,7 @@ abstract class IndexPager extends ContextSource implements Pager {
 			}
 		}
 
-		if ( !isset( $this->mDefaultDirection ) ) {
+		if ( $this->mDefaultDirection === null ) {
 			$dir = $this->getDefaultDirections();
 			$this->mDefaultDirection = is_array( $dir )
 				? $dir[$this->mOrderType]
@@ -265,13 +252,31 @@ abstract class IndexPager extends ContextSource implements Pager {
 	 * @stable to override
 	 */
 	public function doQuery() {
+		$order = $this->getQueryOrder();
+		# Plus an extra row so that we can tell the "next" link should be shown
+		$queryLimit = $this->mLimit + 1;
+
+		$this->mResult = $this->reallyDoQuery(
+			$this->mOffset,
+			$queryLimit,
+			$order
+		);
+
+		$this->extractResultInfo( $this->isFirst( $order ), $queryLimit, $this->mResult );
+		$this->mQueryDone = true;
+
+		$this->preprocessResults( $this->mResult );
+		$this->mResult->rewind(); // Paranoia
+	}
+
+	public function getQueryOrder(): bool {
 		$defaultOrder = ( $this->mDefaultDirection === self::DIR_ASCENDING )
 			? self::QUERY_ASCENDING
 			: self::QUERY_DESCENDING;
-		$order = $this->mIsBackwards ? self::oppositeOrder( $defaultOrder ) : $defaultOrder;
+		return $this->mIsBackwards ? self::oppositeOrder( $defaultOrder ) : $defaultOrder;
+	}
 
-		# Plus an extra row so that we can tell the "next" link should be shown
-		$queryLimit = $this->mLimit + 1;
+	private function isFirst( bool $order ): bool {
 		if ( $this->mOffset == '' ) {
 			$isFirst = true;
 		} else {
@@ -284,18 +289,7 @@ abstract class IndexPager extends ContextSource implements Pager {
 			$isFirst = !$this->reallyDoQuery( $this->mOffset, 1, $oppositeOrder )->numRows();
 			$this->mIncludeOffset = $oldIncludeOffset;
 		}
-
-		$this->mResult = $this->reallyDoQuery(
-			$this->mOffset,
-			$queryLimit,
-			$order
-		);
-
-		$this->extractResultInfo( $isFirst, $queryLimit, $this->mResult );
-		$this->mQueryDone = true;
-
-		$this->preprocessResults( $this->mResult );
-		$this->mResult->rewind(); // Paranoia
+		return $isFirst;
 	}
 
 	/**
@@ -494,6 +488,31 @@ abstract class IndexPager extends ContextSource implements Pager {
 		$conds = $info['conds'] ?? [];
 		$options = $info['options'] ?? [];
 		$join_conds = $info['join_conds'] ?? [];
+
+		[ $offsetConds, $sortOptions ] = $this->getOffsetCondsAndSortOptions(
+			$offset, $limit, $order
+		);
+		if ( !is_array( $offsetConds ) ) {
+			$offsetConds = [ $offsetConds ];
+		}
+
+		return [
+			// NOTE: The `array_merge` here will override any previously set conflicting options (e.g. HAVING)
+			$tables, $fields, array_merge( $conds, $offsetConds ), $fname, array_merge( $options, $sortOptions ),
+			$join_conds
+		];
+	}
+
+	/**
+	 * Get $conds and $options relevant for sorting
+	 *
+	 * @param int|string|null $offset Index offset, inclusive
+	 * @param int $limit
+	 * @param bool $order
+	 * @return array
+	 */
+	protected function getOffsetCondsAndSortOptions( $offset, int $limit, bool $order ): array {
+		$options = $conds = [];
 		$indexColumns = (array)$this->mIndexField;
 		$sortColumns = array_merge( $indexColumns, $this->mExtraSortFields );
 
@@ -509,37 +528,48 @@ abstract class IndexPager extends ContextSource implements Pager {
 			$operator = $this->mIncludeOffset ? '<=' : '<';
 		}
 		if ( $offset ) {
-			$offsets = explode( '|', $offset, /* Limit to max of indices */ count( $indexColumns ) );
+			$rawOffsets = explode( '|', $offset, /* Limit to max of indices */ count( $indexColumns ) );
+			// There may be fewer offsets than $columns, in which case the remaining columns should be ignored (T318080)
+			$offsetColumns = array_slice( $indexColumns, 0, count( $rawOffsets ) );
 
-			$conds[] = $this->buildOffsetConds(
-				$offsets,
-				$indexColumns,
-				$operator
-			);
+			$mappedOffsets = array_combine( $offsetColumns, $rawOffsets );
+			$this->adjustQueryStringOffsets( $mappedOffsets );
+
+			if ( $this->indexUsesAggregate() && $this->mDb->getType() === 'postgres' ) {
+				// Postgres doesn't allow aliases in HAVING, so expand them if possible. Don't do that in other
+				// DBMSs so that the query remains more readable.
+				$fields = $this->getQueryInfo()['fields'];
+				foreach ( $mappedOffsets as $col => $val ) {
+					if ( isset( $fields[$col] ) ) {
+						$mappedOffsets[ $fields[$col] ] = $val;
+						unset( $mappedOffsets[$col] );
+					}
+				}
+			}
+
+			$offsetConds = $this->mDb->buildComparison( $operator, $mappedOffsets );
+
+			if ( $this->indexUsesAggregate() ) {
+				$options['HAVING'] = $offsetConds;
+			} else {
+				$conds = $offsetConds;
+			}
 		}
-		$options['LIMIT'] = intval( $limit );
-		return [ $tables, $fields, $conds, $fname, $options, $join_conds ];
+		$options['LIMIT'] = $limit;
+		return [ $conds, $options ];
 	}
 
 	/**
-	 * Build the conditions for the offset, given that we may be paginating on a
-	 * single column or multiple columns. Where we paginate on multiple columns,
-	 * the sort order is defined by the order of the columns in $mIndexField.
+	 * Override to adjust offsets extracted from the query string. Typically this is not needed, but sometimes we need
+	 * to typecast offset values: type information is lost when building the query string. And for example, when
+	 * paginating on an aggregate in SQLite, the compared value needs to be integer, or the comparison won't work
+	 * (numeric string doesn't work either).
 	 *
-	 * @param string[] $offsets The offset for each index field
-	 * @param string[] $columns The name of each index field
-	 * @param string $operator Operator for the final part of each inner
-	 *  condition. This will be '>' if the query order is ascending, or '<' if
-	 *  the query order is descending. If the offset should be included, it will
-	 *  also have '=' appended.
-	 * @return string The conditions for getting results from the offset
+	 * @param array<string,string> &$offsets Maps column name to offset value
+	 * @return void
 	 */
-	private function buildOffsetConds( $offsets, $columns, $operator ) {
-		// $offsets may be shorter than $columns, in which case the remaining columns should be ignored
-		// (T318080)
-		$columns = array_slice( $columns, 0, count( $offsets ) );
-		$conds = array_combine( $columns, $offsets );
-		return $this->mDb->buildComparison( $operator, $conds );
+	protected function adjustQueryStringOffsets( array &$offsets ): void {
+		// Nothing by default.
 	}
 
 	/**
@@ -723,7 +753,7 @@ abstract class IndexPager extends ContextSource implements Pager {
 	 * @return array Associative array
 	 */
 	public function getDefaultQuery() {
-		if ( !isset( $this->mDefaultQuery ) ) {
+		if ( $this->mDefaultQuery === null ) {
 			$this->mDefaultQuery = $this->getRequest()->getQueryValues();
 			unset( $this->mDefaultQuery['title'] );
 			unset( $this->mDefaultQuery['dir'] );
@@ -806,11 +836,37 @@ abstract class IndexPager extends ContextSource implements Pager {
 	}
 
 	/**
+	 * @return mixed|string
+	 */
+	public function getOffset() {
+		return $this->mOffset;
+	}
+
+	/**
+	 * Create a new navigation builder instance.
+	 *
+	 * Subclasses can override this method to provide a custom navigation builder,
+	 * such as CodexPagerNavigationBuilder for Codex-styled navigation.
+	 *
+	 * @stable to override
+	 * @since 1.46
+	 * @return PagerNavigationBuilder
+	 */
+	protected function createNavigationBuilder(): PagerNavigationBuilder {
+		return new PagerNavigationBuilder( $this->getContext() );
+	}
+
+	/**
+	 * Get a configured navigation builder for this pager.
+	 *
 	 * @stable to override
 	 * @since 1.39
 	 * @return PagerNavigationBuilder
 	 */
 	public function getNavigationBuilder(): PagerNavigationBuilder {
+		if ( $this->navigationBuilder ) {
+			return $this->navigationBuilder;
+		}
 		$pagingQueries = $this->getPagingQueries();
 		$baseQuery = array_merge( $this->getDefaultQuery(), [
 			// These query parameters are all defined here, even though some are null,
@@ -820,7 +876,7 @@ abstract class IndexPager extends ContextSource implements Pager {
 			'limit' => null,
 		] );
 
-		$navBuilder = new PagerNavigationBuilder( $this->getContext() );
+		$navBuilder = $this->createNavigationBuilder();
 		$navBuilder
 			->setPage( $this->getTitle() )
 			->setLinkQuery( $baseQuery )
@@ -832,6 +888,7 @@ abstract class IndexPager extends ContextSource implements Pager {
 			->setFirstLinkQuery( $pagingQueries['first'] ?: null )
 			->setLastLinkQuery( $pagingQueries['last'] ?: null );
 
+		$this->navigationBuilder = $navBuilder;
 		return $navBuilder;
 	}
 
@@ -908,6 +965,19 @@ abstract class IndexPager extends ContextSource implements Pager {
 	 * @return string|string[]|array[]
 	 */
 	abstract public function getIndexField();
+
+	/**
+	 * Returns whether the index field, as provided by {@link self::getIndexField}, uses an aggregate function.
+	 * This lets us adjust the query accordingly (e.g., using HAVING instead of WHERE). See T308694.
+	 *
+	 * @note For Postgres support, make sure that any aliases used here are included in the field list returned
+	 * by {@link self::getQueryInfo}.
+	 *
+	 * @since 1.46
+	 */
+	protected function indexUsesAggregate(): bool {
+		return false;
+	}
 
 	/**
 	 * Returns the names of secondary columns to order by in addition to the

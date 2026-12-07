@@ -1,28 +1,35 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Ext\Nowiki;
 
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\Ext\Nowiki\Nowiki;
 use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
 use Wikimedia\Parsoid\Html2Wt\SerializerState;
 use Wikimedia\Parsoid\Html2Wt\WikitextSerializer;
 use Wikimedia\Parsoid\Mocks\MockEnv;
-use Wikimedia\Parsoid\Utils\DOMCompat;
+use Wikimedia\Parsoid\Mocks\MockSiteConfig;
+use Wikimedia\Parsoid\Utils\ContentUtils;
 
 class NowikiTest extends TestCase {
 
 	/**
-	 * Create a DOM document with the given HTML body and return the given node within it.
+	 * Create a "prepared and loaded" DOM document with the given HTML
+	 * body and return the given node within it.
+	 *
 	 * @param string $html
 	 * @param string $selector
 	 * @return Element
 	 */
 	private function getNode( string $html = '<div id="main"></div>', string $selector = '#main' ): Element {
-		$document = DOMCompat::newDocument( true );
-		$document->loadHTML( "<html><body>$html</body></html>" );
+		$document = ContentUtils::createAndLoadDocument(
+			"<html><body>$html</body></html>",
+			siteConfig: new MockSiteConfig( [] ),
+		);
 		return DOMCompat::querySelector( $document, $selector );
 	}
 

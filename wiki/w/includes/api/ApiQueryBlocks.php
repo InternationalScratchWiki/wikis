@@ -2,21 +2,7 @@
 /**
  * Copyright © 2007 Roan Kattouw <roan.kattouw@gmail.com>
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -26,7 +12,9 @@ use MediaWiki\Block\BlockActionInfo;
 use MediaWiki\Block\BlockRestrictionStore;
 use MediaWiki\Block\DatabaseBlockStore;
 use MediaWiki\Block\HideUserUtils;
+use MediaWiki\Block\Restriction\CreatePageNamespaceRestriction;
 use MediaWiki\Block\Restriction\PageRestriction;
+use MediaWiki\CommentFormatter\CommentFormatter;
 use MediaWiki\CommentStore\CommentStore;
 use MediaWiki\MainConfigNames;
 use MediaWiki\ParamValidator\TypeDef\UserDef;
@@ -35,6 +23,7 @@ use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
 use Wikimedia\Rdbms\IResultWrapper;
 use Wikimedia\Rdbms\RawSQLExpression;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Query module to enumerate all user blocks
@@ -43,27 +32,17 @@ use Wikimedia\Rdbms\RawSQLExpression;
  */
 class ApiQueryBlocks extends ApiQueryBase {
 
-	private DatabaseBlockStore $blockStore;
-	private BlockActionInfo $blockActionInfo;
-	private BlockRestrictionStore $blockRestrictionStore;
-	private CommentStore $commentStore;
-	private HideUserUtils $hideUserUtils;
-
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
-		DatabaseBlockStore $blockStore,
-		BlockActionInfo $blockActionInfo,
-		BlockRestrictionStore $blockRestrictionStore,
-		CommentStore $commentStore,
-		HideUserUtils $hideUserUtils
+		private readonly DatabaseBlockStore $blockStore,
+		private readonly BlockActionInfo $blockActionInfo,
+		private readonly BlockRestrictionStore $blockRestrictionStore,
+		private readonly CommentStore $commentStore,
+		private readonly HideUserUtils $hideUserUtils,
+		private readonly CommentFormatter $commentFormatter,
 	) {
 		parent::__construct( $query, $moduleName, 'bk' );
-		$this->blockStore = $blockStore;
-		$this->blockActionInfo = $blockActionInfo;
-		$this->blockRestrictionStore = $blockRestrictionStore;
-		$this->commentStore = $commentStore;
-		$this->hideUserUtils = $hideUserUtils;
 	}
 
 	public function execute() {
@@ -80,13 +59,18 @@ class ApiQueryBlocks extends ApiQueryBase {
 		$fld_timestamp = isset( $prop['timestamp'] );
 		$fld_expiry = isset( $prop['expiry'] );
 		$fld_reason = isset( $prop['reason'] );
+		$fld_parsedreason = isset( $prop['parsedreason'] );
 		$fld_range = isset( $prop['range'] );
 		$fld_flags = isset( $prop['flags'] );
 		$fld_restrictions = isset( $prop['restrictions'] );
 
 		$result = $this->getResult();
 
-		$this->addTables( [ 'block', 'block_target', 'block_target_user' => 'user' ] );
+		$this->addTables( [
+			'block',
+			'block_target' => 'block_target',
+			'block_target_user' => 'user'
+		] );
 		$this->addJoinConds( [
 			'block_target' => [ 'JOIN', 'bt_id=bl_target' ],
 			'block_target_user' => [ 'LEFT JOIN', 'user_id=bt_user' ]
@@ -113,7 +97,7 @@ class ApiQueryBlocks extends ApiQueryBase {
 			$fld_flags );
 		$this->addFieldsIf( 'bl_sitewide', $fld_restrictions );
 
-		if ( $fld_reason ) {
+		if ( $fld_reason || $fld_parsedreason ) {
 			$commentQuery = $this->commentStore->getJoin( 'bl_reason' );
 			$this->addTables( $commentQuery['tables'] );
 			$this->addFields( $commentQuery['fields'] );
@@ -257,9 +241,7 @@ class ApiQueryBlocks extends ApiQueryBase {
 				$this->setContinueEnumParameter( 'continue', "{$row->bl_timestamp}|{$row->bl_id}" );
 				break;
 			}
-			$block = [
-				ApiResult::META_TYPE => 'assoc',
-			];
+			$block = [];
 			if ( $fld_id ) {
 				$block['id'] = (int)$row->bl_id;
 			}
@@ -276,13 +258,27 @@ class ApiQueryBlocks extends ApiQueryBase {
 				$block['byid'] = (int)$row->actor_user;
 			}
 			if ( $fld_timestamp ) {
-				$block['timestamp'] = wfTimestamp( TS_ISO_8601, $row->bl_timestamp );
+				$block['timestamp'] = wfTimestamp( TS::ISO_8601, $row->bl_timestamp );
 			}
 			if ( $fld_expiry ) {
 				$block['expiry'] = ApiResult::formatExpiry( $row->bl_expiry );
+				if ( wfIsInfinity( $row->bl_expiry ) ) {
+					$duration = $this->msg( 'infiniteblock' )->plain();
+				} else {
+					$duration = $this->getLanguage()->formatDurationBetweenTimestamps(
+						(int)wfTimestamp( TS::UNIX, $row->bl_timestamp ),
+						(int)wfTimestamp( TS::UNIX, $row->bl_expiry )
+					);
+				}
+				$block['duration-l10n'] = $duration;
 			}
 			if ( $fld_reason ) {
 				$block['reason'] = $this->commentStore->getComment( 'bl_reason', $row )->text;
+			}
+			if ( $fld_parsedreason ) {
+				$block['parsedreason'] = $this->commentFormatter->format(
+					$this->commentStore->getComment( 'bl_reason', $row )->text
+				);
 			}
 			if ( $fld_range && !$row->bt_auto && $row->bt_range_start !== null ) {
 				$block['rangestart'] = IPUtils::formatHex( $row->bt_range_start );
@@ -295,7 +291,8 @@ class ApiQueryBlocks extends ApiQueryBase {
 				$block['nocreate'] = (bool)$row->bl_create_account;
 				$block['autoblock'] = (bool)$row->bl_enable_autoblock;
 				$block['noemail'] = (bool)$row->bl_block_email;
-				$block['hidden'] = (bool)$row->bl_deleted;
+				$block['hidden'] = intval( $row->bl_deleted ) === 1;
+				$block['block-hidden'] = (bool)$row->bl_deleted;
 				$block['allowusertalk'] = (bool)$row->bl_allow_usertalk;
 				$block['partial'] = !(bool)$row->bl_sitewide;
 			}
@@ -307,6 +304,7 @@ class ApiQueryBlocks extends ApiQueryBase {
 				}
 			}
 
+			ApiResult::setArrayType( $block, 'assoc' );
 			$fit = $result->addValue( [ 'query', $this->getModuleName() ], null, $block );
 			if ( !$fit ) {
 				$this->setContinueEnumParameter( 'continue', "{$row->bl_timestamp}|{$row->bl_id}" );
@@ -339,22 +337,22 @@ class ApiQueryBlocks extends ApiQueryBase {
 		$keys = [
 			'page' => 'pages',
 			'ns' => 'namespaces',
+			'createpage-ns' => 'createpagenamespaces',
+			'action' => 'actions',
 		];
-		if ( $this->getConfig()->get( MainConfigNames::EnablePartialActionBlocks ) ) {
-			$keys['action'] = 'actions';
-		}
 
 		foreach ( $restrictions as $restriction ) {
 			$key = $keys[$restriction->getType()];
 			$id = $restriction->getBlockId();
 			switch ( $restriction->getType() ) {
 				case 'page':
-					/** @var PageRestriction $restriction */
-					'@phan-var \MediaWiki\Block\Restriction\PageRestriction $restriction';
 					$value = [ 'id' => $restriction->getValue() ];
-					if ( $restriction->getTitle() ) {
-						self::addTitleInfo( $value, $restriction->getTitle() );
+					/** @var PageRestriction $restriction */
+					'@phan-var PageRestriction $restriction';
+					if ( !$restriction->getTitle() ) {
+						continue 2;
 					}
+					self::addTitleInfo( $value, $restriction->getTitle() );
 					break;
 				case 'action':
 					$value = $this->blockActionInfo->getActionFromId( $restriction->getValue() );
@@ -365,7 +363,10 @@ class ApiQueryBlocks extends ApiQueryBase {
 
 			if ( !isset( $data[$id][$key] ) ) {
 				$data[$id][$key] = [];
-				ApiResult::setIndexedTagName( $data[$id][$key], $restriction->getType() );
+				$tagName = $restriction instanceof CreatePageNamespaceRestriction ?
+					'ns' :
+					$restriction->getType();
+				ApiResult::setIndexedTagName( $data[$id][$key], $tagName );
 			}
 			$data[$id][$key][] = $value;
 		}
@@ -373,6 +374,7 @@ class ApiQueryBlocks extends ApiQueryBase {
 		return $data;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		$blockCIDRLimit = $this->getConfig()->get( MainConfigNames::BlockCIDRLimit );
 
@@ -429,6 +431,7 @@ class ApiQueryBlocks extends ApiQueryBase {
 					'timestamp',
 					'expiry',
 					'reason',
+					'parsedreason',
 					'range',
 					'flags',
 					'restrictions',
@@ -455,6 +458,7 @@ class ApiQueryBlocks extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&list=blocks'
@@ -464,6 +468,7 @@ class ApiQueryBlocks extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Blocks';
 	}

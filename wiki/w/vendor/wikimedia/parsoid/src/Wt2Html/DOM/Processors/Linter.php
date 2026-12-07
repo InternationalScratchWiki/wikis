@@ -7,6 +7,7 @@ namespace Wikimedia\Parsoid\Wt2Html\DOM\Processors;
 use stdClass;
 use Wikimedia\Assert\UnreachableException;
 use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\DomSourceRange;
 use Wikimedia\Parsoid\DOM\Comment;
 use Wikimedia\Parsoid\DOM\Element;
@@ -17,7 +18,6 @@ use Wikimedia\Parsoid\NodeData\DataParsoid;
 use Wikimedia\Parsoid\NodeData\TempData;
 use Wikimedia\Parsoid\NodeData\TemplateInfo;
 use Wikimedia\Parsoid\Utils\DiffDOMUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
@@ -36,8 +36,11 @@ class Linter implements Wt2HtmlDOMProcessor {
 	private ?string $obsoleteTagsRE = null;
 	private array $seenIds = [];
 
-	/** @var array<string,bool>|null */
+	/** @var ?array<string,true> */
 	private ?array $tagsWithChangedMisnestingBehavior = null;
+
+	/** @var bool Enables lint for templates inside external links */
+	public static $enableTemplateInsideLink = false;
 
 	/**
 	 * We are trying to find HTML5 tags that have different behavior compared to HTML4
@@ -77,8 +80,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 	 * https://phabricator.wikimedia.org/T176363#3628173 verifies that this list of
 	 * tags all demonstrate this behavior.
 	 *
-	 * @return array
-	 * @phan-return array<string,bool>
+	 * @return array<string,true>
 	 */
 	private function getTagsWithChangedMisnestingBehavior(): array {
 		if ( $this->tagsWithChangedMisnestingBehavior === null ) {
@@ -101,7 +103,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 				'map', 'object', 'pre', 'progress', 'video',
 			] );
 			$this->tagsWithChangedMisnestingBehavior = [];
-			foreach ( Consts::$HTML['HTML5Tags'] as $tag => $dummy ) {
+			foreach ( Consts::$HTML['HTML5Tags'] as $tag => $_ignore ) {
 				if ( isset( Consts::$Sanitizer['AllowedLiteralTags'][$tag] ) &&
 					!isset( $HTML4TidyBlockTags[$tag] ) &&
 					!isset( Consts::$HTML['FormattingTags'][$tag] ) &&
@@ -125,10 +127,10 @@ class Linter implements Wt2HtmlDOMProcessor {
 
 		if ( DOMUtils::isMarkerMeta( $node, 'mw:Placeholder/StrippedTag' ) ) {
 			$name = DOMDataUtils::getDataParsoid( $node )->name ?? null;
-			return $name === DOMCompat::nodeName( $match ) ? $node : null;
+			return $name === DOMUtils::nodeName( $match ) ? $node : null;
 		}
 
-		if ( DOMCompat::nodeName( $node ) === DOMCompat::nodeName( $match ) ) {
+		if ( DOMUtils::nodeName( $node ) === DOMUtils::nodeName( $match ) ) {
 			$dp = DOMDataUtils::getDataParsoid( $node );
 			if ( ( DOMDataUtils::getDataParsoid( $match )->stx ?? null ) === ( $dp->stx ?? null ) &&
 				!empty( $dp->autoInsertedStart )
@@ -175,12 +177,13 @@ class Linter implements Wt2HtmlDOMProcessor {
 	 * FIXME: We might potentially be computing this information redundantly
 	 * for every lint we find within this template's content. It could probably
 	 * be cached in tplInfo after it is computed once.
+	 *
+	 * @return ?array{multiPartTemplateBlock?: true, parserFunction?: true, name?: string}
 	 */
 	public static function findEnclosingTemplateName( Env $env, ?stdClass $tplInfo ): ?array {
 		if ( !$tplInfo ) {
 			return null;
 		}
-
 		if ( !DOMUtils::hasTypeOf( $tplInfo->first, 'mw:Transclusion' ) ) {
 			return null;
 		}
@@ -191,28 +194,26 @@ class Linter implements Wt2HtmlDOMProcessor {
 		// a non-string representation for them and a change in spec along with
 		// a version bump and all that song and dance. If linting accuracy in these
 		// scenarios become a problem, we can revisit this.
-		if (
-			!empty( $dmw->parts ) &&
-			count( $dmw->parts ) === 1
-		) {
-			$p0 = $dmw->parts[0];
-			if ( !( $p0 instanceof TemplateInfo ) ) {
-				throw new UnreachableException(
-					"a single part will always be a TemplateInfo not a string"
-				);
-			}
-			$name = null;
-			if ( !empty( $p0->href ) ) { // Could be "function"
-				// PORT-FIXME: Should that be SiteConfig::relativeLinkPrefix() rather than './'?
-				$name = PHPUtils::stripPrefix( $p0->href, './' );
-			} else {
-				// type === 'templatearg' or 'template'
-				$name = trim( $p0->targetWt );
-			}
-			return [ 'name' => $name ];
-		} else {
+		if ( empty( $dmw->parts ) || count( $dmw->parts ) !== 1 ) {
 			return [ 'multiPartTemplateBlock' => true ];
 		}
+		$p0 = $dmw->parts[0];
+		if ( !( $p0 instanceof TemplateInfo ) ) {
+			throw new UnreachableException(
+				"a single part will always be a TemplateInfo not a string"
+			);
+		}
+		if ( $p0->func !== null ) {
+			return [ 'parserFunction' => true ];
+		}
+		if ( $p0->href !== null ) {
+			// PORT-FIXME: Should that be SiteConfig::relativeLinkPrefix() rather than './'?
+			$name = PHPUtils::stripPrefix( $p0->href, './' );
+		} else {
+			// type === 'templatearg' or 'template'
+			$name = trim( $p0->targetWt );
+		}
+		return [ 'name' => $name ];
 	}
 
 	/**
@@ -242,7 +243,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 		while ( $c ) {
 			if ( $c instanceof Element ) {
 				if (
-					DOMCompat::nodeName( $c ) === $name &&
+					DOMUtils::nodeName( $c ) === $name &&
 					empty( DOMDataUtils::getDataParsoid( $c )->autoInsertedEnd )
 				) {
 					return true;
@@ -264,7 +265,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 		// For A, TD, TH, H* tags, Tidy doesn't seem to propagate
 		// the unclosed tag outside these tags.
 		// No need to check for tr/table since content cannot show up there
-		if ( DOMUtils::atTheTop( $node ) || preg_match( '/^(?:a|td|th|h\d)$/D', DOMCompat::nodeName( $node ) ) ) {
+		if ( DOMUtils::atTheTop( $node ) || preg_match( '/^(?:a|td|th|h\d)$/D', DOMUtils::nodeName( $node ) ) ) {
 			return false;
 		}
 
@@ -273,8 +274,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 			return $this->hasMisnestableContent( $node->parentNode, $name );
 		}
 
-		$contentNode = null;
-		if ( DOMCompat::nodeName( $next ) === 'p' && !WTUtils::isLiteralHTMLNode( $next ) ) {
+		if ( DOMUtils::nodeName( $next ) === 'p' && !WTUtils::isLiteralHTMLNode( $next ) ) {
 			$contentNode = DiffDOMUtils::firstNonSepChild( $next );
 		} else {
 			$contentNode = $next;
@@ -313,7 +313,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 	 */
 	private function endTagOptional( Node $node ): bool {
 		static $tagNames = [ 'tr', 'td', 'th', 'li' ];
-		return in_array( DOMCompat::nodeName( $node ), $tagNames, true );
+		return in_array( DOMUtils::nodeName( $node ), $tagNames, true );
 	}
 
 	/**
@@ -335,7 +335,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 	 */
 	private function matchedOpenTagPairExists( Node $c, DataParsoid $dp ): bool {
 		$lc = $c->lastChild;
-		if ( !$lc instanceof Element || DOMCompat::nodeName( $lc ) !== DOMCompat::nodeName( $c ) ) {
+		if ( !$lc instanceof Element || DOMUtils::nodeName( $lc ) !== DOMUtils::nodeName( $c ) ) {
 			return false;
 		}
 
@@ -385,7 +385,6 @@ class Linter implements Wt2HtmlDOMProcessor {
 		// We record the original DSR in the tmp attribute
 		// for that reason.
 		$dsr = self::findLintDSR( $tplLintInfo, $tplInfo, $dp->tmp->origDSR ?? $dp->dsr ?? null );
-		$lintObj = null;
 		if ( DOMUtils::isMarkerMeta( $c, 'mw:Placeholder/StrippedTag' ) ) {
 			$lintObj = [
 				'dsr' => $dsr,
@@ -405,8 +404,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 		// 3. c is not an HTML element (unless they are i/b quotes or tables)
 		//
 		// 4. c doesn't have DSR info and doesn't come from a template either
-		$cNodeName = DOMCompat::nodeName( $c );
-		$ancestor = null;
+		$cNodeName = DOMUtils::nodeName( $c );
 		$isHtmlElement = WTUtils::hasLiteralHTMLMarker( $dp );
 		if ( !Utils::isVoidElement( $cNodeName ) &&
 			$cNodeName !== 'tbody' &&
@@ -442,8 +440,8 @@ class Linter implements Wt2HtmlDOMProcessor {
 				// But, in the interest of long-term maintenance in the face of
 				// changes (to wikitext or html specs), let us make it explicit.
 				if ( $isHtmlElement &&
-					isset( $this->getTagsWithChangedMisnestingBehavior()[DOMCompat::nodeName( $c )] ) &&
-					$this->hasMisnestableContent( $c, DOMCompat::nodeName( $c ) ) &&
+					isset( $this->getTagsWithChangedMisnestingBehavior()[DOMUtils::nodeName( $c )] ) &&
+					$this->hasMisnestableContent( $c, DOMUtils::nodeName( $c ) ) &&
 					// Tidy WTF moment here!
 					// I don't know why Tidy does something very different
 					// when there is an identical nested tag here.
@@ -458,7 +456,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 					//
 					// For the corresponding wikitext that generates the above token stream,
 					// Parsoid (and Remex) won't wrap 'b' with the id=1' span at all.
-					!$this->hasIdenticalNestedTag( $c, DOMCompat::nodeName( $c ) )
+					!$this->hasIdenticalNestedTag( $c, DOMUtils::nodeName( $c ) )
 				) {
 					$env->recordLint( 'html5-misnesting', $lintObj );
 				} elseif (
@@ -466,7 +464,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 					// phpcs:ignore Generic.CodeAnalysis.AssignmentInCondition.Found
 					( $ancestor = $this->getHeadingAncestor( $c->parentNode ) )
 				) {
-					$lintObj['params']['ancestorName'] = DOMCompat::nodeName( $ancestor );
+					$lintObj['params']['ancestorName'] = DOMUtils::nodeName( $ancestor );
 					$env->recordLint( 'unclosed-quotes-in-heading', $lintObj );
 				} else {
 					$adjNode = $this->getMatchingMisnestedNode( $c, $c );
@@ -482,11 +480,11 @@ class Linter implements Wt2HtmlDOMProcessor {
 						if (
 							// Skip if covered by deletable-table-tag
 							!( $cNodeName === 'table' && $next &&
-							( DOMCompat::nodeName( $c ) === 'table' ) )
+							( DOMUtils::nodeName( $c ) === 'table' ) )
 						) {
 							$env->recordLint( $category, $lintObj );
 						}
-						if ( isset( Consts::$HTML['FormattingTags'][DOMCompat::nodeName( $c )] ) &&
+						if ( isset( Consts::$HTML['FormattingTags'][DOMUtils::nodeName( $c )] ) &&
 							$this->matchedOpenTagPairExists( $c, $dp )
 						) {
 							$env->recordLint( 'multiple-unclosed-formatting-tags', $lintObj );
@@ -515,7 +513,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 	private function lintFostered(
 		Env $env, Element $node, DataParsoid $dp, ?stdClass $tplInfo
 	): void {
-		if ( DOMCompat::nodeName( $node ) !== 'table' ) {
+		if ( DOMUtils::nodeName( $node ) !== 'table' ) {
 			return;
 		}
 
@@ -542,7 +540,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 				// TODO: Section tags are rendering transparent but not sol transparent,
 				// and that method only considers WTUtils::isSolTransparentLink, though
 				// there is a FIXME to consider all link nodes.
-				( DOMCompat::nodeName( $maybeFostered ) === 'link' &&
+				( DOMUtils::nodeName( $maybeFostered ) === 'link' &&
 					DOMUtils::hasTypeOf( $maybeFostered, 'mw:Extension/section' ) ) )
 		) {
 			// Skip rendering-transparent nodes if they come from a template,
@@ -583,7 +581,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 	): void {
 		if ( !$this->obsoleteTagsRE ) {
 			$elts = [];
-			foreach ( Consts::$HTML['OlderHTMLTags'] as $tag => $dummy ) {
+			foreach ( Consts::$HTML['OlderHTMLTags'] as $tag => $_ignore ) {
 				// Looks like all existing editors let editors add the <big> tag.
 				// VE has a button to add <big>, it seems so does the WikiEditor
 				// and JS wikitext editor. So, don't flag BIG as an obsolete tag.
@@ -594,20 +592,19 @@ class Linter implements Wt2HtmlDOMProcessor {
 			$this->obsoleteTagsRE = '/^(?:' . implode( '|', $elts ) . ')$/D';
 		}
 
-		$tplLintInfo = null;
 		if ( ( empty( $dp->autoInsertedStart ) || empty( $dp->autoInsertedEnd ) ) &&
-			preg_match( $this->obsoleteTagsRE, DOMCompat::nodeName( $c ) )
+			preg_match( $this->obsoleteTagsRE, DOMUtils::nodeName( $c ) )
 		) {
 			$tplLintInfo = self::findEnclosingTemplateName( $env, $tplInfo );
 			$lintObj = [
 				'dsr' => self::findLintDSR( $tplLintInfo, $tplInfo, $dp->dsr ?? null ),
 				'templateInfo' => $tplLintInfo,
-				'params' => [ 'name' => DOMCompat::nodeName( $c ) ],
+				'params' => [ 'name' => DOMUtils::nodeName( $c ) ],
 			];
 			$env->recordLint( 'obsolete-tag', $lintObj );
 		}
 
-		if ( DOMCompat::nodeName( $c ) === 'font' && $c->hasAttribute( 'color' ) ) {
+		if ( DOMUtils::nodeName( $c ) === 'font' && $c->hasAttribute( 'color' ) ) {
 			/* ----------------------------------------------------------
 			 * Tidy migrates <font> into the link in these cases
 			 *     <font>[[Foo]]</font>
@@ -635,7 +632,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 			$tidyFontBug = $c->firstChild !== null;
 			$haveLink = false;
 			for ( $n = $c->firstChild;  $n;  $n = $n->nextSibling ) {
-				$nodeName = DOMCompat::nodeName( $n );
+				$nodeName = DOMUtils::nodeName( $n );
 				if ( $nodeName !== 'a' &&
 					!WTUtils::isRenderingTransparentNode( $n ) &&
 					!WTUtils::isTplMarkerMeta( $n )
@@ -723,9 +720,9 @@ class Linter implements Wt2HtmlDOMProcessor {
 	private function lintDeletableTableTag(
 		Env $env, Node $c, DataParsoid $dp, ?stdClass $tplInfo
 	): void {
-		if ( DOMCompat::nodeName( $c ) === 'table' ) {
+		if ( DOMUtils::nodeName( $c ) === 'table' ) {
 			$prev = DiffDOMUtils::previousNonSepSibling( $c );
-			if ( $prev instanceof Element && DOMCompat::nodeName( $prev ) === 'table' &&
+			if ( $prev instanceof Element && DOMUtils::nodeName( $prev ) === 'table' &&
 				!empty( DOMDataUtils::getDataParsoid( $prev )->autoInsertedEnd )
 			) {
 				$tplLintInfo = self::findEnclosingTemplateName( $env, $tplInfo );
@@ -737,7 +734,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 						// Identify the dsr-span of the opening tag
 						// of the table that needs to be deleted
 						$x = $nodeDSR === null ? null : ( clone $nodeDSR );
-						if ( !empty( $x->openWidth ) ) {
+						if ( $x->openWidth ?? 0 ) {
 							$x->end = $x->innerStart();
 							$x->openWidth = 0;
 							$x->closeWidth = 0;
@@ -801,7 +798,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 			$this->hasNoWrapCSS( $node )
 		) {
 			$p = $this->findMatchingChild( $node, static function ( $e ) {
-				return DOMCompat::nodeName( $e ) === 'p';
+				return DOMUtils::nodeName( $e ) === 'p';
 			} );
 			if ( $p ) {
 				$tplLintInfo = self::findEnclosingTemplateName( $env, $tplInfo );
@@ -809,8 +806,8 @@ class Linter implements Wt2HtmlDOMProcessor {
 					'dsr' => self::findLintDSR( $tplLintInfo, $tplInfo, $dp->dsr ?? null ),
 					'templateInfo' => $tplLintInfo,
 					'params' => [
-						'root' => DOMCompat::nodeName( $node->parentNode ),
-						'child' => DOMCompat::nodeName( $node ),
+						'root' => DOMUtils::nodeName( $node->parentNode ),
+						'child' => DOMUtils::nodeName( $node ),
 					]
 				];
 				$env->recordLint( 'pwrap-bug-workaround', $lintObj );
@@ -826,12 +823,12 @@ class Linter implements Wt2HtmlDOMProcessor {
 	private function lintMiscTidyReplacementIssues(
 		Env $env, Element $node, DataParsoid $dp, ?stdClass $tplInfo
 	): void {
-		if ( DOMCompat::nodeName( $node ) !== 'span' ) {
+		if ( DOMUtils::nodeName( $node ) !== 'span' ) {
 			return;
 		}
 
 		$fc = DiffDOMUtils::firstNonSepChild( $node );
-		if ( !$fc instanceof Element || DOMCompat::nodeName( $fc ) !== 'div' ) {
+		if ( !$fc instanceof Element || DOMUtils::nodeName( $fc ) !== 'div' ) {
 			return;
 		}
 
@@ -874,7 +871,6 @@ class Linter implements Wt2HtmlDOMProcessor {
 		// If so, editors would need to edit this run of nodes to introduce
 		// whitespace breaks as necessary so that HTML5 browsers get that
 		// same opportunity when Tidy is removed.
-		$s = null;
 		$nowrapNodes = [];
 		'@phan-var array<array{node:Node,tidybug:bool,hasLeadingWS:bool}> $nowrapNodes';
 		$startNode = $node;
@@ -883,7 +879,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 
 		// <br>, <wbr>, <hr> break a line
 		while ( $node && !DOMUtils::isRemexBlockNode( $node ) &&
-			!in_array( DOMCompat::nodeName( $node ), [ 'hr', 'br', 'wbr' ], true )
+			!in_array( DOMUtils::nodeName( $node ), [ 'hr', 'br', 'wbr' ], true )
 		) {
 			if ( $node instanceof Text || !$this->hasNoWrapCSS( $node ) ) {
 				// No CSS property that affects whitespace.
@@ -941,7 +937,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 			}
 		}
 
-		$markProcessedNodes = static function () use ( &$nowrapNodes ) { // Helper
+		$markProcessedNodes = static function () use ( &$nowrapNodes ): void { // Helper
 			foreach ( $nowrapNodes as $o ) {
 				// Phan fails at applying the instanceof type restriction to the array member when analyzing the
 				// following call, but is fine when it's copied to a local variable.
@@ -1000,8 +996,8 @@ class Linter implements Wt2HtmlDOMProcessor {
 					),
 					'templateInfo' => $tplLintInfo,
 					'params' => [
-						'node' => DOMCompat::nodeName( $o['node'] ),
-						'sibling' => DOMCompat::nodeName( $o['node']->nextSibling )
+						'node' => DOMUtils::nodeName( $o['node'] ),
+						'sibling' => DOMUtils::nodeName( $o['node']->nextSibling )
 					]
 				];
 
@@ -1095,9 +1091,8 @@ class Linter implements Wt2HtmlDOMProcessor {
 	private function lintMultilineHtmlTableInList(
 		Env $env, Element $node, DataParsoid $dp, ?stdClass $tplInfo
 	): void {
-		$li = null;
 		if ( !WTUtils::isLiteralHTMLNode( $node ) ||
-			DOMCompat::nodeName( $node ) !== 'table' ||
+			DOMUtils::nodeName( $node ) !== 'table' ||
 			// phpcs:ignore Generic.CodeAnalysis.AssignmentInCondition.Found
 			!( $li = $this->getWikitextListItemAncestor( $node ) ) ||
 			!str_contains( DOMCompat::getOuterHTML( $node ), "\n" )
@@ -1114,7 +1109,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 			'templateInfo' => $tplLintInfo,
 			'params' => [
 				'name' => 'table',
-				'ancestorName' => DOMCompat::nodeName( $li ),
+				'ancestorName' => DOMUtils::nodeName( $li ),
 			],
 		];
 		$env->recordLint( 'multiline-html-table-in-list', $lintObj );
@@ -1135,7 +1130,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 		Env $env, Element $node, DataParsoid $dp, ?stdClass $tplInfo
 	): void {
 		if (
-			DOMCompat::nodeName( $node ) === 'a' &&
+			DOMUtils::nodeName( $node ) === 'a' &&
 			DOMUtils::hasRel( $node, "mw:ExtLink" ) &&
 			// Images in extlinks will end up with broken up extlinks inside the
 			// <figure> DOM. Those have 'misnested' flag set on them. Ignore those.
@@ -1155,8 +1150,8 @@ class Linter implements Wt2HtmlDOMProcessor {
 			if ( !$lintError ) {
 				DOMUtils::visitDOM( $node, static function ( $element ) use ( &$lintError ) {
 					if ( $element instanceof Element &&
-						( DOMCompat::nodeName( $element ) === 'audio' ||
-							DOMCompat::nodeName( $element ) === 'video' )
+						( DOMUtils::nodeName( $element ) === 'audio' ||
+							DOMUtils::nodeName( $element ) === 'video' )
 					) {
 						$lintError = true;
 					}
@@ -1213,7 +1208,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 	private function lintLargeTables(
 		Env $env, Element $node, DataParsoid $dp, ?stdClass $tplInfo
 	): void {
-		if ( DOMCompat::nodeName( $node ) !== 'table' ) {
+		if ( DOMUtils::nodeName( $node ) !== 'table' ) {
 			return;
 		}
 
@@ -1286,72 +1281,42 @@ class Linter implements Wt2HtmlDOMProcessor {
 	}
 
 	/**
-	 * Lint for missing image alt text
+	 * Lint ids in the page for:
 	 *
-	 * Linter category: `missing-image-alt-text`
-	 */
-	private function lintMissingAltText(
-		Env $env, Element $c, DataParsoid $dp, ?stdClass $tplInfo
-	): void {
-		if ( !WTUtils::isGeneratedFigure( $c ) ) {
-			return;
-		}
-
-		// Extract the media element in its standard place
-		$media = $c->firstChild->firstChild ?? null;
-		if ( !( $media instanceof Element ) || DOMCompat::nodeName( $media ) !== 'img' ) {
-			// Videos and such are handled differently; check only
-			// simple image output for alt text.
-			return;
-		}
-
-		if ( $media->hasAttribute( 'alt' ) ) {
-			// Present and accounted for, either via explicit markup
-			// or filling in from an inline caption or other future
-			// source.
-			//
-			// Note that an explicit empty alt text will be counted
-			// as present, as this may be done deliberately for
-			// spacer images or similar.
-			return;
-		}
-
-		// Follow the parent tree looking for aria-hidden=true or equivalent roles
-		for ( $node = $media; $node->parentNode; $node = $node->parentNode ) {
-			$hidden = strtolower( DOMCompat::getAttribute( $node, 'aria-hidden' ) ?? '' );
-			$role = strtolower( DOMCompat::getAttribute( $node, 'role' ) ?? '' );
-			if ( $hidden === 'true'
-				|| $role === 'presentation'
-				|| $role === 'none' ) {
-				// This entire subtree is excluded from the accessibility tree.
-				return;
-			}
-		}
-
-		$resource = DOMCompat::getAttribute( $media, 'resource' ) ?? '';
-		$file = basename( urldecode( $resource ) );
-
-		$tplLintInfo = self::findEnclosingTemplateName( $env, $tplInfo );
-		$lintObj = [
-			'dsr' => self::findLintDSR( $tplLintInfo, $tplInfo, $dp->dsr ?? null ),
-			'templateInfo' => $tplLintInfo,
-			'params' => [
-				'file' => $file,
-			]
-		];
-		$env->recordLint( 'missing-image-alt-text', $lintObj );
-	}
-
-	/**
-	 * Lint duplicate ids in the page
+	 * - Duplicate ids
+	 * - Empty headings
 	 *
-	 * Linter category: `duplicate-ids`
+	 * Linter category: `duplicate-ids`, `empty-heading`
 	 */
-	private function lintDuplicateIds(
+	private function lintIds(
 		Env $env, Element $node, DataParsoid $dp, ?stdClass $tplInfo
-	) {
+	): void {
 		$id = DOMCompat::getAttribute( $node, 'id' );
-		if ( $id === null ) {
+
+		if ( DOMUtils::isHeading( $node ) ) {
+			// FIXME: Should we consider WrapSectionState::shouldOmitFromTOC in this
+			// analysis, and I guess when assigning them as well?
+			if ( $id === null || $id === '' ) {
+				$tplLintInfo = self::findEnclosingTemplateName( $env, $tplInfo );
+				$lintObj = [
+					'dsr' => self::findLintDSR(
+						$tplLintInfo, $tplInfo, $dp->dsr ?? null
+					),
+					'templateInfo' => $tplLintInfo,
+				];
+				$env->recordLint( 'empty-heading', $lintObj );
+			}
+
+			// Heading ids are deduplicated, don't bother linting them
+			return;
+		}
+
+		if ( WTUtils::isFallbackIdSpan( $node ) ) {
+			// Fallback ids are deduplicated, don't bother linting them
+			return;
+		}
+
+		if ( $id === null || $id === '' ) {
 			return;
 		}
 		if ( !isset( $this->seenIds[$id] ) ) {
@@ -1367,6 +1332,67 @@ class Linter implements Wt2HtmlDOMProcessor {
 			'params' => [ 'id' => $id ],
 		];
 		$env->recordLint( 'duplicate-ids', $lintObj );
+	}
+
+	private function lintTemplateInsideLink(
+		Env $env, Element $node, DataParsoid $dp, ?stdClass $tplInfo
+	): void {
+		if ( DOMUtils::nodeName( $node ) !== 'a' ) {
+			return;
+		}
+
+		$linkContainsTemplate = $dp->getTemp()->linkContainsTemplate ?? null;
+		if ( $linkContainsTemplate === true ) {
+			$env->getSiteConfig()->incrementCounter(
+				'extlink_contains_template_total',
+				[ 'wiki' => $env->getSiteConfig()->iwp() ]
+			);
+
+			if ( self::$enableTemplateInsideLink ) {
+				$tplLintInfo = self::findEnclosingTemplateName( $env, $tplInfo );
+				$lintObj = [
+					'dsr' => self::findLintDSR(
+						$tplLintInfo,
+						$tplInfo,
+						$dp->dsr ?? null
+					),
+					'templateInfo' => $tplLintInfo
+				];
+				$env->recordLint( 'extlink-contains-template', $lintObj );
+			}
+		}
+	}
+
+	private function lintTemplateArgInExtensionTag(
+		Env $env, Element $node, DataParsoid $dp, ?stdClass $tplInfo
+	): void {
+		if (
+			// disabled in template namespace
+			$env->getContextTitle()->inNamespace( $env->getSiteConfig()->canonicalNamespaceId( 'template' ) )
+			|| !WTUtils::isExtensionOutputtingCoreMwDomSpec( $node, $env )
+		) {
+			return;
+		}
+
+		if ( !isset( $dp->src ) ) {
+			$env->log( 'warn', 'Expected src for node', WTUtils::getExtTagName( $node ) );
+			return;
+		}
+
+		$matches = [];
+		$wikitext = preg_replace( '#<nowiki>(?:(?!</nowiki>).)*</nowiki>#', '', $dp->src );
+		if ( preg_match_all( '#{{{(?:(?!}}}).)*}}}#', $wikitext, $matches ) > 0 ) {
+			$tplLintInfo = self::findEnclosingTemplateName( $env, $tplInfo );
+			$lintObj = [
+				'dsr' => self::findLintDSR( $tplLintInfo, $tplInfo, $dp->dsr ?? null ),
+				'templateInfo' => $tplLintInfo,
+				'params' => [
+					'ext-name' => WTUtils::getExtTagName( $node ),
+					'details' => $matches[0],
+				]
+			];
+			$env->recordLint( 'template-arg-in-extension-tag', $lintObj );
+		}
 	}
 
 	/**
@@ -1388,8 +1414,9 @@ class Linter implements Wt2HtmlDOMProcessor {
 		$this->lintLargeTables( $env, $node, $dp, $tplInfo );
 		$this->lintNightModeUnawareBackgroundColor( $env, $node, $dp, $tplInfo );
 		$this->lintFostered( $env, $node, $dp, $tplInfo );
-		$this->lintMissingAltText( $env, $node, $dp, $tplInfo );
-		$this->lintDuplicateIds( $env, $node, $dp, $tplInfo );
+		$this->lintIds( $env, $node, $dp, $tplInfo );
+		$this->lintTemplateInsideLink( $env, $node, $dp, $tplInfo );
+		$this->lintTemplateArgInExtensionTag( $env, $node, $dp, $tplInfo );
 	}
 
 	/**
@@ -1439,7 +1466,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 					function ( $extRootNode ) use ( $env, $tplInfo ) {
 						$this->findLints(
 							$extRootNode, $env,
-							empty( $tplInfo->isTemplated ) ? null : $tplInfo
+							( $tplInfo->isTemplated ?? false ) ? $tplInfo : null
 						);
 					}
 				);
@@ -1449,7 +1476,7 @@ class Linter implements Wt2HtmlDOMProcessor {
 			}
 
 			// Default node handler
-			if ( $handled === false ) {
+			if ( !$handled ) {
 				// Lint this node
 				$this->logWikitextFixups( $node, $env, $tplInfo );
 
@@ -1479,18 +1506,14 @@ class Linter implements Wt2HtmlDOMProcessor {
 		// Track time spent linting so we can evaluate benefits
 		// of migrating this code off the critical path to its own
 		// post processor.
-		$metrics = $env->getSiteConfig()->metrics();
-		$timer = null;
-		if ( $metrics ) {
-			$timer = Timing::start( $metrics );
-		}
+		$siteConfig = $env->getSiteConfig();
+		$timer = Timing::start( $siteConfig );
 
-		$this->findLints( $root, $env );
+		// Pass in pipeline tplInfo for when we're linting embedded docs
+		$this->findLints( $root, $env, $options['tplInfo'] );
 		$this->postProcessLints( $env->getLints(), $env );
 
-		if ( $metrics ) {
-			$timer->end( "linting" );
-		}
+		$timer->end( "linting", "linting", [] );
 	}
 
 }

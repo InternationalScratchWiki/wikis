@@ -2,33 +2,19 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use LocalisationCache;
 use MediaWiki\Language\Language;
-use MediaWiki\Languages\LanguageFactory;
-use MediaWiki\Languages\LanguageNameUtils;
-use MediaWiki\Pager\AllMessagesTablePager;
+use MediaWiki\Language\LanguageFactory;
+use MediaWiki\Language\LanguageNameUtils;
+use MediaWiki\Language\LocalisationCache;
+use MediaWiki\Language\MessageCache;
+use MediaWiki\Specials\Pager\AllMessagesTablePager;
 use MediaWiki\Title\Title;
-use MessageCache;
 use Wikimedia\ParamValidator\ParamValidator;
 
 /**
@@ -38,27 +24,16 @@ use Wikimedia\ParamValidator\ParamValidator;
  */
 class ApiQueryAllMessages extends ApiQueryBase {
 
-	private Language $contentLanguage;
-	private LanguageFactory $languageFactory;
-	private LanguageNameUtils $languageNameUtils;
-	private LocalisationCache $localisationCache;
-	private MessageCache $messageCache;
-
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
-		Language $contentLanguage,
-		LanguageFactory $languageFactory,
-		LanguageNameUtils $languageNameUtils,
-		LocalisationCache $localisationCache,
-		MessageCache $messageCache
+		private readonly Language $contentLanguage,
+		private readonly LanguageFactory $languageFactory,
+		private readonly LanguageNameUtils $languageNameUtils,
+		private readonly LocalisationCache $localisationCache,
+		private readonly MessageCache $messageCache,
 	) {
 		parent::__construct( $query, $moduleName, 'am' );
-		$this->contentLanguage = $contentLanguage;
-		$this->languageFactory = $languageFactory;
-		$this->languageNameUtils = $languageNameUtils;
-		$this->localisationCache = $localisationCache;
-		$this->messageCache = $messageCache;
 	}
 
 	public function execute() {
@@ -139,7 +114,7 @@ class ApiQueryAllMessages extends ApiQueryBase {
 		if ( $customiseFilterEnabled ) {
 			$customisedMessages = AllMessagesTablePager::getCustomisedStatuses(
 				array_map(
-					[ $langObj, 'ucfirst' ],
+					$langObj->ucfirst( ... ),
 					$messages_target
 				),
 				$langObj->getCode(),
@@ -167,7 +142,7 @@ class ApiQueryAllMessages extends ApiQueryBase {
 			if ( !$skip ) {
 				$a = [
 					'name' => $message,
-					'normalizedname' => MessageCache::normalizeKey( $message ),
+					'normalizedname' => $this->messageCache->normalizeKey( $message ),
 				];
 
 				$args = [];
@@ -222,6 +197,7 @@ class ApiQueryAllMessages extends ApiQueryBase {
 		$result->addIndexedTagName( [ 'query', $this->getModuleName() ], 'message' );
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		if ( $params['lang'] === null ) {
 			// Language not specified, will be fetched from preferences
@@ -235,6 +211,7 @@ class ApiQueryAllMessages extends ApiQueryBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'messages' => [
@@ -271,6 +248,7 @@ class ApiQueryAllMessages extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&meta=allmessages&amprefix=ipb-'
@@ -280,6 +258,7 @@ class ApiQueryAllMessages extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Allmessages';
 	}

@@ -1,27 +1,15 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use MediaWiki\Cache\LinkBatchFactory;
 use MediaWiki\Content\IContentHandlerFactory;
+use MediaWiki\Deferred\LinksUpdate\ImageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\PageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\TemplateLinksTable;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\Linker\LinksMigration;
@@ -29,13 +17,13 @@ use MediaWiki\Linker\LinkTarget;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Message\Message;
 use MediaWiki\Navigation\PagerNavigationBuilder;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\Page\PageIdentity;
+use MediaWiki\Search\SearchEngineFactory;
 use MediaWiki\SpecialPage\FormSpecialPage;
 use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleFactory;
-use MediaWiki\Xml\Xml;
-use SearchEngineFactory;
 use stdClass;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IReadableDatabase;
@@ -57,43 +45,23 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 	 * the form is processed (or if no form was submitted).
 	 */
 	private array $formData;
-	private IConnectionProvider $dbProvider;
-	private LinkBatchFactory $linkBatchFactory;
-	private IContentHandlerFactory $contentHandlerFactory;
-	private SearchEngineFactory $searchEngineFactory;
-	private NamespaceInfo $namespaceInfo;
-	private TitleFactory $titleFactory;
-	private LinksMigration $linksMigration;
 
 	private const LIMITS = [ 20, 50, 100, 250, 500 ];
 
-	/**
-	 * @param IConnectionProvider $dbProvider
-	 * @param LinkBatchFactory $linkBatchFactory
-	 * @param IContentHandlerFactory $contentHandlerFactory
-	 * @param SearchEngineFactory $searchEngineFactory
-	 * @param NamespaceInfo $namespaceInfo
-	 * @param TitleFactory $titleFactory
-	 * @param LinksMigration $linksMigration
-	 */
 	public function __construct(
-		IConnectionProvider $dbProvider,
-		LinkBatchFactory $linkBatchFactory,
-		IContentHandlerFactory $contentHandlerFactory,
-		SearchEngineFactory $searchEngineFactory,
-		NamespaceInfo $namespaceInfo,
-		TitleFactory $titleFactory,
-		LinksMigration $linksMigration
+		private readonly IConnectionProvider $dbProvider,
+		private readonly LinkBatchFactory $linkBatchFactory,
+		private readonly IContentHandlerFactory $contentHandlerFactory,
+		private readonly SearchEngineFactory $searchEngineFactory,
+		private readonly NamespaceInfo $namespaceInfo,
+		private readonly TitleFactory $titleFactory,
+		private readonly LinksMigration $linksMigration
 	) {
 		parent::__construct( 'Whatlinkshere' );
-		$this->mIncludable = true;
-		$this->dbProvider = $dbProvider;
-		$this->linkBatchFactory = $linkBatchFactory;
-		$this->contentHandlerFactory = $contentHandlerFactory;
-		$this->searchEngineFactory = $searchEngineFactory;
-		$this->namespaceInfo = $namespaceInfo;
-		$this->titleFactory = $titleFactory;
-		$this->linksMigration = $linksMigration;
+	}
+
+	public function isIncludable(): bool {
+		return true;
 	}
 
 	/**
@@ -143,7 +111,7 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 	 * @return array
 	 */
 	private function parseOffsetAndDir(): array {
-		$from = $this->formData['from'];
+		$from = (int)$this->formData['from'];
 
 		if ( $from ) {
 			$dir = 'next';
@@ -208,13 +176,10 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 		];
 		$conds['pagelinks'] = $this->linksMigration->getLinksConditions( 'pagelinks', $target );
 		$conds['templatelinks'] = $this->linksMigration->getLinksConditions( 'templatelinks', $target );
-		$conds['imagelinks'] = [
-			'il_to' => $target->getDBkey(),
-		];
+		$conds['imagelinks'] = $this->linksMigration->getLinksConditions( 'imagelinks', $target );
 
 		$namespace = $this->formData['namespace'];
 		if ( $namespace !== '' ) {
-			$namespace = intval( $this->formData['namespace'] );
 			$invert = $this->formData['invert'];
 			if ( $invert ) {
 				// Select all namespaces except for the specified one.
@@ -311,15 +276,27 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 		}
 
 		if ( !$hidelinks ) {
-			$plRes = $queryFunc( $dbr, 'pagelinks', 'pl_from' );
+			$plRes = $queryFunc(
+				$this->dbProvider->getReplicaDatabase( PageLinksTable::VIRTUAL_DOMAIN ),
+				'pagelinks',
+				'pl_from'
+			);
 		}
 
 		if ( !$hidetrans ) {
-			$tlRes = $queryFunc( $dbr, 'templatelinks', 'tl_from' );
+			$tlRes = $queryFunc(
+				$this->dbProvider->getReplicaDatabase( TemplateLinksTable::VIRTUAL_DOMAIN ),
+				'templatelinks',
+				'tl_from'
+			);
 		}
 
 		if ( !$hideimages ) {
-			$ilRes = $queryFunc( $dbr, 'imagelinks', 'il_from' );
+			$ilRes = $queryFunc(
+				$this->dbProvider->getReplicaDatabase( ImageLinksTable::VIRTUAL_DOMAIN ),
+				'imagelinks',
+				'il_from'
+			);
 		}
 
 		// @phan-suppress-next-line PhanPossiblyUndeclaredVariable $rdRes is declared when fetching redirs
@@ -334,7 +311,7 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 			if ( $level == 0 && !$this->including() ) {
 				if ( $hidelinks || $hidetrans || $hideredirs ) {
 					$msgKey = 'nolinkshere-filter';
-				} elseif ( is_int( $namespace ) ) {
+				} elseif ( $namespace !== '' ) {
 					$msgKey = 'nolinkshere-ns';
 				} else {
 					$msgKey = 'nolinkshere';
@@ -395,15 +372,10 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 		}
 
 		// Sort by namespace + page ID, changing the keys to 0-based indices
-		usort( $rows, static function ( $rowA, $rowB ) {
-			if ( $rowA->page_namespace !== $rowB->page_namespace ) {
-				return $rowA->page_namespace < $rowB->page_namespace ? -1 : 1;
-			}
-			if ( $rowA->page_id !== $rowB->page_id ) {
-				return $rowA->page_id < $rowB->page_id ? -1 : 1;
-			}
-			return 0;
-		} );
+		usort( $rows, static fn ( $rowA, $rowB ) =>
+			$rowA->page_namespace <=> $rowB->page_namespace ?:
+			$rowA->page_id <=> $rowB->page_id
+		);
 
 		$numRows = count( $rows );
 
@@ -445,9 +417,8 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 			}
 		}
 
-		// use LinkBatch to make sure, that all required data (associated with Titles)
-		// is loaded in one query
-		$lb = $this->linkBatchFactory->newLinkBatch();
+		// Optimization: Batch preload all Title data in one query
+		$lb = $this->linkBatchFactory->newLinkBatch()->setCaller( __METHOD__ );
 		foreach ( $rows as $row ) {
 			$lb->add( $row->page_namespace, $row->page_title );
 		}
@@ -483,7 +454,7 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 					$nt,
 					$this->getConfig()->get( MainConfigNames::MaxRedirectLinksRetrieved )
 				);
-				$out->addHTML( Xml::closeElement( 'li' ) );
+				$out->addHTML( Html::closeElement( 'li' ) );
 			} else {
 				$out->addHTML( $this->listItem( $row, $nt, $target ) );
 			}
@@ -492,20 +463,19 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 		$out->addHTML( $this->listEnd() );
 
 		if ( $level == 0 && !$this->including() ) {
-			// @phan-suppress-next-next-line PhanPossiblyUndeclaredVariable $prevnext is defined with $level is 0
-			// @phan-suppress-next-line PhanTypeMismatchArgumentNullable prevnext is set when used
+			// @phan-suppress-next-line PhanPossiblyUndeclaredVariable $prevnext is defined with $level is 0
 			$out->addHTML( $prevnext );
 		}
 	}
 
-	protected function listStart( $level ) {
-		return Xml::openElement( 'ul', ( $level ? [] : [ 'id' => 'mw-whatlinkshere-list' ] ) );
+	protected function listStart( int $level ): string {
+		return Html::openElement( 'ul', ( $level ? [] : [ 'id' => 'mw-whatlinkshere-list' ] ) );
 	}
 
-	private function listItem( stdClass $row, PageIdentity $nt, LinkTarget $target, bool $notClose = false ) {
+	private function listItem( stdClass $row, PageIdentity $nt, LinkTarget $target, bool $notClose = false ): string {
 		$legacyTitle = $this->titleFactory->newFromPageIdentity( $nt );
 
-		if ( $row->rd_from ) {
+		if ( $row->rd_from || $row->page_is_redirect ) {
 			$query = [ 'redirect' => 'no' ];
 		} else {
 			$query = [];
@@ -559,15 +529,15 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 		);
 
 		return $notClose ?
-			Xml::openElement( 'li' ) . "$link $propsText $wlh\n" :
-			Xml::tags( 'li', null, "$link $propsText $wlh" ) . "\n";
+			Html::openElement( 'li' ) . "$link $propsText $wlh\n" :
+			Html::rawElement( 'li', [], "$link $propsText $wlh" ) . "\n";
 	}
 
-	protected function listEnd() {
-		return Xml::closeElement( 'ul' );
+	protected function listEnd(): string {
+		return Html::closeElement( 'ul' );
 	}
 
-	protected function wlhLink( Title $target, $text, $editText ) {
+	protected function wlhLink( Title $target, string $text, string $editText ): string {
 		static $title = null;
 		$title ??= $this->getPageTitle();
 
@@ -603,7 +573,13 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 		return $this->getLanguage()->pipeList( $links );
 	}
 
-	private function getPrevNext( $prevNamespace, $prevPageId, $nextNamespace, $nextPageId ) {
+	/**
+	 * @param int|false $prevNamespace
+	 * @param int|false $prevPageId
+	 * @param int|false $nextNamespace
+	 * @param int|false $nextPageId
+	 */
+	private function getPrevNext( $prevNamespace, $prevPageId, $nextNamespace, $nextPageId ): string {
 		$navBuilder = new PagerNavigationBuilder( $this->getContext() );
 
 		$navBuilder
@@ -613,7 +589,7 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 				array_diff_key(
 					array_filter(
 						$this->formData,
-						fn ( $value ) => $value !== null && $value !== '' && $value !== false
+						static fn ( $value ) => $value !== null && $value !== '' && $value !== false
 					),
 					[ 'target' => null, 'from' => null ]
 				)
@@ -634,6 +610,7 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 		return $navBuilder->getHtml();
 	}
 
+	/** @inheritDoc */
 	protected function getFormFields() {
 		$this->addHelpLink( 'Help:What links here' );
 		$this->getOutput()->addModuleStyles( 'mediawiki.special' );
@@ -654,6 +631,9 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 				'label-message' => 'namespace',
 				'all' => '',
 				'default' => '',
+				'filter-callback' => static function ( $value ) {
+					return $value !== '' ? intval( $value ) : '';
+				},
 				'in-user-lang' => true,
 				'section' => 'whatlinkshere-ns',
 			],
@@ -733,23 +713,28 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 			->setSubmitTextMsg( 'whatlinkshere-submit' );
 	}
 
+	/** @inheritDoc */
 	protected function getShowAlways() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	protected function getSubpageField() {
 		return 'target';
 	}
 
+	/** @inheritDoc */
 	public function onSubmit( array $data ) {
 		$this->formData = $data;
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function requiresPost() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function getDisplayFormat() {
 		return 'ooui';
 	}
@@ -766,13 +751,16 @@ class SpecialWhatLinksHere extends FormSpecialPage {
 		return $this->prefixSearchString( $search, $limit, $offset, $this->searchEngineFactory );
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'pagetools';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialWhatLinksHere::class, 'SpecialWhatLinksHere' );
+// @codeCoverageIgnoreEnd

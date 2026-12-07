@@ -3,21 +3,7 @@
 /**
  * Copyright 2014
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -36,8 +22,8 @@ use Wikimedia\Services\SalvageableService;
 class ConfigFactory implements SalvageableService {
 
 	/**
-	 * Map of config name => callback
-	 * @var array
+	 * Map of config name => Config or callback
+	 * @var (Config|callable)[]
 	 */
 	protected $factoryFunctions = [];
 
@@ -133,10 +119,11 @@ class ConfigFactory implements SalvageableService {
 				throw new ConfigException( "No registered builder available for $name." );
 			}
 
-			if ( $this->factoryFunctions[$key] instanceof Config ) {
-				$conf = $this->factoryFunctions[$key];
+			$factory = $this->factoryFunctions[$key];
+			if ( is_callable( $factory ) ) {
+				$conf = $factory( $this );
 			} else {
-				$conf = call_user_func( $this->factoryFunctions[$key], $this );
+				$conf = $factory;
 			}
 
 			if ( $conf instanceof Config ) {

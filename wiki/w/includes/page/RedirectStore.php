@@ -1,33 +1,20 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author Derick Alangi
  */
 
 namespace MediaWiki\Page;
 
-use MapCacheLRU;
+use MediaWiki\DB\WriteDuplicator;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleParser;
 use MediaWiki\Title\TitleValue;
 use Psr\Log\LoggerInterface;
-use RepoGroup;
+use Wikimedia\ObjectCache\MapCacheLRU;
 use Wikimedia\Rdbms\IConnectionProvider;
 
 /**
@@ -37,26 +24,30 @@ use Wikimedia\Rdbms\IConnectionProvider;
  * @since 1.38
  */
 class RedirectStore implements RedirectLookup {
-	private IConnectionProvider $connectionProvider;
+	private IConnectionProvider $dbProvider;
 	private PageLookup $pageLookup;
 	private TitleParser $titleParser;
 	private RepoGroup $repoGroup;
 	private LoggerInterface $logger;
 	private MapCacheLRU $procCache;
+	private WriteDuplicator $linkWriteDuplicator;
 
 	public function __construct(
-		IConnectionProvider $connectionProvider,
+		IConnectionProvider $dbProvider,
 		PageLookup $pageLookup,
 		TitleParser $titleParser,
 		RepoGroup $repoGroup,
-		LoggerInterface $logger
+		LoggerInterface $logger,
+		WriteDuplicator $linkWriteDuplicator
 	) {
-		$this->connectionProvider = $connectionProvider;
+		$this->dbProvider = $dbProvider;
 		$this->pageLookup = $pageLookup;
 		$this->titleParser = $titleParser;
 		$this->repoGroup = $repoGroup;
 		$this->logger = $logger;
-		$this->procCache = new MapCacheLRU( 16 );
+		$this->linkWriteDuplicator = $linkWriteDuplicator;
+		// Must be 500+ for QueryPage and Pager uses to be effective
+		$this->procCache = new MapCacheLRU( 1_000 );
 	}
 
 	public function getRedirectTarget( PageIdentity $page ): ?LinkTarget {
@@ -89,7 +80,7 @@ class RedirectStore implements RedirectLookup {
 			return null;
 		}
 
-		$dbr = $this->connectionProvider->getReplicaDatabase();
+		$dbr = $this->dbProvider->getReplicaDatabase();
 		$row = $dbr->newSelectQueryBuilder()
 			->select( [ 'rd_namespace', 'rd_title', 'rd_fragment', 'rd_interwiki' ] )
 			->from( 'redirect' )
@@ -150,11 +141,11 @@ class RedirectStore implements RedirectLookup {
 				return false;
 			}
 
-			$dbw = $this->connectionProvider->getPrimaryDatabase();
+			$dbw = $this->dbProvider->getPrimaryDatabase();
 			$dbw->startAtomic( __METHOD__ );
 
 			$truncatedFragment = self::truncateFragment( $rt->getFragment() );
-			$dbw->newInsertQueryBuilder()
+			$queryBuilder = $dbw->newInsertQueryBuilder()
 				->insertInto( 'redirect' )
 				->row( [
 					'rd_from' => $page->getId(),
@@ -171,10 +162,11 @@ class RedirectStore implements RedirectLookup {
 					'rd_fragment' => $truncatedFragment,
 					'rd_interwiki' => $rt->getInterwiki(),
 				] )
-				->caller( __METHOD__ )
-				->execute();
-
+				->caller( __METHOD__ );
+			$queryBuilder->execute();
 			$dbw->endAtomic( __METHOD__ );
+
+			$this->linkWriteDuplicator->duplicate( $queryBuilder );
 
 			$this->procCache->set(
 				$cacheKey,
@@ -186,13 +178,15 @@ class RedirectStore implements RedirectLookup {
 				)
 			);
 		} else {
-			$dbw = $this->connectionProvider->getPrimaryDatabase();
+			$dbw = $this->dbProvider->getPrimaryDatabase();
 			// This is not a redirect, remove row from redirect table
-			$dbw->newDeleteQueryBuilder()
+			$queryBuilder = $dbw->newDeleteQueryBuilder()
 				->deleteFrom( 'redirect' )
 				->where( [ 'rd_from' => $page->getId() ] )
-				->caller( __METHOD__ )
-				->execute();
+				->caller( __METHOD__ );
+			$queryBuilder->execute();
+
+			$this->linkWriteDuplicator->duplicate( $queryBuilder );
 
 			$this->procCache->set( $cacheKey, false );
 		}

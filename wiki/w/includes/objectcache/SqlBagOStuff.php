@@ -2,32 +2,26 @@
 /**
  * Object caching using a SQL database.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Cache
  */
 
+namespace MediaWiki\ObjectCache;
+
+use Exception;
+use InvalidArgumentException;
 use MediaWiki\MediaWikiServices;
-use Wikimedia\AtEase\AtEase;
+use MediaWiki\Profiler\Profiler;
+use stdClass;
+use UnexpectedValueException;
+use Wikimedia\ArrayUtils\ArrayUtils;
 use Wikimedia\ObjectCache\MediumSpecificBagOStuff;
 use Wikimedia\Rdbms\Blob;
 use Wikimedia\Rdbms\Database;
 use Wikimedia\Rdbms\DBConnectionError;
 use Wikimedia\Rdbms\DBError;
+use Wikimedia\Rdbms\DBQueryDisconnectedError;
 use Wikimedia\Rdbms\DBQueryError;
 use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\Rdbms\ILoadBalancer;
@@ -37,6 +31,7 @@ use Wikimedia\Rdbms\SelectQueryBuilder;
 use Wikimedia\Rdbms\ServerInfo;
 use Wikimedia\ScopedCallback;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * RDBMS-based caching module
@@ -77,27 +72,22 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	protected $writeBatchSize = 100;
 	/** @var string */
 	protected $tableName = 'objectcache';
-	/** @var bool Whether multi-primary mode is enabled */
-	protected $multiPrimaryMode;
 
 	/** @var IMaintainableDatabase[] Map of (shard index => DB handle) */
 	protected $conns;
 	/** @var float[] Map of (shard index => UNIX timestamps) */
 	protected $connFailureTimes = [];
-	/** @var Exception[] Map of (shard index => Exception) */
+	/** @var DBConnectionError[] Map of (shard index => Exception) */
 	protected $connFailureErrors = [];
 
 	/** @var bool Whether zlib methods are available to PHP */
 	private $hasZlib;
 
-	/** A number of seconds well above any expected clock skew */
-	private const SAFE_CLOCK_BOUND_SEC = 15;
-	/** A number of seconds well above any expected clock skew and replication lag */
-	private const SAFE_PURGE_DELAY_SEC = 3600;
+	/** @var int Number of redundant read and writes for better consistency */
+	private $dataRedundancy;
+
 	/** Distinct string for tombstones stored in the "serialized" value column */
 	private const TOMB_SERIAL = '';
-	/** Relative seconds-to-live to use for tombstones */
-	private const TOMB_EXPTIME = -self::SAFE_CLOCK_BOUND_SEC;
 	/** How many seconds must pass before triggering a garbage collection */
 	private const GC_DELAY_SEC = 1;
 
@@ -134,7 +124,6 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	 *   - servers: string[]
 	 *   - loadBalancerCallback: A closure which provides a LoadBalancer object
 	 * 	 - dbDomain: string|false
-	 *   - multiPrimaryMode: bool
 	 *   - purgePeriod: int|float
 	 *   - purgeLimit: int
 	 *   - tableName: string
@@ -174,13 +163,14 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		$this->tableName = $params['tableName'] ?? $this->tableName;
 		$this->numTableShards = intval( $params['shards'] ?? $this->numTableShards );
 		$this->writeBatchSize = intval( $params['writeBatchSize'] ?? $this->writeBatchSize );
-		$this->multiPrimaryMode = $params['multiPrimaryMode'] ?? false;
+		$this->dataRedundancy = min( intval( $params['dataRedundancy'] ?? 1 ), count( $this->serverTags ) );
 
 		$this->attrMap[self::ATTR_DURABILITY] = self::QOS_DURABILITY_RDBMS;
 
 		$this->hasZlib = extension_loaded( 'zlib' );
 	}
 
+	/** @inheritDoc */
 	protected function doGet( $key, $flags = 0, &$casToken = null ) {
 		$getToken = ( $casToken === self::PASS_BY_REF );
 		$casToken = null;
@@ -202,26 +192,29 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	protected function doSet( $key, $value, $exptime = 0, $flags = 0 ) {
 		$mtime = $this->getCurrentTime();
 
 		return $this->modifyBlobs(
-			[ $this, 'modifyTableSpecificBlobsForSet' ],
+			$this->modifyTableSpecificBlobsForSet( ... ),
 			$mtime,
 			[ $key => [ $value, $exptime ] ]
 		);
 	}
 
+	/** @inheritDoc */
 	protected function doDelete( $key, $flags = 0 ) {
 		$mtime = $this->getCurrentTime();
 
 		return $this->modifyBlobs(
-			[ $this, 'modifyTableSpecificBlobsForDelete' ],
+			$this->modifyTableSpecificBlobsForDelete( ... ),
 			$mtime,
 			[ $key => [] ]
 		);
 	}
 
+	/** @inheritDoc */
 	protected function doAdd( $key, $value, $exptime = 0, $flags = 0 ) {
 		$mtime = $this->newLockingWriteSectionModificationTimestamp( $key, $scope );
 		if ( $mtime === null ) {
@@ -230,12 +223,13 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		}
 
 		return $this->modifyBlobs(
-			[ $this, 'modifyTableSpecificBlobsForAdd' ],
+			$this->modifyTableSpecificBlobsForAdd( ... ),
 			$mtime,
 			[ $key => [ $value, $exptime ] ]
 		);
 	}
 
+	/** @inheritDoc */
 	protected function doCas( $casToken, $key, $value, $exptime = 0, $flags = 0 ) {
 		$mtime = $this->newLockingWriteSectionModificationTimestamp( $key, $scope );
 		if ( $mtime === null ) {
@@ -244,29 +238,31 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		}
 
 		return $this->modifyBlobs(
-			[ $this, 'modifyTableSpecificBlobsForCas' ],
+			$this->modifyTableSpecificBlobsForCas( ... ),
 			$mtime,
 			[ $key => [ $value, $exptime, $casToken ] ]
 		);
 	}
 
+	/** @inheritDoc */
 	protected function doChangeTTL( $key, $exptime, $flags ) {
 		$mtime = $this->getCurrentTime();
 
 		return $this->modifyBlobs(
-			[ $this, 'modifyTableSpecificBlobsForChangeTTL' ],
+			$this->modifyTableSpecificBlobsForChangeTTL( ... ),
 			$mtime,
 			[ $key => [ $exptime ] ]
 		);
 	}
 
+	/** @inheritDoc */
 	protected function doIncrWithInit( $key, $exptime, $step, $init, $flags ) {
 		$mtime = $this->getCurrentTime();
 
 		if ( $flags & self::WRITE_BACKGROUND ) {
-			$callback = [ $this, 'modifyTableSpecificBlobsForIncrInitAsync' ];
+			$callback = $this->modifyTableSpecificBlobsForIncrInitAsync( ... );
 		} else {
-			$callback = [ $this, 'modifyTableSpecificBlobsForIncrInit' ];
+			$callback = $this->modifyTableSpecificBlobsForIncrInit( ... );
 		}
 
 		$result = $this->modifyBlobs(
@@ -279,6 +275,7 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	protected function doGetMulti( array $keys, $flags = 0 ) {
 		$result = [];
 		$valueSizeByKey = [];
@@ -304,11 +301,12 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	protected function doSetMulti( array $data, $exptime = 0, $flags = 0 ) {
 		$mtime = $this->getCurrentTime();
 
 		return $this->modifyBlobs(
-			[ $this, 'modifyTableSpecificBlobsForSet' ],
+			$this->modifyTableSpecificBlobsForSet( ... ),
 			$mtime,
 			array_map(
 				static function ( $value ) use ( $exptime ) {
@@ -319,21 +317,23 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		);
 	}
 
+	/** @inheritDoc */
 	protected function doDeleteMulti( array $keys, $flags = 0 ) {
 		$mtime = $this->getCurrentTime();
 
 		return $this->modifyBlobs(
-			[ $this, 'modifyTableSpecificBlobsForDelete' ],
+			$this->modifyTableSpecificBlobsForDelete( ... ),
 			$mtime,
 			array_fill_keys( $keys, [] )
 		);
 	}
 
+	/** @inheritDoc */
 	public function doChangeTTLMulti( array $keys, $exptime, $flags = 0 ) {
 		$mtime = $this->getCurrentTime();
 
 		return $this->modifyBlobs(
-			[ $this, 'modifyTableSpecificBlobsForChangeTTL' ],
+			$this->modifyTableSpecificBlobsForChangeTTL( ... ),
 			$mtime,
 			array_fill_keys( $keys, [ $exptime ] )
 		);
@@ -371,38 +371,50 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	}
 
 	/**
-	 * Get the server index and table name for a given key
+	 * Get shard indexes to read and write from for a given key
+	 *
 	 * @param string $key
-	 * @return array (server index, table name)
+	 * @param bool $fallback Whether try to fallback to the next db
+	 * @return int[] list of shard indexes
 	 */
-	private function getKeyLocation( $key ) {
-		// Pick the same shard for sister keys
-		// Using the same hash stop as mc-router for consistency
-		if ( str_contains( $key, '|#|' ) ) {
-			$key = explode( '|#|', $key )[0];
-		}
-		if ( $this->useLB ) {
-			// LoadBalancer based configuration
-			$shardIndex = 0;
-		} else {
-			// Striped array of database servers
-			if ( count( $this->serverTags ) == 1 ) {
-				$shardIndex = 0; // short-circuit
-			} else {
-				$sortedServers = $this->serverTags;
-				ArrayUtils::consistentHashSort( $sortedServers, $key );
-				$shardIndex = array_key_first( $sortedServers );
-			}
+	private function getShardIndexesForKey( $key, $fallback = false ) {
+		if ( $this->useLB || count( $this->serverTags ) === 1 ) {
+			return [ 0 ];
 		}
 
+		// Pick the same shard for sister keys
+		// Using the same hash stop as mc-router for consistency
+		[ $key ] = explode( '|#|', $key, 2 );
+
+		$sortedServers = $this->serverTags;
+		// shuffle the servers based on hashing of the keys
+		ArrayUtils::consistentHashSort( $sortedServers, $key );
+		$shardIndexes = array_keys( $sortedServers );
+		return array_slice(
+			$shardIndexes,
+			$fallback && $this->dataRedundancy === 1 ? 1 : 0,
+			$this->dataRedundancy
+		);
+	}
+
+	/**
+	 * Get the table name for a given key
+	 * @param string $key
+	 * @return string table name
+	 */
+	private function getTableNameForKey( $key ) {
 		if ( $this->numTableShards > 1 ) {
+			// Pick the same shard for sister keys
+			// Using the same hash stop as mc-router for consistency
+			[ $key ] = explode( '|#|', $key, 2 );
+
 			$hash = hexdec( substr( md5( $key ), 0, 8 ) ) & 0x7fffffff;
 			$tableIndex = $hash % $this->numTableShards;
 		} else {
 			$tableIndex = null;
 		}
 
-		return [ $shardIndex, $this->getTableNameByShard( $tableIndex ) ];
+		return $this->getTableNameByShard( $tableIndex );
 	}
 
 	/**
@@ -423,21 +435,34 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	/**
 	 * @param string[] $keys
 	 * @param bool $getCasToken Whether to get a CAS token
-	 * @return array<string,array|null> Order-preserved map of (key => (value,expiry,token) or null)
+	 * @param bool $fallback Whether try to fallback to the next db
+	 * @return array<string,array|null> Map of (key => (value,expiry,token) or null)
 	 */
-	private function fetchBlobs( array $keys, bool $getCasToken = false ) {
+	private function fetchBlobs( array $keys, bool $getCasToken = false, $fallback = false ) {
+		if ( $fallback && count( $this->serverTags ) > 1 && $this->dataRedundancy > 1 ) {
+			// fallback doesn't work with data redundancy
+			return [];
+		}
+
 		/** @noinspection PhpUnusedLocalVariableInspection */
 		$silenceScope = $this->silenceTransactionProfiler();
 
 		// Initialize order-preserved per-key results; set values for live keys below
+		/** @var array<string,array|null> $dataByKey */
 		$dataByKey = array_fill_keys( $keys, null );
+		/** @var array<string,array<int,stdClass>> $dataByKeyAndShard */
+		$dataByKeyAndShard = [];
 
 		$readTime = (int)$this->getCurrentTime();
 		$keysByTableByShard = [];
 		foreach ( $keys as $key ) {
-			[ $shardIndex, $partitionTable ] = $this->getKeyLocation( $key );
-			$keysByTableByShard[$shardIndex][$partitionTable][] = $key;
+			$partitionTable = $this->getTableNameForKey( $key );
+			$shardIndexes = $this->getShardIndexesForKey( $key, $fallback );
+			foreach ( $shardIndexes as $shardIndex ) {
+				$keysByTableByShard[$shardIndex][$partitionTable][] = $key;
+			}
 		}
+		$fallbackResult = [];
 
 		foreach ( $keysByTableByShard as $shardIndex => $serverKeys ) {
 			try {
@@ -455,16 +480,29 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 					foreach ( $res as $row ) {
 						$row->shardIndex = $shardIndex;
 						$row->tableName = $partitionTable;
-						$dataByKey[$row->keyname] = $row;
+						$dataByKeyAndShard[$row->keyname][$shardIndex] = $row;
 					}
 				}
 			} catch ( DBError $e ) {
-				$this->handleDBError( $e, $shardIndex );
+				if ( $fallback ) {
+					$this->handleDBError( $e, $shardIndex );
+				} else {
+					$fallbackResult += $this->fetchBlobs(
+						array_merge( ...array_values( $serverKeys ) ),
+						$getCasToken,
+						true
+					);
+				}
+
 			}
 		}
-
 		foreach ( $keys as $key ) {
-			$row = $dataByKey[$key] ?? null;
+			$row = null;
+			foreach ( $dataByKeyAndShard[$key] ?? [] as $r ) {
+				if ( !$row || $r->exptime > $row->exptime ) {
+					$row = $r;
+				}
+			}
 			if ( !$row ) {
 				continue;
 			}
@@ -484,7 +522,7 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 			}
 		}
 
-		return $dataByKey;
+		return array_merge( $dataByKey, $fallbackResult );
 	}
 
 	/**
@@ -496,7 +534,8 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	 *  - Map of (key => result) [returned]
 	 * @param float $mtime UNIX modification timestamp
 	 * @param array<string,array> $argsByKey Map of (key => list of arguments)
-	 * @param array<string,mixed> &$resByKey Order-preserved map of (key => result) [returned]
+	 * @param array<string,mixed> &$resByKey Map of (key => result) [returned]
+	 * @param bool $fallback Whether try to fallback to the next db
 	 * @return bool Whether all keys were processed
 	 * @param-taint $argsByKey none
 	 */
@@ -504,8 +543,13 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		callable $tableWriteCallback,
 		float $mtime,
 		array $argsByKey,
-		&$resByKey = []
+		&$resByKey = [],
+		$fallback = false
 	) {
+		if ( $fallback && count( $this->serverTags ) > 1 && $this->dataRedundancy > 1 ) {
+			// fallback doesn't work with data redundancy
+			return false;
+		}
 		// Initialize order-preserved per-key results; callbacks mark successful results
 		$resByKey = array_fill_keys( array_keys( $argsByKey ), false );
 
@@ -514,8 +558,11 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 
 		$argsByKeyByTableByShard = [];
 		foreach ( $argsByKey as $key => $args ) {
-			[ $shardIndex, $partitionTable ] = $this->getKeyLocation( $key );
-			$argsByKeyByTableByShard[$shardIndex][$partitionTable][$key] = $args;
+			$partitionTable = $this->getTableNameForKey( $key );
+			$shardIndexes = $this->getShardIndexesForKey( $key, $fallback );
+			foreach ( $shardIndexes as $shardIndex ) {
+				$argsByKeyByTableByShard[$shardIndex][$partitionTable][$key] = $args;
+			}
 		}
 
 		$shardIndexesAffected = [];
@@ -526,8 +573,12 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 					$shardIndexesAffected[] = $shardIndex;
 					$tableWriteCallback( $db, $table, $mtime, $ptKeyArgs, $resByKey );
 				} catch ( DBError $e ) {
-					$this->handleDBError( $e, $shardIndex );
-					continue;
+					if ( $fallback ) {
+						$this->handleDBError( $e, $shardIndex );
+						continue;
+					} else {
+						$this->modifyBlobs( $tableWriteCallback, $mtime, $ptKeyArgs, $resByKey, true );
+					}
 				}
 			}
 		}
@@ -557,11 +608,6 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	/**
 	 * Set key/value pairs belonging to a partition table on the given server
 	 *
-	 * In multi-primary mode, if the current row for a key exists and has a modification token
-	 * with a greater integral UNIX timestamp than that of the provided modification timestamp,
-	 * then the write to that key will be aborted with a "false" result. Successfully modified
-	 * key rows will be assigned a new modification token using the provided timestamp.
-	 *
 	 * @param IDatabase $db Handle to the database server where the argument keys belong
 	 * @param string $ptable Name of the partition table where the argument keys belong
 	 * @param float $mtime UNIX modification timestamp
@@ -578,33 +624,21 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	) {
 		$valueSizesByKey = [];
 
-		$mt = $this->makeTimestampedModificationToken( $mtime, $db );
-
 		$rows = [];
 		foreach ( $argsByKey as $key => [ $value, $exptime ] ) {
-			$expiry = $this->makeNewKeyExpiry( $exptime, (int)$mtime );
+			$expiry = $this->getExpirationAsTimestamp( $exptime, $mtime );
 			$serialValue = $this->getSerialized( $value, $key );
-			$rows[] = $this->buildUpsertRow( $db, $key, $serialValue, $expiry, $mt );
+			$rows[] = $this->buildUpsertRow( $db, $key, $serialValue, $expiry );
 
 			$valueSizesByKey[$key] = [ strlen( $serialValue ), 0 ];
 		}
 
-		if ( $this->multiPrimaryMode ) {
-			$db->newInsertQueryBuilder()
-				->insertInto( $ptable )
-				->rows( $rows )
-				->onDuplicateKeyUpdate()
-				->uniqueIndexFields( [ 'keyname' ] )
-				->set( $this->buildMultiUpsertSetForOverwrite( $db, $mt ) )
-				->caller( __METHOD__ )->execute();
-		} else {
-			// T288998: use REPLACE, if possible, to avoid cluttering the binlogs
-			$db->newReplaceQueryBuilder()
-				->replaceInto( $ptable )
-				->rows( $rows )
-				->uniqueIndexFields( [ 'keyname' ] )
-				->caller( __METHOD__ )->execute();
-		}
+		// T288998: use REPLACE, if possible, to avoid cluttering the binlogs
+		$db->newReplaceQueryBuilder()
+			->replaceInto( $ptable )
+			->rows( $rows )
+			->uniqueIndexFields( [ 'keyname' ] )
+			->caller( __METHOD__ )->execute();
 
 		foreach ( $argsByKey as $key => $unused ) {
 			$resByKey[$key] = true;
@@ -616,18 +650,13 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	/**
 	 * Purge/tombstone key/value pairs belonging to a partition table on the given server
 	 *
-	 * In multi-primary mode, if the current row for a key exists and has a modification token
-	 * with a greater integral UNIX timestamp than that of the provided modification timestamp,
-	 * then the write to that key will be aborted with a "false" result. Successfully modified
-	 * key rows will be assigned a new modification token/timestamp, an empty value, and an
-	 * expiration timestamp dated slightly before the new modification timestamp.
-	 *
 	 * @param IDatabase $db Handle to the database server where the argument keys belong
 	 * @param string $ptable Name of the partition table where the argument keys belong
 	 * @param float $mtime UNIX modification timestamp
 	 * @param array<string,array> $argsByKey Non-empty (key => []) map
 	 * @param array<string,mixed> &$resByKey Map of (key => result) prefilled with false [returned]
 	 * @throws DBError
+	 * @suppress PhanUnusedPrivateMethodParameter Used as callback with fix signature
 	 */
 	private function modifyTableSpecificBlobsForDelete(
 		IDatabase $db,
@@ -636,26 +665,11 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		array $argsByKey,
 		array &$resByKey
 	) {
-		if ( $this->multiPrimaryMode ) {
-			// Tombstone keys in order to respect eventual consistency
-			$mt = $this->makeTimestampedModificationToken( $mtime, $db );
-			$expiry = $this->makeNewKeyExpiry( self::TOMB_EXPTIME, (int)$mtime );
-			$queryBuilder = $db->newInsertQueryBuilder()
-				->insertInto( $ptable )
-				->onDuplicateKeyUpdate()
-				->uniqueIndexFields( [ 'keyname' ] )
-				->set( $this->buildMultiUpsertSetForOverwrite( $db, $mt ) );
-			foreach ( $argsByKey as $key => $arg ) {
-				$queryBuilder->row( $this->buildUpsertRow( $db, $key, self::TOMB_SERIAL, $expiry, $mt ) );
-			}
-			$queryBuilder->caller( __METHOD__ )->execute();
-		} else {
-			// Just purge the keys since there is only one primary (e.g. "source of truth")
-			$db->newDeleteQueryBuilder()
-				->deleteFrom( $ptable )
-				->where( [ 'keyname' => array_keys( $argsByKey ) ] )
-				->caller( __METHOD__ )->execute();
-		}
+		// Just purge the keys since there is only one primary (e.g. "source of truth")
+		$db->newDeleteQueryBuilder()
+			->deleteFrom( $ptable )
+			->where( [ 'keyname' => array_keys( $argsByKey ) ] )
+			->caller( __METHOD__ )->execute();
 
 		foreach ( $argsByKey as $key => $arg ) {
 			$resByKey[$key] = true;
@@ -672,11 +686,6 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	 * will be aborted with a "false" result. Acquisition of advisory key locks must be handled
 	 * by calling functions.
 	 *
-	 * In multi-primary mode, if the current row for a key exists and has a modification token
-	 * with a greater integral UNIX timestamp than that of the provided modification timestamp,
-	 * then the write to that key will be aborted with a "false" result. Successfully modified
-	 * key rows will be assigned a new modification token/timestamp.
-	 *
 	 * @param IDatabase $db Handle to the database server where the argument keys belong
 	 * @param string $ptable Name of the partition table where the argument keys belong
 	 * @param float $mtime UNIX modification timestamp
@@ -692,8 +701,6 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		array &$resByKey
 	) {
 		$valueSizesByKey = [];
-
-		$mt = $this->makeTimestampedModificationToken( $mtime, $db );
 
 		// This check must happen outside the write query to respect eventual consistency
 		$existingKeys = $db->newSelectQueryBuilder()
@@ -712,9 +719,9 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 			}
 
 			$serialValue = $this->getSerialized( $value, $key );
-			$expiry = $this->makeNewKeyExpiry( $exptime, (int)$mtime );
+			$expiry = $this->getExpirationAsTimestamp( $exptime, $mtime );
 			$valueSizesByKey[$key] = [ strlen( $serialValue ), 0 ];
-			$rows[] = $this->buildUpsertRow( $db, $key, $serialValue, $expiry, $mt );
+			$rows[] = $this->buildUpsertRow( $db, $key, $serialValue, $expiry );
 		}
 		if ( !$rows ) {
 			return;
@@ -724,7 +731,7 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 			->rows( $rows )
 			->onDuplicateKeyUpdate()
 			->uniqueIndexFields( [ 'keyname' ] )
-			->set( $this->buildMultiUpsertSetForOverwrite( $db, $mt ) )
+			->set( $this->buildMultiUpsertSetForOverwrite( $db ) )
 			->caller( __METHOD__ )->execute();
 
 		foreach ( $argsByKey as $key => $unused ) {
@@ -742,11 +749,6 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	 * the write to that key will be aborted with a "false" result. Acquisition of advisory key
 	 * locks must be handled by calling functions.
 	 *
-	 * In multi-primary mode, if the current row for a key exists and has a modification token
-	 * with a greater integral UNIX timestamp than that of the provided modification timestamp,
-	 * then the write to that key will be aborted with a "false" result. Successfully modified
-	 * key rows will be assigned a new modification token/timestamp.
-	 *
 	 * @param IDatabase $db Handle to the database server where the argument keys belong
 	 * @param string $ptable Name of the partition table where the argument keys belong
 	 * @param float $mtime UNIX modification timestamp
@@ -762,8 +764,6 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		array &$resByKey
 	) {
 		$valueSizesByKey = [];
-
-		$mt = $this->makeTimestampedModificationToken( $mtime, $db );
 
 		// This check must happen outside the write query to respect eventual consistency
 		$res = $db->newSelectQueryBuilder()
@@ -795,10 +795,10 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 			}
 
 			$serialValue = $this->getSerialized( $value, $key );
-			$expiry = $this->makeNewKeyExpiry( $exptime, (int)$mtime );
+			$expiry = $this->getExpirationAsTimestamp( $exptime, $mtime );
 			$valueSizesByKey[$key] = [ strlen( $serialValue ), 0 ];
 
-			$rows[] = $this->buildUpsertRow( $db, $key, $serialValue, $expiry, $mt );
+			$rows[] = $this->buildUpsertRow( $db, $key, $serialValue, $expiry );
 		}
 		if ( !$rows ) {
 			return;
@@ -808,7 +808,7 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 			->rows( $rows )
 			->onDuplicateKeyUpdate()
 			->uniqueIndexFields( [ 'keyname' ] )
-			->set( $this->buildMultiUpsertSetForOverwrite( $db, $mt ) )
+			->set( $this->buildMultiUpsertSetForOverwrite( $db ) )
 			->caller( __METHOD__ )->execute();
 
 		foreach ( $argsByKey as $key => $unused ) {
@@ -844,60 +844,24 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		array $argsByKey,
 		array &$resByKey
 	) {
-		if ( $this->multiPrimaryMode ) {
-			$mt = $this->makeTimestampedModificationToken( $mtime, $db );
+		$keysBatchesByExpiry = [];
+		foreach ( $argsByKey as $key => [ $exptime ] ) {
+			$expiry = $this->getExpirationAsTimestamp( $exptime, $mtime );
+			$keysBatchesByExpiry[$expiry][] = $key;
+		}
 
-			$res = $db->newSelectQueryBuilder()
-				->select( [ 'keyname', 'value' ] )
-				->from( $ptable )
-				->where( $this->buildExistenceConditions( $db, array_keys( $argsByKey ), (int)$mtime ) )
-				->caller( __METHOD__ )
-				->fetchResultSet();
-
-			$rows = [];
-			$existingKeys = [];
-			foreach ( $res as $curRow ) {
-				$key = $curRow->keyname;
-				$existingKeys[$key] = true;
-				$serialValue = $this->dbDecodeSerialValue( $db, $curRow->value );
-				[ $exptime ] = $argsByKey[$key];
-				$expiry = $this->makeNewKeyExpiry( $exptime, (int)$mtime );
-				$rows[] = $this->buildUpsertRow( $db, $key, $serialValue, $expiry, $mt );
-			}
-			if ( !$rows ) {
-				return;
-			}
-			$db->newInsertQueryBuilder()
-				->insertInto( $ptable )
-				->rows( $rows )
-				->onDuplicateKeyUpdate()
-				->uniqueIndexFields( [ 'keyname' ] )
-				->set( $this->buildMultiUpsertSetForOverwrite( $db, $mt ) )
+		$existingCount = 0;
+		foreach ( $keysBatchesByExpiry as $expiry => $keyBatch ) {
+			$db->newUpdateQueryBuilder()
+				->update( $ptable )
+				->set( [ 'exptime' => $this->encodeDbExpiry( $db, $expiry ) ] )
+				->where( $this->buildExistenceConditions( $db, $keyBatch, (int)$mtime ) )
 				->caller( __METHOD__ )->execute();
-
-			foreach ( $argsByKey as $key => $unused ) {
-				$resByKey[$key] = isset( $existingKeys[$key] );
-			}
-		} else {
-			$keysBatchesByExpiry = [];
-			foreach ( $argsByKey as $key => [ $exptime ] ) {
-				$expiry = $this->makeNewKeyExpiry( $exptime, (int)$mtime );
-				$keysBatchesByExpiry[$expiry][] = $key;
-			}
-
-			$existingCount = 0;
-			foreach ( $keysBatchesByExpiry as $expiry => $keyBatch ) {
-				$db->newUpdateQueryBuilder()
-					->update( $ptable )
-					->set( [ 'exptime' => $this->encodeDbExpiry( $db, $expiry ) ] )
-					->where( $this->buildExistenceConditions( $db, $keyBatch, (int)$mtime ) )
-					->caller( __METHOD__ )->execute();
-				$existingCount += $db->affectedRows();
-			}
-			if ( $existingCount === count( $argsByKey ) ) {
-				foreach ( $argsByKey as $key => $args ) {
-					$resByKey[$key] = true;
-				}
+			$existingCount += $db->affectedRows();
+		}
+		if ( $existingCount === count( $argsByKey ) ) {
+			foreach ( $argsByKey as $key => $args ) {
+				$resByKey[$key] = true;
 			}
 		}
 
@@ -931,8 +895,7 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		array &$resByKey
 	) {
 		foreach ( $argsByKey as $key => [ $step, $init, $exptime ] ) {
-			$mt = $this->makeTimestampedModificationToken( $mtime, $db );
-			$expiry = $this->makeNewKeyExpiry( $exptime, (int)$mtime );
+			$expiry = $this->getExpirationAsTimestamp( $exptime, $mtime );
 
 			// Use a transaction so that changes from other threads are not visible due to
 			// "consistent reads". This way, the exact post-increment value can be returned.
@@ -942,10 +905,10 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 			try {
 				$db->newInsertQueryBuilder()
 					->insertInto( $ptable )
-					->rows( $this->buildUpsertRow( $db, $key, $init, $expiry, $mt ) )
+					->rows( $this->buildUpsertRow( $db, $key, $init, $expiry ) )
 					->onDuplicateKeyUpdate()
 					->uniqueIndexFields( [ 'keyname' ] )
-					->set( $this->buildIncrUpsertSet( $db, $step, $init, $expiry, $mt, (int)$mtime ) )
+					->set( $this->buildIncrUpsertSet( $db, $step, $init, $expiry, (int)$mtime ) )
 					->caller( __METHOD__ )->execute();
 				$affectedCount = $db->affectedRows();
 				$row = $db->newSelectQueryBuilder()
@@ -996,14 +959,13 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		array &$resByKey
 	) {
 		foreach ( $argsByKey as $key => [ $step, $init, $exptime ] ) {
-			$mt = $this->makeTimestampedModificationToken( $mtime, $db );
-			$expiry = $this->makeNewKeyExpiry( $exptime, (int)$mtime );
+			$expiry = $this->getExpirationAsTimestamp( $exptime, $mtime );
 			$db->newInsertQueryBuilder()
 				->insertInto( $ptable )
-				->rows( $this->buildUpsertRow( $db, $key, $init, $expiry, $mt ) )
+				->rows( $this->buildUpsertRow( $db, $key, $init, $expiry ) )
 				->onDuplicateKeyUpdate()
 				->uniqueIndexFields( [ 'keyname' ] )
-				->set( $this->buildIncrUpsertSet( $db, $step, $init, $expiry, $mt, (int)$mtime ) )
+				->set( $this->buildIncrUpsertSet( $db, $step, $init, $expiry, (int)$mtime ) )
 				->caller( __METHOD__ )->execute();
 			if ( !$db->affectedRows() ) {
 				$this->logger->warning( __METHOD__ . ": failed to set new $key value" );
@@ -1011,23 +973,6 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 				$resByKey[$key] = true;
 			}
 		}
-	}
-
-	/**
-	 * @param int $exptime Relative or absolute expiration
-	 * @param int $nowTsUnix Current UNIX timestamp
-	 * @return int UNIX timestamp or TTL_INDEFINITE
-	 */
-	private function makeNewKeyExpiry( $exptime, int $nowTsUnix ) {
-		$expiry = $this->getExpirationAsTimestamp( $exptime );
-		// Eventual consistency requires the preservation of recently modified keys.
-		// Do not create rows with `exptime` fields so low that they might get garbage
-		// collected before being replicated.
-		if ( $expiry !== self::TTL_INDEFINITE ) {
-			$expiry = max( $expiry, $nowTsUnix - self::SAFE_CLOCK_BOUND_SEC );
-		}
-
-		return $expiry;
 	}
 
 	/**
@@ -1062,48 +1007,6 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	}
 
 	/**
-	 * Make a `modtoken` column value with the original time and source database server of a write
-	 *
-	 * @param float $mtime UNIX modification timestamp
-	 * @param IDatabase $db Handle to the primary database server sourcing the write
-	 * @return string String of the form "<SECONDS_SOURCE><MICROSECONDS>", where SECONDS_SOURCE
-	 *  is "<35 bit seconds portion of UNIX time><32 bit database server ID>" as 13 base 36 chars,
-	 *  and MICROSECONDS is "<20 bit microseconds portion of UNIX time>" as 4 base 36 chars
-	 */
-	private function makeTimestampedModificationToken( float $mtime, IDatabase $db ) {
-		// We have reserved space for upto 6 digits in the microsecond portion of the token.
-		// This is for future use only (maybe CAS tokens) and not currently used.
-		// It is currently populated by the microsecond portion returned by microtime,
-		// which generally has fewer than 6 digits of meaningful precision but can still be useful
-		// in debugging (to see the token continuously change even during rapid testing).
-		$seconds = (int)$mtime;
-		[ , $microseconds ] = explode( '.', sprintf( '%.6F', $mtime ) );
-
-		$id = sprintf( '%u', crc32( $db->getServerName() ) );
-
-		$token = implode( '', [
-			// 67 bit integral portion of UNIX timestamp, qualified
-			\Wikimedia\base_convert(
-				// 35 bit integral seconds portion of UNIX timestamp
-				str_pad( base_convert( (string)$seconds, 10, 2 ), 35, '0', STR_PAD_LEFT ) .
-				// 32 bit ID of the primary database server handling the write
-				str_pad( base_convert( $id, 10, 2 ), 32, '0', STR_PAD_LEFT ),
-				2,
-				36,
-				13
-			),
-			// 20 bit fractional portion of UNIX timestamp, as integral microseconds
-			str_pad( base_convert( $microseconds, 10, 36 ), 4, '0', STR_PAD_LEFT )
-		] );
-
-		if ( strlen( $token ) !== 17 ) {
-			throw new RuntimeException( "Modification timestamp overflow detected" );
-		}
-
-		return $token;
-	}
-
-	/**
 	 * WHERE conditions that check for existence and liveness of keys
 	 *
 	 * @param IDatabase $db
@@ -1126,24 +1029,19 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	 * @param string $key
 	 * @param string|int $serialValue New value
 	 * @param int $expiry Expiration timestamp or TTL_INDEFINITE
-	 * @param string $mt Modification token
 	 * @return array
 	 */
 	private function buildUpsertRow(
 		IDatabase $db,
 		$key,
 		$serialValue,
-		int $expiry,
-		string $mt
+		int $expiry
 	) {
 		$row = [
 			'keyname' => $key,
 			'value'   => $this->dbEncodeSerialValue( $db, $serialValue ),
 			'exptime' => $this->encodeDbExpiry( $db, $expiry )
 		];
-		if ( $this->multiPrimaryMode ) {
-			$row['modtoken'] = $mt;
-		}
 
 		return $row;
 	}
@@ -1152,37 +1050,17 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	 * SET array for handling key overwrites when a live or stale key exists
 	 *
 	 * @param IDatabase $db
-	 * @param string $mt Modification token
 	 * @return array
 	 */
-	private function buildMultiUpsertSetForOverwrite( IDatabase $db, string $mt ) {
+	private function buildMultiUpsertSetForOverwrite( IDatabase $db ) {
 		$expressionsByColumn = [
 			'value'   => $db->buildExcludedValue( 'value' ),
 			'exptime' => $db->buildExcludedValue( 'exptime' )
 		];
 
 		$set = [];
-		if ( $this->multiPrimaryMode ) {
-			// The query might take a while to replicate, during which newer values might get
-			// written. Qualify the query so that it does not override such values. Note that
-			// duplicate tokens generated around the same time for a key should still result
-			// in convergence given the use of server_id in modtoken (providing a total order
-			// among primary DB servers) and MySQL binlog ordering (providing a total order
-			// for writes replicating from a given primary DB server).
-			$expressionsByColumn['modtoken'] = $db->addQuotes( $mt );
-			foreach ( $expressionsByColumn as $column => $updateExpression ) {
-				$rhs = $db->conditional(
-					$db->addQuotes( substr( $mt, 0, 13 ) ) . ' >= ' .
-						$db->buildSubString( 'modtoken', 1, 13 ),
-					$updateExpression,
-					$column
-				);
-				$set[$column] = new RawSQLValue( $rhs );
-			}
-		} else {
-			foreach ( $expressionsByColumn as $column => $updateExpression ) {
-				$set[$column] = new RawSQLValue( $updateExpression );
-			}
+		foreach ( $expressionsByColumn as $column => $updateExpression ) {
+			$set[$column] = new RawSQLValue( $updateExpression );
 		}
 
 		return $set;
@@ -1195,7 +1073,6 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	 * @param int $step Positive counter incrementation value
 	 * @param int $init Positive initial counter value
 	 * @param int $expiry Expiration timestamp or TTL_INDEFINITE
-	 * @param string $mt Modification token
 	 * @param int $mtUnixTs UNIX timestamp of modification token
 	 * @return array
 	 */
@@ -1204,7 +1081,6 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		int $step,
 		int $init,
 		int $expiry,
-		string $mt,
 		int $mtUnixTs
 	) {
 		// Map of (column => (SQL for non-expired key rows, SQL for expired key rows))
@@ -1218,9 +1094,6 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 				$db->addQuotes( $this->encodeDbExpiry( $db, $expiry ) )
 			]
 		];
-		if ( $this->multiPrimaryMode ) {
-			$expressionsByColumn['modtoken'] = [ 'modtoken', $db->addQuotes( $mt ) ];
-		}
 
 		$set = [];
 		foreach ( $expressionsByColumn as $column => [ $updateExpression, $initExpression ] ) {
@@ -1256,7 +1129,7 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	private function decodeDbExpiry( IDatabase $db, string $dbExpiry ) {
 		return ( $dbExpiry === $db->timestamp( self::INF_TIMESTAMP_PLACEHOLDER ) )
 			? self::TTL_INDEFINITE
-			: (int)ConvertibleTimestamp::convert( TS_UNIX, $dbExpiry );
+			: (int)ConvertibleTimestamp::convert( TS::UNIX, $dbExpiry );
 	}
 
 	/**
@@ -1356,14 +1229,7 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		}
 	}
 
-	/**
-	 * @deprecated since 1.41, use deleteObjectsExpiringBefore() instead
-	 */
-	public function expireAll() {
-		wfDeprecated( __METHOD__, '1.41' );
-		$this->deleteObjectsExpiringBefore( (int)$this->getCurrentTime() );
-	}
-
+	/** @inheritDoc */
 	public function deleteObjectsExpiringBefore(
 		$timestamp,
 		?callable $progress = null,
@@ -1441,25 +1307,25 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		&$keysDeletedCount = 0,
 		?array $progress = null
 	) {
-		$cutoffUnix = ConvertibleTimestamp::convert( TS_UNIX, $timestamp );
-		if ( $this->multiPrimaryMode ) {
-			// Eventual consistency requires the preservation of any key that was recently
-			// modified. The key must exist on this database server long enough for the server
-			// to receive, via replication, all writes to the key with lower timestamps. Such
-			// writes should be no-ops since the existing key value should "win". If the network
-			// partitions between datacenters A and B for 30 minutes, the database servers in
-			// each datacenter will see an initial burst of writes with "old" timestamps via
-			// replication. This might include writes with lower timestamps that the existing
-			// key value. Therefore, clock skew and replication delay are both factors.
-			$cutoffUnixSafe = (int)$this->getCurrentTime() - self::SAFE_PURGE_DELAY_SEC;
-			$cutoffUnix = min( $cutoffUnix, $cutoffUnixSafe );
-		}
+		$cutoffUnix = (int)ConvertibleTimestamp::convert( TS::UNIX, $timestamp );
+
 		$tableIndexes = range( 0, $this->numTableShards - 1 );
 		shuffle( $tableIndexes );
 
 		$batchSize = min( $this->writeBatchSize, $limit );
 
 		foreach ( $tableIndexes as $numShardsDone => $tableIndex ) {
+			// Don't do more than 10% of tables. To avoid overwhelming
+			// when there are too many of them. Add one to make sure small number
+			// of tables have been taken care of.
+			if (
+				$numShardsDone > ( ( $this->numTableShards / 10 ) + 1 ) &&
+				// running in context of purge maint script. Go through all tables
+				$limit !== INF
+			) {
+				break;
+			}
+
 			// The oldest expiry of a row we have deleted on this shard
 			// (the first row that we deleted)
 			$minExpUnix = null;
@@ -1482,7 +1348,7 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 				if ( $res->numRows() ) {
 					$row = $res->current();
 					if ( $minExpUnix === null ) {
-						$minExpUnix = (int)ConvertibleTimestamp::convert( TS_UNIX, $row->exptime );
+						$minExpUnix = (int)ConvertibleTimestamp::convert( TS::UNIX, $row->exptime );
 						$totalSeconds = max( $cutoffUnix - $minExpUnix, 1 );
 					}
 
@@ -1504,7 +1370,7 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 
 				if ( $progress && is_callable( $progress['fn'] ) ) {
 					if ( $totalSeconds ) {
-						$maxExpUnix = (int)ConvertibleTimestamp::convert( TS_UNIX, $maxExp );
+						$maxExpUnix = (int)ConvertibleTimestamp::convert( TS::UNIX, $maxExp );
 						$remainingSeconds = $cutoffUnix - $maxExpUnix;
 						$processedSeconds = max( $totalSeconds - $remainingSeconds, 0 );
 						// For example, if we've done 1.5 table shard, and are thus half-way on the
@@ -1527,102 +1393,204 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	}
 
 	/**
-	 * Delete content of shard tables in every server.
-	 * Return true if the operation is successful, false otherwise.
+	 * Take a read-only census of resident (live, non-expired) keys, grouped by key group.
 	 *
-	 * @deprecated since 1.41, unused.
+	 * This is intended for administrative and maintenance use. It scans a live primary
+	 * using gentle, chunked keyset range scans over the "keyname" PRIMARY KEY, so callers
+	 * should rate-limit the work via the $progress callback (e.g. sleep between batches).
 	 *
-	 * @return bool
+	 * The reported byte total is the compressed, on-disk size of each value (the actual
+	 * blob byte length), summed per key group; value blobs are never shipped to the client.
+	 *
+	 * A depooled or unreachable server is skipped rather than causing a fatal error, so the
+	 * returned array may cover fewer servers than are configured.
+	 *
+	 * @internal For use by MediaWiki core maintenance/admin tooling only.
+	 * @param string|null $tag Restrict the census to a single server/cluster tag, or null for all
+	 * @param int $batchSize Number of rows to read per keyset batch
+	 * @param callable|null $progress Called once per batch with the running number of rows
+	 *  scanned for the current server (int); useful for pacing the scan
+	 * @return array<string,array{groups:array<string,array{keys:int,bytes:int}>,durationSeconds:float}>
+	 *  Map of (server tag => [ 'groups' => (key group => [ 'keys' => count, 'bytes' => on-disk
+	 *  bytes ]), 'durationSeconds' => seconds that the scan of this server took ])
+	 * @throws InvalidArgumentException
+	 * @since 1.47
 	 */
-	public function deleteAll() {
-		wfDeprecated( __METHOD__, '1.41' );
+	public function getKeyGroupStats(
+		?string $tag = null,
+		int $batchSize = 1000,
+		?callable $progress = null
+	): array {
 		/** @noinspection PhpUnusedLocalVariableInspection */
 		$silenceScope = $this->silenceTransactionProfiler();
-		foreach ( $this->getShardServerIndexes() as $shardIndex ) {
+
+		if ( $tag !== null ) {
+			// Census one server only, to support per-cluster scans in large wiki farms.
+			$shardIndexes = [];
+			if ( !$this->serverTags ) {
+				throw new InvalidArgumentException( "Given a tag but no tags are configured" );
+			}
+			foreach ( $this->serverTags as $serverShardIndex => $serverTag ) {
+				if ( $tag === $serverTag ) {
+					$shardIndexes[] = $serverShardIndex;
+					break;
+				}
+			}
+			if ( !$shardIndexes ) {
+				throw new InvalidArgumentException( "Unknown server tag: $tag" );
+			}
+		} else {
+			// Deterministic order is fine for a census; no need to shuffle.
+			$shardIndexes = $this->getShardServerIndexes();
+		}
+
+		$stats = [];
+		foreach ( $shardIndexes as $shardIndex ) {
 			try {
 				$db = $this->getConnection( $shardIndex );
-				for ( $i = 0; $i < $this->numTableShards; $i++ ) {
-					$db->newDeleteQueryBuilder()
-						->deleteFrom( $this->getTableNameByShard( $i ) )
-						->where( $db::ALL_ROWS )
-						->caller( __METHOD__ )->execute();
+
+				// Avoid contending with a concurrent census on this shard (cf. T330377)
+				$lockKey = "SqlBagOStuff-stats-shard:$shardIndex";
+				if ( !$db->lock( $lockKey, __METHOD__, 0 ) ) {
+					$this->logger->info( "SqlBagOStuff stats for shard $shardIndex already locked, skip" );
+					continue;
 				}
+
+				$serverTag = $this->serverTags[$shardIndex] ?? (string)$shardIndex;
+				$startTime = $this->getCurrentTime();
+				$groups = $this->getServerKeyGroupStats( $db, $batchSize, $progress );
+				$stats[$serverTag] = [
+					'groups' => $groups,
+					// The scan cost shows operators if the census becomes too expensive.
+					'durationSeconds' => $this->getCurrentTime() - $startTime,
+				];
+				$db->unlock( $lockKey, __METHOD__ );
 			} catch ( DBError $e ) {
 				$this->handleDBError( $e, $shardIndex );
-				return false;
 			}
 		}
-		return true;
+
+		return $stats;
 	}
 
+	/**
+	 * @param IDatabase $db
+	 * @param int $batchSize
+	 * @param callable|null $progress Called once per batch with the running rows-scanned count
+	 * @return array<string,array{keys:int,bytes:int}> Map of (key group => stats)
+	 * @throws DBError
+	 */
+	private function getServerKeyGroupStats(
+		IDatabase $db,
+		int $batchSize,
+		?callable $progress
+	): array {
+		// Expired-but-not-yet-GC'd rows are intentionally excluded: they are logically
+		// expired and awaiting garbage collection, so they are not resident inventory.
+		$nowDb = $db->timestamp( (int)$this->getCurrentTime() );
+
+		// SQLite only gained OCTET_LENGTH() in 3.43; LENGTH() is its portable BLOB byte count.
+		$lengthExpr = $db->getType() === 'sqlite' ? 'LENGTH(value)' : 'OCTET_LENGTH(value)';
+
+		$statsByGroup = [];
+		$rowsScanned = 0;
+		foreach ( range( 0, $this->numTableShards - 1 ) as $tableIndex ) {
+			$table = $this->getTableNameByShard( $tableIndex );
+			$cursor = null;
+			do {
+				$res = $db->newSelectQueryBuilder()
+					->select( [ 'keyname', 'size' => $lengthExpr ] )
+					->from( $table )
+					->where( $db->expr( 'exptime', '>=', $nowDb ) )
+					->andWhere( $cursor !== null ? $db->expr( 'keyname', '>', $cursor ) : [] )
+					->orderBy( 'keyname', SelectQueryBuilder::SORT_ASC )
+					->limit( $batchSize )
+					->caller( __METHOD__ )
+					->fetchResultSet();
+
+				foreach ( $res as $row ) {
+					$keygroup = $this->determinekeyGroupForStats( $row->keyname );
+					$statsByGroup[$keygroup] ??= [ 'keys' => 0, 'bytes' => 0 ];
+					$statsByGroup[$keygroup]['keys']++;
+					$statsByGroup[$keygroup]['bytes'] += (int)$row->size;
+					$cursor = $row->keyname;
+					$rowsScanned++;
+				}
+
+				if ( $progress !== null ) {
+					( $progress )( $rowsScanned );
+				}
+			} while ( $res->numRows() === $batchSize );
+		}
+
+		return $statsByGroup;
+	}
+
+	/** @inheritDoc */
 	public function doLock( $key, $timeout = 6, $exptime = 6 ) {
 		/** @noinspection PhpUnusedLocalVariableInspection */
 		$silenceScope = $this->silenceTransactionProfiler();
 
 		$lockTsUnix = null;
 
-		[ $shardIndex ] = $this->getKeyLocation( $key );
-		try {
-			$db = $this->getConnection( $shardIndex );
-			$lockTsUnix = $db->lock( $key, __METHOD__, $timeout, $db::LOCK_TIMESTAMP );
-		} catch ( DBError $e ) {
-			$this->handleDBError( $e, $shardIndex );
-			$this->logger->warning(
-				__METHOD__ . ' failed due to I/O error for {key}.',
-				[ 'key' => $key ]
-			);
+		$shardIndexes = $this->getShardIndexesForKey( $key );
+		foreach ( $shardIndexes as $shardIndex ) {
+			try {
+				$db = $this->getConnection( $shardIndex );
+				$lockTsUnix = $db->lock( $key, __METHOD__, $timeout, $db::LOCK_TIMESTAMP );
+			} catch ( DBError $e ) {
+				$this->handleDBError( $e, $shardIndex );
+				$this->logger->warning(
+					__METHOD__ . ' failed due to I/O error for {key}.',
+					[ 'key' => $key ]
+				);
+			}
 		}
 
 		return $lockTsUnix;
 	}
 
+	/** @inheritDoc */
 	public function doUnlock( $key ) {
 		/** @noinspection PhpUnusedLocalVariableInspection */
 		$silenceScope = $this->silenceTransactionProfiler();
 
-		[ $shardIndex ] = $this->getKeyLocation( $key );
-
-		try {
-			$db = $this->getConnection( $shardIndex );
-			$released = $db->unlock( $key, __METHOD__ );
-		} catch ( DBError $e ) {
-			$this->handleDBError( $e, $shardIndex );
-			$released = false;
+		$shardIndexes = $this->getShardIndexesForKey( $key );
+		$released = false;
+		foreach ( $shardIndexes as $shardIndex ) {
+			try {
+				$db = $this->getConnection( $shardIndex );
+				$released = $db->unlock( $key, __METHOD__ );
+			} catch ( DBError $e ) {
+				$this->handleDBError( $e, $shardIndex );
+				$released = false;
+			}
 		}
 
 		return $released;
 	}
 
+	/** @inheritDoc */
 	protected function makeKeyInternal( $keyspace, $components ) {
-		// SQL schema for 'objectcache' specifies keys as varchar(255). From that,
-		// subtract the number of characters we need for the keyspace and for
-		// the separator character needed for each argument. To handle some
-		// custom prefixes used by thing like WANObjectCache, limit to 205.
-		$keyspace = strtr( $keyspace, ' ', '_' );
-		$charsLeft = 205 - strlen( $keyspace ) - count( $components );
-		foreach ( $components as &$component ) {
-			$component = strtr( $component, [
+		$key = strtr( $keyspace, ' ', '_' );
+		foreach ( $components as $component ) {
+			$component = strtr( $component ?? '', [
 				' ' => '_', // Avoid unnecessary misses from pre-1.35 code
 				':' => '%3A',
 			] );
-
-			// 33 = 32 characters for the MD5 + 1 for the '#' prefix.
-			if ( $charsLeft > 33 && strlen( $component ) > $charsLeft ) {
-				$component = '#' . md5( $component );
-			}
-			$charsLeft -= strlen( $component );
+			$key .= ':' . $component;
 		}
 
-		if ( $charsLeft < 0 ) {
-			return $keyspace . ':BagOStuff-long-key:##' . md5( implode( ':', $components ) );
-		}
-		return $keyspace . ':' . implode( ':', $components );
+		// SQL schema for 'objectcache' specifies keys as varchar(255).
+		// * Reserve 45 chars for prefixes used by wrappers like WANObjectCache.
+		return $this->makeFallbackKey( $key, 205 );
 	}
 
 	protected function requireConvertGenericKey(): bool {
 		return true;
 	}
 
+	/** @inheritDoc */
 	protected function serialize( $value ) {
 		if ( is_int( $value ) ) {
 			return $value;
@@ -1631,12 +1599,13 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		$serial = serialize( $value );
 		if ( $this->hasZlib ) {
 			// On typical message and page data, this can provide a 3X storage savings
-			$serial = gzdeflate( $serial );
+			$serial = gzdeflate( $serial, 9 );
 		}
 
 		return $serial;
 	}
 
+	/** @inheritDoc */
 	protected function unserialize( $value ) {
 		if ( $value === self::TOMB_SERIAL ) {
 			return false; // tombstone
@@ -1647,9 +1616,8 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		}
 
 		if ( $this->hasZlib ) {
-			AtEase::suppressWarnings();
-			$decompressed = gzinflate( $value );
-			AtEase::restoreWarnings();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			$decompressed = @gzinflate( $value );
 
 			if ( $decompressed !== false ) {
 				$value = $decompressed;
@@ -1748,6 +1716,9 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 		if ( $exception instanceof DBConnectionError ) {
 			$this->setLastError( self::ERR_UNREACHABLE );
 			$this->logger->warning( __METHOD__ . ": ignoring connection error" );
+		} elseif ( $exception instanceof DBQueryDisconnectedError ) {
+			$this->setLastError( self::ERR_NO_RESPONSE );
+			$this->logger->warning( __METHOD__ . ": ignoring connection loss" );
 		} else {
 			$this->setLastError( self::ERR_UNEXPECTED );
 			$this->logger->warning( __METHOD__ . ": ignoring query error" );
@@ -1785,19 +1756,21 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 	}
 
 	/**
-	 * Create the shard tables on all databases
+	 * Create the shard tables on all databases.
 	 *
-	 * This is typically called manually by a sysadmin via eval.php, e.g. for ParserCache:
+	 * @note This method is typically called manually by a sysadmin via eval.php,
+	 * e.g. for ParserCache:
 	 *
 	 * @code
-	 *     ObjectCache::getInstance( 'myparsercache' )->createTables();
+	 *     $objectCacheFactory = MW::srv()->getObjectCacheFactory();
+	 *     $objectCacheFactory->getInstance( 'myparsercache' )->createTables();
 	 * @endcode
 	 *
 	 * This is different from `$services->getParserCache()->getCacheStorage()->createTables()`,
 	 * which would use the backend set via $wgParserCacheType, which shouldn't be
 	 * set yet for the backend you are creating shard tables on. The expectation
-	 * is to first add the new backend to $wgObjectCaches, run the above, and then enable
-	 * it for live ParserCache traffic by setting $wgParserCacheType.
+	 * is to first add the new backend to $wgObjectCaches, run the above, and then
+	 * enable it for live ParserCache traffic by setting $wgParserCacheType.
 	 */
 	public function createTables() {
 		foreach ( $this->getShardServerIndexes() as $shardIndex ) {
@@ -1806,7 +1779,7 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 				for ( $i = 0; $i < $this->numTableShards; $i++ ) {
 					$encBaseTable = $db->tableName( 'objectcache' );
 					$encShardTable = $db->tableName( $this->getTableNameByShard( $i ) );
-					$db->query( "CREATE TABLE $encShardTable LIKE $encBaseTable", __METHOD__ );
+					$db->query( "CREATE TABLE IF NOT EXISTS $encShardTable LIKE $encBaseTable", __METHOD__ );
 				}
 			}
 		}
@@ -1829,13 +1802,15 @@ class SqlBagOStuff extends MediumSpecificBagOStuff {
 
 	/**
 	 * Silence the transaction profiler until the return value falls out of scope
-	 *
-	 * @return ScopedCallback|null
 	 */
-	private function silenceTransactionProfiler() {
+	#[\NoDiscard]
+	private function silenceTransactionProfiler(): ?ScopedCallback {
 		if ( $this->serverInfos ) {
 			return null; // no TransactionProfiler injected anyway
 		}
 		return Profiler::instance()->getTransactionProfiler()->silenceForScope();
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( SqlBagOStuff::class, 'SqlBagOStuff' );

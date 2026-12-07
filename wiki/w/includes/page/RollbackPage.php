@@ -1,47 +1,33 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Page;
 
-use ManualLogEntry;
 use MediaWiki\CommentStore\CommentStoreComment;
 use MediaWiki\Config\ServiceOptions;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Language\RawMessage;
+use MediaWiki\Logging\ManualLogEntry;
 use MediaWiki\MainConfigNames;
-use MediaWiki\Message\Converter;
 use MediaWiki\Message\Message;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Permissions\PermissionStatus;
+use MediaWiki\RecentChanges\RecentChange;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\RevisionStore;
 use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Storage\EditResult;
+use MediaWiki\Storage\PageUpdateCauses;
 use MediaWiki\Title\TitleFormatter;
 use MediaWiki\Title\TitleValue;
 use MediaWiki\User\ActorMigration;
 use MediaWiki\User\ActorNormalization;
 use MediaWiki\User\UserFactory;
 use MediaWiki\User\UserIdentity;
-use RecentChange;
 use StatusValue;
 use Wikimedia\Message\MessageValue;
 use Wikimedia\Rdbms\IConnectionProvider;
@@ -159,15 +145,10 @@ class RollbackPage {
 	 * @return $this
 	 */
 	public function setChangeTags( ?array $tags ): self {
-		$this->tags = $tags ?: [];
+		$this->tags = $tags ?? [];
 		return $this;
 	}
 
-	/**
-	 * Authorize the rollback.
-	 *
-	 * @return PermissionStatus
-	 */
 	public function authorizeRollback(): PermissionStatus {
 		$permissionStatus = PermissionStatus::newEmpty();
 		$this->performer->authorizeWrite( 'edit', $this->page, $permissionStatus );
@@ -216,7 +197,7 @@ class RollbackPage {
 		// Begin revision creation cycle by creating a PageUpdater.
 		// If the page is changed concurrently after grabParentRevision(), the rollback will fail.
 		// TODO: move PageUpdater to PageStore or PageUpdaterFactory or something?
-		$updater = $this->wikiPageFactory->newFromTitle( $this->page )->newPageUpdater( $this->performer );
+		$updater = $this->wikiPageFactory->newFromTitle( $this->page )->newPageUpdater( $this->performer->getUser() );
 		$currentRevision = $updater->grabParentRevision();
 
 		if ( !$currentRevision ) {
@@ -296,6 +277,7 @@ class RollbackPage {
 			}
 		}
 
+		$updater->setCause( PageUpdateCauses::CAUSE_ROLLBACK );
 		$updater->markAsRevert(
 			EditResult::REVERT_ROLLBACK,
 			$currentRevision->getId(),
@@ -332,7 +314,7 @@ class RollbackPage {
 				'current-revision-record' => $currentRevision
 			] );
 			$result->fatal(
-				'alreadyrolled',
+				'rollback-nochange',
 				htmlspecialchars( $this->titleFormatter->getPrefixedText( $this->page ) ),
 				htmlspecialchars( $this->byUser->getName() ),
 				htmlspecialchars( $currentEditorForPublic ? $currentEditorForPublic->getName() : '' )
@@ -421,7 +403,7 @@ class RollbackPage {
 			if ( $unpatrolled ) {
 				$dbw->newUpdateQueryBuilder()
 					->update( 'recentchanges' )
-					->set( [ 'rc_bot' => 1, 'rc_patrolled' => RecentChange::PRC_AUTOPATROLLED ] )
+					->set( [ 'rc_bot' => 1, 'rc_patrolled' => RecentChange::PRC_PATROLLED ] )
 					->where( [ 'rc_id' => $unpatrolled ] )
 					->caller( __METHOD__ )->execute();
 			}
@@ -437,7 +419,7 @@ class RollbackPage {
 			if ( $unpatrolled ) {
 				$dbw->newUpdateQueryBuilder()
 					->update( 'recentchanges' )
-					->set( [ 'rc_patrolled' => RecentChange::PRC_AUTOPATROLLED ] )
+					->set( [ 'rc_patrolled' => RecentChange::PRC_PATROLLED ] )
 					->where( [ 'rc_id' => $unpatrolled ] )
 					->caller( __METHOD__ )->execute();
 			}
@@ -466,7 +448,7 @@ class RollbackPage {
 			$target,
 			$current,
 			1000,
-			RevisionStore::INCLUDE_NEW
+			[ RevisionStore::INCLUDE_NEW, RevisionStore::INCLUDE_DELETED_REVISIONS ]
 		);
 		$currentEditorForPublic = $current->getUser( RevisionRecord::FOR_PUBLIC );
 		if ( $this->summary === '' ) {
@@ -494,8 +476,7 @@ class RollbackPage {
 			$revisionsBetween,
 		];
 		if ( $summary instanceof MessageValue ) {
-			$summary = ( new Converter() )->convertMessageValue( $summary );
-			$summary = $summary->params( $args )->inContentLanguage()->text();
+			$summary = Message::newFromSpecifier( $summary )->params( $args )->inContentLanguage()->text();
 		} else {
 			$summary = ( new RawMessage( $summary, $args ) )->inContentLanguage()->plain();
 		}

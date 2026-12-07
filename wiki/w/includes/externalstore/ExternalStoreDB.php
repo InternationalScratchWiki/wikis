@@ -1,23 +1,14 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\ExternalStore;
+
+use HistoryBlobUtils;
+use InvalidArgumentException;
+use RuntimeException;
 use Wikimedia\Rdbms\DatabaseDomain;
 use Wikimedia\Rdbms\DBUnexpectedError;
 use Wikimedia\Rdbms\ILoadBalancer;
@@ -95,7 +86,7 @@ class ExternalStoreDB extends ExternalStoreMedium {
 		$ret = [];
 		foreach ( $batched as $cluster => $batchByCluster ) {
 			$res = $this->batchFetchBlobs( $cluster, $batchByCluster );
-			/** @var HistoryBlob $blob */
+			/** @var \HistoryBlob $blob */
 			foreach ( $res as $id => $blob ) {
 				foreach ( $batchByCluster[$id] as $itemID ) {
 					$url = $inverseUrlMap[$cluster][$id][$itemID];
@@ -281,7 +272,7 @@ class ExternalStoreDB extends ExternalStoreMedium {
 	 * @param string $cluster
 	 * @param string $id
 	 * @param string $itemID
-	 * @return HistoryBlob|false Returns false if missing
+	 * @return \HistoryBlob|false Returns false if missing
 	 */
 	private function fetchBlob( $cluster, $id, $itemID ) {
 		/**
@@ -421,4 +412,31 @@ class ExternalStoreDB extends ExternalStoreMedium {
 			$path[4] ?? false // itemID
 		];
 	}
+
+	/**
+	 * Get the cluster part of a URL
+	 *
+	 * @internal for installer
+	 * @param string $url
+	 * @return string|null
+	 */
+	public function getClusterForUrl( $url ) {
+		$parts = explode( '/', $url );
+		return $parts[2] ?? null;
+	}
+
+	/**
+	 * Get the domain ID for a given cluster, which is false for the local wiki ID
+	 *
+	 * @internal for installer
+	 * @param string $cluster
+	 * @return string|false
+	 */
+	public function getDomainIdForCluster( $cluster ) {
+		$lb = $this->getLoadBalancer( $cluster );
+		return $this->getDomainId( $lb->getServerInfo( ServerInfo::WRITER_INDEX ) );
+	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ExternalStoreDB::class, 'ExternalStoreDB' );

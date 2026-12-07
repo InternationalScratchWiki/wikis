@@ -2,21 +2,7 @@
 /**
  * File deletion utilities.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author Rob Church <robchur@gmail.com>
  * @ingroup Media
@@ -24,9 +10,9 @@
 
 namespace MediaWiki\Page\File;
 
-use LocalFile;
-use ManualLogEntry;
+use MediaWiki\FileRepo\File\LocalFile;
 use MediaWiki\HookContainer\HookRunner;
+use MediaWiki\Logging\ManualLogEntry;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\DeletePage;
 use MediaWiki\Status\Status;
@@ -92,7 +78,7 @@ class FileDeleteForm {
 				wfEscapeWikiText( $title->getPrefixedText() )
 			);
 			$page = $services->getWikiPageFactory()->newFromTitle( $title );
-			'@phan-var \WikiFilePage $page';
+			'@phan-var \MediaWiki\Page\WikiFilePage $page';
 			$deleter = $services->getUserFactory()->newFromUserIdentity( $user );
 			$deletePage = $services->getDeletePageFactory()->newDeletePage( $page, $deleter );
 			if ( $deleteTalk ) {
@@ -167,10 +153,7 @@ class FileDeleteForm {
 	 */
 	public static function isValidOldSpec( $oldimage ) {
 		return strlen( $oldimage ) >= 16
-			&& strpos( $oldimage, '/' ) === false
-			&& strpos( $oldimage, '\\' ) === false;
+			&& !str_contains( $oldimage, '/' )
+			&& !str_contains( $oldimage, '\\' );
 	}
 }
-
-/** @deprecated class alias since 1.40 */
-class_alias( FileDeleteForm::class, 'FileDeleteForm' );

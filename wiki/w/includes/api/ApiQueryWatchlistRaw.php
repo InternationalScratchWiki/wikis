@@ -2,21 +2,7 @@
 /**
  * Copyright © 2008 Roan Kattouw <roan.kattouw@gmail.com>
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -32,6 +18,7 @@ use MediaWiki\Watchlist\WatchedItemQueryService;
 use MediaWiki\Watchlist\WatchedItemStore;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * This query action allows clients to retrieve a list of pages
@@ -41,30 +28,22 @@ use Wikimedia\ParamValidator\TypeDef\IntegerDef;
  */
 class ApiQueryWatchlistRaw extends ApiQueryGeneratorBase {
 
-	private WatchedItemQueryService $watchedItemQueryService;
-	private Language $contentLanguage;
-	private NamespaceInfo $namespaceInfo;
-	private GenderCache $genderCache;
-
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
-		WatchedItemQueryService $watchedItemQueryService,
-		Language $contentLanguage,
-		NamespaceInfo $namespaceInfo,
-		GenderCache $genderCache
+		private readonly WatchedItemQueryService $watchedItemQueryService,
+		private readonly Language $contentLanguage,
+		private readonly NamespaceInfo $namespaceInfo,
+		private readonly GenderCache $genderCache,
 	) {
 		parent::__construct( $query, $moduleName, 'wr' );
-		$this->watchedItemQueryService = $watchedItemQueryService;
-		$this->contentLanguage = $contentLanguage;
-		$this->namespaceInfo = $namespaceInfo;
-		$this->genderCache = $genderCache;
 	}
 
 	public function execute() {
 		$this->run();
 	}
 
+	/** @inheritDoc */
 	public function executeGenerator( $resultPageSet ) {
 		$this->run( $resultPageSet );
 	}
@@ -127,9 +106,10 @@ class ApiQueryWatchlistRaw extends ApiQueryGeneratorBase {
 		) {
 			$usernames = [];
 			foreach ( $items as $item ) {
-				$linkTarget = $item->getTarget();
-				if ( $this->namespaceInfo->hasGenderDistinction( $linkTarget->getNamespace() ) ) {
-					$usernames[] = $linkTarget->getText();
+				$target = $item->getTarget();
+				if ( $this->namespaceInfo->hasGenderDistinction( $target->getNamespace() ) ) {
+					// GenderCache is able to deal with underscores in usernames
+					$usernames[] = $target->getDBkey();
 				}
 			}
 			if ( $usernames !== [] ) {
@@ -152,7 +132,7 @@ class ApiQueryWatchlistRaw extends ApiQueryGeneratorBase {
 				$vals = [];
 				ApiQueryBase::addTitleInfo( $vals, $t );
 				if ( isset( $prop['changed'] ) && $item->getNotificationTimestamp() !== null ) {
-					$vals['changed'] = wfTimestamp( TS_ISO_8601, $item->getNotificationTimestamp() );
+					$vals['changed'] = wfTimestamp( TS::ISO_8601, $item->getNotificationTimestamp() );
 				}
 				$fit = $this->getResult()->addValue( $this->getModuleName(), null, $vals );
 				if ( !$fit ) {
@@ -170,6 +150,7 @@ class ApiQueryWatchlistRaw extends ApiQueryGeneratorBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'continue' => [
@@ -224,6 +205,7 @@ class ApiQueryWatchlistRaw extends ApiQueryGeneratorBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&list=watchlistraw'
@@ -233,6 +215,7 @@ class ApiQueryWatchlistRaw extends ApiQueryGeneratorBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Watchlistraw';
 	}

@@ -1,35 +1,21 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use File;
-use MediaWiki\Cache\LinkBatchFactory;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\Language\ILanguageConverter;
-use MediaWiki\Languages\LanguageConverterFactory;
+use MediaWiki\Language\LanguageConverterFactory;
 use MediaWiki\Linker\Linker;
+use MediaWiki\Page\LinkBatchFactory;
+use MediaWiki\Search\SearchEngineFactory;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
-use RepoGroup;
-use SearchEngineFactory;
 
 /**
  * Search the database for files of the requested hash, comparing this with the
@@ -54,27 +40,15 @@ class SpecialFileDuplicateSearch extends SpecialPage {
 	 */
 	private $file = null;
 
-	private LinkBatchFactory $linkBatchFactory;
-	private RepoGroup $repoGroup;
-	private SearchEngineFactory $searchEngineFactory;
-	private ILanguageConverter $languageConverter;
+	private readonly ILanguageConverter $languageConverter;
 
-	/**
-	 * @param LinkBatchFactory $linkBatchFactory
-	 * @param RepoGroup $repoGroup
-	 * @param SearchEngineFactory $searchEngineFactory
-	 * @param LanguageConverterFactory $languageConverterFactory
-	 */
 	public function __construct(
-		LinkBatchFactory $linkBatchFactory,
-		RepoGroup $repoGroup,
-		SearchEngineFactory $searchEngineFactory,
-		LanguageConverterFactory $languageConverterFactory
+		private readonly LinkBatchFactory $linkBatchFactory,
+		private readonly RepoGroup $repoGroup,
+		private readonly SearchEngineFactory $searchEngineFactory,
+		LanguageConverterFactory $languageConverterFactory,
 	) {
 		parent::__construct( 'FileDuplicateSearch' );
-		$this->linkBatchFactory = $linkBatchFactory;
-		$this->repoGroup = $repoGroup;
-		$this->searchEngineFactory = $searchEngineFactory;
 		$this->languageConverter = $languageConverterFactory->getLanguageConverter( $this->getContentLanguage() );
 	}
 
@@ -92,7 +66,7 @@ class SpecialFileDuplicateSearch extends SpecialPage {
 	 */
 	private function showList( $dupes ) {
 		$html = [];
-		$html[] = "<ol class='special'>";
+		$html[] = "<ol class='mw-fileduplicatesearch'>";
 
 		foreach ( $dupes as $dupe ) {
 			$line = $this->formatResult( $dupe );
@@ -103,6 +77,7 @@ class SpecialFileDuplicateSearch extends SpecialPage {
 		$this->getOutput()->addHTML( implode( "\n", $html ) );
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$this->setHeaders();
 		$this->outputHeader();
@@ -116,6 +91,7 @@ class SpecialFileDuplicateSearch extends SpecialPage {
 		}
 
 		$out = $this->getOutput();
+		$out->addModuleStyles( 'mediawiki.special' );
 
 		# Create the input form
 		$formFields = [
@@ -152,7 +128,6 @@ class SpecialFileDuplicateSearch extends SpecialPage {
 			if ( $img ) {
 				$thumb = $img->transform( [ 'width' => 120, 'height' => 120 ] );
 				if ( $thumb ) {
-					$out->addModuleStyles( 'mediawiki.special' );
 					$out->addHTML( '<div id="mw-fileduplicatesearch-icon">' .
 						$thumb->toHtml( [ 'desc-link' => false ] ) . '<br />' .
 						$this->msg( 'fileduplicatesearch-info' )
@@ -189,14 +164,13 @@ class SpecialFileDuplicateSearch extends SpecialPage {
 	 * @param File[] $list
 	 */
 	private function doBatchLookups( $list ) {
-		$batch = $this->linkBatchFactory->newLinkBatch();
+		$batch = $this->linkBatchFactory->newLinkBatch()->setCaller( __METHOD__ );
 		foreach ( $list as $file ) {
 			$batch->addObj( $file->getTitle() );
 			if ( $file->isLocal() ) {
 				$uploader = $file->getUploader( File::FOR_THIS_USER, $this->getAuthority() );
 				if ( $uploader ) {
-					$batch->add( NS_USER, $uploader->getName() );
-					$batch->add( NS_USER_TALK, $uploader->getName() );
+					$batch->addUser( $uploader );
 				}
 			}
 		}
@@ -220,9 +194,7 @@ class SpecialFileDuplicateSearch extends SpecialPage {
 		$uploader = $result->getUploader( File::FOR_THIS_USER, $this->getAuthority() );
 		if ( $result->isLocal() && $uploader ) {
 			$user = Linker::userLink( $uploader->getId(), $uploader->getName() );
-			$user .= '<span style="white-space: nowrap;">';
 			$user .= Linker::userToolLinks( $uploader->getId(), $uploader->getName() );
-			$user .= '</span>';
 		} elseif ( $uploader ) {
 			$user = htmlspecialchars( $uploader->getName() );
 		} else {
@@ -262,10 +234,13 @@ class SpecialFileDuplicateSearch extends SpecialPage {
 		}, $result );
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'media';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialFileDuplicateSearch::class, 'SpecialFileDuplicateSearch' );
+// @codeCoverageIgnoreEnd

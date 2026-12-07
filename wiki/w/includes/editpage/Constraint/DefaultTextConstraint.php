@@ -1,82 +1,46 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\EditPage\Constraint;
 
-use MediaWiki\Title\Title;
-use StatusValue;
+use MediaWiki\Page\PageReference;
+use MediaWiki\PageEdit\PageEditStatus;
+use MediaWiki\ShadowPage\ShadowPageLoader;
+use Wikimedia\Message\MessageSpecifier;
 
 /**
- * Don't save a new page if it's blank or if it's a MediaWiki:
- * message with content equivalent to default (allow empty pages
- * in this case to disable messages, see T52124)
+ * Don't save a new page if it's blank or if it's a page with shadow content
+ * equal to the default, although we allow empty pages in this case to
+ * disable messages, see T52124.
  *
  * @since 1.36
  * @internal
  * @author DannyS712
  */
-class DefaultTextConstraint implements IEditConstraint {
+class DefaultTextConstraint extends EditConstraint {
 
-	private Title $title;
-	private bool $allowBlank;
-	private string $userProvidedText;
-	private string $result;
-
-	/**
-	 * @param Title $title
-	 * @param bool $allowBlank
-	 * @param string $userProvidedText
-	 */
 	public function __construct(
-		Title $title,
-		bool $allowBlank,
-		string $userProvidedText
+		private readonly ShadowPageLoader $shadowPageLoader,
+		private readonly PageReference $title,
+		private readonly bool $allowBlank,
+		private readonly string $userProvidedText,
+		private readonly MessageSpecifier $submitButtonLabel,
 	) {
-		$this->title = $title;
-		$this->allowBlank = $allowBlank;
-		$this->userProvidedText = $userProvidedText;
 	}
 
-	public function checkConstraint(): string {
-		$defaultMessageText = $this->title->getDefaultMessageText();
-		if ( $this->title->getNamespace() === NS_MEDIAWIKI && $defaultMessageText !== false ) {
-			$defaultText = $defaultMessageText;
-		} else {
-			$defaultText = '';
-		}
-
+	public function checkConstraint(): PageEditStatus {
+		$defaultContent = $this->shadowPageLoader->get( $this->title )?->getPreloadContent();
+		// TODO: check whether JSON reserialization causes a mismatch
+		$defaultText = $defaultContent?->serialize() ?? '';
 		if ( !$this->allowBlank && $this->userProvidedText === $defaultText ) {
-			$this->result = self::CONSTRAINT_FAILED;
-		} else {
-			$this->result = self::CONSTRAINT_PASSED;
+			return PageEditStatus::newGood( self::AS_BLANK_ARTICLE )
+				->setOK( false )
+				->warning( 'blankarticle', $this->submitButtonLabel );
 		}
-		return $this->result;
-	}
-
-	public function getLegacyStatus(): StatusValue {
-		$statusValue = StatusValue::newGood();
-		if ( $this->result === self::CONSTRAINT_FAILED ) {
-			$statusValue->fatal( 'blankarticle' );
-			$statusValue->setResult( false, self::AS_BLANK_ARTICLE );
-		}
-		return $statusValue;
+		return PageEditStatus::newGood();
 	}
 
 }

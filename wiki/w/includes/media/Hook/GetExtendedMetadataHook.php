@@ -1,9 +1,9 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Media\Hook;
 
-use File;
 use MediaWiki\Context\IContextSource;
+use MediaWiki\FileRepo\File\File;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -35,3 +35,6 @@ interface GetExtendedMetadataHook {
 		$single, &$maxCacheTime
 	);
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( GetExtendedMetadataHook::class, 'MediaWiki\\Hook\\GetExtendedMetadataHook' );

@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Mail\Hook;
 
-use MailAddress;
+use MediaWiki\Mail\MailAddress;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -14,7 +14,7 @@ use MailAddress;
 interface AlternateUserMailerHook {
 	/**
 	 * This hook is called before mail is sent so that mail could be logged
-	 * (or something else) instead of using PEAR or PHP's mail().
+	 * (or something else) instead of using SMTP or PHP's mail().
 	 *
 	 * @since 1.35
 	 *
@@ -29,3 +29,6 @@ interface AlternateUserMailerHook {
 	 */
 	public function onAlternateUserMailer( $headers, $to, $from, $subject, $body );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( AlternateUserMailerHook::class, 'MediaWiki\\Hook\\AlternateUserMailerHook' );

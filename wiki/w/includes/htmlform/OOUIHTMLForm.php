@@ -5,25 +5,12 @@ namespace MediaWiki\HTMLForm;
 /**
  * HTML form generation and submission handling, OOUI style.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 use DomainException;
+use MediaWiki\Context\IContextSource;
 use MediaWiki\Html\Html;
 use MediaWiki\Linker\Linker;
 use MediaWiki\Parser\Sanitizer;
@@ -44,7 +31,7 @@ class OOUIHTMLForm extends HTMLForm {
 	 * @stable to call
 	 * @inheritDoc
 	 */
-	public function __construct( $descriptor, $context = null, $messagePrefix = '' ) {
+	public function __construct( $descriptor, IContextSource $context, string $messagePrefix = '' ) {
 		parent::__construct( $descriptor, $context, $messagePrefix );
 		$this->getOutput()->enableOOUI();
 		$this->getOutput()->addModuleStyles( 'mediawiki.htmlform.ooui.styles' );
@@ -53,6 +40,7 @@ class OOUIHTMLForm extends HTMLForm {
 	/** @inheritDoc */
 	protected $displayFormat = 'ooui';
 
+	/** @inheritDoc */
 	public static function loadInputFromParameters( $fieldname, $descriptor,
 		?HTMLForm $parent = null
 	) {
@@ -61,6 +49,7 @@ class OOUIHTMLForm extends HTMLForm {
 		return $field;
 	}
 
+	/** @inheritDoc */
 	public function getButtons() {
 		$buttons = '';
 
@@ -74,19 +63,23 @@ class OOUIHTMLForm extends HTMLForm {
 				'flags' => $this->mSubmitFlags,
 			];
 
-			if ( isset( $this->mSubmitID ) ) {
+			if ( $this->mSubmitID !== null ) {
 				$attribs['id'] = $this->mSubmitID;
 			}
 
-			if ( isset( $this->mSubmitName ) ) {
+			if ( $this->mSubmitName !== null ) {
 				$attribs['name'] = $this->mSubmitName;
 			}
 
-			if ( isset( $this->mSubmitTooltip ) ) {
+			if ( $this->mSubmitTooltip !== null ) {
 				$attribs += [
 					'title' => Linker::titleAttrib( $this->mSubmitTooltip ),
 					'accessKey' => Linker::accesskey( $this->mSubmitTooltip ),
 				];
+			}
+
+			if ( $this->mSubmitLockIcon ) {
+				$attribs['icon'] = 'lock';
 			}
 
 			$buttons .= new \OOUI\ButtonInputWidget( $attribs );
@@ -102,9 +95,7 @@ class OOUIHTMLForm extends HTMLForm {
 		foreach ( $this->mButtons as $button ) {
 			$attrs = [];
 
-			// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Always set in HTMLForm::addButton
 			if ( $button['attribs'] ) {
-				// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Always set in HTMLForm::addButton
 				$attrs += $button['attribs'];
 			}
 
@@ -129,9 +120,7 @@ class OOUIHTMLForm extends HTMLForm {
 				'name' => $button['name'],
 				'value' => $button['value'],
 				'label' => $label,
-				// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Always set in HTMLForm::addButton
 				'flags' => $button['flags'],
-				// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Always set in HTMLForm::addButton
 				'framed' => $button['framed'],
 			] + $attrs );
 		}
@@ -149,6 +138,7 @@ class OOUIHTMLForm extends HTMLForm {
 	 * @return \OOUI\PanelLayout
 	 */
 	protected function wrapFieldSetSection( $legend, $section, $attributes, $isRoot ) {
+		// @phan-suppress-previous-line PhanParamSignatureMismatch We're different from our parent intentionally
 		// to get a user visible effect, wrap the fieldset into a framed panel layout
 		$layout = new \OOUI\PanelLayout( [
 			'expanded' => false,
@@ -246,6 +236,7 @@ class OOUIHTMLForm extends HTMLForm {
 		return '';
 	}
 
+	/** @inheritDoc */
 	public function getHeaderHtml( $section = null ) {
 		if ( $section === null ) {
 			// We handle $this->mHeader elsewhere, in getBody()
@@ -255,7 +246,7 @@ class OOUIHTMLForm extends HTMLForm {
 		}
 	}
 
-	protected function formatFormHeader() {
+	protected function formatFormHeader(): string {
 		if ( !( $this->mHeader || $this->oouiErrors || $this->oouiWarnings ) ) {
 			return '';
 		}
@@ -267,10 +258,13 @@ class OOUIHTMLForm extends HTMLForm {
 		// if there's no header, don't create an (empty) LabelWidget, simply use a placeholder
 		if ( $this->mHeader ) {
 			$element = new \OOUI\LabelWidget( [ 'label' => new \OOUI\HtmlSnippet( $this->mHeader ) ] );
+			// In case the form header contains any form elements, avoid treating the entire header
+			// as a clickable label (T428359). Maybe it shouldn't be a `<label>` in the first place…
+			$element->setAttributes( [ 'for' => '' ] );
 		} else {
 			$element = new \OOUI\Widget( [] );
 		}
-		return new \OOUI\FieldLayout(
+		return ( new \OOUI\FieldLayout(
 			$element,
 			[
 				'align' => 'top',
@@ -278,13 +272,15 @@ class OOUIHTMLForm extends HTMLForm {
 				'notices' => $this->oouiWarnings,
 				'classes' => $classes,
 			]
-		);
+		) )->toString();
 	}
 
+	/** @inheritDoc */
 	public function getBody() {
 		return $this->formatFormHeader() . parent::getBody();
 	}
 
+	/** @inheritDoc */
 	public function wrapForm( $html ) {
 		if ( is_string( $this->mWrapperLegend ) ) {
 			$phpClass = $this->mCollapsible ? CollapsibleFieldsetLayout::class : \OOUI\FieldsetLayout::class;

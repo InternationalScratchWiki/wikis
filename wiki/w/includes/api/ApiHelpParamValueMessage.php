@@ -2,27 +2,14 @@
 /**
  * Copyright © 2014 Wikimedia Foundation and contributors
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
 use MediaWiki\Message\Message;
+use Wikimedia\Message\MessageSpecifier;
 
 /**
  * Message subclass that prepends wikitext for API help.
@@ -37,13 +24,6 @@ use MediaWiki\Message\Message;
  */
 class ApiHelpParamValueMessage extends Message {
 
-	/** @var string */
-	protected $paramValue;
-	/** @var bool */
-	protected $deprecated;
-	/** @var bool */
-	protected $internal;
-
 	/**
 	 * @see Message::__construct
 	 * @stable to call
@@ -51,22 +31,20 @@ class ApiHelpParamValueMessage extends Message {
 	 * @param string $paramValue Parameter value being documented
 	 * @param string $text Message to use.
 	 * @param array $params Parameters for the message.
-	 * @param bool $deprecated Whether the value is deprecated
+	 * @param bool|MessageSpecifier $deprecated Whether the value is deprecated,
+	 *  and an optional message describing the deprecation or replacement.
 	 * @param bool $internal Whether the value is internal
 	 * @since 1.30 Added the `$deprecated` parameter
 	 * @since 1.35 Added the `$internal` parameter
 	 */
 	public function __construct(
-		$paramValue,
+		protected readonly string $paramValue,
 		$text,
 		$params = [],
-		$deprecated = false,
-		$internal = false
+		protected readonly bool|MessageSpecifier $deprecated = false,
+		protected readonly bool $internal = false,
 	) {
 		parent::__construct( $text, $params );
-		$this->paramValue = $paramValue;
-		$this->deprecated = (bool)$deprecated;
-		$this->internal = (bool)$internal;
 	}
 
 	/**
@@ -83,7 +61,16 @@ class ApiHelpParamValueMessage extends Message {
 	 * @return bool
 	 */
 	public function isDeprecated() {
-		return $this->deprecated;
+		return $this->deprecated !== false;
+	}
+
+	/**
+	 * Fetch the deprecation message.
+	 * @since 1.46
+	 */
+	public function deprecationMsg(): ?MessageSpecifier {
+		return $this->deprecated instanceof MessageSpecifier ?
+			$this->deprecated : null;
 	}
 
 	/**
@@ -102,9 +89,17 @@ class ApiHelpParamValueMessage extends Message {
 		if ( $this->message === null ) {
 			$prefix = ";<span dir=\"ltr\" lang=\"en\">{$this->paramValue}</span>:";
 			if ( $this->isDeprecated() ) {
-				$prefix .= '<span class="apihelp-deprecated">' .
-					$this->subMessage( 'api-help-param-deprecated' ) .
-					'</span>' .
+				$deprecationMsg = $this->deprecationMsg();
+				$divspan = $deprecationMsg === null ? 'span' : 'div';
+				$prefix .= "<$divspan class='apihelp-deprecated'>" .
+					$this->subMessage( 'api-help-param-deprecated' );
+				if ( $deprecationMsg !== null ) {
+					$prefix .= $this->subMessage( 'word-separator' ) .
+						$this->subMessage(
+							Message::newFromSpecifier( $deprecationMsg )
+						);
+				}
+				$prefix .= "</$divspan>" .
 					$this->subMessage( 'word-separator' );
 			}
 			if ( $this->isInternal() ) {
@@ -128,8 +123,8 @@ class ApiHelpParamValueMessage extends Message {
 		return $this->message;
 	}
 
-	private function subMessage( $key ) {
-		$msg = new Message( $key );
+	private function subMessage( string|Message $key ): string {
+		$msg = $key instanceof Message ? $key : new Message( $key );
 		$msg->isInterface = $this->isInterface;
 		$msg->language = $this->language;
 		$msg->useDatabase = $this->useDatabase;

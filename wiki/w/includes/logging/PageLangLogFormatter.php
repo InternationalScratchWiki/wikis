@@ -2,28 +2,16 @@
 /**
  * Formatter for changelang log entries.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author Kunal Grover
  * @license GPL-2.0-or-later
  * @since 1.24
  */
 
-use MediaWiki\Languages\LanguageNameUtils;
+namespace MediaWiki\Logging;
+
+use MediaWiki\Language\LanguageNameUtils;
 
 /**
  * This class formats language change log entries.
@@ -41,6 +29,7 @@ class PageLangLogFormatter extends LogFormatter {
 		$this->languageNameUtils = $languageNameUtils;
 	}
 
+	/** @inheritDoc */
 	protected function getMessageParameters() {
 		// Get the user language for displaying language names
 		$userLang = $this->context->getLanguage()->getCode();
@@ -71,3 +60,6 @@ class PageLangLogFormatter extends LogFormatter {
 		return $params;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( PageLangLogFormatter::class, 'PageLangLogFormatter' );

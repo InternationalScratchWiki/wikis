@@ -2,9 +2,9 @@
 	"@metadata": {
 		"authors": [
 			"AnakngAraw",
+			"GinawaSaHapon",
 			"Jojit fb",
-			"Sky Harbor",
-			"GinawaSaHapon"
+			"Sky Harbor"
 		]
 	},
 	"exif-imagewidth": "Lapad",
@@ -413,5 +413,26 @@
 	"exif-croppedarealeftpixels": "Crop sa kaliwa ng panorama",
 	"exif-croppedareatoppixels": "Crop sa taas ng panorama",
 	"exif-initialcameradolly": "Panimulang dolly ng kamera",
-	"exif-stitchingsoftware": "Software sa pagtatagpi"
+	"exif-stitchingsoftware": "Software sa pagtatagpi",
+	"exif-digitalsourcetype": "Pinagmulan ng digital media",
+	"exif-digitalsourcetype-digitalcapture": "Digital camera o recorder",
+	"exif-digitalsourcetype-computationalcapture": "Digital camera o recorder (pinagsamang mga frame)",
+	"exif-digitalsourcetype-negativefilm": "Ni-digitize mula sa isang transparent negative",
+	"exif-digitalsourcetype-positivefilm": "Ni-digitize mula sa isang transparent positive",
+	"exif-digitalsourcetype-print": "Ni-digitize mula sa isang di-transparent na medium",
+	"exif-digitalsourcetype-minorhumanedits": "Orihinal na midyang may maliliit na pagbabago ng tao",
+	"exif-digitalsourcetype-humanedits": "Midyang binago ng tao",
+	"exif-digitalsourcetype-compositewithtrainedalgorithmicmedia": "Binago gamit ng generative AI",
+	"exif-digitalsourcetype-algorithmicallyenhanced": "Midyang binago ng algoritmo",
+	"exif-digitalsourcetype-softwareimage": "Ginawa ng software",
+	"exif-digitalsourcetype-digitalart": "Ginawa ng tao gamit ng digital na kagamitan",
+	"exif-digitalsourcetype-digitalcreation": "Midyang ginawa ng tao gamit ng mga kagamitang hindi AI",
+	"exif-digitalsourcetype-datadrivenmedia": "Digital na midyang representasyon ng datos sa pamamagitan ng pagpoprograma o kasiningan ng tao",
+	"exif-digitalsourcetype-trainedalgorithmicmedia": "Ginawa gamit ng Generative AI",
+	"exif-digitalsourcetype-algorithmicmedia": "Midyang ginawa ng algoritmong hindi AI",
+	"exif-digitalsourcetype-screencapture": "Screenshot",
+	"exif-digitalsourcetype-virtualrecording": "Live recording ng isang virtual event na nakabase sa Generative AI at/o mga nakunang elemento",
+	"exif-digitalsourcetype-composite": "Paghahalo ng ibat-ibang elemento, na maaaring may generative AI",
+	"exif-digitalsourcetype-compositecapture": "Paghahalo ng ibat-ibang elemento, na lahat ay kuha sa tunay na buhay",
+	"exif-digitalsourcetype-compositesynthetic": "Paghahalo ng ibat-ibang elemento, kung saan di bababa sa isa ang Generative AI"
 }

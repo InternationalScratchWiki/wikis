@@ -1,26 +1,13 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Linker;
 
 use InvalidArgumentException;
+use MediaWiki\Deferred\LinksUpdate\LinksTable;
 use MediaWiki\Title\TitleValue;
 use RuntimeException;
 use stdClass;
@@ -99,7 +86,7 @@ class LinkTargetStore implements LinkTargetLookup {
 			return $this->byIdCache[$linkTargetId];
 		}
 
-		$value = $this->dbProvider->getReplicaDatabase()->newSelectQueryBuilder()
+		$value = $this->dbProvider->getReplicaDatabase( LinksTable::VIRTUAL_DOMAIN )->newSelectQueryBuilder()
 			->caller( __METHOD__ )
 			->table( 'linktarget' )
 			->conds( [ 'lt_id' => $linkTargetId ] )
@@ -191,7 +178,7 @@ class LinkTargetStore implements LinkTargetLookup {
 		LinkTarget $linkTarget,
 		bool $lockInShareMode = false
 	): ?int {
-		$queryBuilder = $this->dbProvider->getPrimaryDatabase()->newSelectQueryBuilder()
+		$queryBuilder = $this->dbProvider->getPrimaryDatabase( LinksTable::VIRTUAL_DOMAIN )->newSelectQueryBuilder()
 			->select( [ 'lt_id', 'lt_namespace', 'lt_title' ] )
 			->from( 'linktarget' )
 			->where( [ 'lt_namespace' => $linkTarget->getNamespace(), 'lt_title' => $linkTarget->getDBkey() ] );
@@ -213,7 +200,7 @@ class LinkTargetStore implements LinkTargetLookup {
 		$this->byTitleCache[(string)$linkTarget] = $id;
 	}
 
-	/*
+	/**
 	 * @internal use by tests only
 	 */
 	public function clearClassCache() {
@@ -245,7 +232,8 @@ class LinkTargetStore implements LinkTargetLookup {
 					),
 					WANObjectCache::TTL_DAY,
 					function () use ( $linkTarget, $fname ) {
-						$row = $this->dbProvider->getReplicaDatabase()->newSelectQueryBuilder()
+						$row = $this->dbProvider->getReplicaDatabase( LinksTable::VIRTUAL_DOMAIN )
+							->newSelectQueryBuilder()
 							->select( [ 'lt_id', 'lt_namespace', 'lt_title' ] )
 							->from( 'linktarget' )
 							->where( [

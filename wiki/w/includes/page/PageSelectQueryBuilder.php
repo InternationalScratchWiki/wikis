@@ -3,7 +3,6 @@
 namespace MediaWiki\Page;
 
 use Iterator;
-use MediaWiki\Cache\LinkCache;
 use Wikimedia\Assert\Assert;
 use Wikimedia\Rdbms\IExpression;
 use Wikimedia\Rdbms\IReadableDatabase;
@@ -170,7 +169,7 @@ class PageSelectQueryBuilder extends SelectQueryBuilder {
 		$recs = [];
 
 		foreach ( $this->fetchPageRecords() as $rec ) {
-			$recs[ $rec->getId() ] = $rec;
+			$recs[ $rec->getId( $rec->getWikiId() ) ] = $rec;
 		}
 
 		return $recs;

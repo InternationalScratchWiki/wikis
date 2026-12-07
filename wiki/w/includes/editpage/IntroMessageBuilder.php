@@ -2,19 +2,25 @@
 
 namespace MediaWiki\EditPage;
 
-use LogEventsList;
-use MediaWiki\Block\Block;
+use LogicException;
 use MediaWiki\Block\DatabaseBlockStore;
 use MediaWiki\Config\Config;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\Html\Html;
+use MediaWiki\Language\MessageLocalizer;
 use MediaWiki\Language\RawMessage;
 use MediaWiki\Linker\LinkRenderer;
+use MediaWiki\Logging\LogEventsList;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Page\PageReference;
 use MediaWiki\Page\ProperPageIdentity;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Permissions\PermissionManager;
 use MediaWiki\Permissions\RestrictionStore;
 use MediaWiki\Revision\RevisionRecord;
+use MediaWiki\ShadowPage\ShadowPageLoader;
+use MediaWiki\Skin\Skin;
+use MediaWiki\Skin\SkinFactory;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\SpecialPage\SpecialPageFactory;
 use MediaWiki\Title\NamespaceInfo;
@@ -24,10 +30,6 @@ use MediaWiki\User\UserFactory;
 use MediaWiki\User\UserNameUtils;
 use MediaWiki\User\UserRigorOptions;
 use MediaWiki\Utils\UrlUtils;
-use MessageLocalizer;
-use RepoGroup;
-use Skin;
-use SkinFactory;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\ReadOnlyMode;
 
@@ -46,54 +48,24 @@ class IntroMessageBuilder {
 	public const MORE_FRAMES = 1;
 	public const LESS_FRAMES = 2;
 
-	private Config $config;
-	private LinkRenderer $linkRenderer;
-	private PermissionManager $permManager;
-	private UserNameUtils $userNameUtils;
-	private TempUserCreator $tempUserCreator;
-	private UserFactory $userFactory;
-	private RestrictionStore $restrictionStore;
-	private DatabaseBlockStore $blockStore;
-	private ReadOnlyMode $readOnlyMode;
-	private SpecialPageFactory $specialPageFactory;
-	private RepoGroup $repoGroup;
-	private NamespaceInfo $namespaceInfo;
-	private SkinFactory $skinFactory;
-	private IConnectionProvider $dbProvider;
-	private UrlUtils $urlUtils;
-
 	public function __construct(
-		Config $config,
-		LinkRenderer $linkRenderer,
-		PermissionManager $permManager,
-		UserNameUtils $userNameUtils,
-		TempUserCreator $tempUserCreator,
-		UserFactory $userFactory,
-		RestrictionStore $restrictionStore,
-		DatabaseBlockStore $blockStore,
-		ReadOnlyMode $readOnlyMode,
-		SpecialPageFactory $specialPageFactory,
-		RepoGroup $repoGroup,
-		NamespaceInfo $namespaceInfo,
-		SkinFactory $skinFactory,
-		IConnectionProvider $dbProvider,
-		UrlUtils $urlUtils
+		private readonly Config $config,
+		private readonly LinkRenderer $linkRenderer,
+		private readonly PermissionManager $permManager,
+		private readonly UserNameUtils $userNameUtils,
+		private readonly TempUserCreator $tempUserCreator,
+		private readonly UserFactory $userFactory,
+		private readonly RestrictionStore $restrictionStore,
+		private readonly DatabaseBlockStore $blockStore,
+		private readonly ReadOnlyMode $readOnlyMode,
+		private readonly SpecialPageFactory $specialPageFactory,
+		private readonly RepoGroup $repoGroup,
+		private readonly NamespaceInfo $namespaceInfo,
+		private readonly SkinFactory $skinFactory,
+		private readonly IConnectionProvider $dbProvider,
+		private readonly UrlUtils $urlUtils,
+		private readonly ShadowPageLoader $shadowPageLoader,
 	) {
-		$this->config = $config;
-		$this->linkRenderer = $linkRenderer;
-		$this->permManager = $permManager;
-		$this->userNameUtils = $userNameUtils;
-		$this->tempUserCreator = $tempUserCreator;
-		$this->userFactory = $userFactory;
-		$this->restrictionStore = $restrictionStore;
-		$this->blockStore = $blockStore;
-		$this->readOnlyMode = $readOnlyMode;
-		$this->specialPageFactory = $specialPageFactory;
-		$this->repoGroup = $repoGroup;
-		$this->namespaceInfo = $namespaceInfo;
-		$this->skinFactory = $skinFactory;
-		$this->dbProvider = $dbProvider;
-		$this->urlUtils = $urlUtils;
 	}
 
 	/**
@@ -103,10 +75,9 @@ class IntroMessageBuilder {
 	 * context), which should not be relied upon.
 	 *
 	 * @param string|array $types See LogEventsList::showLogExtract()
-	 * @param string $page See LogEventsList::showLogExtract()
+	 * @param string|PageReference $page See LogEventsList::showLogExtract()
 	 * @param string $user See LogEventsList::showLogExtract()
 	 * @param array $param See LogEventsList::showLogExtract()
-	 * @return string
 	 */
 	private function getLogExtract( $types = [], $page = '', $user = '', $param = [] ): string {
 		$outString = '';
@@ -160,7 +131,7 @@ class IntroMessageBuilder {
 			$this->addSharedRepoHint( $messages, $localizer, $page );
 			$this->addUserWarnings( $messages, $localizer, $title, $performer );
 			$this->addEditIntro( $messages, $localizer, $page, $performer, $editIntro, $section );
-			$this->addRecreateWarning( $messages, $localizer, $page );
+			$this->addRecreateWarning( $messages, $page );
 		}
 
 		$this->addTalkPageText( $messages, $localizer, $title );
@@ -214,11 +185,15 @@ class IntroMessageBuilder {
 		}
 		$codeMsg = $localizer->msg( 'editpage-code-message' );
 		$codeMessageText = $codeMsg->isDisabled() ? '' : $codeMsg->parseAsBlock();
-		$isJavaScript = $title->hasContentModel( CONTENT_MODEL_JAVASCRIPT );
+		$isJavaScript = $title->hasContentModel( CONTENT_MODEL_JAVASCRIPT ) ||
+			$title->hasContentModel( CONTENT_MODEL_VUE );
 		$isCSS = $title->hasContentModel( CONTENT_MODEL_CSS );
 
 		if ( $namespace === NS_MEDIAWIKI ) {
 			$interfaceMsg = $localizer->msg( 'editinginterface' );
+			if ( $isJavaScript ) {
+				$interfaceMsg = $localizer->msg( 'editinginterfacejs' );
+			}
 			$interfaceMsgText = $interfaceMsg->parse();
 			# Show a warning if editing an interface message
 			$intro .= $interfaceMsgText ? Html::rawElement(
@@ -226,22 +201,20 @@ class IntroMessageBuilder {
 				[ 'class' => 'mw-editinginterface' ],
 				$interfaceMsgText
 			) : '';
-			# If this is a default message (but not css, json, or js),
+			# If this is a default message (but not css, json, js or vue),
 			# show a hint that it is translatable on translatewiki.net
 			if (
 				!$isCSS
 				&& !$title->hasContentModel( CONTENT_MODEL_JSON )
 				&& !$isJavaScript
+				&& $this->shadowPageLoader->getMessageProvider()->existsForLink( $title )
 			) {
-				$defaultMessageText = $title->getDefaultMessageText();
-				if ( $defaultMessageText !== false ) {
-					$translateInterfaceText = $localizer->msg( 'translateinterface' )->parse();
-					$intro .= $translateInterfaceText ? Html::rawElement(
-						'div',
-						[ 'class' => 'mw-translateinterface' ],
-						$translateInterfaceText
-					) : '';
-				}
+				$translateInterfaceText = $localizer->msg( 'translateinterface' )->parse();
+				$intro .= $translateInterfaceText ? Html::rawElement(
+					'div',
+					[ 'class' => 'mw-translateinterface' ],
+					$translateInterfaceText
+				) : '';
 			}
 		}
 
@@ -266,7 +239,7 @@ class IntroMessageBuilder {
 			// it's best to deter users who don't understand what they are doing by
 			// acknowledging the danger here. This is a potentially destructive action
 			// so requires destructive coloring.
-			Html::errorBox( '$1' )
+			Html::warningBox( '$1' )
 		);
 	}
 
@@ -322,7 +295,6 @@ class IntroMessageBuilder {
 			$validation = UserRigorOptions::RIGOR_NONE;
 			$user = $this->userFactory->newFromName( $username, $validation );
 			$ip = $this->userNameUtils->isIP( $username );
-			$block = $this->blockStore->newFromTarget( $user, $user );
 
 			$userExists = ( $user && $user->isRegistered() );
 			if ( $userExists && $user->isHidden() && !$performer->isAllowed( 'hideuser' ) ) {
@@ -340,37 +312,19 @@ class IntroMessageBuilder {
 						'mw-userpage-userdoesnotexist'
 					)
 				);
-			} elseif (
-				$block !== null &&
-				$block->getType() !== Block::TYPE_AUTO &&
-				(
-					$block->isSitewide() ||
-					$this->permManager->isBlockedFrom(
-						// @phan-suppress-next-line PhanTypeMismatchArgumentNullable False positive
-						$user,
-						$title,
-						true
-					)
-				)
-			) {
-				// Show log extract if the user is sitewide blocked or is partially
-				// blocked and not allowed to edit their user page or user talk page
-				$messages->addWithKey(
-					'blocked-notice-logextract',
-					$this->getLogExtract(
-						'block',
-						$this->namespaceInfo->getCanonicalName( NS_USER ) . ':' . $block->getTargetName(),
-						'',
-						[
-							'lim' => 1,
-							'showIfEmpty' => false,
-							'msgKey' => [
-								'blocked-notice-logextract',
-								$user->getName() # Support GENDER in notice
-							],
-						]
-					)
-				);
+				return;
+			}
+
+			$blockLogBox = LogEventsList::getBlockLogWarningBox(
+				$this->blockStore,
+				$this->namespaceInfo,
+				$localizer,
+				$this->linkRenderer,
+				$user,
+				$title
+			);
+			if ( $blockLogBox !== null ) {
+				$messages->addWithKey( 'blocked-notice-logextract', $blockLogBox );
 			}
 		}
 	}
@@ -419,6 +373,9 @@ class IntroMessageBuilder {
 				),
 				PROTO_CURRENT
 			);
+			if ( $helpLink === null ) {
+				throw new LogicException( 'Help link was invalid, this should be impossible' );
+			}
 			if ( $performer->getUser()->isRegistered() ) {
 				$messages->add(
 					$localizer->msg( 'newarticletext', $helpLink ),
@@ -437,7 +394,6 @@ class IntroMessageBuilder {
 
 	private function addRecreateWarning(
 		IntroMessageList $messages,
-		MessageLocalizer $localizer,
 		ProperPageIdentity $page
 	): void {
 		# Give a notice if the user is editing a deleted/moved page...

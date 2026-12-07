@@ -2,50 +2,43 @@
 /**
  * Base class for the backend of file upload.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Upload
  */
 
+namespace MediaWiki\Upload;
+
+use InvalidArgumentException;
+use LogicException;
+use MediaWiki\Api\ApiMessage;
 use MediaWiki\Api\ApiResult;
 use MediaWiki\Api\ApiUpload;
-use MediaWiki\Context\RequestContext;
+use MediaWiki\FileRepo\File\ArchivedFile;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\File\LocalFile;
+use MediaWiki\FileRepo\FileRepo;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\HookContainer\ProtectedHookAccessorTrait;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
-use MediaWiki\Parser\Sanitizer;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Permissions\PermissionStatus;
 use MediaWiki\Request\WebRequest;
-use MediaWiki\Shell\Shell;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
-use MediaWiki\Upload\SVGCSSChecker;
+use MediaWiki\Upload\Exception\UploadStashException;
 use MediaWiki\User\User;
 use MediaWiki\User\UserIdentity;
-use Wikimedia\AtEase\AtEase;
+use MediaWiki\Utils\MWFileProps;
 use Wikimedia\FileBackend\FileBackend;
 use Wikimedia\FileBackend\FSFile\FSFile;
 use Wikimedia\FileBackend\FSFile\TempFSFile;
+use Wikimedia\Message\ListType;
 use Wikimedia\Message\MessageParam;
-use Wikimedia\Mime\XmlTypeCheck;
+use Wikimedia\Message\MessageSpecifier;
 use Wikimedia\ObjectCache\BagOStuff;
 use Wikimedia\Rdbms\IDBAccessObject;
 
@@ -98,39 +91,17 @@ abstract class UploadBase {
 	protected $mFileProps;
 	/** @var string[] */
 	protected $mBlackListedExtensions;
-	/** @var bool|null */
-	protected $mJavaDetected;
-	/** @var string|false */
-	protected $mSVGNSError;
 
-	private const SAFE_XML_ENCONDINGS = [
-		'UTF-8',
-		'US-ASCII',
-		'ISO-8859-1',
-		'ISO-8859-2',
-		'UTF-16',
-		'UTF-32',
-		'WINDOWS-1250',
-		'WINDOWS-1251',
-		'WINDOWS-1252',
-		'WINDOWS-1253',
-		'WINDOWS-1254',
-		'WINDOWS-1255',
-		'WINDOWS-1256',
-		'WINDOWS-1257',
-		'WINDOWS-1258',
-	];
+	private UploadVerification $uploadVerification;
 
 	public const SUCCESS = 0;
 	public const OK = 0;
 	public const EMPTY_FILE = 3;
 	public const MIN_LENGTH_PARTNAME = 4;
 	public const ILLEGAL_FILENAME = 5;
-	public const OVERWRITE_EXISTING_FILE = 7; # Not used anymore; handled by verifyTitlePermissions()
 	public const FILETYPE_MISSING = 8;
 	public const FILETYPE_BADTYPE = 9;
 	public const VERIFICATION_ERROR = 10;
-	public const HOOK_ABORTED = 11;
 	public const FILE_TOO_LARGE = 12;
 	public const WINDOWS_NONASCII_FILENAME = 13;
 	public const FILENAME_TOO_LONG = 14;
@@ -142,11 +113,15 @@ abstract class UploadBase {
 		self::FILETYPE_BADTYPE => 'filetype-banned',
 		self::MIN_LENGTH_PARTNAME => 'filename-tooshort',
 		self::ILLEGAL_FILENAME => 'illegal-filename',
-		self::OVERWRITE_EXISTING_FILE => 'overwrite',
 		self::VERIFICATION_ERROR => 'verification-error',
-		self::HOOK_ABORTED => 'hookaborted',
 		self::WINDOWS_NONASCII_FILENAME => 'windows-nonascii-filename',
 		self::FILENAME_TOO_LONG => 'filename-toolong',
+	];
+
+	private const CORE_UPLOAD_HANDLERS = [
+		'Stash' => UploadFromStash::class,
+		'File' => UploadFromFile::class,
+		'Url' => UploadFromUrl::class,
 	];
 
 	/**
@@ -164,7 +139,8 @@ abstract class UploadBase {
 	 * @return bool
 	 */
 	public static function isEnabled() {
-		$enableUploads = MediaWikiServices::getInstance()->getMainConfig()->get( MainConfigNames::EnableUploads );
+		$enableUploads = MediaWikiServices::getInstance()->getMainConfig()
+			->get( MainConfigNames::EnableUploads );
 
 		return $enableUploads && wfIniGetBool( 'file_uploads' );
 	}
@@ -188,23 +164,6 @@ abstract class UploadBase {
 	}
 
 	/**
-	 * Returns true if the user has surpassed the upload rate limit, false otherwise.
-	 *
-	 * @deprecated since 1.41, use verifyTitlePermissions() instead.
-	 * Rate limit checks are now implicit in permission checks.
-	 *
-	 * @param User $user
-	 * @return bool
-	 */
-	public static function isThrottled( $user ) {
-		wfDeprecated( __METHOD__, '1.41' );
-		return $user->pingLimiter( 'upload' );
-	}
-
-	/** @var string[] Upload handlers. Should probably just be a configuration variable. */
-	private static $uploadHandlers = [ 'Stash', 'File', 'Url' ];
-
-	/**
 	 * Create a form of UploadBase depending on wpSourceType and initializes it.
 	 *
 	 * @param WebRequest &$request
@@ -222,17 +181,17 @@ abstract class UploadBase {
 		$type = ucfirst( $type );
 
 		// Give hooks the chance to handle this request
-		/** @var self|null $className */
+		/** @var class-string<self>|null $className */
 		$className = null;
 		( new HookRunner( MediaWikiServices::getInstance()->getHookContainer() ) )
-			// @phan-suppress-next-line PhanTypeMismatchArgument Type mismatch on pass-by-ref args
 			->onUploadCreateFromRequest( $type, $className );
 		if ( $className === null ) {
-			$className = 'UploadFrom' . $type;
-			wfDebug( __METHOD__ . ": class name: $className" );
-			if ( !in_array( $type, self::$uploadHandlers ) ) {
+			if ( !isset( self::CORE_UPLOAD_HANDLERS[$type] ) ) {
+				wfDebug( __METHOD__ . ": no class name for $type" );
 				return null;
 			}
+			$className = self::CORE_UPLOAD_HANDLERS[$type];
+			wfDebug( __METHOD__ . ": class name: $className" );
 		}
 
 		if ( !$className::isEnabled() || !$className::isValidRequest( $request ) ) {
@@ -268,6 +227,7 @@ abstract class UploadBase {
 	 * @stable to call
 	 */
 	public function __construct() {
+		$this->uploadVerification = MediaWikiServices::getInstance()->getUploadVerification();
 	}
 
 	/**
@@ -312,7 +272,7 @@ abstract class UploadBase {
 		$this->mTempPath = $tempPath ?? '';
 		$this->mFileSize = $fileSize ?: null;
 		$this->mFileProps = null;
-		if ( strlen( $this->mTempPath ) && file_exists( $this->mTempPath ) ) {
+		if ( $this->mTempPath !== '' && file_exists( $this->mTempPath ) ) {
 			$this->tempFileObj = new TempFSFile( $this->mTempPath );
 			if ( !$fileSize ) {
 				$this->mFileSize = filesize( $this->mTempPath );
@@ -366,7 +326,7 @@ abstract class UploadBase {
 		if ( $this->mFileProps && is_string( $this->mFileProps['sha1'] ) ) {
 			return $this->mFileProps['sha1'];
 		}
-		return FSFile::getSha1Base36FromPath( $this->mTempPath );
+		return $this->mTempPath !== '' ? FSFile::getSha1Base36FromPath( $this->mTempPath ) : false;
 	}
 
 	/**
@@ -402,8 +362,8 @@ abstract class UploadBase {
 	 * - 'details': set to error details if the file type is valid but contents are corrupt
 	 * - 'filtered': set to the sanitized file name if the requested file name is invalid
 	 * - 'finalExt': set to the file's file extension if it is not an allowed file extension
-	 * - 'blacklistedExt': set to the list of disallowed file extensions if the current file extension
-	 *    is not allowed for uploads and the list is not empty
+	 * - 'blacklistedExt': set to the list of disallowed file extensions if the current file
+	 *    extension is not allowed for uploads and the list is not empty
 	 *
 	 * @stable to override
 	 * @return mixed[] array representing the result of the verification
@@ -487,7 +447,8 @@ abstract class UploadBase {
 	 * @return array|bool True if the file is verified, an array otherwise
 	 */
 	protected function verifyMimeType( $mime ) {
-		$verifyMimeType = MediaWikiServices::getInstance()->getMainConfig()->get( MainConfigNames::VerifyMimeType );
+		$verifyMimeType = MediaWikiServices::getInstance()->getMainConfig()
+			->get( MainConfigNames::VerifyMimeType );
 		if ( $verifyMimeType ) {
 			wfDebug( "mime: <$mime> extension: <{$this->mFinalExtension}>" );
 			$mimeTypeExclusions = MediaWikiServices::getInstance()->getMainConfig()
@@ -501,57 +462,27 @@ abstract class UploadBase {
 	}
 
 	/**
-	 * Verifies that it's ok to include the uploaded file
+	 * Verifies that it's OK to include the uploaded file
 	 *
 	 * @return array|true True of the file is verified, array otherwise.
 	 */
 	protected function verifyFile() {
-		$config = MediaWikiServices::getInstance()->getMainConfig();
-		$verifyMimeType = $config->get( MainConfigNames::VerifyMimeType );
-		$disableUploadScriptChecks = $config->get( MainConfigNames::DisableUploadScriptChecks );
 		$status = $this->verifyPartialFile();
 		if ( $status !== true ) {
 			return $status;
 		}
 
-		// Calculating props calculates the sha1 which is expensive.
-		// reuse props if we already have them
-		if ( !is_array( $this->mFileProps ) ) {
-			$mwProps = new MWFileProps( MediaWikiServices::getInstance()->getMimeAnalyzer() );
-			$this->mFileProps = $mwProps->getPropsFromPath( $this->mTempPath, $this->mFinalExtension );
-		}
-		$mime = $this->mFileProps['mime'];
-
-		if ( $verifyMimeType ) {
-			# XXX: Missing extension will be caught by validateName() via getTitle()
-			if ( (string)$this->mFinalExtension !== '' &&
-				!self::verifyExtension( $mime, $this->mFinalExtension )
-			) {
-				return [ 'filetype-mime-mismatch', $this->mFinalExtension, $mime ];
-			}
-		}
-
-		# check for htmlish code and javascript
-		if ( !$disableUploadScriptChecks ) {
-			if ( $this->mFinalExtension === 'svg' || $mime === 'image/svg+xml' ) {
-				$svgStatus = $this->detectScriptInSvg( $this->mTempPath, false );
-				if ( $svgStatus !== false ) {
-					return $svgStatus;
-				}
-			}
-		}
-
-		$handler = $mime !== null ? MediaHandler::getHandler( $mime ) : null;
-		if ( $handler ) {
-			$handlerStatus = $handler->verifyUpload( $this->mTempPath );
-			if ( !$handlerStatus->isOK() ) {
-				$errors = $handlerStatus->getErrorsArray();
-
-				return reset( $errors );
-			}
+		$res = $this->uploadVerification->verifyFile(
+			$this->mTempPath,
+			(string)$this->mFinalExtension,
+			$this->getFileProps()
+		);
+		if ( $res !== true ) {
+			return $res;
 		}
 
 		$error = true;
+		$mime = $this->getFileProps()['mime'];
 		$this->getHookRunner()->onUploadVerifyFile( $this, $mime, $error );
 		if ( $error !== true ) {
 			if ( !is_array( $error ) ) {
@@ -560,9 +491,24 @@ abstract class UploadBase {
 			return $error;
 		}
 
-		wfDebug( __METHOD__ . ": all clear; passing." );
-
 		return true;
+	}
+
+	/**
+	 * File props is very expensive on large files (due to SHA-1 calc)
+	 * so it is important we save the result to reuse
+	 *
+	 * @return array List of file properties
+	 */
+	protected function getFileProps(): array {
+		// Force $this->mFinalExtension to be populated.
+		$this->getTitle();
+
+		if ( !is_array( $this->mFileProps ) ) {
+			$mwProps = new MWFileProps( MediaWikiServices::getInstance()->getMimeAnalyzer() );
+			$this->mFileProps = $mwProps->getPropsFromPath( $this->mTempPath, $this->mFinalExtension );
+		}
+		return $this->mFileProps;
 	}
 
 	/**
@@ -575,119 +521,43 @@ abstract class UploadBase {
 	 * @phan-return non-empty-array|true
 	 */
 	protected function verifyPartialFile() {
-		$config = MediaWikiServices::getInstance()->getMainConfig();
-		$disableUploadScriptChecks = $config->get( MainConfigNames::DisableUploadScriptChecks );
-		# getTitle() sets some internal parameters like $this->mFinalExtension
+		// Needed to set mFinalExtension.
 		$this->getTitle();
-
-		// Calculating props calculates the sha1 which is expensive.
-		// reuse props if we already have them (e.g. During stashed upload)
-		if ( !is_array( $this->mFileProps ) ) {
-			$mwProps = new MWFileProps( MediaWikiServices::getInstance()->getMimeAnalyzer() );
-			$this->mFileProps = $mwProps->getPropsFromPath( $this->mTempPath, $this->mFinalExtension );
-		}
-
-		# check MIME type, if desired
-		$mime = $this->mFileProps['file-mime'];
-		$status = $this->verifyMimeType( $mime );
-		if ( $status !== true ) {
-			return $status;
-		}
-
-		# check for htmlish code and javascript
-		if ( !$disableUploadScriptChecks ) {
-			if ( self::detectScript( $this->mTempPath, $mime, $this->mFinalExtension ) ) {
-				return [ 'uploadscripted' ];
-			}
-			if ( $this->mFinalExtension === 'svg' || $mime === 'image/svg+xml' ) {
-				$svgStatus = $this->detectScriptInSvg( $this->mTempPath, true );
-				if ( $svgStatus !== false ) {
-					return $svgStatus;
-				}
-			}
-		}
-
-		# Scan the uploaded file for viruses
-		$virus = self::detectVirus( $this->mTempPath );
-		if ( $virus ) {
-			return [ 'uploadvirus', $virus ];
-		}
-
-		return true;
+		return $this->uploadVerification->verifyPartialFile(
+			$this->mTempPath,
+			(string)$this->mFinalExtension,
+			$this->getFileProps()
+		);
 	}
 
 	/**
-	 * Callback for ZipDirectoryReader to detect Java class files.
-	 *
-	 * @param array $entry
+	 * Check whether the user can upload the image. This method checks against the current title.
+	 * Use verifyUpload() or validateName() first to check that the title is valid.
 	 */
-	public function zipEntryCallback( $entry ) {
-		$names = [ $entry['name'] ];
+	public function authorizeUpload( Authority $performer ): PermissionStatus {
+		$status = PermissionStatus::newEmpty();
 
-		// If there is a null character, cut off the name at it, because JDK's
-		// ZIP_GetEntry() uses strcmp() if the name hashes match. If a file name
-		// were constructed which had ".class\0" followed by a string chosen to
-		// make the hash collide with the truncated name, that file could be
-		// returned in response to a request for the .class file.
-		$nullPos = strpos( $entry['name'], "\000" );
-		if ( $nullPos !== false ) {
-			$names[] = substr( $entry['name'], 0, $nullPos );
-		}
-
-		// If there is a trailing slash in the file name, we have to strip it,
-		// because that's what ZIP_GetEntry() does.
-		if ( preg_grep( '!\.class/?$!', $names ) ) {
-			$this->mJavaDetected = true;
-		}
-	}
-
-	/**
-	 * Alias for verifyTitlePermissions. The function was originally
-	 * 'verifyPermissions', but that suggests it's checking the user, when it's
-	 * really checking the title + user combination.
-	 *
-	 * @param Authority $performer to verify the permissions against
-	 * @return array|bool An array as returned by getPermissionErrors or true
-	 *   in case the user has proper permissions.
-	 */
-	public function verifyPermissions( Authority $performer ) {
-		return $this->verifyTitlePermissions( $performer );
-	}
-
-	/**
-	 * Check whether the user can edit, upload and create the image. This
-	 * checks only against the current title; if it returns errors, it may
-	 * very well be that another title will not give errors. Therefore
-	 * isAllowed() should be called as well for generic is-user-blocked or
-	 * can-user-upload checking.
-	 *
-	 * @param Authority $performer to verify the permissions against
-	 * @return array|bool An array as returned by getPermissionErrors or true
-	 *   in case the user has proper permissions.
-	 */
-	public function verifyTitlePermissions( Authority $performer ) {
-		/**
-		 * If the image is protected, non-sysop users won't be able
-		 * to modify it by uploading a new revision.
-		 */
 		$nt = $this->getTitle();
 		if ( $nt === null ) {
-			return true;
+			throw new LogicException( __METHOD__ . ' must only be called with valid title' );
 		}
 
-		$status = PermissionStatus::newEmpty();
-		$performer->authorizeWrite( 'edit', $nt, $status );
-		$performer->authorizeWrite( 'upload', $nt, $status );
-		if ( !$status->isGood() ) {
-			return $status->toLegacyErrorArray();
+		// Return early when one of the permission checks fails, to avoid duplicate messages
+		// when the user can neither edit nor upload, e.g. due to protection (T428124).
+		// If the user can't upload at all, don't display additional errors about re-uploading.
+		if ( !$performer->authorizeWrite( 'edit', $nt, $status ) ) {
+			return $status;
+		}
+		if ( !$performer->authorizeWrite( 'upload', $nt, $status ) ) {
+			return $status;
 		}
 
 		$overwriteError = $this->checkOverwrite( $performer );
 		if ( $overwriteError !== true ) {
-			return [ $overwriteError ];
+			$status->fatal( ...$overwriteError );
 		}
 
-		return true;
+		return $status;
 	}
 
 	/**
@@ -695,16 +565,10 @@ abstract class UploadBase {
 	 *
 	 * This should not assume that mTempPath is set.
 	 *
-	 * @param User|null $user Accepted since 1.35
-	 *
+	 * @param Authority $performer Accepted since 1.35; mandatory since 1.47
 	 * @return mixed[] Array of warnings
 	 */
-	public function checkWarnings( $user = null ) {
-		if ( $user === null ) {
-			// TODO check uses and hard deprecate
-			$user = RequestContext::getMain()->getUser();
-		}
-
+	public function checkWarnings( Authority $performer ): array {
 		$warnings = [];
 
 		$localFile = $this->getLocalFile();
@@ -717,9 +581,9 @@ abstract class UploadBase {
 			$warnings['badfilename'] = $badFileName;
 		}
 
-		$unwantedFileExtensionDetails = $this->checkUnwantedFileExtensions( (string)$this->mFinalExtension );
-		if ( $unwantedFileExtensionDetails !== null ) {
-			$warnings['filetype-unwanted-type'] = $unwantedFileExtensionDetails;
+		$unwantedDetails = $this->checkUnwantedFileExtensions( (string)$this->mFinalExtension );
+		if ( $unwantedDetails !== null ) {
+			$warnings['filetype-unwanted-type'] = $unwantedDetails;
 		}
 
 		$fileSizeWarnings = $this->checkFileSize( $this->mFileSize );
@@ -744,7 +608,7 @@ abstract class UploadBase {
 			$warnings['duplicate'] = $dupes;
 		}
 
-		$archivedDupes = $this->checkAgainstArchiveDupes( $hash, $user );
+		$archivedDupes = $this->checkAgainstArchiveDupes( $hash, $performer );
 		if ( $archivedDupes !== null ) {
 			$warnings['duplicate-archive'] = $archivedDupes;
 		}
@@ -836,13 +700,14 @@ abstract class UploadBase {
 	private function checkUnwantedFileExtensions( $fileExtension ) {
 		$checkFileExtensions = MediaWikiServices::getInstance()->getMainConfig()
 			->get( MainConfigNames::CheckFileExtensions );
-		$fileExtensions = MediaWikiServices::getInstance()->getMainConfig()->get( MainConfigNames::FileExtensions );
+		$fileExtensions = MediaWikiServices::getInstance()->getMainConfig()
+			->get( MainConfigNames::FileExtensions );
 		if ( $checkFileExtensions ) {
 			$extensions = array_unique( $fileExtensions );
 			if ( !self::checkFileExtension( $fileExtension, $extensions ) ) {
 				return [
 					$fileExtension,
-					Message::listParam( $extensions, 'comma' ),
+					Message::listParam( $extensions, ListType::COMMA ),
 					count( $extensions )
 				];
 			}
@@ -852,7 +717,7 @@ abstract class UploadBase {
 	}
 
 	/**
-	 * @param int $fileSize
+	 * @param int|null $fileSize
 	 *
 	 * @return array warnings
 	 */
@@ -862,14 +727,14 @@ abstract class UploadBase {
 
 		$warnings = [];
 
-		if ( $uploadSizeWarning && ( $fileSize > $uploadSizeWarning ) ) {
+		if ( $uploadSizeWarning && $fileSize !== null && $fileSize > $uploadSizeWarning ) {
 			$warnings['large-file'] = [
 				Message::sizeParam( $uploadSizeWarning ),
 				Message::sizeParam( $fileSize ),
 			];
 		}
 
-		if ( $fileSize == 0 ) {
+		if ( $fileSize === 0 ) {
 			$warnings['empty-file'] = true;
 		}
 
@@ -878,7 +743,7 @@ abstract class UploadBase {
 
 	/**
 	 * @param LocalFile $localFile
-	 * @param string|false $hash sha1 hash of the file to check
+	 * @param string|false $hash SHA-1 hash of the file to check
 	 *
 	 * @return array warnings
 	 */
@@ -889,12 +754,12 @@ abstract class UploadBase {
 		if ( $exists !== false ) {
 			$warnings['exists'] = $exists;
 
-			// check if file is an exact duplicate of current file version
+			// Check if the uploaded file is an exact duplicate of the existing file
 			if ( $hash !== false && $hash === $localFile->getSha1() ) {
 				$warnings['no-change'] = $localFile;
 			}
 
-			// check if file is an exact duplicate of older versions of this file
+			// Check if file is an exact duplicate of older versions of this file
 			$history = $localFile->getHistory();
 			foreach ( $history as $oldFile ) {
 				if ( $hash === $oldFile->getSha1() ) {
@@ -906,12 +771,12 @@ abstract class UploadBase {
 		return $warnings;
 	}
 
-	private function checkLocalFileWasDeleted( LocalFile $localFile ) {
+	private function checkLocalFileWasDeleted( LocalFile $localFile ): bool {
 		return $localFile->wasDeleted() && !$localFile->exists();
 	}
 
 	/**
-	 * @param string|false $hash sha1 hash of the file to check
+	 * @param string|false $hash SHA-1 hash of the file to check
 	 * @param bool $ignoreLocalDupes True to ignore local duplicates
 	 *
 	 * @return File[] Duplicate files, if found.
@@ -936,7 +801,7 @@ abstract class UploadBase {
 	}
 
 	/**
-	 * @param string|false $hash sha1 hash of the file to check
+	 * @param string|false $hash SHA-1 hash of the file to check
 	 * @param Authority $performer
 	 *
 	 * @return string|null Name of the dupe or empty string if discovered (depending on visibility)
@@ -981,7 +846,8 @@ abstract class UploadBase {
 		$props = $this->mFileProps;
 
 		$error = null;
-		$this->getHookRunner()->onUploadVerifyUpload( $this, $user, $props, $comment, $pageText, $error );
+		$this->getHookRunner()->onUploadVerifyUpload(
+			$this, $user, $props, $comment, $pageText, $error );
 		if ( $error ) {
 			if ( !is_array( $error ) ) {
 				$error = [ $error ];
@@ -1051,8 +917,8 @@ abstract class UploadBase {
 			$this->mFilteredName = $this->mDesiredDestName;
 		}
 
-		# oi_archive_name is max 255 bytes, which include a timestamp and an
-		# exclamation mark, so restrict file name to 240 bytes.
+		// oi_archive_name is max 255 bytes, which include a timestamp and an
+		// exclamation mark, so restrict file name to 240 bytes.
 		if ( strlen( $this->mFilteredName ) > 240 ) {
 			$this->mTitleError = self::FILENAME_TOO_LONG;
 			$this->mTitle = null;
@@ -1094,13 +960,13 @@ abstract class UploadBase {
 				$magic = MediaWikiServices::getInstance()->getMimeAnalyzer();
 				$mime = $magic->guessMimeType( $this->mTempPath );
 				if ( $mime !== 'unknown/unknown' ) {
-					# Get a space separated list of extensions
+					// Get a space separated list of extensions
 					$mimeExt = $magic->getExtensionFromMimeTypeOrNull( $mime );
 					if ( $mimeExt !== null ) {
-						# Set the extension to the canonical extension
+						// Set the extension to the canonical extension
 						$this->mFinalExtension = $mimeExt;
 
-						# Fix up the other variables
+						// Fix up the other variables
 						$this->mFilteredName .= ".{$this->mFinalExtension}";
 						$nt = Title::makeTitleSafe( NS_FILE, $this->mFilteredName );
 						$ext = [ $this->mFinalExtension ];
@@ -1109,7 +975,7 @@ abstract class UploadBase {
 			}
 		}
 
-		// Don't allow users to override the list of prohibited file extensions (check file extension)
+		// Don't allow users to override the list of prohibited file extensions
 		$config = MediaWikiServices::getInstance()->getMainConfig();
 		$checkFileExtensions = $config->get( MainConfigNames::CheckFileExtensions );
 		$strictFileExtensions = $config->get( MainConfigNames::StrictFileExtensions );
@@ -1147,8 +1013,8 @@ abstract class UploadBase {
 			return $this->mTitle;
 		}
 
-		# If there was more than one file "extension", reassemble the base
-		# filename to prevent bogus complaints about length
+		// If there was more than one file "extension", reassemble the base
+		// filename to prevent bogus complaints about length
 		if ( count( $ext ) > 1 ) {
 			$iterations = count( $ext ) - 1;
 			for ( $i = 0; $i < $iterations; $i++ ) {
@@ -1193,16 +1059,18 @@ abstract class UploadBase {
 	}
 
 	/**
-	 * Like stashFile(), but respects extensions' wishes to prevent the stashing. verifyUpload() must
-	 * be called before calling this method (unless $isPartial is true).
+	 * Attempt to temporarily stash the uploaded file for later resumption of the upload.
+	 *
+	 * verifyUpload() must be called before calling this method (unless $isPartial is true).
 	 *
 	 * Upload stash exceptions are also caught and converted to an error status.
 	 *
 	 * @since 1.28
 	 * @stable to override
 	 * @param User $user
-	 * @param bool $isPartial Pass `true` if this is a part of a chunked upload (not a complete file).
-	 * @return Status If successful, value is an UploadStashFile instance
+	 * @param bool $isPartial Pass `true` if this is a part of a chunked upload
+	 *  (not a complete file).
+	 * @return Status<UploadStashFile>
 	 */
 	public function tryStashFile( User $user, $isPartial = false ) {
 		if ( !$isPartial ) {
@@ -1220,6 +1088,17 @@ abstract class UploadBase {
 	}
 
 	/**
+	 * Check, if stash file attempt should be skipped, for example when the file
+	 * is already known to stash.
+	 *
+	 * @since 1.46
+	 * @stable to override
+	 */
+	public function skipStashFileAttempt(): bool {
+		return $this->getStashFile() !== null;
+	}
+
+	/**
 	 * @param User $user
 	 * @return array|null Error message and parameters, null if there's no error
 	 */
@@ -1234,7 +1113,7 @@ abstract class UploadBase {
 	}
 
 	/**
-	 * Implementation for stashFile() and tryStashFile().
+	 * Implementation for tryStashFile().
 	 *
 	 * @stable to override
 	 * @param User|null $user
@@ -1308,687 +1187,13 @@ abstract class UploadBase {
 	}
 
 	/**
-	 * Checks if the MIME type of the uploaded file matches the file extension.
-	 *
-	 * @param string $mime The MIME type of the uploaded file
-	 * @param string $extension The filename extension that the file is to be served with
-	 * @return bool
-	 */
-	public static function verifyExtension( $mime, $extension ) {
-		$magic = MediaWikiServices::getInstance()->getMimeAnalyzer();
-
-		if ( !$mime || $mime === 'unknown' || $mime === 'unknown/unknown' ) {
-			if ( !$magic->isRecognizableExtension( $extension ) ) {
-				wfDebug( __METHOD__ . ": passing file with unknown detected mime type; " .
-					"unrecognized extension '$extension', can't verify" );
-
-				return true;
-			}
-
-			wfDebug( __METHOD__ . ": rejecting file with unknown detected mime type; " .
-				"recognized extension '$extension', so probably invalid file" );
-			return false;
-		}
-
-		$match = $magic->isMatchingExtension( $extension, $mime );
-
-		if ( $match === null ) {
-			if ( $magic->getMimeTypesFromExtension( $extension ) !== [] ) {
-				wfDebug( __METHOD__ . ": No extension known for $mime, but we know a mime for $extension" );
-
-				return false;
-			}
-
-			wfDebug( __METHOD__ . ": no file extension known for mime type $mime, passing file" );
-			return true;
-		}
-
-		if ( $match ) {
-			wfDebug( __METHOD__ . ": mime type $mime matches extension $extension, passing file" );
-
-			/** @todo If it's a bitmap, make sure PHP or ImageMagick resp. can handle it! */
-			return true;
-		}
-
-		wfDebug( __METHOD__
-			. ": mime type $mime mismatches file extension $extension, rejecting file" );
-
-		return false;
-	}
-
-	/**
-	 * Heuristic for detecting files that *could* contain JavaScript instructions or
-	 * things that may look like HTML to a browser and are thus
-	 * potentially harmful. The present implementation will produce false
-	 * positives in some situations.
-	 *
-	 * @param string|null $file Pathname to the temporary upload file
-	 * @param string $mime The MIME type of the file
-	 * @param string|null $extension The extension of the file
-	 * @return bool True if the file contains something looking like embedded scripts
-	 */
-	public static function detectScript( $file, $mime, $extension ) {
-		# ugly hack: for text files, always look at the entire file.
-		# For binary field, just check the first K.
-
-		if ( str_starts_with( $mime ?? '', 'text/' ) ) {
-			$chunk = file_get_contents( $file );
-		} else {
-			$fp = fopen( $file, 'rb' );
-			if ( !$fp ) {
-				return false;
-			}
-			$chunk = fread( $fp, 1024 );
-			fclose( $fp );
-		}
-
-		$chunk = strtolower( $chunk );
-
-		if ( !$chunk ) {
-			return false;
-		}
-
-		# decode from UTF-16 if needed (could be used for obfuscation).
-		if ( str_starts_with( $chunk, "\xfe\xff" ) ) {
-			$enc = 'UTF-16BE';
-		} elseif ( str_starts_with( $chunk, "\xff\xfe" ) ) {
-			$enc = 'UTF-16LE';
-		} else {
-			$enc = null;
-		}
-
-		if ( $enc !== null ) {
-			AtEase::suppressWarnings();
-			$chunk = iconv( $enc, "ASCII//IGNORE", $chunk );
-			AtEase::restoreWarnings();
-		}
-
-		$chunk = trim( $chunk );
-
-		/** @todo FIXME: Convert from UTF-16 if necessary! */
-		wfDebug( __METHOD__ . ": checking for embedded scripts and HTML stuff" );
-
-		# check for HTML doctype
-		if ( preg_match( "/<!DOCTYPE *X?HTML/i", $chunk ) ) {
-			return true;
-		}
-
-		// Some browsers will interpret obscure xml encodings as UTF-8, while
-		// PHP/expat will interpret the given encoding in the xml declaration (T49304)
-		if ( $extension === 'svg' || str_starts_with( $mime ?? '', 'image/svg' ) ) {
-			if ( self::checkXMLEncodingMissmatch( $file ) ) {
-				return true;
-			}
-		}
-
-		// Quick check for HTML heuristics in old IE and Safari.
-		//
-		// The exact heuristics IE uses are checked separately via verifyMimeType(), so we
-		// don't need them all here as it can cause many false positives.
-		//
-		// Check for `<script` and such still to forbid script tags and embedded HTML in SVG:
-		$tags = [
-			'<body',
-			'<head',
-			'<html', # also in safari
-			'<script', # also in safari
-		];
-
-		foreach ( $tags as $tag ) {
-			if ( strpos( $chunk, $tag ) !== false ) {
-				wfDebug( __METHOD__ . ": found something that may make it be mistaken for html: $tag" );
-
-				return true;
-			}
-		}
-
-		/*
-		 * look for JavaScript
-		 */
-
-		# resolve entity-refs to look at attributes. may be harsh on big files... cache result?
-		$chunk = Sanitizer::decodeCharReferences( $chunk );
-
-		# look for script-types
-		if ( preg_match( '!type\s*=\s*[\'"]?\s*(?:\w*/)?(?:ecma|java)!im', $chunk ) ) {
-			wfDebug( __METHOD__ . ": found script types" );
-
-			return true;
-		}
-
-		# look for html-style script-urls
-		if ( preg_match( '!(?:href|src|data)\s*=\s*[\'"]?\s*(?:ecma|java)script:!im', $chunk ) ) {
-			wfDebug( __METHOD__ . ": found html-style script urls" );
-
-			return true;
-		}
-
-		# look for css-style script-urls
-		if ( preg_match( '!url\s*\(\s*[\'"]?\s*(?:ecma|java)script:!im', $chunk ) ) {
-			wfDebug( __METHOD__ . ": found css-style script urls" );
-
-			return true;
-		}
-
-		wfDebug( __METHOD__ . ": no scripts found" );
-
-		return false;
-	}
-
-	/**
-	 * Check an allowed list of xml encodings that are known not to be interpreted differently
-	 * by the server's xml parser (expat) and some common browsers.
-	 *
-	 * @param string $file Pathname to the temporary upload file
-	 * @return bool True if the file contains an encoding that could be misinterpreted
-	 */
-	public static function checkXMLEncodingMissmatch( $file ) {
-		// https://mimesniff.spec.whatwg.org/#resource-header says browsers
-		// should read the first 1445 bytes. Do 4096 bytes for good measure.
-		// XML Spec says XML declaration if present must be first thing in file
-		// other than BOM
-		$contents = file_get_contents( $file, false, null, 0, 4096 );
-		$encodingRegex = '!encoding[ \t\n\r]*=[ \t\n\r]*[\'"](.*?)[\'"]!si';
-
-		if ( preg_match( "!<\?xml\b(.*?)\?>!si", $contents, $matches ) ) {
-			if ( preg_match( $encodingRegex, $matches[1], $encMatch )
-				&& !in_array( strtoupper( $encMatch[1] ), self::SAFE_XML_ENCONDINGS )
-			) {
-				wfDebug( __METHOD__ . ": Found unsafe XML encoding '{$encMatch[1]}'" );
-
-				return true;
-			}
-		} elseif ( preg_match( "!<\?xml\b!i", $contents ) ) {
-			// Start of XML declaration without an end in the first 4096 bytes
-			// bytes. There shouldn't be a legitimate reason for this to happen.
-			wfDebug( __METHOD__ . ": Unmatched XML declaration start" );
-
-			return true;
-		} elseif ( str_starts_with( $contents, "\x4C\x6F\xA7\x94" ) ) {
-			// EBCDIC encoded XML
-			wfDebug( __METHOD__ . ": EBCDIC Encoded XML" );
-
-			return true;
-		}
-
-		// It's possible the file is encoded with multibyte encoding, so re-encode attempt to
-		// detect the encoding in case it specifies an encoding not allowed in self::SAFE_XML_ENCONDINGS
-		$attemptEncodings = [ 'UTF-16', 'UTF-16BE', 'UTF-32', 'UTF-32BE' ];
-		foreach ( $attemptEncodings as $encoding ) {
-			AtEase::suppressWarnings();
-			$str = iconv( $encoding, 'UTF-8', $contents );
-			AtEase::restoreWarnings();
-			if ( $str != '' && preg_match( "!<\?xml\b(.*?)\?>!si", $str, $matches ) ) {
-				if ( preg_match( $encodingRegex, $matches[1], $encMatch )
-					&& !in_array( strtoupper( $encMatch[1] ), self::SAFE_XML_ENCONDINGS )
-				) {
-					wfDebug( __METHOD__ . ": Found unsafe XML encoding '{$encMatch[1]}'" );
-
-					return true;
-				}
-			} elseif ( $str != '' && preg_match( "!<\?xml\b!i", $str ) ) {
-				// Start of XML declaration without an end in the first 4096 bytes
-				// bytes. There shouldn't be a legitimate reason for this to happen.
-				wfDebug( __METHOD__ . ": Unmatched XML declaration start" );
-
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	/**
-	 * @param string $filename
-	 * @param bool $partial
-	 * @return bool|array
-	 */
-	protected function detectScriptInSvg( $filename, $partial ) {
-		$this->mSVGNSError = false;
-		$check = new XmlTypeCheck(
-			$filename,
-			[ $this, 'checkSvgScriptCallback' ],
-			true,
-			[
-				'processing_instruction_handler' => [ __CLASS__, 'checkSvgPICallback' ],
-				'external_dtd_handler' => [ __CLASS__, 'checkSvgExternalDTD' ],
-			]
-		);
-		if ( $check->wellFormed !== true ) {
-			// Invalid xml (T60553)
-			// But only when non-partial (T67724)
-			return $partial ? false : [ 'uploadinvalidxml' ];
-		}
-
-		if ( $check->filterMatch ) {
-			if ( $this->mSVGNSError ) {
-				return [ 'uploadscriptednamespace', $this->mSVGNSError ];
-			}
-			return $check->filterMatchType;
-		}
-
-		return false;
-	}
-
-	/**
-	 * Callback to filter SVG Processing Instructions.
-	 *
-	 * @param string $target Processing instruction name
-	 * @param string $data Processing instruction attribute and value
-	 * @return bool|array
-	 */
-	public static function checkSvgPICallback( $target, $data ) {
-		// Don't allow external stylesheets (T59550)
-		if ( preg_match( '/xml-stylesheet/i', $target ) ) {
-			return [ 'upload-scripted-pi-callback' ];
-		}
-
-		return false;
-	}
-
-	/**
-	 * Verify that DTD URLs referenced are only the standard DTDs.
-	 *
-	 * Browsers seem to ignore external DTDs.
-	 *
-	 * However, just to be on the safe side, only allow DTDs from the SVG standard.
-	 *
-	 * @param string $type PUBLIC or SYSTEM
-	 * @param string $publicId The well-known public identifier for the dtd
-	 * @param string $systemId The url for the external dtd
-	 * @return bool|array
-	 */
-	public static function checkSvgExternalDTD( $type, $publicId, $systemId ) {
-		// This doesn't include the XHTML+MathML+SVG doctype since we don't
-		// allow XHTML anyway.
-		static $allowedDTDs = [
-			'http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd',
-			'http://www.w3.org/TR/2001/REC-SVG-20010904/DTD/svg10.dtd',
-			'http://www.w3.org/Graphics/SVG/1.1/DTD/svg11-basic.dtd',
-			'http://www.w3.org/Graphics/SVG/1.1/DTD/svg11-tiny.dtd',
-			// https://phabricator.wikimedia.org/T168856
-			'http://www.w3.org/TR/2001/PR-SVG-20010719/DTD/svg10.dtd',
-		];
-		if ( $type !== 'PUBLIC'
-			|| !in_array( $systemId, $allowedDTDs )
-			|| !str_starts_with( $publicId, "-//W3C//" )
-		) {
-			return [ 'upload-scripted-dtd' ];
-		}
-		return false;
-	}
-
-	/**
-	 * @todo Replace this with a allow list filter!
-	 * @param string $element
-	 * @param array $attribs
-	 * @param string|null $data
-	 * @return bool|array
-	 */
-	public function checkSvgScriptCallback( $element, $attribs, $data = null ) {
-		[ $namespace, $strippedElement ] = self::splitXmlNamespace( $element );
-
-		// We specifically don't include:
-		// http://www.w3.org/1999/xhtml (T62771)
-		static $validNamespaces = [
-			'',
-			'adobe:ns:meta/',
-			'http://creativecommons.org/ns#',
-			'http://inkscape.sourceforge.net/dtd/sodipodi-0.dtd',
-			'http://ns.adobe.com/adobeillustrator/10.0/',
-			'http://ns.adobe.com/adobesvgviewerextensions/3.0/',
-			'http://ns.adobe.com/extensibility/1.0/',
-			'http://ns.adobe.com/flows/1.0/',
-			'http://ns.adobe.com/illustrator/1.0/',
-			'http://ns.adobe.com/imagereplacement/1.0/',
-			'http://ns.adobe.com/pdf/1.3/',
-			'http://ns.adobe.com/photoshop/1.0/',
-			'http://ns.adobe.com/saveforweb/1.0/',
-			'http://ns.adobe.com/variables/1.0/',
-			'http://ns.adobe.com/xap/1.0/',
-			'http://ns.adobe.com/xap/1.0/g/',
-			'http://ns.adobe.com/xap/1.0/g/img/',
-			'http://ns.adobe.com/xap/1.0/mm/',
-			'http://ns.adobe.com/xap/1.0/rights/',
-			'http://ns.adobe.com/xap/1.0/stype/dimensions#',
-			'http://ns.adobe.com/xap/1.0/stype/font#',
-			'http://ns.adobe.com/xap/1.0/stype/manifestitem#',
-			'http://ns.adobe.com/xap/1.0/stype/resourceevent#',
-			'http://ns.adobe.com/xap/1.0/stype/resourceref#',
-			'http://ns.adobe.com/xap/1.0/t/pg/',
-			'http://purl.org/dc/elements/1.1/',
-			'http://purl.org/dc/elements/1.1',
-			'http://schemas.microsoft.com/visio/2003/svgextensions/',
-			'http://sodipodi.sourceforge.net/dtd/sodipodi-0.dtd',
-			'http://taptrix.com/inkpad/svg_extensions',
-			'http://web.resource.org/cc/',
-			'http://www.freesoftware.fsf.org/bkchem/cdml',
-			'http://www.inkscape.org/namespaces/inkscape',
-			'http://www.opengis.net/gml',
-			'http://www.w3.org/1999/02/22-rdf-syntax-ns#',
-			'http://www.w3.org/2000/svg',
-			'http://www.w3.org/tr/rec-rdf-syntax/',
-			'http://www.w3.org/2000/01/rdf-schema#',
-			'http://www.w3.org/2000/02/svg/testsuite/description/', // https://phabricator.wikimedia.org/T278044
-		];
-
-		// Inkscape mangles namespace definitions created by Adobe Illustrator.
-		// This is nasty but harmless. (T144827)
-		$isBuggyInkscape = preg_match( '/^&(#38;)*ns_[a-z_]+;$/', $namespace );
-
-		if ( !( $isBuggyInkscape || in_array( $namespace, $validNamespaces ) ) ) {
-			wfDebug( __METHOD__ . ": Non-svg namespace '$namespace' in uploaded file." );
-			/** @todo Return a status object to a closure in XmlTypeCheck, for MW1.21+ */
-			$this->mSVGNSError = $namespace;
-
-			return true;
-		}
-
-		// check for elements that can contain javascript
-		if ( $strippedElement === 'script' ) {
-			wfDebug( __METHOD__ . ": Found script element '$element' in uploaded file." );
-
-			return [ 'uploaded-script-svg', $strippedElement ];
-		}
-
-		// e.g., <svg xmlns="http://www.w3.org/2000/svg">
-		//  <handler xmlns:ev="http://www.w3.org/2001/xml-events" ev:event="load">alert(1)</handler> </svg>
-		if ( $strippedElement === 'handler' ) {
-			wfDebug( __METHOD__ . ": Found scriptable element '$element' in uploaded file." );
-
-			return [ 'uploaded-script-svg', $strippedElement ];
-		}
-
-		// SVG reported in Feb '12 that used xml:stylesheet to generate javascript block
-		if ( $strippedElement === 'stylesheet' ) {
-			wfDebug( __METHOD__ . ": Found scriptable element '$element' in uploaded file." );
-
-			return [ 'uploaded-script-svg', $strippedElement ];
-		}
-
-		// Block iframes, in case they pass the namespace check
-		if ( $strippedElement === 'iframe' ) {
-			wfDebug( __METHOD__ . ": iframe in uploaded file." );
-
-			return [ 'uploaded-script-svg', $strippedElement ];
-		}
-
-		// Check <style> css
-		if ( $strippedElement === 'style'
-		) {
-			$cssCheck = ( new SVGCSSChecker )->checkStyleTag( $data );
-			if ( $cssCheck !== true ) {
-				wfDebug( __METHOD__ . ": hostile css in style element." );
-
-				return [ 'uploaded-hostile-svg', $cssCheck[0], $cssCheck[1], $cssCheck[2] ];
-			}
-		}
-
-		static $cssAttrs = [ 'font', 'clip-path', 'fill', 'filter', 'marker',
-			'marker-end', 'marker-mid', 'marker-start', 'mask', 'stroke', 'cursor' ];
-
-		foreach ( $attribs as $attrib => $value ) {
-			// If attributeNamespace is '', it is relative to its element's namespace
-			[ $attributeNamespace, $stripped ] = self::splitXmlNamespace( $attrib );
-			$value = strtolower( $value );
-
-			if ( !(
-					// Inkscape element's have valid attribs that start with on and are safe, fail all others
-					$namespace === 'http://www.inkscape.org/namespaces/inkscape' &&
-					$attributeNamespace === ''
-				) && str_starts_with( $stripped, 'on' )
-			) {
-				wfDebug( __METHOD__
-					. ": Found event-handler attribute '$attrib'='$value' in uploaded file." );
-
-				return [ 'uploaded-event-handler-on-svg', $attrib, $value ];
-			}
-
-			// Do not allow relative links, or unsafe url schemas.
-			// For <a> tags, only data:, http: and https: and same-document
-			// fragment links are allowed.
-			// For all other tags, only 'data:' and fragments (#) are allowed.
-			if (
-				$stripped === 'href'
-				&& $value !== ''
-				&& !str_starts_with( $value, 'data:' )
-				&& !str_starts_with( $value, '#' )
-				&& !( $strippedElement === 'a' && preg_match( '!^https?://!i', $value ) )
-			) {
-				wfDebug( __METHOD__ . ": Found href attribute <$strippedElement "
-					. "'$attrib'='$value' in uploaded file." );
-
-				return [ 'uploaded-href-attribute-svg', $strippedElement, $attrib, $value ];
-			}
-
-			// Only allow 'data:\' targets that should be safe.
-			// This prevents vectors like image/svg, text/xml, application/xml, and text/html, which can contain scripts
-			if ( $stripped === 'href' && strncasecmp( 'data:', $value, 5 ) === 0 ) {
-				// RFC2397 parameters.
-				// This is only slightly slower than (;[\w;]+)*.
-				// phpcs:ignore Generic.Files.LineLength
-				$parameters = '(?>;[a-zA-Z0-9\!#$&\'*+.^_`{|}~-]+=(?>[a-zA-Z0-9\!#$&\'*+.^_`{|}~-]+|"(?>[\0-\x0c\x0e-\x21\x23-\x5b\x5d-\x7f]+|\\\\[\0-\x7f])*"))*(?:;base64)?';
-
-				if ( !preg_match( "!^data:\s*image/(gif|jpeg|jpg|png)$parameters,!i", $value ) ) {
-					wfDebug( __METHOD__ . ": Found href to allow listed data: uri "
-						. "\"<$strippedElement '$attrib'='$value'...\" in uploaded file." );
-					return [ 'uploaded-href-unsafe-target-svg', $strippedElement, $attrib, $value ];
-				}
-			}
-
-			// Change href with animate from (http://html5sec.org/#137).
-			if ( $stripped === 'attributename'
-				&& $strippedElement === 'animate'
-				&& $this->stripXmlNamespace( $value ) === 'href'
-			) {
-				wfDebug( __METHOD__ . ": Found animate that might be changing href using from "
-					. "\"<$strippedElement '$attrib'='$value'...\" in uploaded file." );
-
-				return [ 'uploaded-animate-svg', $strippedElement, $attrib, $value ];
-			}
-
-			// Use set/animate to add event-handler attribute to parent.
-			if ( ( $strippedElement === 'set' || $strippedElement === 'animate' )
-				&& $stripped === 'attributename'
-				&& str_starts_with( $value, 'on' )
-			) {
-				wfDebug( __METHOD__ . ": Found svg setting event-handler attribute with "
-					. "\"<$strippedElement $stripped='$value'...\" in uploaded file." );
-
-				return [ 'uploaded-setting-event-handler-svg', $strippedElement, $stripped, $value ];
-			}
-
-			// use set to add href attribute to parent element.
-			if ( $strippedElement === 'set'
-				&& $stripped === 'attributename'
-				&& str_contains( $value, 'href' )
-			) {
-				wfDebug( __METHOD__ . ": Found svg setting href attribute '$value' in uploaded file." );
-
-				return [ 'uploaded-setting-href-svg' ];
-			}
-
-			// use set to add a remote / data / script target to an element.
-			if ( $strippedElement === 'set'
-				&& $stripped === 'to'
-				&& preg_match( '!(http|https|data|script):!im', $value )
-			) {
-				wfDebug( __METHOD__ . ": Found svg setting attribute to '$value' in uploaded file." );
-
-				return [ 'uploaded-wrong-setting-svg', $value ];
-			}
-
-			// use handler attribute with remote / data / script.
-			if ( $stripped === 'handler' && preg_match( '!(http|https|data|script):!im', $value ) ) {
-				wfDebug( __METHOD__ . ": Found svg setting handler with remote/data/script "
-					. "'$attrib'='$value' in uploaded file." );
-
-				return [ 'uploaded-setting-handler-svg', $attrib, $value ];
-			}
-
-			// use CSS styles to bring in remote code.
-			if ( $stripped === 'style'
-				&& ( new SVGCSSChecker )->checkStyleAttribute( $value ) !== true
-			) {
-				wfDebug( __METHOD__ . ": Found svg setting a style with "
-					. "remote url '$attrib'='$value' in uploaded file." );
-				return [ 'uploaded-remote-url-svg', $attrib, $value ];
-			}
-
-			// Several attributes can include css, css character escaping isn't allowed.
-			if ( in_array( $stripped, $cssAttrs, true )
-				&& ( new SVGCSSChecker )->checkPresentationalAttribute( $value ) !== true
-			) {
-				wfDebug( __METHOD__ . ": Found svg setting a style with "
-					. "remote url '$attrib'='$value' in uploaded file." );
-				return [ 'uploaded-remote-url-svg', $attrib, $value ];
-			}
-
-			// image filters can pull in url, which could be svg that executes scripts.
-			// Only allow url( "#foo" ).
-			// Do not allow url( http://example.com )
-			if ( $strippedElement === 'image'
-				&& $stripped === 'filter'
-				&& preg_match( '!url\s*\(\s*["\']?[^#]!im', $value )
-			) {
-				wfDebug( __METHOD__ . ": Found image filter with url: "
-					. "\"<$strippedElement $stripped='$value'...\" in uploaded file." );
-
-				return [ 'uploaded-image-filter-svg', $strippedElement, $stripped, $value ];
-			}
-		}
-
-		return false; // No scripts detected
-	}
-
-	/**
-	 * Divide the element name passed by the XML parser to the callback into URI and prefix.
-	 * @param string $element
-	 * @return array Containing the namespace URI and prefix
-	 */
-	private static function splitXmlNamespace( $element ) {
-		// 'http://www.w3.org/2000/svg:script' -> [ 'http://www.w3.org/2000/svg', 'script' ]
-		$parts = explode( ':', strtolower( $element ) );
-		$name = array_pop( $parts );
-		$ns = implode( ':', $parts );
-
-		return [ $ns, $name ];
-	}
-
-	/**
-	 * @param string $element
-	 * @return string
-	 */
-	private function stripXmlNamespace( $element ) {
-		// 'http://www.w3.org/2000/svg:script' -> 'script'
-		return self::splitXmlNamespace( $element )[1];
-	}
-
-	/**
-	 * Generic wrapper function for a virus scanner program.
-	 * This relies on the $wgAntivirus and $wgAntivirusSetup variables.
-	 * $wgAntivirusRequired may be used to deny upload if the scan fails.
-	 *
-	 * @param string $file Pathname to the temporary upload file
-	 * @return bool|null|string False if not virus is found, null if the scan fails or is disabled,
-	 *   or a string containing feedback from the virus scanner if a virus was found.
-	 *   If textual feedback is missing but a virus was found, this function returns true.
-	 */
-	public static function detectVirus( $file ) {
-		global $wgOut;
-		$mainConfig = MediaWikiServices::getInstance()->getMainConfig();
-		$antivirus = $mainConfig->get( MainConfigNames::Antivirus );
-		$antivirusSetup = $mainConfig->get( MainConfigNames::AntivirusSetup );
-		$antivirusRequired = $mainConfig->get( MainConfigNames::AntivirusRequired );
-		if ( !$antivirus ) {
-			wfDebug( __METHOD__ . ": virus scanner disabled" );
-
-			return null;
-		}
-
-		if ( !$antivirusSetup[$antivirus] ) {
-			wfDebug( __METHOD__ . ": unknown virus scanner: {$antivirus}" );
-			$wgOut->wrapWikiMsg( "<div class=\"error\">\n$1\n</div>",
-				[ 'virus-badscanner', $antivirus ] );
-
-			return wfMessage( 'virus-unknownscanner' )->text() . " {$antivirus}";
-		}
-
-		# look up scanner configuration
-		$command = $antivirusSetup[$antivirus]['command'];
-		$exitCodeMap = $antivirusSetup[$antivirus]['codemap'];
-		$msgPattern = $antivirusSetup[$antivirus]['messagepattern'] ?? null;
-
-		if ( !str_contains( $command, "%f" ) ) {
-			# simple pattern: append file to scan
-			$command .= " " . Shell::escape( $file );
-		} else {
-			# complex pattern: replace "%f" with file to scan
-			$command = str_replace( "%f", Shell::escape( $file ), $command );
-		}
-
-		wfDebug( __METHOD__ . ": running virus scan: $command " );
-
-		# execute virus scanner
-		$exitCode = false;
-
-		# NOTE: there's a 50-line workaround to make stderr redirection work on windows, too.
-		#  that does not seem to be worth the pain.
-		#  Ask me (Duesentrieb) about it if it's ever needed.
-		$output = wfShellExecWithStderr( $command, $exitCode );
-
-		# map exit code to AV_xxx constants.
-		$mappedCode = $exitCode;
-		if ( $exitCodeMap ) {
-			if ( isset( $exitCodeMap[$exitCode] ) ) {
-				$mappedCode = $exitCodeMap[$exitCode];
-			} elseif ( isset( $exitCodeMap["*"] ) ) {
-				$mappedCode = $exitCodeMap["*"];
-			}
-		}
-
-		# NB: AV_NO_VIRUS is 0, but AV_SCAN_FAILED is false,
-		# so we need the strict equalities === and thus can't use a switch here
-		if ( $mappedCode === AV_SCAN_FAILED ) {
-			# scan failed (code was mapped to false by $exitCodeMap)
-			wfDebug( __METHOD__ . ": failed to scan $file (code $exitCode)." );
-
-			$output = $antivirusRequired
-				? wfMessage( 'virus-scanfailed', [ $exitCode ] )->text()
-				: null;
-		} elseif ( $mappedCode === AV_SCAN_ABORTED ) {
-			# scan failed because filetype is unknown (probably immune)
-			wfDebug( __METHOD__ . ": unsupported file type $file (code $exitCode)." );
-			$output = null;
-		} elseif ( $mappedCode === AV_NO_VIRUS ) {
-			# no virus found
-			wfDebug( __METHOD__ . ": file passed virus scan." );
-			$output = false;
-		} else {
-			$output = trim( $output );
-
-			if ( !$output ) {
-				$output = true; # if there's no output, return true
-			} elseif ( $msgPattern ) {
-				$groups = [];
-				if ( preg_match( $msgPattern, $output, $groups ) && $groups[1] ) {
-					$output = $groups[1];
-				}
-			}
-
-			wfDebug( __METHOD__ . ": FOUND VIRUS! scanner feedback: $output" );
-		}
-
-		return $output;
-	}
-
-	/**
 	 * Check if there's a file overwrite conflict and, if so, if restrictions
 	 * forbid this user from performing the upload.
 	 *
 	 * @param Authority $performer
 	 *
 	 * @return bool|array
+	 * @phan-return true|non-empty-array
 	 */
 	private function checkOverwrite( Authority $performer ) {
 		// First check whether the local file can be overwritten
@@ -2143,9 +1348,9 @@ abstract class UploadBase {
 		$partname = $n ? substr( $filename, 0, $n ) : $filename;
 
 		return (
-			substr( $partname, 3, 3 ) === 'px-' ||
-			substr( $partname, 2, 3 ) === 'px-'
-		) && preg_match( "/[0-9]{2}/", substr( $partname, 0, 2 ) );
+				substr( $partname, 3, 3 ) === 'px-' ||
+				substr( $partname, 2, 3 ) === 'px-'
+			) && preg_match( "/[0-9]{2}/", substr( $partname, 0, 2 ) );
 	}
 
 	/**
@@ -2180,25 +1385,101 @@ abstract class UploadBase {
 	 * Gets image info about the file just uploaded.
 	 *
 	 * @deprecated since 1.42, subclasses of ApiUpload can use
-	 * ApiUpload::getUploadImageInfo() instead.
+	 * ApiUpload::getUploadImageInfo() instead. Hard-deprecated since 1.47.
 	 *
 	 * @param ?ApiResult $result unused since 1.42
 	 * @return array Image info
 	 */
 	public function getImageInfo( $result = null ) {
+		wfDeprecated( __METHOD__, '1.42' );
 		$apiUpload = ApiUpload::getDummyInstance();
+		// When this call is removed, change visibility of ApiUpload::getUploadImageInfo()
 		return $apiUpload->getUploadImageInfo( $this );
 	}
 
-	/**
-	 * @param array $error
-	 * @return Status
-	 */
-	public function convertVerifyErrorToStatus( $error ) {
-		$code = $error['status'];
-		unset( $code['status'] );
+	public function convertVerifyErrorToStatus( array $error ): UploadVerificationStatus {
+		switch ( $error['status'] ) {
+			/** Statuses that only require name changing */
+			case self::MIN_LENGTH_PARTNAME:
+				return UploadVerificationStatus::newFatal( 'filename-tooshort' )
+					->setRecoverableError( true )
+					->setInvalidParameter( 'filename' );
 
-		return Status::newFatal( $this->getVerificationErrorCode( $code ), $error );
+			case self::ILLEGAL_FILENAME:
+				return UploadVerificationStatus::newFatal( 'illegal-filename' )
+					->setRecoverableError( true )
+					->setInvalidParameter( 'filename' )
+					->setApiData( [ 'filename' => $error['filtered'] ] );
+
+			case self::FILENAME_TOO_LONG:
+				return UploadVerificationStatus::newFatal( 'filename-toolong' )
+					->setRecoverableError( true )
+					->setInvalidParameter( 'filename' );
+
+			case self::FILETYPE_MISSING:
+				return UploadVerificationStatus::newFatal( 'filetype-missing' )
+					->setRecoverableError( true )
+					->setInvalidParameter( 'filename' );
+
+			case self::WINDOWS_NONASCII_FILENAME:
+				return UploadVerificationStatus::newFatal( 'windows-nonascii-filename' )
+					->setRecoverableError( true )
+					->setInvalidParameter( 'filename' );
+
+			/** Statuses that require reuploading */
+			case self::EMPTY_FILE:
+				return UploadVerificationStatus::newFatal( 'empty-file' );
+
+			case self::FILE_TOO_LARGE:
+				return UploadVerificationStatus::newFatal( 'file-too-large' );
+
+			case self::FILETYPE_BADTYPE:
+				$extensions = array_unique( MediaWikiServices::getInstance()
+					->getMainConfig()->get( MainConfigNames::FileExtensions ) );
+				$extradata = [
+					'filetype' => $error['finalExt'],
+					'allowed' => array_values( $extensions ),
+				];
+				ApiResult::setIndexedTagName( $extradata['allowed'], 'ext' );
+				if ( isset( $error['blacklistedExt'] ) ) {
+					$bannedTypes = $error['blacklistedExt'];
+					$extradata['blacklisted'] = array_values( $bannedTypes );
+					ApiResult::setIndexedTagName( $extradata['blacklisted'], 'ext' );
+				} else {
+					$bannedTypes = [ $error['finalExt'] ];
+				}
+				'@phan-var string[] $bannedTypes';
+				return UploadVerificationStatus::newFatal(
+					'filetype-banned-type',
+					Message::listParam( $bannedTypes, ListType::COMMA ),
+					Message::listParam( $extensions, ListType::COMMA ),
+					count( $extensions ),
+					// Add PLURAL support for the first parameter. This results
+					// in a bit unlogical parameter sequence, but does not break
+					// old translations
+					count( $bannedTypes )
+				)
+					->setApiCode( 'filetype-banned' )
+					->setApiData( $extradata );
+
+			case self::VERIFICATION_ERROR:
+				$msg = ApiMessage::create( $error['details'], 'verification-error' );
+				if ( $error['details'][0] instanceof MessageSpecifier ) {
+					$apiDetails = [ $msg->getKey(), ...$msg->getParams() ];
+				} else {
+					$apiDetails = $error['details'];
+				}
+				ApiResult::setIndexedTagName( $apiDetails, 'detail' );
+				$msg->setApiData( $msg->getApiData() + [ 'details' => $apiDetails ] );
+				return UploadVerificationStatus::newFatal( $msg );
+
+			default:
+				// @codeCoverageIgnoreStart
+				return UploadVerificationStatus::newFatal( 'upload-unknownerror-nocode' )
+					->setApiCode( 'unknown-error' )
+					->setApiData( [ 'details' => [ 'code' => $error['status'] ] ] );
+				// @codeCoverageIgnoreEnd
+		}
 	}
 
 	/**
@@ -2209,7 +1490,8 @@ abstract class UploadBase {
 	 * @return int
 	 */
 	public static function getMaxUploadSize( $forType = null ) {
-		$maxUploadSize = MediaWikiServices::getInstance()->getMainConfig()->get( MainConfigNames::MaxUploadSize );
+		$maxUploadSize = MediaWikiServices::getInstance()->getMainConfig()
+			->get( MainConfigNames::MaxUploadSize );
 
 		if ( is_array( $maxUploadSize ) ) {
 			if ( $forType !== null && isset( $maxUploadSize[$forType] ) ) {
@@ -2334,3 +1616,6 @@ abstract class UploadBase {
 		return MediaWikiServices::getInstance()->getMainObjectStash();
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( UploadBase::class, 'UploadBase' );

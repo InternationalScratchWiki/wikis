@@ -5,28 +5,14 @@
  * Copyright (C) 2004 Brooke Vibber <bvibber@wikimedia.org>
  * https://www.mediawiki.org/
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Search
  */
 
+namespace MediaWiki\Search;
+
 use MediaWiki\MediaWikiServices;
-use Wikimedia\AtEase\AtEase;
-use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\Rdbms\IExpression;
 use Wikimedia\Rdbms\LikeValue;
 use Wikimedia\Rdbms\SelectQueryBuilder;
@@ -59,15 +45,14 @@ class SearchMySQL extends SearchDatabase {
 		# @todo FIXME: This doesn't handle parenthetical expressions.
 		$m = [];
 		if ( preg_match_all( '/([-+<>~]?)(([' . $lc . ']+)(\*?)|"[^"]*")/',
-				$filteredText, $m, PREG_SET_ORDER )
+			$filteredText, $m, PREG_SET_ORDER )
 		) {
 			$services = MediaWikiServices::getInstance();
 			$contLang = $services->getContentLanguage();
 			$langConverter = $services->getLanguageConverterFactory()->getLanguageConverter( $contLang );
 			foreach ( $m as $bits ) {
-				AtEase::suppressWarnings();
-				[ /* all */, $modifier, $term, $nonQuoted, $wildcard ] = $bits;
-				AtEase::restoreWarnings();
+				// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+				@[ /* all */, $modifier, $term, $nonQuoted, $wildcard ] = $bits;
 
 				if ( $nonQuoted != '' ) {
 					$term = $nonQuoted;
@@ -98,7 +83,7 @@ class SearchMySQL extends SearchDatabase {
 				// around problems with minimum lengths and encoding in MySQL's
 				// fulltext engine.
 				// For Chinese this also inserts spaces between adjacent Han characters.
-				$strippedVariants = array_map( [ $contLang, 'normalizeForSearch' ], $variants );
+				$strippedVariants = array_map( $contLang->normalizeForSearch( ... ), $variants );
 
 				// Some languages such as Chinese force all variants to a canonical
 				// form when stripping to the low-level search index, so to be sure
@@ -111,7 +96,7 @@ class SearchMySQL extends SearchDatabase {
 				}
 				foreach ( $strippedVariants as $stripped ) {
 					$stripped = $this->normalizeText( $stripped );
-					if ( $nonQuoted && strpos( $stripped, ' ' ) !== false ) {
+					if ( $nonQuoted && str_contains( $stripped, ' ' ) ) {
 						// Hack for Chinese: we need to toss in quotes for
 						// multiple-character phrases since normalizeForSearch()
 						// added spaces between them to make word breaks.
@@ -143,23 +128,7 @@ class SearchMySQL extends SearchDatabase {
 		];
 	}
 
-	private function regexTerm( $string, $wildcard ) {
-		$regex = preg_quote( $string, '/' );
-		if ( MediaWikiServices::getInstance()->getContentLanguage()->hasWordBreaks() ) {
-			if ( $wildcard ) {
-				// Don't cut off the final bit!
-				$regex = "\b$regex";
-			} else {
-				$regex = "\b$regex\b";
-			}
-		} else {
-			// For Chinese, words may legitimately abut other words in the text literal.
-			// Don't add \b boundary checks... note this could cause false positives
-			// for Latin chars.
-		}
-		return $regex;
-	}
-
+	/** @inheritDoc */
 	public function legalSearchChars( $type = self::CHARS_ALL ) {
 		$searchChars = parent::legalSearchChars( $type );
 
@@ -200,7 +169,7 @@ class SearchMySQL extends SearchDatabase {
 		return $this->searchInternal( $term, false );
 	}
 
-	protected function searchInternal( $term, $fulltext ) {
+	protected function searchInternal( string $term, bool $fulltext ): ?SqlSearchResultSet {
 		// This seems out of place, why is this called with empty term?
 		if ( trim( $term ) === '' ) {
 			return null;
@@ -210,19 +179,13 @@ class SearchMySQL extends SearchDatabase {
 		$queryBuilder = $this->getQueryBuilder( $filteredTerm, $fulltext );
 		$resultSet = $queryBuilder->caller( __METHOD__ )->fetchResultSet();
 
-		$total = null;
 		$queryBuilder = $this->getCountQueryBuilder( $filteredTerm, $fulltext );
-		$totalResult = $queryBuilder->caller( __METHOD__ )->fetchResultSet();
-
-		$row = $totalResult->fetchObject();
-		if ( $row ) {
-			$total = intval( $row->c );
-		}
-		$totalResult->free();
+		$total = (int)$queryBuilder->caller( __METHOD__ )->fetchField();
 
 		return new SqlSearchResultSet( $resultSet, $this->searchTerms, $total );
 	}
 
+	/** @inheritDoc */
 	public function supports( $feature ) {
 		switch ( $feature ) {
 			case 'title-suffix-filter':
@@ -308,15 +271,15 @@ class SearchMySQL extends SearchDatabase {
 	}
 
 	/**
-	 * @since 1.41 (changed)
 	 * @param string $filteredTerm
 	 * @param bool $fulltext
 	 * @return SelectQueryBuilder
+	 * @since 1.41 (changed)
 	 */
 	private function getCountQueryBuilder( $filteredTerm, $fulltext ): SelectQueryBuilder {
 		$match = $this->parseQuery( $filteredTerm, $fulltext );
 		$queryBuilder = $this->dbProvider->getReplicaDatabase()->newSelectQueryBuilder()
-			->select( [ 'c' => 'COUNT(*)' ] )
+			->select( 'COUNT(*)' )
 			->from( 'page' )
 			->join( 'searchindex', null, 'page_id=si_page' )
 			->where( $match[0] );
@@ -389,7 +352,7 @@ class SearchMySQL extends SearchDatabase {
 		// need to fold cases and convert to hex
 		$out = preg_replace_callback(
 			"/([\\xc0-\\xff][\\x80-\\xbf]*)/",
-			[ $this, 'stripForSearchCallback' ],
+			$this->stripForSearchCallback( ... ),
 			MediaWikiServices::getInstance()->getContentLanguage()->lc( $out ) );
 
 		// And to add insult to injury, the default indexing
@@ -439,7 +402,7 @@ class SearchMySQL extends SearchDatabase {
 
 			$dbr = $this->dbProvider->getReplicaDatabase();
 			// The real type is still IDatabase, but IReplicaDatabase is used for safety.
-			'@phan-var IDatabase $dbr';
+			'@phan-var \Wikimedia\Rdbms\IDatabase $dbr';
 			// phpcs:ignore MediaWiki.Usage.DbrQueryUsage.DbrQueryFound
 			$result = $dbr->query( $sql, __METHOD__ );
 			$row = $result->fetchObject();
@@ -454,3 +417,6 @@ class SearchMySQL extends SearchDatabase {
 		return self::$mMinSearchLength;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( SearchMySQL::class, 'SearchMySQL' );

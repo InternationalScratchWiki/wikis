@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -167,11 +153,19 @@ class XmlTypeCheck {
 	 * @param bool $isFile
 	 */
 	private function validateFromInput( $xml, $isFile ) {
+		// Allow text and attr nodes over 10 MB, e.g. embedded embedded raster images in SVG (T387969).
+		$xmlParseHuge = LIBXML_PARSEHUGE;
+		if ( defined( 'MW_PHPUNIT_TEST' ) ) {
+			// Use low limits while running tests, because XmlTypeCheckTest::testRecursiveEntity()
+			// requires over 1 GB of memory and over a minute of time with huge limits (T392782).
+			// Maybe this should be configurable for low-resource deployments?
+			$xmlParseHuge = 0;
+		}
 		$reader = new XMLReader();
 		if ( $isFile ) {
-			$s = $reader->open( $xml, null, LIBXML_NOERROR | LIBXML_NOWARNING );
+			$s = $reader->open( $xml, null, LIBXML_NOERROR | LIBXML_NOWARNING | $xmlParseHuge );
 		} else {
-			$s = $reader->XML( $xml, null, LIBXML_NOERROR | LIBXML_NOWARNING );
+			$s = $reader->XML( $xml, null, LIBXML_NOERROR | LIBXML_NOWARNING | $xmlParseHuge );
 		}
 		if ( $s !== true ) {
 			// Couldn't open the XML
@@ -184,30 +178,30 @@ class XmlTypeCheck {
 				$this->validate( $reader );
 			} catch ( Exception $e ) {
 				// Calling this malformed, because we didn't parse the whole
-				// thing. Maybe just an external entity refernce.
+				// thing. Maybe just an external entity reference.
 				$this->wellFormed = false;
+				throw $e;
+			} finally {
 				$reader->close();
 				// phpcs:ignore Generic.PHP.NoSilencedErrors
 				@libxml_disable_entity_loader( $oldDisable );
-				throw $e;
 			}
-			$reader->close();
-			// phpcs:ignore Generic.PHP.NoSilencedErrors
-			@libxml_disable_entity_loader( $oldDisable );
 		}
 	}
 
-	private function readNext( XMLReader $reader ) {
+	private function readNext( XMLReader $reader ): bool {
 		set_error_handler( function ( $line, $file ) {
 			$this->wellFormed = false;
 			return true;
 		} );
-		$ret = $reader->read();
-		restore_error_handler();
-		return $ret;
+		try {
+			return $reader->read();
+		} finally {
+			restore_error_handler();
+		}
 	}
 
-	private function validate( $reader ) {
+	private function validate( XMLReader $reader ) {
 		// First, move through anything that isn't an element, and
 		// handle any processing instructions with the callback
 		do {
@@ -363,7 +357,6 @@ class XmlTypeCheck {
 	private function processingInstructionHandler( $target, $data ) {
 		$callbackReturn = false;
 		if ( $this->parserOptions['processing_instruction_handler'] ) {
-			// @phan-suppress-next-line PhanTypeInvalidCallable false positive
 			$callbackReturn = $this->parserOptions['processing_instruction_handler'](
 				$target,
 				$data
@@ -425,7 +418,7 @@ class XmlTypeCheck {
 	/**
 	 * Check if the internal subset of the DTD is safe.
 	 *
-	 * We whitelist an extremely restricted subset of DTD features.
+	 * We allow an extremely restricted subset of DTD features.
 	 *
 	 * Safe is defined as:
 	 *  * Only contains entity definitions (e.g. No <!ATLIST )
@@ -469,7 +462,7 @@ class XmlTypeCheck {
 		$res = preg_match(
 			'/^<!DOCTYPE\s*\S+\s*' .
 			'(?:(?P<typepublic>PUBLIC)\s*' .
-				'(?:"(?P<pubquote>[^"]*)"|\'(?P<pubapos>[^\']*)\')' . // public identifer
+				'(?:"(?P<pubquote>[^"]*)"|\'(?P<pubapos>[^\']*)\')' . // public identifier
 				'\s*"(?P<pubsysquote>[^"]*)"|\'(?P<pubsysapos>[^\']*)\'' . // system identifier
 			'|(?P<typesystem>SYSTEM)\s*' .
 				'(?:"(?P<sysquote>[^"]*)"|\'(?P<sysapos>[^\']*)\')' .

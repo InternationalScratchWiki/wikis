@@ -1,37 +1,22 @@
 <?php
 /**
- * Authentication request value object
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Auth
  */
 
 namespace MediaWiki\Auth;
 
 use MediaWiki\Language\RawMessage;
 use MediaWiki\Message\Message;
+use StatusValue;
 use UnexpectedValueException;
 
 /**
  * This is a value object for authentication requests.
  *
  * An AuthenticationRequest represents a set of form fields that are needed on
- * and provided from a login, account creation, password change or similar form.
+ * and provided from a login, account creation, password change or similar form. Form fields can
+ * be shared by multiple AuthenticationRequests (see {@see ::mergeFieldInfo()}).
  *
  * Authentication providers that expect user input need to implement one or more subclasses
  * of this class and return them from AuthenticationProvider::getAuthenticationRequests().
@@ -46,34 +31,54 @@ abstract class AuthenticationRequest {
 	/** Indicates that the request is not required for authentication to proceed. */
 	public const OPTIONAL = 0;
 
-	/** Indicates that the request is required for authentication to proceed.
+	/**
+	 * Indicates that the request is required for authentication to proceed.
 	 * This will only be used for UI purposes; it is the authentication providers'
 	 * responsibility to verify that all required requests are present.
 	 */
 	public const REQUIRED = 1;
 
-	/** Indicates that the request is required by a primary authentication
+	/**
+	 * Indicates that the request is required by a primary authentication
 	 * provider. Since the user can choose which primary to authenticate with,
 	 * the request might or might not end up being actually required.
 	 */
 	public const PRIMARY_REQUIRED = 2;
 
-	/** @var string|null The AuthManager::ACTION_* constant this request was
-	 * created to be used for. The *_CONTINUE constants are not used here, the
-	 * corresponding "begin" constant is used instead.
+	/**
+	 * The AuthManager::ACTION_* constant this request was created to be used for.
+	 * Usually set by AuthManager. The *_CONTINUE constants are not used here,
+	 * the corresponding "begin" constant is used instead.
+	 *
+	 * @var string|null
 	 */
 	public $action = null;
 
-	/** @var int For login, continue, and link actions, one of self::OPTIONAL,
-	 * self::REQUIRED, or self::PRIMARY_REQUIRED
+	/**
+	 * Whether the authentication request is required (for login, continue, and link
+	 * actions). Setting this to optional is roughly equivalent to setting the 'optional' flag for
+	 * all fields in the field info.
+	 *
+	 * Set this to self::OPTIONAL or self::REQUIRED. When coming from a primary provider,
+	 * self::REQUIRED will be automatically modified to self::PRIMARY_REQUIRED.
+	 *
+	 * @var int
 	 */
 	public $required = self::REQUIRED;
 
-	/** @var string|null Return-to URL, in case of redirect */
+	/**
+	 * Return-to URL, in case of a REDIRECT AuthenticationResponse. Set by AuthManager.
+	 * @var string|null
+	 */
 	public $returnToUrl = null;
 
-	/** @var string|null Username. See AuthenticationProvider::getAuthenticationRequests()
+	/**
+	 * Username. Usually set by AuthManager. See AuthenticationProvider::getAuthenticationRequests()
 	 * for details of what this means and how it behaves.
+	 *
+	 * Often this doubles as a normal field (ie. getFieldInfo() has a 'username' key).
+	 *
+	 * @var string|null
 	 */
 	public $username = null;
 
@@ -131,9 +136,12 @@ abstract class AuthenticationRequest {
 	 * in some cases sharing the field with other requests is the right thing to do, e.g. for
 	 * a 'password' field). When multiple fields have the same name, they will be merged (see
 	 * AuthenticationRequests::mergeFieldInfo).
+	 * Typically, AuthenticationRequest subclasses define public properties with names matching
+	 * the field info keys, and those fields will be populated from the submitted data. More
+	 * complex behavior can be implemented by overriding {@see ::loadFromSubmission()}.
 	 *
 	 * @return array As above
-	 * @phan-return array<string,array{type:string,options?:array,value?:string,label:Message,help:Message,optional?:bool,sensitive?:bool,skippable?:bool}>
+	 * @phan-return array<string,array{type:'null',value:Message,help:Message,label?:Message}|array{type:string,options?:array,value?:string,label:Message,help:Message,optional?:bool,sensitive?:bool,skippable?:bool}>
 	 */
 	abstract public function getFieldInfo();
 
@@ -225,6 +233,30 @@ abstract class AuthenticationRequest {
 	}
 
 	/**
+	 * Validate the submitted data.
+	 *
+	 * This is called by AuthManager sometime after request data was loaded
+	 * with loadFromSubmission(). A fatal status will stop the authentication
+	 * process and result in a FAIL response. (Non-fatal error statuses are
+	 * ignored for now.)
+	 *
+	 * This is meant for authentication errors the user is unable to fix
+	 * without restarting the process (such as token expiration) or which
+	 * indicate tampering with the request. Recoverable errors are better
+	 * handled by methods with allow the user to redo the request without
+	 * restarting the process (e.g. the AuthChangeFormFields hook).
+	 *
+	 * Note that this check was added in MediaWiki 1.46 so don't use it as a
+	 * security guarantee if you want to support older versions as well.
+	 *
+	 * @return StatusValue
+	 * @since 1.46
+	 */
+	public function validate() {
+		return StatusValue::newGood();
+	}
+
+	/**
 	 * Describe the credentials represented by this request
 	 *
 	 * This is used on requests returned by
@@ -269,15 +301,13 @@ abstract class AuthenticationRequest {
 	/**
 	 * Select a request by class name.
 	 *
-	 * @phan-template T
+	 * @template T of AuthenticationRequest
 	 * @param AuthenticationRequest[] $reqs
-	 * @param string $class Class name
-	 * @phan-param class-string<T> $class
+	 * @param class-string<T> $class Class name
 	 * @param bool $allowSubclasses If true, also returns any request that's a subclass of the given
 	 *   class.
-	 * @return AuthenticationRequest|null Returns null if there is not exactly
+	 * @return T|null Returns null if there is not exactly
 	 *  one matching request.
-	 * @phan-return T|null
 	 */
 	public static function getRequestByClass( array $reqs, $class, $allowSubclasses = false ) {
 		$requests = array_filter( $reqs, static function ( $req ) use ( $class, $allowSubclasses ) {
@@ -323,8 +353,9 @@ abstract class AuthenticationRequest {
 	/**
 	 * Merge the output of multiple AuthenticationRequest::getFieldInfo() calls.
 	 * @param AuthenticationRequest[] $reqs
-	 * @return array
-	 * @throws UnexpectedValueException If fields cannot be merged
+	 * @return array Field info in the same format as getFieldInfo().
+	 * @throws UnexpectedValueException If the requests include fields with the same name but
+	 *   incompatible definitions (e.g. different field types).
 	 */
 	public static function mergeFieldInfo( array $reqs ) {
 		$merged = [];

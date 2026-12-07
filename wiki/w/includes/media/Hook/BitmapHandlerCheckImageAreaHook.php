@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Media\Hook;
 
-use File;
+use MediaWiki\FileRepo\File\File;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -28,3 +28,6 @@ interface BitmapHandlerCheckImageAreaHook {
 		&$checkImageAreaHookResult
 	);
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( BitmapHandlerCheckImageAreaHook::class, 'MediaWiki\\Hook\\BitmapHandlerCheckImageAreaHook' );

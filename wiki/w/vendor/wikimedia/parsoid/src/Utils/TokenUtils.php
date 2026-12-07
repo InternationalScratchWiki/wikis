@@ -1,42 +1,37 @@
 <?php
 declare( strict_types = 1 );
 
-/**
- * This file contains general utilities for:
- * (a) querying token properties and token types
- * (b) manipulating tokens, individually and as collections.
- */
-
 namespace Wikimedia\Parsoid\Utils;
 
 use Wikimedia\Assert\Assert;
 use Wikimedia\Assert\UnreachableException;
 use Wikimedia\Parsoid\Config\Env;
 use Wikimedia\Parsoid\Core\DomSourceRange;
+use Wikimedia\Parsoid\Core\Sanitizer;
+use Wikimedia\Parsoid\Core\Source;
+use Wikimedia\Parsoid\Core\SourceRange;
 use Wikimedia\Parsoid\Tokens\CommentTk;
+use Wikimedia\Parsoid\Tokens\EmptyLineTk;
 use Wikimedia\Parsoid\Tokens\EndTagTk;
 use Wikimedia\Parsoid\Tokens\EOFTk;
 use Wikimedia\Parsoid\Tokens\KV;
 use Wikimedia\Parsoid\Tokens\KVSourceRange;
 use Wikimedia\Parsoid\Tokens\NlTk;
+use Wikimedia\Parsoid\Tokens\PreprocTk;
 use Wikimedia\Parsoid\Tokens\SelfclosingTagTk;
-use Wikimedia\Parsoid\Tokens\SourceRange;
 use Wikimedia\Parsoid\Tokens\TagTk;
 use Wikimedia\Parsoid\Tokens\Token;
+use Wikimedia\Parsoid\Tokens\XMLTagTk;
 use Wikimedia\Parsoid\Wikitext\Consts;
 
+/**
+ * This class contains general utilities for:
+ * (a) querying token properties and token types
+ * (b) manipulating tokens, individually and as collections.
+ */
 class TokenUtils {
 	public const SOL_TRANSPARENT_LINK_REGEX =
 		'/(?:^|\s)mw:PageProp\/(?:Category|redirect|Language)(?=$|\s)/D';
-
-	/**
-	 * Gets a string type value for a token
-	 * @param Token|string $token
-	 * @return string
-	 */
-	public static function getTokenType( $token ): string {
-		return is_string( $token ) ? 'string' : $token->getType();
-	}
 
 	/**
 	 * @param string $name
@@ -76,7 +71,26 @@ class TokenUtils {
 	 * @return bool
 	 */
 	public static function isTemplateToken( $token ): bool {
-		return $token instanceof SelfclosingTagTk && $token->getName() === 'template';
+		return $token instanceof SelfclosingTagTk &&
+			in_array( $token->getName(), [ 'template', 'template3', 'templatearg' ], true );
+	}
+
+	/**
+	 * Is this a template arg token?
+	 * @param Token|string|null $token
+	 * @return bool
+	 */
+	public static function isTemplateArgToken( $token ): bool {
+		return $token instanceof SelfclosingTagTk && $token->getName() === 'templatearg';
+	}
+
+	/**
+	 * Is this an extension token?
+	 * @param Token|string|null $token
+	 * @return bool
+	 */
+	public static function isExtensionToken( $token ): bool {
+		return $token instanceof SelfclosingTagTk && $token->getName() === 'extension';
 	}
 
 	/**
@@ -86,10 +100,7 @@ class TokenUtils {
 	 * @return bool
 	 */
 	public static function isHTMLTag( $token ): bool {
-		return $token && !is_string( $token ) &&
-			( $token instanceof TagTk ||
-			$token instanceof EndTagTk ||
-			$token instanceof SelfClosingTagTk ) &&
+		return ( $token instanceof XMLTagTk ) &&
 			isset( $token->dataParsoid->stx ) &&
 			$token->dataParsoid->stx === 'html';
 	}
@@ -122,11 +133,7 @@ class TokenUtils {
 	 * @return bool
 	 */
 	public static function isSolTransparentLinkTag( $token ): bool {
-		return (
-				$token instanceof SelfclosingTagTk ||
-				$token instanceof TagTk ||
-				$token instanceof EndTagTk
-			) &&
+		return ( $token instanceof XMLTagTk ) &&
 			$token->getName() === 'link' &&
 			preg_match( self::SOL_TRANSPARENT_LINK_REGEX, $token->getAttributeV( 'rel' ) ?? '' );
 	}
@@ -162,17 +169,45 @@ class TokenUtils {
 	public static function isSolTransparent( Env $env, $token ): bool {
 		if ( is_string( $token ) ) {
 			return (bool)preg_match( '/^[ \t]*$/D', $token );
-		} elseif ( self::isSolTransparentLinkTag( $token ) ) {
+		} elseif (
+			self::isSolTransparentLinkTag( $token ) ||
+			$token instanceof EmptyLineTk ||
+			( $token instanceof CommentTk && !self::isTranslationUnitMarker( $env, $token ) ) ||
+			self::isBehaviorSwitch( $env, $token )
+		) {
 			return true;
-		} elseif ( $token instanceof CommentTk && !self::isTranslationUnitMarker( $env, $token ) ) {
-			return true;
-		} elseif ( self::isBehaviorSwitch( $env, $token ) ) {
-			return true;
-		} elseif ( !$token instanceof SelfclosingTagTk || $token->getName() !== 'meta' ) {
-			return false;
-		} else {  // only metas left
-			return !( isset( $token->dataParsoid->stx ) && $token->dataParsoid->stx === 'html' );
+		} elseif ( $token instanceof SelfclosingTagTk && $token->getName() === 'meta' ) {
+			return !WTUtils::hasLiteralHTMLMarker( $token->dataParsoid );
 		}
+		return false;
+	}
+
+	/**
+	 * @param Token $t
+	 * @return bool
+	 */
+	public static function isAnnotationMetaToken( Token $t ): bool {
+		return self::matchTypeOf( $t, WTUtils::ANNOTATION_META_TYPE_REGEXP ) !== null;
+	}
+
+	/**
+	 * Checks whether the provided meta tag token is an annotation start token
+	 * @param Token $t
+	 * @return bool
+	 */
+	public static function isAnnotationStartToken( Token $t ): bool {
+		$type = self::matchTypeOf( $t, WTUtils::ANNOTATION_META_TYPE_REGEXP );
+		return $type !== null && !str_ends_with( $type, '/End' );
+	}
+
+	/**
+	 * Checks whether the provided meta tag token is an annotation end token
+	 * @param Token $t
+	 * @return bool
+	 */
+	public static function isAnnotationEndToken( Token $t ): bool {
+		$type = self::matchTypeOf( $t, WTUtils::ANNOTATION_META_TYPE_REGEXP );
+		return $type !== null && str_ends_with( $type, '/End' );
 	}
 
 	/**
@@ -186,18 +221,6 @@ class TokenUtils {
 		return $env->hasAnnotations &&
 			$env->getSiteConfig()->isAnnotationTag( 'translate' ) &&
 			preg_match( '/^T:/', $token->value ) === 1;
-	}
-
-	/**
-	 * Is token a transparent link tag?
-	 *
-	 * @param Token|string $token
-	 * @return bool
-	 */
-	public static function isEmptyLineMetaToken( $token ): bool {
-		return $token instanceof SelfclosingTagTk &&
-			$token->getName() === 'meta' &&
-			$token->getAttributeV( 'typeof' ) === 'mw:EmptyLine';
 	}
 
 	/**
@@ -240,94 +263,152 @@ class TokenUtils {
 	}
 
 	/**
-	 * Shift TSR of a token
-	 *
-	 * PORT-FIXME: In JS this was sometimes called with $offset=undefined, which meant do
-	 * nothing by default, except if there was a third parameter set to true, in which case it
-	 * meant the same thing as $offset = null. We can't pass in undefined in PHP, so this should
-	 * usually be handled with isset() is the caller. But isset() returns true if the variable is
-	 * null, so let's use false instead of null for whatever the previous code meant by a null
-	 * offset.
-	 *
-	 * @param array<Token|string> $tokens
-	 * @param int|false $offset
+	 * @param Env $env
+	 * @param array<mixed> $maybeTokens
+	 *   Attribute arrays in tokens may be tokens or something else.
 	 */
-	public static function shiftTokenTSR( array $tokens, $offset ): void {
+	public static function dedupeAboutIds( Env $env, array $maybeTokens ): void {
+		$aboutMap = [];
+		foreach ( $maybeTokens as $t ) {
+			if ( !( $t instanceof Token ) ) {
+				continue;
+			}
+
+			foreach ( $t->attribs ?? [] as $kv ) {
+				if ( $kv->k === 'about' ) {
+					$aboutMap[$kv->v] ??= $env->newAboutId();
+					$t->setAttribute( 'about', $aboutMap[$kv->v] );
+				} else {
+					if ( $kv->k instanceof Token ) {
+						self::dedupeAboutIds( $env, [ $kv->k ] );
+					} elseif ( is_array( $kv->k ) ) {
+						self::dedupeAboutIds( $env, $kv->k );
+					}
+
+					if ( $kv->v instanceof Token ) {
+						self::dedupeAboutIds( $env, [ $kv->v ] );
+					} elseif ( is_array( $kv->v ) ) {
+						self::dedupeAboutIds( $env, $kv->v );
+					}
+				}
+			}
+		}
+	}
+
+	/**
+	 * Shift TSR of a token by the requested $offset value and
+	 * optionally, update its TSR source.
+	 *
+	 * At a basic level, "f(wt) = tokens" should be memoizable within the
+	 * parser pipeline (since the config, env, etc. are fixed for the request)
+	 * no matter where "wt" originated from (top-level or templates). But, embedded
+	 * state like tsr offsets, and additional nested state like source ranges
+	 * interfere with that memoizability. This method attempts to migrate over
+	 * such embedded state reliably.
+	 *
+	 * NOTE about $offset
+	 * ------------------
+	 * A null value of $offset resets TSR on all tokens since we cannot
+	 * compute a reliable new value of $tsr and the old value of $tsr
+	 * should not be used either.
+	 *
+	 * NOTE about $tsrSource param
+	 * ---------------------------
+	 * In memoization scenarios where tokens are reused across source frames,
+	 * we also need to reset the source objects to the target frame. Doing so
+	 * effectively marks all SourceRange objects as belonging to the target frame.
+	 * Note that the SourceRange design allows more fine-grained tracking across
+	 * nested templates. Parsoid doesn't support that yet => the logic below is correct.
+	 * But in a fine-grained tracking scenario, we'll need to either null offsets OR
+	 * disable cross-frame memoization OR do more complicated state migration.
+	 */
+	public static function shiftTokenTSR( array $tokens, ?int $offset, ?Source $tsrSource = null ): void {
 		// Bail early if we can
-		if ( $offset === 0 ) {
+		if ( $offset === 0 && $tsrSource === null ) {
 			return;
 		}
 
-		// JS b/c
-		if ( $offset === null ) {
-			$offset = false;
-		}
-
 		// update/clear tsr
-		for ( $i = 0, $n = count( $tokens );  $i < $n;  $i++ ) {
-			$t = $tokens[$i];
-			switch ( is_object( $t ) ? get_class( $t ) : null ) {
-				case TagTk::class:
-				case SelfclosingTagTk::class:
-				case NlTk::class:
-				case CommentTk::class:
-				case EndTagTk::class:
-					$da = $t->dataParsoid;
-					$tsr = $da->tsr;
-					if ( $tsr ) {
-						if ( $offset ) {
-							$da->tsr = $tsr->offset( $offset );
-						} else {
-							$da->tsr = null;
-						}
+		foreach ( $tokens as $t ) {
+			if ( !( $t instanceof XMLTagTk ||
+				$t instanceof NlTk ||
+				$t instanceof CommentTk ||
+				$t instanceof PreprocTk
+			) ) {
+				continue;
+			}
+
+			$da = $t->dataParsoid;
+			$tsr = $da->tsr ?? null;
+			if ( $tsr ) {
+				if ( $offset !== 0 ) {
+					$da->tsr = ( $offset === null ) ? null : $tsr->offset( $offset );
+				}
+				if ( $tsrSource ) {
+					$da->tsr->source = $tsrSource;
+				}
+			}
+
+			if ( $offset !== null ) {
+				if ( isset( $da->extTagOffsets ) ) {
+					if ( $offset !== 0 ) {
+						$da->extTagOffsets = $da->extTagOffsets->offset( $offset );
 					}
-
-					if ( $offset && isset( $da->extTagOffsets ) ) {
-						$da->extTagOffsets =
-							$da->extTagOffsets->offset( $offset );
+					if ( $tsrSource ) {
+						$da->extTagOffsets->source = $tsrSource;
 					}
+				}
 
-					// SSS FIXME: offset will always be available in
-					// chunky-tokenizer mode in which case we wont have
-					// buggy offsets below.  The null scenario is only
-					// for when the token-stream-patcher attempts to
-					// reparse a string -- it is likely to only patch up
-					// small string fragments and the complicated use cases
-					// below should not materialize.
-					// CSA: token-stream-patcher shouldn't have problems
-					// now that $frame->srcText is always accurate?
+				// SSS FIXME: offset will always be available in
+				// chunky-tokenizer mode in which case we wont have
+				// buggy offsets below.  The null scenario is only
+				// for when the token-stream-patcher attempts to
+				// reparse a string -- it is likely to only patch up
+				// small string fragments and the complicated use cases
+				// below should not materialize.
+				// CSA: token-stream-patcher shouldn't have problems
+				// now that $tsr->source/$frame->srcText is always
+				// accurate?
 
-					// content offsets for ext-links
-					if ( $offset && isset( $da->tmp->extLinkContentOffsets ) ) {
+				// content offsets for ext-links
+				if ( isset( $da->tmp->extLinkContentOffsets ) ) {
+					if ( $offset !== 0 ) {
 						$da->tmp->extLinkContentOffsets =
 							$da->tmp->extLinkContentOffsets->offset( $offset );
 					}
-
-					// Process attributes
-					if ( $t->attribs !== null ) {
-						for ( $j = 0, $m = count( $t->attribs );  $j < $m;  $j++ ) {
-							$a = $t->attribs[$j];
-							if ( is_array( $a->k ) ) {
-								self::shiftTokenTSR( $a->k, $offset );
-							}
-							if ( is_array( $a->v ) ) {
-								self::shiftTokenTSR( $a->v, $offset );
-							}
-
-							// src offsets used to set mw:TemplateParams
-							if ( !$offset ) {
-								$a->srcOffsets = null;
-							} elseif ( $a->srcOffsets !== null ) {
-								$a->srcOffsets = $a->srcOffsets->offset( $offset );
-							}
-						}
+					if ( $tsrSource ) {
+						$da->tmp->extLinkContentOffsets->source = $tsrSource;
 					}
-					break;
+				}
+			}
 
-				default:
-					break;
+			// Process attributes
+			foreach ( $t->attribs ?? [] as $a ) {
+				if ( is_array( $a->k ) ) {
+					self::shiftTokenTSR( $a->k, $offset, $tsrSource );
+				}
+				if ( is_array( $a->v ) ) {
+					self::shiftTokenTSR( $a->v, $offset, $tsrSource );
+				}
+
+				// src offsets used to set mw:TemplateParams
+				if ( $offset === null ) {
+					$a->srcOffsets = null;
+				} elseif ( $a->srcOffsets !== null ) {
+					if ( $offset !== 0 ) {
+						$a->srcOffsets = $a->srcOffsets->offset( $offset );
+					}
+					if ( $tsrSource ) {
+						$a->srcOffsets->key->source = $tsrSource;
+						$a->srcOffsets->value->source = $tsrSource;
+					}
+				}
 			}
 		}
+	}
+
+	public static function resetSource( array $tokens, Source $tsrSource ): void {
+		self::shiftTokenTSR( $tokens, 0, $tsrSource );
 	}
 
 	/**
@@ -338,8 +419,8 @@ class TokenUtils {
 	 * @return array return the modified token array so that this call can be chained
 	 */
 	public static function stripEOFTkFromTokens( array &$tokens ): array {
-		$n = count( $tokens );
-		if ( $n && $tokens[$n - 1] instanceof EOFTk ) {
+		$last = array_key_last( $tokens );
+		if ( $last !== null && $tokens[$last] instanceof EOFTk ) {
 			array_pop( $tokens );
 		}
 		return $tokens;
@@ -362,8 +443,8 @@ class TokenUtils {
 	 *  populate it with references as `$offsets[] = &$var;`.
 	 *
 	 * @param string $s Unicode string the offsets are offsets into, UTF-8 encoded.
-	 * @param string $from Offset type to convert from.
-	 * @param string $to Offset type to convert to.
+	 * @param ('byte'|'ucs2'|'char') $from Offset type to convert from.
+	 * @param ('byte'|'ucs2'|'char') $to Offset type to convert to.
 	 * @param int[] $offsets References to the offsets to convert.
 	 */
 	public static function convertOffsets(
@@ -464,8 +545,8 @@ class TokenUtils {
 	 * @see TokenUtils::convertOffsets()
 	 *
 	 * @param string $s The offset reference string
-	 * @param string $from Offset type to convert from
-	 * @param string $to Offset type to convert to
+	 * @param ('byte'|'ucs2'|'char') $from Offset type to convert from
+	 * @param ('byte'|'ucs2'|'char') $to Offset type to convert to
 	 * @param array<Token|string|array> $tokens
 	 */
 	public static function convertTokenOffsets(
@@ -529,9 +610,6 @@ class TokenUtils {
 			if ( isset( $input->dataParsoid->tmp->extLinkContentOffsets ) ) {
 				self::collectOffsets( $input->dataParsoid->tmp->extLinkContentOffsets, $offsetFunc );
 			}
-			if ( isset( $input->dataParsoid->tokens ) ) {
-				self::collectOffsets( $input->dataParsoid->tokens, $offsetFunc );
-			}
 			if ( isset( $input->dataParsoid->extTagOffsets ) ) {
 				self::collectOffsets( $input->dataParsoid->extTagOffsets, $offsetFunc );
 			}
@@ -552,26 +630,25 @@ class TokenUtils {
 	 * @return bool
 	 */
 	public static function isEntitySpanToken( $token ): bool {
-		return $token &&
-			$token instanceof TagTk &&
+		return $token instanceof TagTk &&
 			$token->getName() === 'span' &&
 			self::hasTypeOf( $token, 'mw:Entity' );
 	}
 
 	/**
 	 * Transform `"\n"` and `"\r\n"` in the input string to {@link NlTk} tokens.
+	 *
 	 * @param string $str
-	 * @return array (interspersed string and NlTk tokens)
+	 * @return non-empty-list<NlTk|string> (interspersed string and NlTk tokens)
 	 */
 	public static function newlinesToNlTks( string $str ): array {
-		$toks = preg_split( '/\n|\r\n/', $str );
 		$ret = [];
-		// Add one NlTk between each pair, hence toks.length-1
-		for ( $i = 0, $n = count( $toks ) - 1;  $i < $n;  $i++ ) {
-			$ret[] = $toks[$i];
-			$ret[] = new NlTk( null );
+		foreach ( preg_split( '/\r?\n/', $str ) as $i => $tok ) {
+			if ( $i ) {
+				$ret[] = new NlTk( null );
+			}
+			$ret[] = $tok;
 		}
-		$ret[] = $toks[$i];
 		return $ret;
 	}
 
@@ -580,16 +657,16 @@ class TokenUtils {
 	 * @param string|Token|array<Token|string> $tokens
 	 * @param bool $strict Whether to abort as soon as we find a token we
 	 *   can't stringify.
-	 * @param array<string,bool|Env> $opts
-	 * @return string|array{0:string,1:Array<Token|string>}
+	 * @param array<string,bool> $opts
+	 * @param ?int $max Maximum tokens to process
+	 * @return string|list{string,array<Token|string>}
 	 *   The stringified tokens. If $strict is true, returns a two-element
 	 *   array containing string prefix and the remainder of the tokens as
 	 *   soon as we encounter something we can't stringify.
-	 *
-	 * Unsure why phan is whining about $opts array accesses.
-	 * So for now, I am simply suppressing those warnings.
 	 */
-	public static function tokensToString( $tokens, bool $strict = false, array $opts = [] ) {
+	public static function tokensToString(
+		$tokens, bool $strict = false, array $opts = [], ?int $max = null
+	) {
 		if ( is_string( $tokens ) ) {
 			return $tokens;
 		}
@@ -599,7 +676,7 @@ class TokenUtils {
 		}
 
 		$out = '';
-		for ( $i = 0, $l = count( $tokens ); $i < $l; $i++ ) {
+		for ( $i = 0, $l = count( $tokens ); $i < min( $l, $max ?? $l ); $i++ ) {
 			$token = $tokens[$i];
 			if ( $token === null ) {
 				throw new UnreachableException( "No nulls expected." );
@@ -612,22 +689,35 @@ class TokenUtils {
 				throw new UnreachableException( "No KVs expected." );
 			} elseif ( is_string( $token ) ) {
 				$out .= $token;
-			} elseif ( is_array( $token ) ) {
-				Assert::invariant( !$strict, "strict case handled above" );
-				$out .= self::tokensToString( $token, $strict, $opts );
+			} elseif ( $token instanceof PreprocTk ) {
+				$out .= $token->print( pretty: false );
 			} elseif (
 				$token instanceof CommentTk ||
 				( empty( $opts['retainNLs'] ) && $token instanceof NlTk )
 			) {
 				// strip comments and newlines
-			} elseif ( !empty( $opts['stripEmptyLineMeta'] ) && self::isEmptyLineMetaToken( $token ) ) {
+			} elseif ( !empty( $opts['stripEmptyLines'] ) && ( $token instanceof EmptyLineTk ) ) {
 				// If requested, strip empty line meta tokens too.
 			} elseif ( !empty( $opts['includeEntities'] ) && self::isEntitySpanToken( $token ) ) {
 				$out .= $token->dataParsoid->src;
 				$i += 2; // Skip child and end tag.
-			} elseif ( $strict ) {
-				// If strict, return accumulated string on encountering first non-text token
-				return [ $out, array_slice( $tokens, $i ) ];
+			} elseif ( $token instanceof TagTk && $token->getName() === 'listItem' ) {
+				$out .= $token->getAttributeKV( 'bullets' )->srcOffsets->value->substr();
+			} elseif (
+				!empty( $opts['includeUrlLink'] ) &&
+				$token instanceof TagTk && $token->getName() === 'a' &&
+				( $token->dataParsoid->stx ?? '' ) === 'url'
+			) {
+				// WikiLinkHandler::stringifyOptionTokens includes urllinks
+				// unconditionally but also entity encodes any pipes
+				//
+				// Urlencoding characters not found in the legacy parser's
+				// Parser::EXT_LINK_URL_CLASS is very specific to the use in
+				// the ExternalLinkHandler but if they were part of the
+				// urllink then they were entity encoded in the source and
+				// should be protected for when we try to tokenize as a url
+				$out .= Sanitizer::encodeUrlForExtLink( $tokens[$i + 1] );
+				$i += 2;
 			} elseif (
 				// This option shouldn't be used if the tokens have been
 				// expanded to DOM
@@ -636,11 +726,8 @@ class TokenUtils {
 				self::hasDOMFragmentType( $token )
 			) {
 				// Handle dom fragments
-				// @phan-suppress-next-line PhanTypeInvalidDimOffset
-				$domFragment = $opts['env']->getDOMFragment(
-					$token->dataParsoid->html
-				);
-				// Calling `env->removeDOMFragment()` here is case dependent
+				$domFragment = $token->dataParsoid->html;
+				// Removing the DOMFragment here is case dependent
 				// but should be rare enough when permissible that it can be
 				// ignored.
 				// FIXME: The correct thing to do would be to return
@@ -658,6 +745,12 @@ class TokenUtils {
 						"tag should be followed by endtag"
 					);
 				}
+			} elseif ( $strict ) {
+				// If strict, return accumulated string on encountering first non-text token
+				return [ $out, array_slice( $tokens, $i ) ];
+			} elseif ( is_array( $token ) ) {
+				Assert::invariant( !$strict, "strict case handled above" );
+				$out .= self::tokensToString( $token, $strict, $opts );
 			}
 		}
 		return $out;
@@ -666,8 +759,10 @@ class TokenUtils {
 	/**
 	 * Convert an array of key-value pairs into a hash of keys to values.
 	 * For duplicate keys, the last entry wins.
+	 * @note that numeric key values will be converted by PHP from string to
+	 *  int when they are used as array keys.
 	 * @param array<KV> $kvs
-	 * @return array<string,array<Token|string>>|array<string,string>
+	 * @return array<string|int,array<Token|string>>|array<string|int,string>
 	 */
 	public static function kvToHash( array $kvs ): array {
 		$res = [];
@@ -689,13 +784,8 @@ class TokenUtils {
 	 */
 	public static function tokenTrim( $tokens ) {
 		if ( !is_array( $tokens ) ) {
-			if ( is_string( $tokens ) ) {
-				return trim( $tokens );
-			}
-			return $tokens;
+			return is_string( $tokens ) ? trim( $tokens ) : $tokens;
 		}
-
-		$n = count( $tokens );
 
 		// strip leading space
 		foreach ( $tokens as &$token ) {
@@ -712,7 +802,7 @@ class TokenUtils {
 		}
 
 		// strip trailing space
-		for ( $i = $n - 1;  $i >= 0;  $i-- ) {
+		for ( $i = count( $tokens ); $i--; ) {
 			$token = &$tokens[$i];
 			if ( $token instanceof NlTk ) {
 				$token = ''; // replace newline with empty
@@ -730,22 +820,13 @@ class TokenUtils {
 	}
 
 	/**
-	 * Checks whether the provided meta tag token is an annotation start token
-	 * @param Token $t
+	 * Detect, if array (or any iterable container) contains template token
+	 * @param null|array<string|Token> $tokens
 	 * @return bool
 	 */
-	public static function isAnnotationStartToken( Token $t ): bool {
-		$type = self::matchTypeOf( $t, WTUtils::ANNOTATION_META_TYPE_REGEXP );
-		return $type !== null && !str_ends_with( $type, '/End' );
+	public static function hasTemplateToken( $tokens ): bool {
+		return is_array( $tokens ) &&
+			array_any( $tokens, self::isTemplateToken( ... ) );
 	}
 
-	/**
-	 * Checks whether the provided meta tag token is an annotation end token
-	 * @param Token $t
-	 * @return bool
-	 */
-	public static function isAnnotationEndToken( Token $t ): bool {
-		$type = self::matchTypeOf( $t, WTUtils::ANNOTATION_META_TYPE_REGEXP );
-		return $type !== null && str_ends_with( $type, '/End' );
-	}
 }

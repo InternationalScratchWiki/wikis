@@ -34,15 +34,23 @@ class LinksTableGroup {
 			'services' => [
 				'LanguageConverterFactory',
 				'NamespaceInfo',
-				'WikiPageFactory'
+				'WikiPageFactory',
+				'DBLoadBalancerFactory',
+				'MainWANObjectCache',
+				'MainConfig',
+				'JobQueueGroup',
+				'HookContainer',
 			],
 			'needCollation' => true,
 		],
 		'externallinks' => [
 			'class' => ExternalLinksTable::class,
 		],
+		'existencelinks' => [
+			'class' => ExistenceLinksTable::class,
+		],
 		'imagelinks' => [
-			'class' => ImageLinksTable::class
+			'class' => ImageLinksTable::class,
 		],
 		'iwlinks' => [
 			'class' => InterwikiLinksTable::class
@@ -52,9 +60,6 @@ class LinksTableGroup {
 		],
 		'pagelinks' => [
 			'class' => PageLinksTable::class,
-			'services' => [
-				'MainConfig'
-			],
 		],
 		'page_props' => [
 			'class' => PagePropsTable::class,
@@ -136,8 +141,6 @@ class LinksTableGroup {
 
 	/**
 	 * Set the ParserOutput object to be used in new and existing objects.
-	 *
-	 * @param ParserOutput $parserOutput
 	 */
 	public function setParserOutput( ParserOutput $parserOutput ) {
 		$this->parserOutput = $parserOutput;
@@ -148,8 +151,6 @@ class LinksTableGroup {
 
 	/**
 	 * Set the original title in the case of a page move.
-	 *
-	 * @param PageReference $oldPage
 	 */
 	public function setMoveDetails( PageReference $oldPage ) {
 		$this->movedPage = $oldPage;
@@ -172,8 +173,6 @@ class LinksTableGroup {
 
 	/**
 	 * Set the revision to be used in new and existing objects.
-	 *
-	 * @param RevisionRecord $revision
 	 */
 	public function setRevision( RevisionRecord $revision ) {
 		$this->revision = $revision;
@@ -259,7 +258,10 @@ class LinksTableGroup {
 				$extraArgs = [];
 			}
 			/** @var LinksTable $table */
-			$table = $this->objectFactory->createObject( $spec, [ 'extraArgs' => $extraArgs ] );
+			$table = $this->objectFactory->createObject(
+				$spec,
+				[ 'extraArgs' => $extraArgs, 'assertClass' => LinksTable::class ]
+			);
 			$table->injectBaseDependencies(
 				$this->lbFactory,
 				$this->linkTargetLookup,

@@ -2,54 +2,29 @@
 
 namespace MediaWiki\Search\SearchWidgets;
 
-use MediaWiki\Config\ServiceOptions;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Html\Html;
 use MediaWiki\Language\ILanguageConverter;
-use MediaWiki\MainConfigNames;
+use MediaWiki\Search\SearchEngineConfig;
 use MediaWiki\Specials\SpecialSearch;
 use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Widget\SearchInputWidget;
-use MediaWiki\Xml\Xml;
 use OOUI\ActionFieldLayout;
 use OOUI\ButtonInputWidget;
 use OOUI\CheckboxInputWidget;
 use OOUI\FieldLayout;
-use SearchEngineConfig;
 
 class SearchFormWidget {
-	/** @internal For use by SpecialSearch only */
-	public const CONSTRUCTOR_OPTIONS = [
-		MainConfigNames::CapitalLinks,
-	];
-	private ServiceOptions $options;
-	/** @var SpecialSearch */
-	protected $specialSearch;
-	/** @var SearchEngineConfig */
-	protected $searchConfig;
-	/** @var array */
-	protected $profiles;
-	/** @var HookContainer */
-	private $hookContainer;
-	/** @var HookRunner */
-	private $hookRunner;
-	/** @var ILanguageConverter */
-	private $languageConverter;
-	/** @var NamespaceInfo */
-	private $namespaceInfo;
+	protected SpecialSearch $specialSearch;
+	protected SearchEngineConfig $searchConfig;
+	private HookContainer $hookContainer;
+	private HookRunner $hookRunner;
+	private ILanguageConverter $languageConverter;
+	private NamespaceInfo $namespaceInfo;
+	protected array $profiles;
 
-	/**
-	 * @param ServiceOptions $options
-	 * @param SpecialSearch $specialSearch
-	 * @param SearchEngineConfig $searchConfig
-	 * @param HookContainer $hookContainer
-	 * @param ILanguageConverter $languageConverter
-	 * @param NamespaceInfo $namespaceInfo
-	 * @param array $profiles
-	 */
 	public function __construct(
-		ServiceOptions $options,
 		SpecialSearch $specialSearch,
 		SearchEngineConfig $searchConfig,
 		HookContainer $hookContainer,
@@ -57,8 +32,6 @@ class SearchFormWidget {
 		NamespaceInfo $namespaceInfo,
 		array $profiles
 	) {
-		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
-		$this->options = $options;
 		$this->specialSearch = $specialSearch;
 		$this->searchConfig = $searchConfig;
 		$this->hookContainer = $hookContainer;
@@ -73,6 +46,7 @@ class SearchFormWidget {
 	 * @param string $term The current search term
 	 * @param int $numResults The number of results shown
 	 * @param int $totalResults The total estimated results found
+	 * @param bool $approximateTotalResults Whether $totalResults is approximate or not
 	 * @param int $offset Current offset in search results
 	 * @param bool $isPowerSearch Is the 'advanced' section open?
 	 * @param array $options Widget options
@@ -83,13 +57,14 @@ class SearchFormWidget {
 		$term,
 		$numResults,
 		$totalResults,
+		$approximateTotalResults,
 		$offset,
 		$isPowerSearch,
 		array $options = []
 	) {
 		$user = $this->specialSearch->getUser();
 
-		$form = Xml::openElement(
+		$form = Html::openElement(
 				'form',
 				[
 					'id' => $isPowerSearch ? 'powersearch' : 'search',
@@ -101,7 +76,8 @@ class SearchFormWidget {
 				Html::rawElement(
 					'div',
 					[ 'id' => 'mw-search-top-table' ],
-					$this->shortDialogHtml( $profile, $term, $numResults, $totalResults, $offset, $options )
+					$this->shortDialogHtml( $profile, $term, $numResults, $totalResults,
+						$approximateTotalResults, $offset, $options )
 				) .
 				Html::rawElement( 'div', [ 'class' => 'mw-search-visualclear' ] ) .
 				Html::rawElement(
@@ -111,7 +87,7 @@ class SearchFormWidget {
 						Html::rawElement( 'div', [ 'style' => 'clear:both' ] )
 				) .
 				$this->optionsHtml( $term, $isPowerSearch, $profile ) .
-			Xml::closeElement( 'form' );
+			Html::closeElement( 'form' );
 
 		return Html::rawElement( 'div', [ 'class' => 'mw-search-form-wrapper' ], $form );
 	}
@@ -121,6 +97,7 @@ class SearchFormWidget {
 	 * @param string $term The current search term
 	 * @param int $numResults The number of results shown
 	 * @param int $totalResults The total estimated results found
+	 * @param bool $approximateTotalResults Whether $totalResults is approximate or not
 	 * @param int $offset Current offset in search results
 	 * @param array $options Widget options
 	 * @return string HTML
@@ -130,11 +107,10 @@ class SearchFormWidget {
 		$term,
 		$numResults,
 		$totalResults,
+		$approximateTotalResults,
 		$offset,
 		array $options = []
 	) {
-		$autoCapHint = $this->options->get( MainConfigNames::CapitalLinks );
-
 		$searchWidget = new SearchInputWidget( $options + [
 			'id' => 'searchText',
 			'name' => 'search',
@@ -143,7 +119,8 @@ class SearchFormWidget {
 			'value' => $term,
 			'dataLocation' => 'content',
 			'infusable' => true,
-			'autocapitalize' => $autoCapHint ? 'sentences' : 'none',
+			// T413344: Disable autocapitalization.
+			'autocapitalize' => 'none',
 		] );
 
 		$html = new ActionFieldLayout( $searchWidget, new ButtonInputWidget( [
@@ -159,14 +136,16 @@ class SearchFormWidget {
 		}
 
 		if ( $totalResults > 0 && $offset < $totalResults ) {
-			$html .= Xml::tags(
+			$html .= Html::rawElement(
 				'div',
 				[
 					'class' => 'results-info',
 					'data-mw-num-results-offset' => $offset,
-					'data-mw-num-results-total' => $totalResults
+					'data-mw-num-results-total' => $totalResults,
+					'data-mw-num-results-approximate-total' => $approximateTotalResults ? "true" : "false"
 				],
-				$this->specialSearch->msg( 'search-showingresults' )
+				$this->specialSearch
+					->msg( $approximateTotalResults ? 'search-showingresults-approximate' : 'search-showingresults' )
 					->numParams( $offset + 1, $offset + $numResults, $totalResults )
 					->numParams( $numResults )
 					->parse()
@@ -199,7 +178,7 @@ class SearchFormWidget {
 			$tooltipParam = isset( $profileConfig['namespace-messages'] )
 				? $lang->commaList( $profileConfig['namespace-messages'] )
 				: null;
-			$items[] = Xml::tags(
+			$items[] = Html::rawElement(
 				'li',
 				[ 'class' => $profile === $id ? 'current' : 'normal' ],
 				$this->makeSearchLink(
@@ -245,7 +224,7 @@ class SearchFormWidget {
 			'fulltext' => 1,
 		];
 
-		return Xml::element(
+		return Html::element(
 			'a',
 			[
 				'href' => $this->specialSearch->getPageTitle()->getLocalURL( $params ),
@@ -326,7 +305,7 @@ class SearchFormWidget {
 	}
 
 	private function createPowerSearchRememberCheckBoxHtml(): string {
-		return new FieldLayout(
+		return ( new FieldLayout(
 			new CheckboxInputWidget( [
 				'name' => 'nsRemember',
 				'selected' => false,
@@ -340,31 +319,33 @@ class SearchFormWidget {
 			'label' => $this->specialSearch->msg( 'powersearch-remember' )->text(),
 			'align' => 'inline'
 			]
-		);
+		) )->toString();
 	}
 
 	private function createNamespaceToggleBoxHtml(): string {
-		$toggleBoxContents = "";
-		$toggleBoxContents .= Html::rawElement( 'label', [],
-				$this->specialSearch->msg( 'powersearch-togglelabel' )->escaped() );
-		$toggleBoxContents .= Html::rawElement( 'input', [
-					'type' => 'button',
-					'id' => 'mw-search-toggleall',
-					'value' => $this->specialSearch->msg( 'powersearch-toggleall' )->text(),
-				] );
-		$toggleBoxContents .= Html::rawElement( 'input', [
-					'type' => 'button',
-					'id' => 'mw-search-togglenone',
-					'value' => $this->specialSearch->msg( 'powersearch-togglenone' )->text(),
-				] );
-
 		// Handled by JavaScript if available
-		return Html::rawElement( 'div', [ 'id' => 'mw-search-togglebox' ], $toggleBoxContents );
+		return Html::rawElement( 'div',
+			[ 'id' => 'mw-search-togglebox' ],
+			Html::element( 'label', [],
+				$this->specialSearch->msg( 'powersearch-togglelabel' )->text()
+			) .
+			Html::element( 'input', [
+				'type' => 'button',
+				'id' => 'mw-search-toggleall',
+				'value' => $this->specialSearch->msg( 'powersearch-toggleall' )->text(),
+			] ) .
+			Html::element( 'input', [
+				'type' => 'button',
+				'id' => 'mw-search-togglenone',
+				'value' => $this->specialSearch->msg( 'powersearch-togglenone' )->text(),
+			] )
+		);
 	}
 
 	private function createSearchBoxHeadHtml(): string {
-		return Html::rawElement( 'legend', [],
-				$this->specialSearch->msg( 'powersearch-legend' )->escaped() ) .
+		return Html::element( 'legend', [],
+				$this->specialSearch->msg( 'powersearch-legend' )->text()
+			) .
 			Html::rawElement( 'h4', [], $this->specialSearch->msg( 'powersearch-ns' )->parse() ) .
 			$this->createNamespaceToggleBoxHtml();
 	}
@@ -372,7 +353,7 @@ class SearchFormWidget {
 	private function createNamespaceCheckbox( int $namespace, array $activeNamespaces ): string {
 		$namespaceDisplayName = $this->getNamespaceDisplayName( $namespace );
 
-		return new FieldLayout(
+		return ( new FieldLayout(
 			new CheckboxInputWidget( [
 				'name' => "ns{$namespace}",
 				'selected' => in_array( $namespace, $activeNamespaces ),
@@ -383,7 +364,7 @@ class SearchFormWidget {
 			'label' => $namespaceDisplayName,
 			'align' => 'inline'
 			]
-		);
+		) )->toString();
 	}
 
 	private function getNamespaceDisplayName( int $namespace ): string {
@@ -398,7 +379,7 @@ class SearchFormWidget {
 	private function createCheckboxesForEverySearchableNamespace(): string {
 		$rows = [];
 		$activeNamespaces = $this->specialSearch->getNamespaces();
-		foreach ( $this->searchConfig->searchableNamespaces() as $namespace => $name ) {
+		foreach ( $this->searchConfig->searchableNamespaces() as $namespace => $_ ) {
 			$subject = $this->namespaceInfo->getSubject( $namespace );
 			if ( !isset( $rows[$subject] ) ) {
 				$rows[$subject] = "";
@@ -407,13 +388,8 @@ class SearchFormWidget {
 			$rows[$subject] .= $this->createNamespaceCheckbox( $namespace, $activeNamespaces );
 		}
 
-		$namespaceTables = [];
-		foreach ( array_chunk( $rows, 4 ) as $chunk ) {
-			$namespaceTables[] = implode( '', $chunk );
-		}
-
-		return '<div class="checkbox-container">' .
-			implode( '</div><div class="checkbox-container">', $namespaceTables ) . '</div>';
+		return '<div class="checkbox-wrapper"><div>' .
+			implode( '</div><div>', $rows ) . '</div></div>';
 	}
 
 	private function createHiddenOptsHtml( array $opts ): string {

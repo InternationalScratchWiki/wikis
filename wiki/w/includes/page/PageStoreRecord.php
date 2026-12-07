@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -23,6 +9,7 @@ namespace MediaWiki\Page;
 use MediaWiki\Utils\MWTimestamp;
 use stdClass;
 use Wikimedia\Assert\Assert;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Immutable data record representing an editable page on a wiki.
@@ -79,8 +66,6 @@ class PageStoreRecord extends PageIdentityValue implements ExistingPageRecord {
 
 	/**
 	 * False if the page has had more than one edit.
-	 *
-	 * @return bool
 	 */
 	public function isNew(): bool {
 		return (bool)$this->row->page_is_new;
@@ -88,8 +73,6 @@ class PageStoreRecord extends PageIdentityValue implements ExistingPageRecord {
 
 	/**
 	 * True if the page is a redirect.
-	 *
-	 * @return bool
 	 */
 	public function isRedirect(): bool {
 		return (bool)$this->row->page_is_redirect;
@@ -109,17 +92,13 @@ class PageStoreRecord extends PageIdentityValue implements ExistingPageRecord {
 
 	/**
 	 * Timestamp at which the page was last rerendered.
-	 *
-	 * @return string
 	 */
 	public function getTouched(): string {
-		return MWTimestamp::convert( TS_MW, $this->row->page_touched );
+		return MWTimestamp::convert( TS::MW, $this->row->page_touched );
 	}
 
 	/**
 	 * Language in which the page is written.
-	 *
-	 * @return ?string
 	 */
 	public function getLanguage(): ?string {
 		return $this->getField( 'page_lang' );

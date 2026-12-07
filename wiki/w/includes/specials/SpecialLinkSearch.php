@@ -1,38 +1,26 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use MediaWiki\Cache\LinkBatchFactory;
+use MediaWiki\Deferred\LinksUpdate\ExternalLinksTable;
 use MediaWiki\ExternalLinks\LinkFilter;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Message\Message;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\Parser\Parser;
+use MediaWiki\Skin\Skin;
 use MediaWiki\SpecialPage\QueryPage;
 use MediaWiki\Title\TitleValue;
 use MediaWiki\Utils\UrlUtils;
-use Skin;
 use stdClass;
 use Wikimedia\Rdbms\IConnectionProvider;
-use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\Rdbms\IExpression;
+use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\IResultWrapper;
 use Wikimedia\Rdbms\LikeValue;
 
@@ -52,34 +40,28 @@ class SpecialLinkSearch extends QueryPage {
 	/** @var string|null */
 	private $mProt;
 
-	private UrlUtils $urlUtils;
-
-	private function setParams( $params ) {
+	private function setParams( array $params ) {
 		$this->mQuery = $params['query'];
 		$this->mNs = $params['namespace'];
 		$this->mProt = $params['protocol'];
 	}
 
-	/**
-	 * @param IConnectionProvider $dbProvider
-	 * @param LinkBatchFactory $linkBatchFactory
-	 * @param UrlUtils $urlUtils
-	 */
 	public function __construct(
 		IConnectionProvider $dbProvider,
 		LinkBatchFactory $linkBatchFactory,
-		UrlUtils $urlUtils
+		private readonly UrlUtils $urlUtils,
 	) {
 		parent::__construct( 'LinkSearch' );
 		$this->setDatabaseProvider( $dbProvider );
 		$this->setLinkBatchFactory( $linkBatchFactory );
-		$this->urlUtils = $urlUtils;
 	}
 
+	/** @inheritDoc */
 	public function isCacheable() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$this->setHeaders();
 		$this->outputHeader();
@@ -159,6 +141,16 @@ class SpecialLinkSearch extends QueryPage {
 				$out->addWikiMsg( 'linksearch-error' );
 			}
 		}
+		$ignoredDomains = $this->getConfig()->get( MainConfigNames::ExternalLinksIgnoreDomains );
+		if ( $ignoredDomains ) {
+			$out->addWikiMsg(
+				'linksearch-text-ignored-domains',
+				Message::listParam(
+					array_map( static fn ( $domain ) => "<code>$domain</code>", $ignoredDomains )
+				),
+				count( $ignoredDomains )
+			);
+		}
 	}
 
 	/**
@@ -169,6 +161,7 @@ class SpecialLinkSearch extends QueryPage {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function linkParameters() {
 		$params = [];
 		$params['target'] = $this->mProt . $this->mQuery;
@@ -179,8 +172,9 @@ class SpecialLinkSearch extends QueryPage {
 		return $params;
 	}
 
+	/** @inheritDoc */
 	public function getQueryInfo() {
-		$dbr = $this->getDatabaseProvider()->getReplicaDatabase();
+		$dbr = $this->getDatabaseProvider()->getReplicaDatabase( ExternalLinksTable::VIRTUAL_DOMAIN );
 
 		$field = 'el_to_domain_index';
 		$extraFields = [
@@ -213,16 +207,15 @@ class SpecialLinkSearch extends QueryPage {
 
 		$retval = [
 			'tables' => [ 'page', 'externallinks' ],
-			'fields' => array_merge( [
+			'fields' => [
 				'namespace' => 'page_namespace',
 				'title' => 'page_title',
-			], $extraFields ),
-			'conds' => array_merge(
-				[
-					'page_id = el_from',
-				],
-				$this->mungedQuery
-			),
+				...$extraFields,
+			],
+			'conds' => [
+				'page_id = el_from',
+				...$this->mungedQuery,
+			],
 			'options' => [ 'ORDER BY' => $orderBy ]
 		];
 
@@ -236,7 +229,7 @@ class SpecialLinkSearch extends QueryPage {
 	/**
 	 * Pre-fill the link cache
 	 *
-	 * @param IDatabase $db
+	 * @param IReadableDatabase $db
 	 * @param IResultWrapper $res
 	 */
 	public function preprocessResults( $db, $res ) {
@@ -267,6 +260,7 @@ class SpecialLinkSearch extends QueryPage {
 		return [];
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'pages';
 	}
@@ -281,7 +275,17 @@ class SpecialLinkSearch extends QueryPage {
 	protected function getMaxResults() {
 		return max( parent::getMaxResults(), 60000 );
 	}
+
+	/** @inheritDoc */
+	protected function getRecacheDB() {
+		return $this->getDatabaseProvider()->getReplicaDatabase(
+			ExternalLinksTable::VIRTUAL_DOMAIN,
+			'vslow'
+		);
+	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialLinkSearch::class, 'SpecialLinkSearch' );
+// @codeCoverageIgnoreEnd

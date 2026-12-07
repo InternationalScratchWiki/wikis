@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -28,6 +14,7 @@ use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Storage\PageEditStash;
 use MediaWiki\User\TempUser\TempUserCreator;
 use MediaWiki\User\UserFactory;
+use MediaWiki\User\UserIdentity;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\Stats\StatsFactory;
 
@@ -46,34 +33,18 @@ use Wikimedia\Stats\StatsFactory;
  */
 class ApiStashEdit extends ApiBase {
 
-	private IContentHandlerFactory $contentHandlerFactory;
-	private PageEditStash $pageEditStash;
-	private RevisionLookup $revisionLookup;
-	private StatsFactory $stats;
-	private WikiPageFactory $wikiPageFactory;
-	private TempUserCreator $tempUserCreator;
-	private UserFactory $userFactory;
-
 	public function __construct(
 		ApiMain $main,
 		string $action,
-		IContentHandlerFactory $contentHandlerFactory,
-		PageEditStash $pageEditStash,
-		RevisionLookup $revisionLookup,
-		StatsFactory $statsFactory,
-		WikiPageFactory $wikiPageFactory,
-		TempUserCreator $tempUserCreator,
-		UserFactory $userFactory
+		private readonly IContentHandlerFactory $contentHandlerFactory,
+		private readonly PageEditStash $pageEditStash,
+		private readonly RevisionLookup $revisionLookup,
+		private readonly StatsFactory $statsFactory,
+		private readonly WikiPageFactory $wikiPageFactory,
+		private readonly TempUserCreator $tempUserCreator,
+		private readonly UserFactory $userFactory,
 	) {
 		parent::__construct( $main, $action );
-
-		$this->contentHandlerFactory = $contentHandlerFactory;
-		$this->pageEditStash = $pageEditStash;
-		$this->revisionLookup = $revisionLookup;
-		$this->stats = $statsFactory;
-		$this->wikiPageFactory = $wikiPageFactory;
-		$this->tempUserCreator = $tempUserCreator;
-		$this->userFactory = $userFactory;
 	}
 
 	public function execute() {
@@ -194,9 +165,8 @@ class ApiStashEdit extends ApiBase {
 			$this->pageEditStash->stashInputText( $text, $textHash );
 		}
 
-		$this->stats->getCounter( 'editstash_cache_stores_total' )
+		$this->statsFactory->getCounter( 'editstash_cache_stores_total' )
 			->setLabel( 'status', $status )
-			->copyToStatsdAt( "editstash.cache_stores.$status" )
 			->increment();
 
 		$ret = [ 'status' => $status ];
@@ -208,7 +178,7 @@ class ApiStashEdit extends ApiBase {
 		$this->getResult()->addValue( null, $this->getModuleName(), $ret );
 	}
 
-	private function getUserForPreview() {
+	private function getUserForPreview(): UserIdentity {
 		$user = $this->getUser();
 		if ( $this->tempUserCreator->shouldAutoCreate( $user, 'edit' ) ) {
 			return $this->userFactory->newUnsavedTempUser(
@@ -218,6 +188,7 @@ class ApiStashEdit extends ApiBase {
 		return $user;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'title' => [
@@ -257,22 +228,27 @@ class ApiStashEdit extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function needsToken() {
 		return 'csrf';
 	}
 
+	/** @inheritDoc */
 	public function mustBePosted() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isWriteMode() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isInternal() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Stashedit';
 	}

@@ -1,24 +1,7 @@
 <?php
 /**
- * Primary authentication provider interface
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Auth
  */
 
 namespace MediaWiki\Auth;
@@ -28,8 +11,7 @@ use StatusValue;
 use Wikimedia\Rdbms\IDBAccessObject;
 
 /**
- * A primary authentication provider is responsible for associating the submitted
- * authentication data with a MediaWiki account.
+ * Primary authentication providers associate submitted input data with a MediaWiki account.
  *
  * When multiple primary authentication providers are configured for a site, they
  * act as alternatives; the first one that recognizes the data will handle it,
@@ -106,6 +88,7 @@ interface PrimaryAuthenticationProvider extends AuthenticationProvider {
 
 	/**
 	 * Continue an authentication flow
+	 *
 	 * @param AuthenticationRequest[] $reqs
 	 * @return AuthenticationResponse Expected responses:
 	 *  - PASS: The user is authenticated. Secondary providers will now run.
@@ -123,8 +106,7 @@ interface PrimaryAuthenticationProvider extends AuthenticationProvider {
 	 * the session timing out.
 	 *
 	 * @param User|null $user User that was attempted to be logged in, if known.
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
+	 *   This may become a "UserIdentity" in the future.
 	 * @param AuthenticationResponse $response Authentication response that will be returned
 	 *   (PASS or FAIL)
 	 */
@@ -189,6 +171,7 @@ interface PrimaryAuthenticationProvider extends AuthenticationProvider {
 
 	/**
 	 * Determine whether a property can change
+	 *
 	 * @see AuthManager::allowsPropertyChange()
 	 * @param string $property
 	 * @return bool
@@ -224,13 +207,12 @@ interface PrimaryAuthenticationProvider extends AuthenticationProvider {
 	 * It can be assumed that providerAllowsAuthenticationDataChange with $checkData === true
 	 * was called before this, and passed. This method should never fail (other than throwing an
 	 * exception).
-	 *
-	 * @param AuthenticationRequest $req
 	 */
 	public function providerChangeAuthenticationData( AuthenticationRequest $req );
 
 	/**
 	 * Fetch the account-creation type
+	 *
 	 * @return string One of the TYPE_* constants
 	 */
 	public function accountCreationType();
@@ -242,10 +224,8 @@ interface PrimaryAuthenticationProvider extends AuthenticationProvider {
 	 *
 	 * @note No need to test if the account exists, AuthManager checks that
 	 * @param User $user User being created (not added to the database yet).
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
-	 * @param User $creator User doing the creation. This may become a
-	 *   "UserValue" in the future, or User may be refactored into such.
+	 *   This may become a "UserIdentity" in the future.
+	 * @param User $creator User doing the creation. This may become a "UserIdentity" in the future.
 	 * @param AuthenticationRequest[] $reqs
 	 * @return StatusValue
 	 */
@@ -253,11 +233,10 @@ interface PrimaryAuthenticationProvider extends AuthenticationProvider {
 
 	/**
 	 * Start an account creation flow
+	 *
 	 * @param User $user User being created (not added to the database yet).
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
-	 * @param User $creator User doing the creation. This may become a
-	 *   "UserValue" in the future, or User may be refactored into such.
+	 *   This may become a "UserIdentity" in the future.
+	 * @param User $creator User doing the creation. This may become a "UserIdentity" in the future.
 	 * @param AuthenticationRequest[] $reqs
 	 * @return AuthenticationResponse Expected responses:
 	 *  - PASS: The user may be created. Secondary providers will now run.
@@ -273,10 +252,8 @@ interface PrimaryAuthenticationProvider extends AuthenticationProvider {
 	/**
 	 * Continue an account creation flow
 	 * @param User $user User being created (not added to the database yet).
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
-	 * @param User $creator User doing the creation. This may become a
-	 *   "UserValue" in the future, or User may be refactored into such.
+	 *   This may become a "UserIdentity" in the future.
+	 * @param User $creator User doing the creation. This may become a "UserIdentity" in the future.
 	 * @param AuthenticationRequest[] $reqs
 	 * @return AuthenticationResponse Expected responses:
 	 *  - PASS: The user may be created. Secondary providers will now run.
@@ -294,10 +271,8 @@ interface PrimaryAuthenticationProvider extends AuthenticationProvider {
 	 * a PASS.
 	 *
 	 * @param User $user User being created (has been added to the database now).
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
-	 * @param User $creator User doing the creation. This may become a
-	 *   "UserValue" in the future, or User may be refactored into such.
+	 *   This may become a "UserIdentity" in the future.
+	 * @param User $creator User doing the creation. This may become a "UserIdentity" in the future.
 	 * @param AuthenticationResponse $response PASS response returned earlier
 	 * @return string|null 'newusers' log subtype to use for logging the
 	 *   account creation. If null, either 'create' or 'create2' will be used
@@ -314,10 +289,8 @@ interface PrimaryAuthenticationProvider extends AuthenticationProvider {
 	 * provider is waiting for a response).
 	 *
 	 * @param User $user User that was attempted to be created.
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
-	 * @param User $creator User doing the creation. This may become a
-	 *   "UserValue" in the future, or User may be refactored into such.
+	 *   This may become a "UserIdentity" in the future.
+	 * @param User $creator User doing the creation. This may become a "UserIdentity" in the future.
 	 * @param AuthenticationResponse $response Authentication response that will be returned
 	 *   (PASS or FAIL)
 	 */
@@ -327,29 +300,31 @@ interface PrimaryAuthenticationProvider extends AuthenticationProvider {
 	 * Determine whether an account may be created
 	 *
 	 * @param User $user User being created (not added to the database yet).
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
+	 *   This may become a "UserIdentity" in the future.
 	 * @param bool|string $autocreate False if this is not an auto-creation, or
 	 *  the source of the auto-creation passed to AuthManager::autoCreateUser().
-	 * @param array $options
-	 *  - flags: (int) Bitfield of IDBAccessObject::READ_* constants, default IDBAccessObject::READ_NORMAL
-	 *  - creating: (bool) If false (or missing), this call is only testing if
-	 *    a user could be created. If set, this (non-autocreation) is for
+	 * @phpcs:ignore Generic.Files.LineLength.TooLong
+	 * @param array{flags?:int,creating?:bool,canAlwaysAutocreate?:bool,performer?:User|\MediaWiki\Permissions\Authority} $options
+	 * Options for the account creation check.
+	 *  - `flags`: Bitfield of IDBAccessObject::READ_* constants, default IDBAccessObject::READ_NORMAL.
+	 *  - `creating`: If false (or missing), this call is only testing whether
+	 *    a user could be created. If true, this (non-autocreation) call is for
 	 *    actually creating an account and will be followed by a call to
 	 *    testForAccountCreation(). In this case, the provider might return
 	 *    StatusValue::newGood() here and let the later call to
 	 *    testForAccountCreation() do a more thorough test.
-	 *  - canAlwaysAutocreate: (bool) If true the session provider is exempt from
-	 *    autocreate user permissions checks.
+	 *  - `canAlwaysAutocreate`: If true, the session provider is exempt from
+	 *    autocreate user permission checks.
+	 *  - `performer`: The performer of the action, used for user rights checking.
 	 * @return StatusValue
 	 */
 	public function testUserForCreation( $user, $autocreate, array $options = [] );
 
 	/**
 	 * Post-auto-creation callback
+	 *
 	 * @param User $user User being created (has been added to the database now).
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
+	 *   This may become a "UserIdentity" in the future.
 	 * @param string $source The source of the auto-creation passed to
 	 *  AuthManager::autoCreateUser().
 	 */
@@ -357,9 +332,9 @@ interface PrimaryAuthenticationProvider extends AuthenticationProvider {
 
 	/**
 	 * Start linking an account to an existing user
+	 *
 	 * @param User $user User being linked.
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
+	 *   This may become a "UserIdentity" in the future.
 	 * @param AuthenticationRequest[] $reqs
 	 * @return AuthenticationResponse Expected responses:
 	 *  - PASS: The user is linked.
@@ -374,9 +349,9 @@ interface PrimaryAuthenticationProvider extends AuthenticationProvider {
 
 	/**
 	 * Continue linking an account to an existing user
+	 *
 	 * @param User $user User being linked.
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
+	 *   This may become a "UserIdentity" in the future.
 	 * @param AuthenticationRequest[] $reqs
 	 * @return AuthenticationResponse Expected responses:
 	 *  - PASS: The user is linked.
@@ -393,8 +368,7 @@ interface PrimaryAuthenticationProvider extends AuthenticationProvider {
 	 * provider was the one that handled it.
 	 *
 	 * @param User $user User that was attempted to be linked.
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
+	 *   This may become a "UserIdentity" in the future.
 	 * @param AuthenticationResponse $response Authentication response that will be returned
 	 *   (PASS or FAIL)
 	 */

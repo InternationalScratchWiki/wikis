@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\ObjectCache;
@@ -22,11 +8,10 @@ namespace Wikimedia\ObjectCache;
 use InvalidArgumentException;
 use JsonSerializable;
 use stdClass;
-use Wikimedia\ObjectCache\Serialized\SerializedValueContainer;
 use Wikimedia\WaitConditionLoop;
 
 /**
- * Helper classs that implements most of BagOStuff for a backend.
+ * Helper class that implements most of BagOStuff for a backend.
  *
  * This should be used by concrete implementations only. Wrapper classes that
  * proxy another BagOStuff should extend and implement BagOStuff directly.
@@ -138,12 +123,12 @@ abstract class MediumSpecificBagOStuff extends BagOStuff {
 			// easy filtering with array_filter() later.
 			$this->duplicateKeyLookups[$key] = 0;
 		} else {
-			$this->duplicateKeyLookups[$key] += 1;
+			$this->duplicateKeyLookups[$key]++;
 
 			if ( $this->dupeTrackScheduled === false ) {
 				$this->dupeTrackScheduled = true;
 				// Schedule a callback that logs keys processed more than once by get().
-				call_user_func( $this->asyncHandler, function () {
+				( $this->asyncHandler )( function () {
 					$dups = array_filter( $this->duplicateKeyLookups );
 					foreach ( $dups as $key => $count ) {
 						$this->logger->warning(
@@ -170,6 +155,7 @@ abstract class MediumSpecificBagOStuff extends BagOStuff {
 	 */
 	abstract protected function doGet( $key, $flags = 0, &$casToken = null );
 
+	/** @inheritDoc */
 	public function set( $key, $value, $exptime = 0, $flags = 0 ) {
 		$entry = $this->makeValueOrSegmentList( $key, $value, $exptime, $flags, $ok );
 
@@ -189,6 +175,7 @@ abstract class MediumSpecificBagOStuff extends BagOStuff {
 	 */
 	abstract protected function doSet( $key, $value, $exptime = 0, $flags = 0 );
 
+	/** @inheritDoc */
 	public function delete( $key, $flags = 0 ) {
 		if ( !$this->fieldHasFlags( $flags, self::WRITE_ALLOW_SEGMENTS ) ) {
 			return $this->doDelete( $key, $flags );
@@ -224,6 +211,7 @@ abstract class MediumSpecificBagOStuff extends BagOStuff {
 	 */
 	abstract protected function doDelete( $key, $flags = 0 );
 
+	/** @inheritDoc */
 	public function add( $key, $value, $exptime = 0, $flags = 0 ) {
 		$entry = $this->makeValueOrSegmentList( $key, $value, $exptime, $flags, $ok );
 
@@ -479,6 +467,7 @@ abstract class MediumSpecificBagOStuff extends BagOStuff {
 		return $ok;
 	}
 
+	/** @inheritDoc */
 	public function incrWithInit( $key, $exptime, $step = 1, $init = null, $flags = 0 ) {
 		$step = (int)$step;
 		$init = is_int( $init ) ? $init : $step;
@@ -655,6 +644,7 @@ abstract class MediumSpecificBagOStuff extends BagOStuff {
 		return "$key:lock";
 	}
 
+	/** @inheritDoc */
 	public function deleteObjectsExpiringBefore(
 		$timestamp,
 		?callable $progress = null,
@@ -746,6 +736,7 @@ abstract class MediumSpecificBagOStuff extends BagOStuff {
 		return $res;
 	}
 
+	/** @inheritDoc */
 	public function deleteMulti( array $keys, $flags = 0 ) {
 		if ( $this->fieldHasFlags( $flags, self::WRITE_ALLOW_SEGMENTS ) ) {
 			throw new InvalidArgumentException( __METHOD__ . ' got WRITE_ALLOW_SEGMENTS' );
@@ -931,7 +922,7 @@ abstract class MediumSpecificBagOStuff extends BagOStuff {
 	}
 
 	/**
-	 * Convert an optionally relative timestamp to an absolute time
+	 * Convert a potentially relative timestamp to an absolute timestamp
 	 *
 	 * The input value will be cast to an integer and interpreted as follows:
 	 *   - zero: no expiry; return zero (e.g. TTL_INDEFINITE)
@@ -939,18 +930,21 @@ abstract class MediumSpecificBagOStuff extends BagOStuff {
 	 *   - positive (< 10 years): relative TTL; return UNIX timestamp offset by this value
 	 *   - positive (>= 10 years): absolute UNIX timestamp; return this value
 	 *
-	 * @param int $exptime
+	 * @param int $exptime Expiration
+	 * @param int|float|null $mtime Last-modification time [optional]
 	 *
 	 * @return int Expiration timestamp or TTL_INDEFINITE for indefinite
 	 * @since 1.34
 	 */
-	final protected function getExpirationAsTimestamp( $exptime ) {
+	final protected function getExpirationAsTimestamp( $exptime, $mtime = null ) {
 		if ( $exptime == self::TTL_INDEFINITE ) {
 			return $exptime;
 		}
 
+		$mtime ??= $this->getCurrentTime();
+
 		return $this->isRelativeExpiration( $exptime )
-			? intval( $this->getCurrentTime() + $exptime )
+			? intval( $mtime + $exptime )
 			: $exptime;
 	}
 
@@ -998,6 +992,7 @@ abstract class MediumSpecificBagOStuff extends BagOStuff {
 		return ( $value === (string)$integer );
 	}
 
+	/** @inheritDoc */
 	public function getQoS( $flag ) {
 		return $this->attrMap[$flag] ?? self::QOS_UNKNOWN;
 	}
@@ -1122,11 +1117,12 @@ abstract class MediumSpecificBagOStuff extends BagOStuff {
 	}
 
 	/**
+	 * @internal For use by MediumSpecificBagOStuff and its subclasses only.
 	 * @param string $key Key generated by BagOStuff::makeKeyInternal
 	 *
 	 * @return string A stats prefix to describe this class of key (e.g. "objectcache.file")
 	 */
-	private function determinekeyGroupForStats( $key ): string {
+	protected function determinekeyGroupForStats( $key ): string {
 		// Key came directly from BagOStuff::makeKey() or BagOStuff::makeGlobalKey()
 		// and thus has the format of "<scope>:<collection>[:<constant or variable>]..."
 		$components = explode( ':', $key, 3 );
@@ -1162,53 +1158,36 @@ abstract class MediumSpecificBagOStuff extends BagOStuff {
 			if ( $op === self::METRIC_OP_GET ) {
 				// This operation was either a "hit" or "miss" for this key
 				if ( $rPayloadSize === false ) {
-					$statsdName = "objectcache.{$keygroup}.{$op}_miss_rate";
 					$statsName = "bagostuff_miss_total";
 				} else {
-					$statsdName = "objectcache.{$keygroup}.{$op}_hit_rate";
 					$statsName = "bagostuff_hit_total";
 				}
 			} else {
 				// There is no concept of "hit" or "miss" for this operation
-				$statsdName = "objectcache.{$keygroup}.{$op}_call_rate";
 				$statsName = "bagostuff_call_total";
 			}
-			$deltasByMetric[$statsdName] = [
-				'delta' => ( $deltasByMetric[$statsdName]['delta'] ?? 0 ) + 1,
-				'metric' => $statsName,
-				'keygroup' => $keygroup,
-				'operation' => $op,
-			];
+			$deltasByMetric[$statsName][$keygroup] = ( $deltasByMetric[$statsName][$keygroup] ?? 0 ) + 1;
 
 			if ( $sPayloadSize > 0 ) {
-				$statsdName = "objectcache.{$keygroup}.{$op}_bytes_sent";
 				$statsName = "bagostuff_bytes_sent_total";
-				$deltasByMetric[$statsdName] = [
-					'delta' => ( $deltasByMetric[$statsdName]['delta'] ?? 0 ) + $sPayloadSize,
-					'metric' => $statsName,
-					'keygroup' => $keygroup,
-					'operation' => $op,
-				];
+				$deltasByMetric[$statsName][$keygroup] =
+					( $deltasByMetric[$statsName][$keygroup] ?? 0 ) + $sPayloadSize;
 			}
 
 			if ( $rPayloadSize > 0 ) {
-				$statsdName = "objectcache.{$keygroup}.{$op}_bytes_read";
 				$statsName = "bagostuff_bytes_read_total";
-				$deltasByMetric[$statsdName] = [
-					'delta' => ( $deltasByMetric[$statsdName]['delta'] ?? 0 ) + $rPayloadSize,
-					'metric' => $statsName,
-					'keygroup' => $keygroup,
-					'operation' => $op,
-				];
+				$deltasByMetric[$statsName][$keygroup] =
+					( $deltasByMetric[$statsName][$keygroup] ?? 0 ) + $rPayloadSize;
 			}
 		}
 
-		foreach ( $deltasByMetric as $statsdName => $delta ) {
-			$this->stats->getCounter( $delta['metric'] )
-				->setLabel( 'keygroup', $delta['keygroup'] )
-				->setLabel( 'operation', $delta['operation'] )
-				->copyToStatsdAt( $statsdName )
-				->incrementBy( $delta['delta'] );
+		foreach ( $deltasByMetric as $statsName => $deltaByKeygroup ) {
+			$stats = $this->stats->getCounter( $statsName );
+			foreach ( $deltaByKeygroup as $keygroup => $delta ) {
+				$stats->setLabel( 'keygroup', $keygroup )
+					->setLabel( 'operation', $op )
+					->incrementBy( $delta );
+			}
 		}
 	}
 }

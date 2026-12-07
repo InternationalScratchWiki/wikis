@@ -1,32 +1,18 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-namespace MediaWiki\Languages;
+namespace MediaWiki\Language;
 
 use InvalidArgumentException;
 use MediaWiki\Config\ServiceOptions;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
-use MediaWiki\Language\LanguageCode;
+use MediaWiki\Languages\Data\Names;
 use MediaWiki\MainConfigNames;
-use MediaWiki\Title\MediaWikiTitleCodec;
+use MediaWiki\Title\TitleParser;
 use Wikimedia\ObjectCache\BagOStuff;
 use Wikimedia\ObjectCache\HashBagOStuff;
 
@@ -86,10 +72,6 @@ class LanguageNameUtils {
 	/** @var HookRunner */
 	private $hookRunner;
 
-	/**
-	 * @param ServiceOptions $options
-	 * @param HookContainer $hookContainer
-	 */
 	public function __construct( ServiceOptions $options, HookContainer $hookContainer ) {
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
 		$this->options = $options;
@@ -141,7 +123,7 @@ class LanguageNameUtils {
 			$this->validCodeCache[$code] =
 				// Protect against path traversal
 				strcspn( $code, ":/\\\000&<>'\"" ) === strlen( $code ) &&
-				!preg_match( MediaWikiTitleCodec::getTitleInvalidRegex(), $code ) &&
+				!preg_match( TitleParser::getTitleInvalidRegex(), $code ) &&
 				// libicu sets ULOC_FULLNAME_CAPACITY to 157; stay comfortably lower
 				strlen( $code ) <= 128;
 		}
@@ -173,7 +155,7 @@ class LanguageNameUtils {
 			return false;
 		}
 
-		if ( isset( Data\Names::NAMES[$tag] ) || $this->getLanguageName( $tag, $tag ) !== '' ) {
+		if ( isset( Names::NAMES[$tag] ) || $this->getLanguageName( $tag, $tag ) !== '' ) {
 			return true;
 		}
 
@@ -232,7 +214,7 @@ class LanguageNameUtils {
 			$this->hookRunner->onLanguageGetTranslatedLanguageNames( $names, $inLanguage );
 		}
 
-		$mwNames = $this->options->get( MainConfigNames::ExtraLanguageNames ) + Data\Names::NAMES;
+		$mwNames = $this->options->get( MainConfigNames::ExtraLanguageNames ) + Names::NAMES;
 		if ( !$this->options->get( MainConfigNames::UsePigLatinVariant ) ) {
 			// Suppress Pig Latin unless explicitly enabled.
 			unset( $mwNames['en-x-piglatin'] );
@@ -337,3 +319,6 @@ class LanguageNameUtils {
 		return "$IP/languages/i18n/$code.json";
 	}
 }
+
+/** @deprecated class alias since 1.45 */
+class_alias( LanguageNameUtils::class, 'MediaWiki\\Languages\\LanguageNameUtils' );

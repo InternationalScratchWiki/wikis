@@ -1,22 +1,6 @@
 <?php
 /**
- * Implements the User class for the %MediaWiki software.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -26,16 +10,20 @@ use AllowDynamicProperties;
 use ArrayIterator;
 use BadMethodCallException;
 use InvalidArgumentException;
-use MailAddress;
 use MediaWiki\Auth\AuthenticationRequest;
 use MediaWiki\Auth\AuthManager;
+use MediaWiki\Auth\TemporaryPasswordAuthenticationRequest;
 use MediaWiki\Block\AbstractBlock;
 use MediaWiki\Block\Block;
-use MediaWiki\Block\SystemBlock;
+use MediaWiki\Block\DatabaseBlock;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\DAO\WikiAwareEntityTrait;
+use MediaWiki\Deferred\DeferredUpdates;
+use MediaWiki\Exception\MWExceptionHandler;
 use MediaWiki\HookContainer\ProtectedHookAccessorTrait;
 use MediaWiki\Logger\LoggerFactory;
+use MediaWiki\Mail\ConfirmEmail\ConfirmEmailData;
+use MediaWiki\Mail\MailAddress;
 use MediaWiki\Mail\UserEmailContact;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MainConfigSchema;
@@ -48,14 +36,13 @@ use MediaWiki\Permissions\Authority;
 use MediaWiki\Permissions\PermissionStatus;
 use MediaWiki\Permissions\RateLimitSubject;
 use MediaWiki\Permissions\UserAuthority;
+use MediaWiki\Profiler\Profiler;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\Session\SessionManager;
 use MediaWiki\Session\Token;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
-use MWCryptHash;
-use MWCryptRand;
-use MWExceptionHandler;
+use MediaWiki\Utils\MWCryptRand;
 use RuntimeException;
 use stdClass;
 use Stringable;
@@ -64,8 +51,8 @@ use Wikimedia\Assert\Assert;
 use Wikimedia\Assert\PreconditionException;
 use Wikimedia\DebugInfo\DebugInfoTrait;
 use Wikimedia\IPUtils;
+use Wikimedia\MWCryptHash;
 use Wikimedia\ObjectCache\WANObjectCache;
-use Wikimedia\Rdbms\Database;
 use Wikimedia\Rdbms\DBAccessObjectUtils;
 use Wikimedia\Rdbms\DBExpectedError;
 use Wikimedia\Rdbms\IDatabase;
@@ -74,21 +61,70 @@ use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\SelectQueryBuilder;
 use Wikimedia\ScopedCallback;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
- * The User object encapsulates all of the user-specific settings (user_id,
- * name, rights, email address, options, last login time). Client
- * classes use the getXXX() functions to access these fields. These functions
- * do all the work of determining whether the user is logged in,
- * whether the requested option can be satisfied from cookies or
- * whether a database query is needed. Most of the settings needed
- * for rendering normal pages are set in the cookie to minimize use
- * of the database.
+ * @defgroup User User management
+ */
+
+/**
+ * User class for the %MediaWiki software.
+ *
+ * User objects manage reading and writing of user-specific storage, including:
+ * - `user` table (user_id, user_name, email, password, last login, etc.)
+ * - `user_properties` table (user options)
+ * - `user_groups` table (user rights and permissions)
+ * - `user_newtalk` table (last-seen for your own user talk page)
+ * - `watchlist` table (watched page titles by user, and their last-seen marker)
+ * - `block` table, formerly known as `ipblocks` (user blocks)
+ *
+ * Callers use getter methods (getXXX) to read these fields. These getter functions
+ * manage all higher-level responsibilities such as expanding default user options,
+ * interpreting user groups into specific rights. Most user data needed when
+ * rendering page views are cached (or stored in the session) to minimize repeat
+ * database queries.
+ *
+ * New code is encouraged to use the following narrower classes instead.
+ * If no replacement exist, and the User class method is not deprecated, feel
+ * free to use it in new code (instead of duplicating business logic).
+ *
+ * - UserIdentityValue, to represent a user name/id.
+ *
+ * - Authority via RequestContext::getAuthority, to represent the current user
+ *   with a easy shortcuts to interpret user permissions (can user X do Y on page Z)
+ *   without needing te call low-level PermissionManager and RateLimiter services.
+ *   This replaces methods like User::isAllowed, User::definitelyCan,
+ *   and User::pingLimiter.
+ *
+ * - UserOptionsManager service, to read-write user options from user_properties.
+ *   These were previously stored in a user.user_options field and moved to
+ *   a new user_properties table in MediaWiki 1.19 (T33204).
+ *   The service was extracted in MediaWiki 1.35 (T248527) to support alternative
+ *   providers via $wgUserOptionsStoreProviders for GlobalPreferences.
+ *   This replaces methods like User::getOption, User::setOption,
+ *   User::getDefaultOptions, and User::resetOptions.
+ *
+ * - TalkPageNotificationManager service, to read-write data from user_newtalk.
+ *   This replaces User::getNewtalk.
+ *
+ * - PermissionManager service, to interpret rights and permissions of any user.
+ *
+ * - WatchlistManager service, to read-write from the watchlist table.
+ *   This replaces methods like User::isWatched, User::addWatch,
+ *   and User::clearNotification.
+ *
+ * - BlockManager service, replacing User::getBlock.
+ *
+ * - UserRegistrationLookup service, for read-only access to user_registration.
+ *   The service was extracted in MediaWiki 1.41 (T352871) to support batching
+ *   and alternative providers via $wgUserRegistrationProviders for CentralAuth.
+ *   This replaces User::getRegistration.
+ *   Writes to user_registration remain in the User class for account creation!
  *
  * @note User implements Authority to ease transition. Always prefer
  * using existing Authority or obtaining a proper Authority implementation.
  *
- * @note {@}newable in 1.35 only, the constructor is {@}internal since 1.36
+ * @ingroup User
  */
 #[AllowDynamicProperties]
 class User implements Stringable, Authority, UserIdentity, UserEmailContact {
@@ -120,7 +156,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 * Version number to tag cached versions of serialized User objects. Should be increased when
 	 * {@link $mCacheVars} or one of its members changes.
 	 */
-	private const VERSION = 17;
+	private const VERSION = 18;
 
 	/**
 	 * Username used for various maintenance scripts.
@@ -146,7 +182,6 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		'mEmailAuthenticated',
 		'mEmailToken',
 		'mEmailTokenExpires',
-		'mRegistration',
 		// actor table
 		'mActorId',
 	];
@@ -157,7 +192,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	// @{
 	/** @var int */
 	public $mId;
-	/** @var string */
+	/** @var string|false */
 	public $mName;
 	/**
 	 * Switched from protected to public for use in UserFactory
@@ -170,9 +205,9 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 
 	/** @var string */
 	public $mEmail;
-	/** @var string TS_MW timestamp from the DB */
+	/** @var string TS::MW timestamp from the DB */
 	public $mTouched;
-	/** @var string|null TS_MW timestamp from cache */
+	/** @var string|null TS::MW timestamp from cache */
 	protected $mQuickTouched;
 	/** @var string|null */
 	protected $mToken;
@@ -182,8 +217,6 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	protected $mEmailToken;
 	/** @var string|null */
 	protected $mEmailTokenExpires;
-	/** @var string|null */
-	protected $mRegistration;
 	// @}
 
 	// @{
@@ -210,11 +243,9 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 */
 	/** @var string|null */
 	protected $mDatePreference;
-	/** @var string|false */
-	protected $mHash;
-	/** @var AbstractBlock */
+	/** @var AbstractBlock|false|null Null when uninitialized, false when there is no block */
 	protected $mGlobalBlock;
-	/** @var bool */
+	/** @var bool|null */
 	protected $mLocked;
 
 	/** @var WebRequest|null */
@@ -233,12 +264,9 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	private $isTemp;
 
 	/**
-	 * Lightweight constructor for an anonymous user.
-	 *
-	 * @stable to call since 1.35
 	 * @internal since 1.36, use the UserFactory service instead
 	 *
-	 * @see MediaWiki\User\UserFactory
+	 * @see \MediaWiki\User\UserFactory
 	 *
 	 * @see newFromName()
 	 * @see newFromId()
@@ -248,6 +276,8 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 * @see newFromRow()
 	 */
 	public function __construct() {
+		// By default, this is a lightweight constructor representing
+		// an anonymous user from the current web request and IP.
 		$this->clearInstanceCache( 'defaults' );
 	}
 
@@ -255,9 +285,8 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 * Returns self::LOCAL to indicate the user is associated with the local wiki.
 	 *
 	 * @since 1.36
-	 * @return string|false
 	 */
-	public function getWikiId() {
+	public function getWikiId(): string|false {
 		return self::LOCAL;
 	}
 
@@ -310,7 +339,8 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		return array_diff(
 			array_keys( get_object_vars( $this ) ),
 			[
-				'mThisAsAuthority' // memoization, will be recreated on demand.
+				'mThisAsAuthority', // memoization, will be recreated on demand.
+				'mRequest', // contains Session, reloaded when needed, T400549
 			]
 		);
 	}
@@ -318,12 +348,14 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	/**
 	 * Test if it's safe to load this User object.
 	 *
-	 * You should typically check this before using $wgUser or
-	 * RequestContext::getUser in a method that might be called before the
-	 * system has been fully initialized. If the object is unsafe, you should
-	 * use an anonymous user:
+	 * You should typically check this before using RequestContext::getUser in a method
+	 * that might be called before the system has been fully initialized.
+	 * If the object is unsafe, you should use an anonymous user:
 	 * \code
-	 * $user = $wgUser->isSafeToLoad() ? $wgUser : new User;
+	 * $user = RequestContext::getUser();
+	 * if (!$user->isSafeToLoad()) {
+	 *     $user = new User;
+	 * }
 	 * \endcode
 	 *
 	 * @since 1.27
@@ -362,6 +394,8 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		if ( !$wgFullyInitialised && $this->mFrom === 'session' ) {
 			LoggerFactory::getInstance( 'session' )
 				->warning( 'User::loadFromSession called before the end of Setup.php', [
+					'userId' => $this->mId,
+					'userName' => $this->mName,
 					'exception' => new RuntimeException(
 						'User::loadFromSession called before the end of Setup.php'
 					),
@@ -506,10 +540,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		$data = $cache->getWithSetCallback(
 			$this->getCacheKey( $cache ),
 			$cache::TTL_HOUR,
-			function ( $oldValue, &$ttl, array &$setOpts ) use ( $cache, $wgFullyInitialised ) {
-				$setOpts += Database::getCacheSetOptions(
-					MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase()
-				);
+			function ( $oldValue, &$ttl ) use ( $wgFullyInitialised ) {
 				wfDebug( "User: cache miss for user {$this->mId}" );
 
 				$this->loadFromDatabase( IDBAccessObject::READ_NORMAL );
@@ -518,12 +549,6 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 				foreach ( self::$mCacheVars as $name ) {
 					$data[$name] = $this->$name;
 				}
-
-				$ttl = $cache->adaptiveTTL(
-					(int)wfTimestamp( TS_UNIX, $this->mTouched ),
-					$ttl
-				);
-
 				if ( $wgFullyInitialised ) {
 					$groupMemberships = MediaWikiServices::getInstance()
 						->getUserGroupManager()
@@ -534,7 +559,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 					foreach ( $groupMemberships as $ugm ) {
 						if ( $ugm->getExpiry() ) {
 							$secondsUntilExpiry =
-								(int)wfTimestamp( TS_UNIX, $ugm->getExpiry() ) - time();
+								(int)wfTimestamp( TS::UNIX, $ugm->getExpiry() ) - time();
 
 							if ( $secondsUntilExpiry > 0 && $secondsUntilExpiry < $ttl ) {
 								$ttl = $secondsUntilExpiry;
@@ -585,24 +610,16 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 */
 	public static function newFromName( $name, $validate = 'valid' ) {
 		// Backwards compatibility with strings / false
-		$validationLevels = [
+		$validation = match ( $validate ) {
 			'valid' => UserRigorOptions::RIGOR_VALID,
 			'usable' => UserRigorOptions::RIGOR_USABLE,
-			'creatable' => UserRigorOptions::RIGOR_CREATABLE
-		];
-		if ( $validate === true ) {
-			$validate = 'valid';
-		}
-		if ( $validate === false ) {
-			$validation = UserRigorOptions::RIGOR_NONE;
-		} elseif ( array_key_exists( $validate, $validationLevels ) ) {
-			$validation = $validationLevels[ $validate ];
-		} else {
+			'creatable' => UserRigorOptions::RIGOR_CREATABLE,
+			true => UserRigorOptions::RIGOR_VALID,
+			false => UserRigorOptions::RIGOR_NONE,
 			// Not a recognized value, probably a test for unsupported validation
 			// levels, regardless, just pass it along
-			$validation = $validate;
-		}
-
+			default => $validate,
+		};
 		return MediaWikiServices::getInstance()->getUserFactory()
 			->newFromName( (string)$name, $validation ) ?? false;
 	}
@@ -691,10 +708,12 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 
 	/**
 	 * Factory method to fetch whichever user has a given email confirmation code.
+	 *
 	 * This code is generated when an account is created or its e-mail address
 	 * has changed.
 	 *
-	 * If the code is invalid or has expired, returns NULL.
+	 * Returns the user if the code is still valid (not expired)
+	 * or if it has already been used to confirm the email.
 	 *
 	 * @see UserFactory::newFromConfirmationCode
 	 *
@@ -797,24 +816,17 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		];
 
 		// Username validation
+		$validate = $options['validate'];
 		// Backwards compatibility with strings / false
-		$validationLevels = [
+		$validation = match ( $validate ) {
 			'valid' => UserRigorOptions::RIGOR_VALID,
 			'usable' => UserRigorOptions::RIGOR_USABLE,
-			'creatable' => UserRigorOptions::RIGOR_CREATABLE
-		];
-		$validate = $options['validate'];
-
-		// @phan-suppress-next-line PhanSuspiciousValueComparison
-		if ( $validate === false ) {
-			$validation = UserRigorOptions::RIGOR_NONE;
-		} elseif ( array_key_exists( $validate, $validationLevels ) ) {
-			$validation = $validationLevels[ $validate ];
-		} else {
+			'creatable' => UserRigorOptions::RIGOR_CREATABLE,
+			false => UserRigorOptions::RIGOR_NONE,
 			// Not a recognized value, probably a test for unsupported validation
 			// levels, regardless, just pass it along
-			$validation = $validate;
-		}
+			default => $validate,
+		};
 
 		if ( $validation !== UserRigorOptions::RIGOR_VALID ) {
 			wfDeprecatedMsg(
@@ -847,7 +859,6 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 
 		if ( !$row ) {
 			// No user. Create it?
-			// @phan-suppress-next-line PhanImpossibleCondition
 			if ( !$options['create'] ) {
 				// No.
 				return null;
@@ -865,7 +876,6 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 
 		if ( !$user->isSystemUser() ) {
 			// User exists. Steal it?
-			// @phan-suppress-next-line PhanRedundantCondition
 			if ( !$options['steal'] ) {
 				return null;
 			}
@@ -875,7 +885,10 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 			$user->invalidateEmail();
 			$user->mToken = self::INVALID_TOKEN;
 			$user->saveSettings();
-			SessionManager::singleton()->preventSessionsForUser( $user->getName() );
+			$manager = $services->getSessionManager();
+			if ( $manager instanceof SessionManager ) {
+				$manager->preventSessionsForUser( $user->getName() );
+			}
 		}
 
 		return $user;
@@ -885,29 +898,6 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	// endregion -- end of newFrom*() static factory methods
 
 	/**
-	 * Get the username corresponding to a given user ID
-	 * @deprecated since 1.43, Use UserIdentityLookup to get name from id
-	 * @param int $id User ID
-	 * @return string|false The corresponding username
-	 */
-	public static function whoIs( $id ) {
-		return MediaWikiServices::getInstance()->getUserCache()
-			->getProp( $id, 'name' );
-	}
-
-	/**
-	 * Get the real name of a user given their user ID
-	 *
-	 * @deprecated since 1.43, Use UserFactory to get user instance and use User::getRealName
-	 * @param int $id User ID
-	 * @return string|false The corresponding user's real name
-	 */
-	public static function whoIsReal( $id ) {
-		return MediaWikiServices::getInstance()->getUserCache()
-			->getProp( $id, 'real_name' );
-	}
-
-	/**
 	 * Return the users who are members of the given group(s). In case of multiple groups,
 	 * users who are members of at least one of them are returned.
 	 *
@@ -915,7 +905,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 * @param int $limit Max number of users to return. The actual limit will never exceed 5000
 	 *   records; larger values are ignored.
 	 * @param int|null $after ID the user to start after
-	 * @return UserArrayFromResult|ArrayIterator
+	 * @return UserArray|ArrayIterator
 	 */
 	public static function findUsersByGroup( $groups, $limit = 5000, $after = null ) {
 		if ( $groups === [] ) {
@@ -971,8 +961,13 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 * @since 1.23
 	 */
 	public function checkPasswordValidity( $password ) {
-		$passwordPolicy = MediaWikiServices::getInstance()->getMainConfig()
-			->get( MainConfigNames::PasswordPolicy );
+		$services = MediaWikiServices::getInstance();
+		$userNameUtils = $services->getUserNameUtils();
+		if ( $userNameUtils->isTemp( $this->getName() ) ) {
+			return Status::newFatal( 'error-temporary-accounts-cannot-have-passwords' );
+		}
+
+		$passwordPolicy = $services->getMainConfig()->get( MainConfigNames::PasswordPolicy );
 
 		$upp = new UserPasswordPolicy(
 			$passwordPolicy['policies'],
@@ -1020,7 +1015,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		$loggedOut = $this->mRequest && !defined( 'MW_NO_SESSION' )
 			? $this->mRequest->getSession()->getLoggedOutTimestamp() : 0;
 		if ( $loggedOut !== 0 ) {
-			$this->mTouched = wfTimestamp( TS_MW, $loggedOut );
+			$this->mTouched = wfTimestamp( TS::MW, $loggedOut );
 		} else {
 			$this->mTouched = '1'; # Allow any pages to be cached
 		}
@@ -1029,7 +1024,6 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		$this->mEmailAuthenticated = null;
 		$this->mEmailToken = '';
 		$this->mEmailTokenExpires = null;
-		$this->mRegistration = wfTimestamp( TS_MW );
 
 		$this->getHookRunner()->onUserLoadDefaults( $this, $name );
 	}
@@ -1080,7 +1074,6 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 			// Other code expects these to be set in the session, so set them.
 			$session->set( 'wsUserID', $this->getId() );
 			$session->set( 'wsUserName', $this->getName() );
-			$session->set( 'wsToken', $this->getToken() );
 
 			return true;
 		}
@@ -1142,7 +1135,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 *                strings is ignored.
 	 */
 	protected function loadFromRow( $row, $data = null ) {
-		if ( !is_object( $row ) ) {
+		if ( !( $row instanceof stdClass ) ) {
 			throw new InvalidArgumentException( '$row must be an object' );
 		}
 
@@ -1198,7 +1191,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		}
 
 		if ( isset( $row->user_touched ) ) {
-			$this->mTouched = wfTimestamp( TS_MW, $row->user_touched );
+			$this->mTouched = wfTimestamp( TS::MW, $row->user_touched );
 		} else {
 			$all = false;
 		}
@@ -1217,10 +1210,13 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 
 		if ( isset( $row->user_email ) ) {
 			$this->mEmail = $row->user_email;
-			$this->mEmailAuthenticated = wfTimestampOrNull( TS_MW, $row->user_email_authenticated );
+			$this->mEmailAuthenticated = wfTimestampOrNull( TS::MW, $row->user_email_authenticated );
 			$this->mEmailToken = $row->user_email_token;
-			$this->mEmailTokenExpires = wfTimestampOrNull( TS_MW, $row->user_email_token_expires );
-			$this->mRegistration = wfTimestampOrNull( TS_MW, $row->user_registration );
+			$this->mEmailTokenExpires = wfTimestampOrNull( TS::MW, $row->user_email_token_expires );
+			$registration = wfTimestampOrNull( TS::MW, $row->user_registration );
+			MediaWikiServices::getInstance()
+				->getUserRegistrationLookup()
+				->setCachedRegistration( $this, $registration );
 		} else {
 			$all = false;
 		}
@@ -1256,21 +1252,18 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	}
 
 	/**
-	 * Builds update conditions. Additional conditions may be added to $conditions to
-	 * protected against race conditions using a compare-and-set (CAS) mechanism
-	 * based on comparing $this->mTouched with the user_touched field.
+	 * Build additional update conditions to protect against race conditions using a compare-and-set
+	 * (CAS) mechanism based on comparing $this->mTouched with the user_touched field.
 	 *
 	 * @param IReadableDatabase $db
-	 * @param array $conditions WHERE conditions for use with Database::update
 	 * @return array WHERE conditions for use with Database::update
 	 */
-	protected function makeUpdateConditions( IReadableDatabase $db, array $conditions ) {
+	protected function makeUpdateConditions( IReadableDatabase $db ) {
 		if ( $this->mTouched ) {
 			// CAS check: only update if the row wasn't changed since it was loaded.
-			$conditions['user_touched'] = $db->timestamp( $this->mTouched );
+			return [ 'user_touched' => $db->timestamp( $this->mTouched ) ];
 		}
-
-		return $conditions;
+		return [];
 	}
 
 	/**
@@ -1297,9 +1290,8 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		$dbw->newUpdateQueryBuilder()
 			->update( 'user' )
 			->set( [ 'user_touched' => $dbw->timestamp( $newTouched ) ] )
-			->where( $this->makeUpdateConditions( $dbw, [
-				'user_id' => $this->mId,
-			] ) )
+			->where( [ 'user_id' => $this->mId ] )
+			->andWhere( $this->makeUpdateConditions( $dbw ) )
 			->caller( __METHOD__ )->execute();
 		$success = ( $dbw->affectedRows() > 0 );
 
@@ -1325,7 +1317,6 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		global $wgFullyInitialised;
 
 		$this->mDatePreference = null;
-		$this->mHash = false;
 		$this->mThisAsAuthority = null;
 
 		if ( $wgFullyInitialised && $this->mFrom ) {
@@ -1417,7 +1408,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 *                 with true meaning READ_NORMAL and false meaning
 	 *                 READ_LATEST.
 	 * @param bool $disableIpBlockExemptChecking This is used internally to prevent
-	 *   a infinite recursion with autopromote. See T270145.
+	 *   an infinite recursion with autopromote. See T270145.
 	 *
 	 * @return ?AbstractBlock
 	 */
@@ -1458,55 +1449,6 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	}
 
 	/**
-	 * Check if user is blocked on all wikis.
-	 * Do not use for actual edit permission checks!
-	 * This is intended for quick UI checks.
-	 *
-	 * @param string $ip IP address, uses current client if none given
-	 * @return bool True if blocked, false otherwise
-	 * @deprecated since 1.40, emits deprecation warnings since 1.43. Use getBlock instead.
-	 */
-	public function isBlockedGlobally( $ip = '' ) {
-		wfDeprecated( __METHOD__, '1.40' );
-		return $this->getGlobalBlock( $ip ) instanceof AbstractBlock;
-	}
-
-	/**
-	 * Check if user is blocked on all wikis.
-	 * Do not use for actual edit permission checks!
-	 * This is intended for quick UI checks.
-	 *
-	 * @param string $ip IP address, uses current client if none given
-	 * @return AbstractBlock|null Block object if blocked, null otherwise
-	 * @deprecated since 1.40. Use getBlock instead
-	 */
-	public function getGlobalBlock( $ip = '' ) {
-		if ( $this->mGlobalBlock !== null ) {
-			return $this->mGlobalBlock ?: null;
-		}
-		// User is already an IP?
-		if ( IPUtils::isIPAddress( $this->getName() ) ) {
-			$ip = $this->getName();
-		} elseif ( !$ip ) {
-			$ip = $this->getRequest()->getIP();
-		}
-		$blocked = false;
-		$block = null;
-		$this->getHookRunner()->onUserIsBlockedGlobally( $this, $ip, $blocked, $block );
-
-		if ( $blocked && $block === null ) {
-			// back-compat: UserIsBlockedGlobally didn't have $block param first
-			$block = new SystemBlock( [
-				'address' => $ip,
-				'systemBlock' => 'global-block'
-			] );
-		}
-
-		$this->mGlobalBlock = $blocked ? $block : false;
-		return $this->mGlobalBlock ?: null;
-	}
-
-	/**
 	 * Check if user account is locked
 	 *
 	 * @return bool True if locked, false otherwise
@@ -1527,7 +1469,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 * @return bool True if hidden, false otherwise
 	 */
 	public function isHidden() {
-		$block = $this->getBlock();
+		$block = $this->getBlock( disableIpBlockExemptChecking: true );
 		return $block ? $block->getHideName() : false;
 	}
 
@@ -1669,15 +1611,15 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 * Generate a current or new-future timestamp to be stored in the
 	 * user_touched field when we update things.
 	 *
-	 * @return string Timestamp in TS_MW format
+	 * @return string Timestamp in TS::MW format
 	 */
 	private function newTouchedTimestamp() {
-		$time = (int)ConvertibleTimestamp::now( TS_UNIX );
+		$time = (int)ConvertibleTimestamp::now( TS::UNIX );
 		if ( $this->mTouched ) {
-			$time = max( $time, (int)ConvertibleTimestamp::convert( TS_UNIX, $this->mTouched ) + 1 );
+			$time = max( $time, (int)ConvertibleTimestamp::convert( TS::UNIX, $this->mTouched ) + 1 );
 		}
 
-		return ConvertibleTimestamp::convert( TS_MW, $time );
+		return ConvertibleTimestamp::convert( TS::MW, $time );
 	}
 
 	/**
@@ -1744,8 +1686,27 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	}
 
 	/**
+	 * Update the db touched timestamp for the user if it hasn't been updated recently
+	 *
+	 * @since 1.45
+	 */
+	public function debouncedDBTouch() {
+		$oldTouched = (int)ConvertibleTimestamp::convert( TS::UNIX, $this->getDBTouched() );
+		$newTouched = (int)ConvertibleTimestamp::now( TS::UNIX );
+
+		if ( ( $newTouched - $oldTouched ) < ( 300 + mt_rand( 1, 20 ) ) ) {
+			// Touched would be updated too soon, skip this round
+			// Adding jitter to avoid stampede.
+			return;
+		}
+
+		// Too old, definitely update.
+		$this->checkAndSetTouched();
+	}
+
+	/**
 	 * Validate the cache for this account.
-	 * @param string $timestamp A timestamp in TS_MW format
+	 * @param string $timestamp A timestamp in TS::MW format
 	 * @return bool
 	 */
 	public function validateCache( $timestamp ) {
@@ -1758,7 +1719,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 * Use this value only to validate caches via inequalities
 	 * such as in the case of HTTP If-Modified-Since response logic
 	 *
-	 * @return string TS_MW Timestamp
+	 * @return string TS::MW Timestamp
 	 */
 	public function getTouched() {
 		$this->load();
@@ -1768,7 +1729,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 				$cache = MediaWikiServices::getInstance()->getMainWANObjectCache();
 				$key = $cache->makeKey( 'user-quicktouched', 'id', $this->mId );
 
-				$this->mQuickTouched = wfTimestamp( TS_MW, $cache->getCheckKeyTime( $key ) );
+				$this->mQuickTouched = wfTimestamp( TS::MW, $cache->getCheckKeyTime( $key ) );
 			}
 
 			return max( $this->mTouched, $this->mQuickTouched );
@@ -1779,7 +1740,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 
 	/**
 	 * Get the user_touched timestamp field (time of last DB updates)
-	 * @return string TS_MW Timestamp
+	 * @return string TS::MW Timestamp
 	 * @since 1.26
 	 */
 	public function getDBTouched() {
@@ -1819,6 +1780,28 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 			}
 		}
 		return $status;
+	}
+
+	/**
+	 * Invalidate temporary passwords sent by e-mail for this user.
+	 * This should be called after an e-mail address change (T192727).
+	 *
+	 * @since 1.48
+	 */
+	public function invalidateTemporaryPassword(): void {
+		if ( !$this->isRegistered() ) {
+			// Accounts not yet created (e.g. during account creation) have no temporary password
+			return;
+		}
+		$manager = MediaWikiServices::getInstance()->getAuthManager();
+		$reqs = $manager->getAuthenticationRequests( AuthManager::ACTION_REMOVE, $this );
+		$req = AuthenticationRequest::getRequestByClass( $reqs, TemporaryPasswordAuthenticationRequest::class );
+		if ( $req ) {
+			$status = $manager->allowsAuthenticationDataChange( $req );
+			if ( $status->isOK() ) {
+				$manager->changeAuthenticationData( $req );
+			}
+		}
 	}
 
 	/**
@@ -1898,7 +1881,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 
 	/**
 	 * Get the timestamp of the user's e-mail authentication
-	 * @return string TS_MW timestamp
+	 * @return string TS::MW timestamp
 	 */
 	public function getEmailAuthenticationTimestamp() {
 		$this->load();
@@ -1947,15 +1930,14 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		$emailAuthentication = $config->get( MainConfigNames::EmailAuthentication );
 
 		if ( $emailAuthentication && $type === 'changed' && $this->isEmailConfirmed() ) {
-			// Send the user an email notifying the user of the change in registered
-			// email address on their previous verified email address
 			$change = $str != '' ? 'changed' : 'removed';
-			$notificationResult = $this->sendMail(
-				wfMessage( 'notificationemail_subject_' . $change )->text(),
-				wfMessage( 'notificationemail_body_' . $change,
-					$this->getRequest()->getIP(),
-					$this->getName(),
-					$str )->text()
+			$notificationResult = Status::wrap(
+				MediaWikiServices::getInstance()->getNotificationEmailSender()->sendNotificationMail(
+					RequestContext::getMain(),
+					$this,
+					$change,
+					$str
+				)
 			);
 		}
 
@@ -2063,11 +2045,11 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	public function getDatePreference() {
 		// Important migration for old data rows
 		if ( $this->mDatePreference === null ) {
-			global $wgLang;
+			$lang = RequestContext::getMain()->getLanguage();
 			$userOptionsLookup = MediaWikiServices::getInstance()
 				->getUserOptionsLookup();
 			$value = $userOptionsLookup->getOption( $this, 'date' ) ?? 'default';
-			$map = $wgLang->getDatePreferenceMigrationMap();
+			$map = $lang->getDatePreferenceMigrationMap();
 			if ( isset( $map[$value] ) ) {
 				$value = $map[$value];
 			}
@@ -2166,10 +2148,12 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isAllowedAny( ...$permissions ): bool {
 		return $this->getThisAsAuthority()->isAllowedAny( ...$permissions );
 	}
 
+	/** @inheritDoc */
 	public function isAllowedAll( ...$permissions ): bool {
 		return $this->getThisAsAuthority()->isAllowedAll( ...$permissions );
 	}
@@ -2220,8 +2204,6 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 
 	/**
 	 * Get the WebRequest object to use with this object
-	 *
-	 * @return WebRequest
 	 */
 	public function getRequest(): WebRequest {
 		return $this->mRequest ?? RequestContext::getMain()->getRequest();
@@ -2246,8 +2228,8 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		$editCount = $this->getEditCount();
 		$registration = $this->getRegistration();
 		$now = time();
-		$learnerRegistration = wfTimestamp( TS_MW, $now - $learnerMemberSince * 86400 );
-		$experiencedRegistration = wfTimestamp( TS_MW, $now - $experiencedUserMemberSince * 86400 );
+		$learnerRegistration = wfTimestamp( TS::MW, $now - $learnerMemberSince * 86400 );
+		$experiencedRegistration = wfTimestamp( TS::MW, $now - $experiencedUserMemberSince * 86400 );
 		if ( $registration === null ) {
 			// for some very old accounts, this information is missing in the database
 			// treat them as old enough to be 'experienced'
@@ -2325,6 +2307,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 */
 	public function doLogout() {
 		$session = $this->getRequest()->getSession();
+		$accountType = MediaWikiServices::getInstance()->getUserIdentityUtils()->getShortUserTypeInternal( $this );
 		if ( !$session->canSetUser() ) {
 			LoggerFactory::getInstance( 'session' )
 				->warning( __METHOD__ . ": Cannot log out of an immutable session" );
@@ -2352,6 +2335,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 			'event' => 'logout',
 			'successful' => $error === false,
 			'status' => $error ?: 'success',
+			'accountType' => $accountType,
 		] );
 	}
 
@@ -2394,9 +2378,8 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 					'user_email_token' => $this->mEmailToken,
 					'user_email_token_expires' => $dbw->timestampOrNull( $this->mEmailTokenExpires ),
 				] )
-				->where( $this->makeUpdateConditions( $dbw, [ /* WHERE */
-					'user_id' => $this->mId,
-				] ) )
+				->where( [ 'user_id' => $this->mId ] )
+				->andWhere( $this->makeUpdateConditions( $dbw ) )
 				->caller( $fname )->execute();
 
 			if ( !$dbw->affectedRows() ) {
@@ -2428,7 +2411,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 
 		$this->getHookRunner()->onUserSaveSettings( $this );
 		$this->clearSharedCache( 'changed' );
-		$hcu = MediaWikiServices::getInstance()->getHtmlCacheUpdater();
+		$hcu = MediaWikiServices::getInstance()->getHTMLCacheUpdater();
 		$hcu->purgeTitleUrls( $this->getUserPage(), $hcu::PURGE_INTENT_TXROUND_REFLECTED );
 	}
 
@@ -2507,7 +2490,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 			'user_email_authenticated' => $dbw->timestampOrNull( $user->mEmailAuthenticated ),
 			'user_real_name' => $user->mRealName,
 			'user_token' => strval( $user->mToken ),
-			'user_registration' => $dbw->timestamp( $user->mRegistration ),
+			'user_registration' => $dbw->timestamp(),
 			'user_editcount' => 0,
 			'user_touched' => $dbw->timestamp( $user->newTouchedTimestamp() ),
 		];
@@ -2592,7 +2575,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 					'user_email_authenticated' => $dbw->timestampOrNull( $this->mEmailAuthenticated ),
 					'user_real_name' => $this->mRealName,
 					'user_token' => strval( $this->mToken ),
-					'user_registration' => $dbw->timestamp( $this->mRegistration ),
+					'user_registration' => $dbw->timestamp(),
 					'user_editcount' => 0,
 					'user_touched' => $dbw->timestamp( $this->mTouched ),
 					'user_is_temp' => $this->isTemp(),
@@ -2617,9 +2600,10 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 				return Status::newFatal( 'userexists' );
 			}
 			$this->mId = $dbw->insertId();
+			$this->queryFlagsUsed = IDBAccessObject::READ_LATEST;
 
 			// Don't pass $this, since calling ::getId, ::getName might force ::load
-			// and this user might not be ready for the yet.
+			// and this user might not be ready for that yet.
 			$this->mActorId = MediaWikiServices::getInstance()
 				->getActorNormalization()
 				->acquireActorId( new UserIdentityValue( $this->mId, $this->mName ), $dbw );
@@ -2639,6 +2623,21 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	}
 
 	/**
+	 * Schedule a deferred update which will block the IP address of the current
+	 * user, if they are blocked with the autoblocking option.
+	 *
+	 * @since 1.45
+	 */
+	public function scheduleSpreadBlock() {
+		DeferredUpdates::addCallableUpdate( function () {
+			// Permit master queries in a GET request
+			$scope = Profiler::instance()->getTransactionProfiler()->silenceForScope();
+			$this->spreadAnyEditBlock();
+			ScopedCallback::consume( $scope );
+		} );
+	}
+
+	/**
 	 * If this user is logged-in and blocked, block any IP address they've successfully logged in from.
 	 * Calls the "SpreadAnyEditBlock" hook, so this may block the IP address using a non-core blocking mechanism.
 	 *
@@ -2652,8 +2651,9 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		$blockWasSpread = false;
 		$this->getHookRunner()->onSpreadAnyEditBlock( $this, $blockWasSpread );
 
-		if ( $this->getBlock() ) {
-			$blockWasSpread = $blockWasSpread || $this->spreadBlock();
+		$block = $this->getBlock();
+		if ( $block ) {
+			$blockWasSpread = $blockWasSpread || $this->spreadBlock( $block );
 		}
 
 		return $blockWasSpread;
@@ -2662,9 +2662,10 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	/**
 	 * If this (non-anonymous) user is blocked,
 	 * block the IP address they've successfully logged in from.
+	 * @param Block $block The active block on the user
 	 * @return bool A block was spread
 	 */
-	protected function spreadBlock() {
+	protected function spreadBlock( Block $block ): bool {
 		wfDebug( __METHOD__ . "()" );
 		$this->load();
 		if ( $this->mId == 0 ) {
@@ -2672,13 +2673,12 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		}
 
 		$blockStore = MediaWikiServices::getInstance()->getDatabaseBlockStore();
-
-		$userblock = $blockStore->newFromTarget( $this->getName() );
-		if ( !$userblock ) {
-			return false;
+		foreach ( $block->toArray() as $singleBlock ) {
+			if ( $singleBlock instanceof DatabaseBlock && $singleBlock->isAutoblocking() ) {
+				return (bool)$blockStore->doAutoblock( $singleBlock, $this->getRequest()->getIP() );
+			}
 		}
-
-		return (bool)$blockStore->doAutoblock( $userblock, $this->getRequest()->getIP() );
+		return false;
 	}
 
 	/**
@@ -2805,52 +2805,29 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	/**
 	 * Generate a new e-mail confirmation token and send a confirmation/invalidation
 	 * mail to the user's given address.
+	 * Any preexisting e-mail confirmation token will be invalidated.
 	 *
 	 * @param string $type Message to send, either "created", "changed" or "set"
 	 * @return Status
 	 */
 	public function sendConfirmationMail( $type = 'created' ) {
-		global $wgLang;
-		$expiration = null; // gets passed-by-ref and defined in next line.
-		$token = $this->confirmationToken( $expiration );
-		$url = $this->confirmationTokenUrl( $token );
-		$invalidateURL = $this->invalidationTokenUrl( $token );
+		$emailer = MediaWikiServices::getInstance()->getConfirmEmailSender();
+		$expiration = null; // gets passed-by-ref and defined in next line
+		$token = $this->getConfirmationToken( $expiration );
+		$confirmationUrl = $this->getConfirmationTokenUrl( $token );
+		$invalidateUrl = $this->getInvalidationTokenUrl( $token );
 		$this->saveSettings();
 
-		if ( $type == 'created' || $type === false ) {
-			$message = 'confirmemail_body';
-			$type = 'created';
-		} elseif ( $type === true ) {
-			$message = 'confirmemail_body_changed';
-			$type = 'changed';
-		} else {
-			// Messages: confirmemail_body_changed, confirmemail_body_set
-			$message = 'confirmemail_body_' . $type;
-		}
-
-		$mail = [
-			'subject' => wfMessage( 'confirmemail_subject' )->text(),
-			'body' => wfMessage( $message,
-				$this->getRequest()->getIP(),
-				$this->getName(),
-				$url,
-				$wgLang->userTimeAndDate( $expiration, $this ),
-				$invalidateURL,
-				$wgLang->userDate( $expiration, $this ),
-				$wgLang->userTime( $expiration, $this ) )->text(),
-			'from' => null,
-			'replyTo' => null,
-		];
-		$info = [
-			'type' => $type,
-			'ip' => $this->getRequest()->getIP(),
-			'confirmURL' => $url,
-			'invalidateURL' => $invalidateURL,
-			'expiration' => $expiration
-		];
-
-		$this->getHookRunner()->onUserSendConfirmationMail( $this, $mail, $info );
-		return $this->sendMail( $mail['subject'], $mail['body'], $mail['from'], $mail['replyTo'] );
+		return Status::wrap( $emailer->sendConfirmationMail(
+			RequestContext::getMain(),
+			$type,
+			new ConfirmEmailData(
+				$this->getUser(),
+				$confirmationUrl,
+				$invalidateUrl,
+				$expiration
+			)
+		) );
 	}
 
 	/**
@@ -2898,25 +2875,44 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	/**
 	 * Generate, store, and return a new e-mail confirmation code.
 	 * A hash (unsalted, since it's used as a key) is stored.
+	 * Any preexisting e-mail confirmation token will be invalidated.
 	 *
 	 * @note Call saveSettings() after calling this function to commit
 	 * this change to the database.
 	 *
-	 * @param string &$expiration Accepts the expiration time @phan-output-reference
+	 * @since 1.45
+	 *
+	 * @param null|string &$expiration Timestamp at which the generated token expires @phan-output-reference
+	 * @param int|null $tokenLifeTimeSeconds Optional lifetime of the token in seconds.
+	 * Defaults to the value of $wgUserEmailConfirmationTokenExpiry if not set.
 	 * @return string New token
 	 */
-	protected function confirmationToken( &$expiration ) {
-		$userEmailConfirmationTokenExpiry = MediaWikiServices::getInstance()
+	public function getConfirmationToken(
+		?string &$expiration,
+		?int $tokenLifeTimeSeconds = null
+	): string {
+		$tokenLifeTimeSeconds ??= MediaWikiServices::getInstance()
 			->getMainConfig()->get( MainConfigNames::UserEmailConfirmationTokenExpiry );
-		$now = time();
-		$expires = $now + $userEmailConfirmationTokenExpiry;
-		$expiration = wfTimestamp( TS_MW, $expires );
+		$now = ConvertibleTimestamp::time();
+
+		$expires = $now + $tokenLifeTimeSeconds;
+		$expiration = wfTimestamp( TS::MW, $expires );
 		$this->load();
 		$token = MWCryptRand::generateHex( 32 );
 		$hash = md5( $token );
 		$this->mEmailToken = $hash;
 		$this->mEmailTokenExpires = $expiration;
 		return $token;
+	}
+
+	/**
+	 * Deprecated alias for getConfirmationToken() for CentralAuth.
+	 * @deprecated Use getConfirmationToken() instead.
+	 * @param string|null &$expiration @phan-output-reference
+	 * @return string
+	 */
+	protected function confirmationToken( &$expiration ) {
+		return $this->getConfirmationToken( $expiration );
 	}
 
 	/**
@@ -2931,15 +2927,30 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 
 	/**
 	 * Return a URL the user can use to confirm their email address.
+	 *
+	 * @since 1.45
 	 * @param string $token Accepts the email confirmation token
 	 * @return string New token URL
 	 */
-	protected function confirmationTokenUrl( $token ) {
+	public function getConfirmationTokenUrl( string $token ): string {
 		return $this->getTokenUrl( 'ConfirmEmail', $token );
 	}
 
 	/**
 	 * Return a URL the user can use to invalidate their email address.
+	 *
+	 * @since 1.45
+	 * @param string $token Accepts the email confirmation token
+	 * @return string New token URL
+	 */
+	public function getInvalidationTokenUrl( string $token ): string {
+		return $this->getTokenUrl( 'InvalidateEmail', $token );
+	}
+
+	/**
+	 * Deprecated alias for getInvalidationTokenUrl() for CentralAuth.
+	 *
+	 * @deprecated Use getInvalidationTokenUrl() instead.
 	 * @param string $token Accepts the email confirmation token
 	 * @return string New token URL
 	 */
@@ -2948,7 +2959,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	}
 
 	/**
-	 * Internal function to format the e-mail validation/invalidation URLs.
+	 * Function to create a special page URL with a token path parameter.
 	 * This uses a quickie hack to use the
 	 * hardcoded English names of the Special: pages, for ASCII safety.
 	 *
@@ -2957,11 +2968,12 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 * also sometimes can get corrupted in some browsers/mailers
 	 * (T8957 with Gmail and Internet Explorer).
 	 *
+	 * @since 1.45
 	 * @param string $page Special page
 	 * @param string $token
 	 * @return string Formatted URL
 	 */
-	protected function getTokenUrl( $page, $token ) {
+	public function getTokenUrl( string $page, string $token ): string {
 		// Hack to bypass localization of 'Special:'
 		$title = Title::makeTitle( NS_MAIN, "Special:$page/$token" );
 		return $title->getCanonicalURL();
@@ -2980,6 +2992,18 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		if ( !$this->isEmailConfirmed() ) {
 			$this->setEmailAuthenticationTimestamp( wfTimestampNow() );
 			$this->getHookRunner()->onConfirmEmailComplete( $this );
+			$logContext = [ 'event' => 'email_confirmed' ];
+			if ( $this->mEmailTokenExpires !== null ) {
+				$tokenLifetime = MediaWikiServices::getInstance()->getMainConfig()
+					->get( MainConfigNames::UserEmailConfirmationTokenExpiry );
+				$tokenExpiry = wfTimestamp( TS_UNIX, $this->mEmailTokenExpires );
+				if ( is_numeric( $tokenLifetime ) && $tokenExpiry !== false ) {
+					$emailSentAt = (int)$tokenExpiry - (int)$tokenLifetime;
+					$delaySec = max( 0, (int)ConvertibleTimestamp::time() - $emailSentAt );
+					$logContext['confirmation_delay_seconds'] = $delaySec;
+				}
+			}
+			LoggerFactory::getInstance( 'confirmemail' )->info( 'Email address confirmed', $logContext );
 		}
 		return true;
 	}
@@ -2997,13 +3021,15 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 		$this->mEmailTokenExpires = null;
 		$this->setEmailAuthenticationTimestamp( null );
 		$this->mEmail = '';
+		// Changing the e-mail address invalidates temporary password sent to the previous address (T192727)
+		$this->invalidateTemporaryPassword();
 		$this->getHookRunner()->onInvalidateEmailComplete( $this );
 		return true;
 	}
 
 	/**
 	 * Set the e-mail authentication timestamp.
-	 * @param string|null $timestamp TS_MW timestamp
+	 * @param string|null $timestamp TS::MW timestamp
 	 */
 	public function setEmailAuthenticationTimestamp( $timestamp ) {
 		$this->load();
@@ -3078,16 +3104,15 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	/**
 	 * Get the timestamp of account creation.
 	 *
+	 * @deprecated since 1.45 use UserRegistrationLookup instead.
 	 * @return string|false|null Timestamp of account creation, false for
 	 *  non-existent/anonymous user accounts, or null if existing account
 	 *  but information is not in database.
 	 */
 	public function getRegistration() {
-		if ( $this->isAnon() ) {
-			return false;
-		}
-		$this->load();
-		return $this->mRegistration;
+		return MediaWikiServices::getInstance()
+			->getUserRegistrationLookup()
+			->getRegistration( $this );
 	}
 
 	/**
@@ -3128,7 +3153,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 * @phan-return array{tables:string[],fields:string[],joins:array}
 	 */
 	public static function getQueryInfo() {
-		$ret = [
+		return [
 			'tables' => [ 'user', 'user_actor' => 'actor' ],
 			'fields' => [
 				'user_id',
@@ -3148,8 +3173,6 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 				'user_actor' => [ 'JOIN', 'user_actor.actor_user = user_id' ],
 			],
 		];
-
-		return $ret;
 	}
 
 	/**
@@ -3207,14 +3230,44 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	 *
 	 * @return User|null Returns null if the user was not found in the DB
 	 * @since 1.27
+	 * @deprecated since 1.46. Use User::getInstanceFromPrimary() instead. The exact equivalent of
+	 *   this method is getInstanceFromPrimary() with the READ_EXCLUSIVE flag, but most callers
+	 *   didn't actually need an exclusive lock, and overusing it is harmful, so consider whether
+	 *   you really need locking.
+	 *   Note that getInstanceFromPrimary() is not guaranteed to return a new instance if the
+	 *   original User object was already from the primary DB.
 	 */
 	public function getInstanceForUpdate() {
-		if ( !$this->getId() ) {
-			return null; // anon
+		wfDeprecated( __METHOD__, '1.46' );
+		return $this->getInstanceFromPrimary( IDBAccessObject::READ_EXCLUSIVE );
+	}
+
+	/**
+	 * Get an instance of this user that was loaded from the primary DB.
+	 *
+	 * If the user object was already from the primary DB (and more generally matches $loadFlags),
+	 * it will be returned; otherwise a DB query will be performed and a new User instance returned.
+	 *
+	 * Use this instead of the main context User when updating that user or updating something else
+	 * based on the user's data, to avoid updating based on outdated information.
+	 *
+	 * Optionally you can set a shared or exclusive lock on the user record with the $loadFlags
+	 * option. Only use this (especially with an exclusive lock) when absolutely necessary, as
+	 * overuse of locks can have significant performance impact.
+	 *
+	 * @param int $loadFlags Optional IDBAccessObject flags for locking
+	 * @return User|null Returns null if the user was not found in the DB
+	 * @since 1.45
+	 */
+	public function getInstanceFromPrimary( int $loadFlags = IDBAccessObject::READ_LATEST ): ?User {
+		if ( $this->isAnon() ) {
+			return null;
+		} elseif ( ( $loadFlags & $this->queryFlagsUsed ) === $loadFlags ) {
+			return $this;
 		}
 
 		$user = self::newFromId( $this->getId() );
-		if ( !$user->loadFromId( IDBAccessObject::READ_EXCLUSIVE ) ) {
+		if ( !$user->loadFromId( $loadFlags ) ) {
 			return null;
 		}
 
@@ -3239,7 +3292,7 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	/**
 	 * @note This is only here for compatibility with the Authority interface.
 	 * @since 1.36
-	 * @return UserIdentity $this
+	 * @return $this
 	 */
 	public function getUser(): UserIdentity {
 		return $this;
@@ -3331,7 +3384,6 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 	/**
 	 * Returns the Authority of this User if it's the main request context user.
 	 * This is intended to exist only for the period of transition to Authority.
-	 * @return UserAuthority
 	 */
 	private function getThisAsAuthority(): UserAuthority {
 		if ( !$this->mThisAsAuthority ) {
@@ -3360,7 +3412,6 @@ class User implements Stringable, Authority, UserIdentity, UserEmailContact {
 
 	/**
 	 * Check whether this is the global session user.
-	 * @return bool
 	 */
 	private function isGlobalSessionUser(): bool {
 		// The session user is set up towards the end of Setup.php. Until then,

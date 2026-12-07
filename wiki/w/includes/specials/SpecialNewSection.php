@@ -1,29 +1,15 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
 use MediaWiki\HTMLForm\HTMLForm;
+use MediaWiki\Search\SearchEngineFactory;
 use MediaWiki\SpecialPage\RedirectSpecialPage;
 use MediaWiki\Title\Title;
-use SearchEngineFactory;
 
 /**
  * Redirect from Special:NewSection/$1 to index.php?title=$1&action=edit&section=new.
@@ -33,18 +19,12 @@ use SearchEngineFactory;
  */
 class SpecialNewSection extends RedirectSpecialPage {
 
-	private SearchEngineFactory $searchEngineFactory;
-
-	/**
-	 * @param SearchEngineFactory $searchEngineFactory
-	 */
 	public function __construct(
-		SearchEngineFactory $searchEngineFactory
+		private readonly SearchEngineFactory $searchEngineFactory,
 	) {
 		parent::__construct( 'NewSection' );
 		$this->mAllowedRedirectParams = [ 'preloadtitle', 'nosummary', 'editintro',
 			'preload', 'preloadparams', 'summary' ];
-		$this->searchEngineFactory = $searchEngineFactory;
 	}
 
 	/**
@@ -78,11 +58,14 @@ class SpecialNewSection extends RedirectSpecialPage {
 			],
 		], $this->getContext(), 'newsection' );
 		$form->setSubmitTextMsg( 'newsection-submit' );
-		$form->setSubmitCallback( [ $this, 'onFormSubmit' ] );
+		$form->setSubmitCallback( $this->onFormSubmit( ... ) );
 		$form->show();
 	}
 
-	public function onFormSubmit( $formData ) {
+	/**
+	 * @param array $formData
+	 */
+	private function onFormSubmit( $formData ) {
 		$title = $formData['page'];
 		$page = Title::newFromTextThrow( $title );
 		$query = [ 'action' => 'edit', 'section' => 'new' ];
@@ -90,6 +73,7 @@ class SpecialNewSection extends RedirectSpecialPage {
 		$this->getOutput()->redirect( $url );
 	}
 
+	/** @inheritDoc */
 	public function isListed() {
 		return true;
 	}
@@ -106,13 +90,16 @@ class SpecialNewSection extends RedirectSpecialPage {
 		return $this->prefixSearchString( $search, $limit, $offset, $this->searchEngineFactory );
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'redirects';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialNewSection::class, 'SpecialNewSection' );
+// @codeCoverageIgnoreEnd

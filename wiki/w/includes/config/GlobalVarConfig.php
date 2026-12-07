@@ -2,21 +2,7 @@
 /**
  * Copyright 2014
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -33,12 +19,6 @@ use function array_key_exists;
 class GlobalVarConfig implements Config {
 
 	/**
-	 * Prefix to use for configuration variables
-	 * @var string
-	 */
-	private $prefix;
-
-	/**
 	 * Default builder function
 	 * @return self
 	 */
@@ -49,20 +29,32 @@ class GlobalVarConfig implements Config {
 	/**
 	 * @stable to call
 	 *
-	 * @param string $prefix
+	 * @param string $prefix Prefix to use for configuration variables
 	 */
-	public function __construct( $prefix = 'wg' ) {
-		$this->prefix = $prefix;
+	public function __construct(
+		private readonly string $prefix = 'wg',
+	) {
 	}
 
 	/**
 	 * @inheritDoc
 	 */
 	public function get( $name ) {
-		if ( !$this->has( $name ) ) {
-			throw new ConfigException( __METHOD__ . ": undefined option: '$name'" );
+		$var = $this->prefix . $name;
+
+		// Fast path combines check and retrieval.
+		$value = $GLOBALS[$var] ?? null;
+		if ( $value !== null ) {
+			return $value;
 		}
-		return $GLOBALS[$this->prefix . $name];
+
+		// Slow path: the value is either explicitly null or missing.
+		// We have to pay the price of array_key_exists() here to distinguish the two.
+		if ( array_key_exists( $var, $GLOBALS ) ) {
+			return null;
+		}
+
+		throw new ConfigException( __METHOD__ . ": undefined option: '$name'" );
 	}
 
 	/**

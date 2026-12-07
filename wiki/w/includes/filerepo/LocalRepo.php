@@ -1,25 +1,18 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\FileRepo;
+
+use Closure;
+use InvalidArgumentException;
 use MediaWiki\Context\RequestContext;
+use MediaWiki\FileRepo\File\File;
 use MediaWiki\FileRepo\File\FileSelectQueryBuilder;
+use MediaWiki\FileRepo\File\LocalFile;
+use MediaWiki\FileRepo\File\OldLocalFile;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageIdentity;
@@ -27,9 +20,11 @@ use MediaWiki\Permissions\Authority;
 use MediaWiki\Status\Status;
 use MediaWiki\Storage\BlobStore;
 use MediaWiki\Title\Title;
+use MediaWiki\Upload\UploadStash;
+use MediaWiki\User\UserIdentity;
 use MediaWiki\WikiMap\WikiMap;
+use stdClass;
 use Wikimedia\ObjectCache\WANObjectCache;
-use Wikimedia\Rdbms\Database;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\Rdbms\IExpression;
@@ -87,7 +82,7 @@ class LocalRepo extends FileRepo {
 	public function __construct( ?array $info = null ) {
 		parent::__construct( $info );
 
-		$this->dbDomain = WikiMap::getCurrentWikiDbDomain();
+		$this->dbDomain = WikiMap::getCurrentWikiDbDomain()->getId();
 		$this->hasAccessibleSharedCache = true;
 
 		$this->hasSha1Storage = ( $info['storageLayout'] ?? null ) === 'sha1';
@@ -122,9 +117,9 @@ class LocalRepo extends FileRepo {
 	 */
 	public function newFileFromRow( $row ) {
 		if ( isset( $row->img_name ) ) {
-			return call_user_func( $this->fileFromRowFactory, $row, $this );
+			return ( $this->fileFromRowFactory )( $row, $this );
 		} elseif ( isset( $row->oi_name ) ) {
-			return call_user_func( $this->oldFileFromRowFactory, $row, $this );
+			return ( $this->oldFileFromRowFactory )( $row, $this );
 		} else {
 			throw new InvalidArgumentException( __METHOD__ . ': invalid row' );
 		}
@@ -138,6 +133,11 @@ class LocalRepo extends FileRepo {
 	public function newFromArchiveName( $title, $archiveName ) {
 		$title = File::normalizeTitle( $title );
 		return OldLocalFile::newFromArchiveName( $title, $this, $archiveName );
+	}
+
+	protected function getBackendOperationOptions(): array {
+		// See {@link LocalFile::acquireFileLock}
+		return [ 'nonLocking' => true ];
 	}
 
 	/**
@@ -266,10 +266,8 @@ class LocalRepo extends FileRepo {
 		$redirDbKey = $this->wanCache->getWithSetCallback(
 			$memcKey,
 			$expiry,
-			function ( $oldValue, &$ttl, array &$setOpts ) use ( $method, $title ) {
+			function () use ( $method, $title ) {
 				$dbr = $this->getReplicaDB(); // possibly remote DB
-
-				$setOpts += Database::getCacheSetOptions( $dbr );
 
 				$row = $dbr->newSelectQueryBuilder()
 					->select( [ 'rd_namespace', 'rd_title' ] )
@@ -294,6 +292,7 @@ class LocalRepo extends FileRepo {
 		return false; // no redirect
 	}
 
+	/** @inheritDoc */
 	public function findFiles( array $items, $flags = 0 ) {
 		$finalFiles = []; // map of (DB key => corresponding File) for matches
 
@@ -501,6 +500,16 @@ class LocalRepo extends FileRepo {
 	}
 
 	/**
+	 * Get the database domain ID for this repository.
+	 *
+	 * @since 1.47
+	 * @return string
+	 */
+	public function getDbDomain(): string {
+		return $this->dbDomain;
+	}
+
+	/**
 	 * Get a connection to the replica DB
 	 * @return IReadableDatabase
 	 */
@@ -538,13 +547,14 @@ class LocalRepo extends FileRepo {
 	 * @return bool
 	 * @since 1.35
 	 */
-	protected function hasAcessibleSharedCache() {
+	protected function hasAccessibleSharedCache() {
 		return $this->hasAccessibleSharedCache;
 	}
 
+	/** @inheritDoc */
 	public function getSharedCacheKey( $kClassSuffix, ...$components ) {
 		// T267668: do not include the repo name in the key
-		return $this->hasAcessibleSharedCache()
+		return $this->hasAccessibleSharedCache()
 			? $this->wanCache->makeGlobalKey(
 				'filerepo-' . $kClassSuffix,
 				$this->dbDomain,
@@ -571,18 +581,22 @@ class LocalRepo extends FileRepo {
 		}
 	}
 
+	/** @inheritDoc */
 	public function store( $srcPath, $dstZone, $dstRel, $flags = 0 ) {
 		return $this->skipWriteOperationIfSha1( __FUNCTION__, func_get_args() );
 	}
 
+	/** @inheritDoc */
 	public function storeBatch( array $triplets, $flags = 0 ) {
 		return $this->skipWriteOperationIfSha1( __FUNCTION__, func_get_args() );
 	}
 
+	/** @inheritDoc */
 	public function cleanupBatch( array $files, $flags = 0 ) {
 		return $this->skipWriteOperationIfSha1( __FUNCTION__, func_get_args() );
 	}
 
+	/** @inheritDoc */
 	public function publish(
 		$src,
 		$dstRel,
@@ -593,14 +607,17 @@ class LocalRepo extends FileRepo {
 		return $this->skipWriteOperationIfSha1( __FUNCTION__, func_get_args() );
 	}
 
+	/** @inheritDoc */
 	public function publishBatch( array $ntuples, $flags = 0 ) {
 		return $this->skipWriteOperationIfSha1( __FUNCTION__, func_get_args() );
 	}
 
+	/** @inheritDoc */
 	public function delete( $srcRel, $archiveRel ) {
 		return $this->skipWriteOperationIfSha1( __FUNCTION__, func_get_args() );
 	}
 
+	/** @inheritDoc */
 	public function deleteBatch( array $sourceDestPairs ) {
 		return $this->skipWriteOperationIfSha1( __FUNCTION__, func_get_args() );
 	}
@@ -656,10 +673,12 @@ class LocalRepo extends FileRepo {
 		return $this->splitMetadataThreshold;
 	}
 
+	/** @return bool */
 	public function isMetadataUpdateEnabled() {
 		return $this->updateCompatibleMetadata;
 	}
 
+	/** @return bool */
 	public function isMetadataReserializeEnabled() {
 		return $this->reserializeMetadata;
 	}
@@ -667,8 +686,6 @@ class LocalRepo extends FileRepo {
 	/**
 	 * Get a BlobStore for storing and retrieving large metadata, or null if
 	 * that can't be done.
-	 *
-	 * @return ?BlobStore
 	 */
 	public function getBlobStore(): ?BlobStore {
 		if ( !$this->blobStore ) {
@@ -677,4 +694,17 @@ class LocalRepo extends FileRepo {
 		}
 		return $this->blobStore;
 	}
+
+	/**
+	 * Get an UploadStash associated with this repo.
+	 *
+	 * @param UserIdentity|null $user
+	 * @return UploadStash
+	 */
+	public function getUploadStash( ?UserIdentity $user = null ) {
+		return new UploadStash( $this, $user );
+	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( LocalRepo::class, 'LocalRepo' );

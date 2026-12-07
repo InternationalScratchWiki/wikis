@@ -1,16 +1,22 @@
 <?php
 
+namespace MediaWiki\Import;
+
+use InvalidArgumentException;
 use MediaWiki\CommentStore\CommentStoreComment;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\Event\PageLatestRevisionChangedEvent;
 use MediaWiki\Page\WikiPageFactory;
 use MediaWiki\Revision\MutableRevisionRecord;
 use MediaWiki\Revision\RevisionStore;
 use MediaWiki\Revision\SlotRoleRegistry;
+use MediaWiki\Storage\PageUpdater;
 use MediaWiki\Storage\PageUpdaterFactory;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserFactory;
 use Psr\Log\LoggerInterface;
+use RuntimeException;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDBAccessObject;
 use Wikimedia\Rdbms\SelectQueryBuilder;
@@ -20,31 +26,20 @@ use Wikimedia\Rdbms\SelectQueryBuilder;
  */
 class ImportableOldRevisionImporter implements OldRevisionImporter {
 
-	private bool $doUpdates;
-	private LoggerInterface $logger;
-	private IConnectionProvider $dbProvider;
-	private RevisionStore $revisionStore;
-	private SlotRoleRegistry $slotRoleRegistry;
-	private WikiPageFactory $wikiPageFactory;
-	private PageUpdaterFactory $pageUpdaterFactory;
-	private UserFactory $userFactory;
+	private readonly WikiPageFactory $wikiPageFactory;
+	private readonly PageUpdaterFactory $pageUpdaterFactory;
+	private readonly UserFactory $userFactory;
 
 	public function __construct(
-		$doUpdates,
-		LoggerInterface $logger,
-		IConnectionProvider $dbProvider,
-		RevisionStore $revisionStore,
-		SlotRoleRegistry $slotRoleRegistry,
+		private readonly bool $doUpdates,
+		private readonly LoggerInterface $logger,
+		private readonly IConnectionProvider $dbProvider,
+		private readonly RevisionStore $revisionStore,
+		private readonly SlotRoleRegistry $slotRoleRegistry,
 		?WikiPageFactory $wikiPageFactory = null,
 		?PageUpdaterFactory $pageUpdaterFactory = null,
-		?UserFactory $userFactory = null
+		?UserFactory $userFactory = null,
 	) {
-		$this->doUpdates = $doUpdates;
-		$this->logger = $logger;
-		$this->dbProvider = $dbProvider;
-		$this->revisionStore = $revisionStore;
-		$this->slotRoleRegistry = $slotRoleRegistry;
-
 		$services = MediaWikiServices::getInstance();
 		// @todo: temporary - remove when FileImporter extension is updated
 		$this->wikiPageFactory = $wikiPageFactory ?? $services->getWikiPageFactory();
@@ -64,7 +59,6 @@ class ImportableOldRevisionImporter implements OldRevisionImporter {
 		} else {
 			$userId = 0;
 			$userText = $importableRevision->getUser();
-			$user = $this->userFactory->newAnonymous();
 		}
 
 		// avoid memory leak...?
@@ -80,22 +74,32 @@ class ImportableOldRevisionImporter implements OldRevisionImporter {
 
 			// Note: sha1 has been in XML dumps since 2012. If you have an
 			// older dump, the duplicate detection here won't work.
-			if ( $importableRevision->getSha1Base36() !== false ) {
-				$prior = (bool)$dbw->newSelectQueryBuilder()
-					->select( '1' )
+			$importContentHash = $importableRevision->getSha1Base36();
+
+			if ( $importContentHash ) {
+				// Get revision IDs for the page at the given timestamp
+				$revIds = $dbw->newSelectQueryBuilder()
+					->select( 'rev_id' )
 					->from( 'revision' )
 					->where( [
 						'rev_page' => $pageId,
 						'rev_timestamp' => $dbw->timestamp( $importableRevision->getTimestamp() ),
-						'rev_sha1' => $importableRevision->getSha1Base36()
 					] )
-					->caller( __METHOD__ )->fetchField();
-				if ( $prior ) {
-					// @todo FIXME: This could fail slightly for multiple matches :P
-					$this->logger->debug( __METHOD__ . ": skipping existing revision for [[" .
-						$importableRevision->getTitle()->getPrefixedText() . "]], timestamp " .
-						$importableRevision->getTimestamp() . "\n" );
-					return false;
+					->caller( __METHOD__ )
+					->fetchFieldValues();
+
+				foreach ( $revIds as $revId ) {
+					$revision = $this->revisionStore->getRevisionById( $revId );
+					if ( !$revision ) {
+						throw new RuntimeException( "Revision $revId not found" );
+					}
+
+					if ( $revision->getSha1() === $importContentHash ) {
+						$this->logger->debug( __METHOD__ . ": skipping existing revision for [[" .
+							$importableRevision->getTitle()->getPrefixedText() . "]], timestamp " .
+							$importableRevision->getTimestamp() . "\n" );
+						return false;
+					}
 				}
 			}
 		}
@@ -131,7 +135,7 @@ class ImportableOldRevisionImporter implements OldRevisionImporter {
 
 		try {
 			$revUser = $this->userFactory->newFromAnyId( $userId, $userText );
-		} catch ( InvalidArgumentException $ex ) {
+		} catch ( InvalidArgumentException ) {
 			$revUser = RequestContext::getMain()->getUser();
 		}
 		$revisionRecord->setUser( $revUser );
@@ -166,16 +170,15 @@ class ImportableOldRevisionImporter implements OldRevisionImporter {
 		$revisionRecord->setMinorEdit( $importableRevision->getMinor() );
 		$revisionRecord->setPageId( $pageId );
 
-		$latestRevId = $page->getLatest();
+		$updater = $this->pageUpdaterFactory->newDerivedPageDataUpdater( $page );
+		$latestRev = $updater->grabLatestRevision();
+		$latestRevId = $latestRev ? $latestRev->getId() : null;
 
 		$inserted = $this->revisionStore->insertRevisionOn( $revisionRecord, $dbw );
-		if ( $latestRevId ) {
+		if ( $latestRev ) {
 			// If not found (false), cast to 0 so that the page is updated
 			// Just to be on the safe side, even though it should always be found
-			$latestRevTimestamp = (int)$this->revisionStore->getTimestampFromId(
-				$latestRevId,
-				IDBAccessObject::READ_LATEST
-			);
+			$latestRevTimestamp = $latestRev->getTimestamp();
 		} else {
 			$latestRevTimestamp = 0;
 		}
@@ -195,13 +198,14 @@ class ImportableOldRevisionImporter implements OldRevisionImporter {
 			// countable/oldcountable stuff is handled in WikiImporter::finishImportPage
 
 			$options = [
+				PageLatestRevisionChangedEvent::FLAG_SILENT => true,
+				PageLatestRevisionChangedEvent::FLAG_IMPLICIT => true,
 				'created' => $mustCreatePage,
 				'oldcountable' => 'no-change',
-				'causeAction' => 'import-page',
-				'causeAgent' => $user->getName(),
 			];
 
-			$updater = $this->pageUpdaterFactory->newDerivedPageDataUpdater( $page );
+			$updater->setCause( PageUpdater::CAUSE_IMPORT );
+			$updater->setPerformer( RequestContext::getMain()->getUser() );
 			$updater->prepareUpdate( $inserted, $options );
 			$updater->doUpdates();
 		}
@@ -210,3 +214,6 @@ class ImportableOldRevisionImporter implements OldRevisionImporter {
 	}
 
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ImportableOldRevisionImporter::class, 'ImportableOldRevisionImporter' );

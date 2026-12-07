@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Upload\Hook;
 
-use UploadBase;
+use MediaWiki\Upload\UploadBase;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -23,3 +23,6 @@ interface UploadCompleteHook {
 	 */
 	public function onUploadComplete( $uploadBase );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( UploadCompleteHook::class, 'MediaWiki\\Hook\\UploadCompleteHook' );

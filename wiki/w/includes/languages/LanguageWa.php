@@ -1,24 +1,13 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Languages;
+
 use MediaWiki\Language\Language;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Walloon (Walon)
@@ -43,7 +32,7 @@ class LanguageWa extends Language {
 			return parent::date( $ts, $adj, $format, $timecorrection );
 		}
 
-		$ts = wfTimestamp( TS_MW, $ts );
+		$ts = wfTimestamp( TS::MW, $ts );
 		if ( $adj ) {
 			$ts = $this->userAdjust( $ts, $timecorrection );
 		}
@@ -67,6 +56,7 @@ class LanguageWa extends Language {
 		return $d;
 	}
 
+	/** @inheritDoc */
 	public function timeanddate( $ts, $adj = false, $format = true, $tc = false ) {
 		$datePreference = $this->dateFormat( $format );
 		if ( $datePreference == 'ISO 8601' || $datePreference == 'walloon short' ) {
@@ -78,3 +68,6 @@ class LanguageWa extends Language {
 			$this->time( $ts, $adj, $format, $tc );
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( LanguageWa::class, 'LanguageWa' );

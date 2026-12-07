@@ -1,39 +1,15 @@
 <?php
-
 /**
- * Base class for content handling.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
- * @since 1.21
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Content
- *
- * @author Daniel Kinzler
  */
 
 namespace MediaWiki\Content;
 
-use Action;
-use DifferenceEngine;
-use DifferenceEngineSlotDiffRenderer;
 use InvalidArgumentException;
 use JsonException;
 use LogicException;
+use MediaWiki\Actions\Action;
 use MediaWiki\CommentStore\CommentStore;
 use MediaWiki\Content\Renderer\ContentParseParams;
 use MediaWiki\Content\Transform\PreloadTransformParams;
@@ -41,7 +17,11 @@ use MediaWiki\Content\Transform\PreSaveTransformParams;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\Deferred\DeferrableUpdate;
+use MediaWiki\Diff\DifferenceEngine;
+use MediaWiki\Diff\DifferenceEngineSlotDiffRenderer;
+use MediaWiki\Diff\SlotDiffRenderer;
 use MediaWiki\Diff\TextDiffer\ManifoldTextDiffer;
+use MediaWiki\Diff\TextSlotDiffRenderer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\HookContainer\ProtectedHookAccessorTrait;
 use MediaWiki\Language\ILanguageConverter;
@@ -50,28 +30,26 @@ use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\ParserOutputAccess;
+use MediaWiki\Page\WikiPage;
 use MediaWiki\Parser\ParserCache;
 use MediaWiki\Parser\ParserOutput;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Revision\SlotRenderingProvider;
 use MediaWiki\Search\ParserOutputSearchDataExtractor;
+use MediaWiki\Search\SearchEngine;
+use MediaWiki\Search\SearchIndexField;
 use MediaWiki\Title\Title;
-use MWContentSerializationException;
-use MWException;
-use MWUnknownContentModelException;
-use SearchEngine;
-use SearchIndexField;
-use SlotDiffRenderer;
+use RuntimeException;
 use StatusValue;
-use TextSlotDiffRenderer;
 use UnexpectedValueException;
 use Wikimedia\Assert\Assert;
 use Wikimedia\Rdbms\IDBAccessObject;
 use Wikimedia\ScopedCallback;
-use WikiPage;
 
 /**
+ * Base class for content handling.
+ *
  * A content handler knows how do deal with a specific type of content on a wiki
  * page. Content is stored in the database in a serialized form (using a
  * serialization format a.k.a. MIME type) and is unserialized into its native
@@ -89,45 +67,12 @@ use WikiPage;
  * the future.
  *
  * @stable to extend
- *
+ * @since 1.21
  * @ingroup Content
+ * @author Daniel Kinzler
  */
 abstract class ContentHandler {
 	use ProtectedHookAccessorTrait;
-
-	/**
-	 * Convenience function for getting flat text from a Content object. This
-	 * should only be used in the context of backwards compatibility with code
-	 * that is not yet able to handle Content objects!
-	 *
-	 * If $content is null, this method returns the empty string.
-	 *
-	 * If $content is an instance of TextContent, this method returns the flat
-	 * text as returned by $content->getText().
-	 *
-	 * If $content is not a TextContent object, this method returns null.
-	 *
-	 * @since 1.21
-	 *
-	 * @deprecated since 1.37, use Content::getText() for TextContent instances
-	 * instead. Hard deprecated since 1.43.
-	 *
-	 * @param Content|null $content
-	 * @return string|null Textual form of the content, if available.
-	 */
-	public static function getContentText( ?Content $content = null ) {
-		wfDeprecated( __METHOD__, '1.37' );
-		if ( $content === null ) {
-			return '';
-		}
-
-		if ( $content instanceof TextContent ) {
-			return $content->getText();
-		}
-
-		wfDebugLog( 'ContentHandler', 'Accessing ' . $content->getModel() . ' content as text!' );
-		return null;
-	}
 
 	/**
 	 * Convenience function for creating a Content object from a given textual
@@ -148,8 +93,8 @@ abstract class ContentHandler {
 	 * @param string|null $format The format to use for deserialization. If not
 	 *    given, the model's default format is used.
 	 *
-	 * @throws MWContentSerializationException
-	 * @throws MWUnknownContentModelException
+	 * @throws ContentSerializationException
+	 * @throws UnknownContentModelException
 	 * @return Content A Content object representing the text.
 	 */
 	public static function makeContent( $text, ?Title $title = null,
@@ -162,105 +107,6 @@ abstract class ContentHandler {
 			->getContentHandlerFactory()
 			->getContentHandler( $modelId ?? $title->getContentModel() )
 			->unserializeContent( $text, $format );
-	}
-
-	/**
-	 * Returns the name of the default content model to be used for the page
-	 * with the given title.
-	 *
-	 * Note: There should rarely be need to call this method directly.
-	 * To determine the actual content model for a given page, use
-	 * Title::getContentModel().
-	 *
-	 * Which model is to be used by default for the page is determined based
-	 * on several factors:
-	 * - The global setting $wgNamespaceContentModels specifies a content model
-	 *   per namespace.
-	 * - The hook ContentHandlerDefaultModelFor may be used to override the page's default
-	 *   model.
-	 * - Pages in NS_MEDIAWIKI and NS_USER default to the CSS or JavaScript
-	 *   model if they end in .js or .css, respectively.
-	 * - Pages in NS_MEDIAWIKI default to the wikitext model otherwise.
-	 * - The hook TitleIsCssOrJsPage may be used to force a page to use the CSS
-	 *   or JavaScript model. This is a compatibility feature. The ContentHandlerDefaultModelFor
-	 *   hook should be used instead if possible.
-	 * - The hook TitleIsWikitextPage may be used to force a page to use the
-	 *   wikitext model. This is a compatibility feature. The ContentHandlerDefaultModelFor
-	 *   hook should be used instead if possible.
-	 *
-	 * If none of the above applies, the wikitext model is used.
-	 *
-	 * @since 1.21
-	 * @deprecated since 1.33, use SlotRoleHandler::getDefaultModel() together with
-	 *   SlotRoleRegistry::getRoleHandler(). Hard deprecated since 1.43.
-	 *
-	 * @param Title $title
-	 *
-	 * @return string Default model name for the page given by $title
-	 */
-	public static function getDefaultModelFor( Title $title ) {
-		wfDeprecated( __METHOD__, '1.33' );
-		$slotRoleregistry = MediaWikiServices::getInstance()->getSlotRoleRegistry();
-		$mainSlotHandler = $slotRoleregistry->getRoleHandler( 'main' );
-		return $mainSlotHandler->getDefaultModel( $title );
-	}
-
-	/**
-	 * Returns the appropriate ContentHandler singleton for the given Content
-	 * object.
-	 *
-	 * @deprecated since 1.35, instead use
-	 *   ContentHandlerFactory::getContentHandler( $content->getModel() ).
-	 *   Hard deprecated since 1.43.
-	 *
-	 * @since 1.21
-	 *
-	 * @param Content $content
-	 *
-	 * @return ContentHandler
-	 * @throws MWUnknownContentModelException
-	 */
-	public static function getForContent( Content $content ) {
-		wfDeprecated( __METHOD__, '1.35' );
-		return MediaWikiServices::getInstance()
-			->getContentHandlerFactory()
-			->getContentHandler( $content->getModel() );
-	}
-
-	/**
-	 * Returns the ContentHandler singleton for the given model ID. Use the
-	 * CONTENT_MODEL_XXX constants to identify the desired content model.
-	 *
-	 * ContentHandler singletons are taken from the global $wgContentHandlers
-	 * array. Keys in that array are model names, the values are either
-	 * ContentHandler singleton objects, or strings specifying the appropriate
-	 * subclass of ContentHandler.
-	 *
-	 * If a class name is encountered when looking up the singleton for a given
-	 * model name, the class is instantiated and the class name is replaced by
-	 * the resulting singleton in $wgContentHandlers.
-	 *
-	 * If no ContentHandler is defined for the desired $modelId, the
-	 * ContentHandler may be provided by the ContentHandlerForModelID hook.
-	 * If no ContentHandler can be determined, an MWUnknownContentModelException is raised.
-	 *
-	 * @since 1.21
-	 *
-	 * @deprecated since 1.35, use ContentHandlerFactory::getContentHandler
-	 *   Hard deprecated since 1.43.
-	 * @see  ContentHandlerFactory::getContentHandler()
-	 *
-	 * @param string $modelId The ID of the content model for which to get a
-	 *    handler. Use CONTENT_MODEL_XXX constants.
-	 *
-	 * @throws MWUnknownContentModelException If no handler is known for the model ID.
-	 * @return ContentHandler The ContentHandler singleton for handling the model given by the ID.
-	 */
-	public static function getForModelID( $modelId ) {
-		wfDeprecated( __METHOD__, '1.35' );
-		return MediaWikiServices::getInstance()
-			->getContentHandlerFactory()
-			->getContentHandler( $modelId );
 	}
 
 	/**
@@ -287,30 +133,6 @@ abstract class ContentHandler {
 		}
 
 		return $msg->exists() ? $msg->plain() : $name;
-	}
-
-	/**
-	 * @deprecated since 1.35, use ContentHandlerFactory::getContentModels
-	 *   Hard deprecated since 1.43.
-	 * @see ContentHandlerFactory::getContentModels
-	 *
-	 * @return string[]
-	 */
-	public static function getContentModels() {
-		wfDeprecated( __METHOD__, '1.35' );
-		return MediaWikiServices::getInstance()->getContentHandlerFactory()->getContentModels();
-	}
-
-	/**
-	 * @return string[]
-	 *
-	 * @deprecated since 1.35, use ContentHandlerFactory::getAllContentFormats
-	 *   Hard deprecated since 1.43.
-	 * @see ContentHandlerFactory::getAllContentFormats
-	 */
-	public static function getAllContentFormats() {
-		wfDeprecated( __METHOD__, '1.35' );
-		return MediaWikiServices::getInstance()->getContentHandlerFactory()->getAllContentFormats();
 	}
 
 	// ------------------------------------------------------------------------
@@ -400,7 +222,7 @@ abstract class ContentHandler {
 	 * @param string|null $format The format used for serialization
 	 *
 	 * @return Content The Content object created by deserializing $blob
-	 * @throws MWContentSerializationException
+	 * @throws ContentSerializationException
 	 * @see ContentJsonCodec
 	 */
 	abstract public function unserializeContent( $blob, $format = null );
@@ -420,7 +242,7 @@ abstract class ContentHandler {
 	public function deserializeContentFromJsonArray( array $json ): Content {
 		try {
 			return $this->unserializeContent( $json['blob'], $json['format'] );
-		} catch ( MWContentSerializationException $e ) {
+		} catch ( ContentSerializationException $e ) {
 			throw new JsonException( $e->getMessage() );
 		}
 	}
@@ -447,7 +269,6 @@ abstract class ContentHandler {
 	 *
 	 * @stable to override
 	 * @since 1.21
-	 *
 	 * @return Content
 	 */
 	abstract public function makeEmptyContent();
@@ -479,7 +300,6 @@ abstract class ContentHandler {
 	 * ContentHandler can handle. Use with the CONTENT_MODEL_XXX constants.
 	 *
 	 * @since 1.21
-	 *
 	 * @return string The model ID
 	 */
 	public function getModelID() {
@@ -488,15 +308,12 @@ abstract class ContentHandler {
 
 	/**
 	 * @since 1.21
-	 *
 	 * @param string $model_id The model to check
-	 *
-	 * @throws MWException If the model ID is not the ID of the content model supported by this
-	 * ContentHandler.
+	 * @throws UnexpectedContentModelException If the provided model ID differs from this ContentHandler
 	 */
 	protected function checkModelID( $model_id ) {
 		if ( $model_id !== $this->mModelID ) {
-			throw new MWException( "Bad content model: " .
+			throw new UnexpectedContentModelException( "Bad content model: " .
 				"expected {$this->mModelID} " .
 				"but got $model_id." );
 		}
@@ -509,7 +326,6 @@ abstract class ContentHandler {
 	 *
 	 * @stable to override
 	 * @since 1.21
-	 *
 	 * @return string[] List of serialization formats as MIME type like strings
 	 */
 	public function getSupportedFormats() {
@@ -525,7 +341,6 @@ abstract class ContentHandler {
 	 *
 	 * @stable to override
 	 * @since 1.21
-	 *
 	 * @return string The name of the default serialization format as a MIME type
 	 */
 	public function getDefaultFormat() {
@@ -569,11 +384,11 @@ abstract class ContentHandler {
 	 *
 	 * @param string $format The serialization format to check
 	 *
-	 * @throws MWException If the format is not supported by this content handler.
+	 * @throws UnsupportedContentFormatException If the format is not supported by this content handler.
 	 */
 	protected function checkFormat( $format ) {
 		if ( !$this->isSupportedFormat( $format ) ) {
-			throw new MWException(
+			throw new UnsupportedContentFormatException(
 				"Format $format is not supported for content model "
 				. $this->getModelID()
 			);
@@ -798,42 +613,6 @@ abstract class ContentHandler {
 	}
 
 	/**
-	 * Get the language in which the content of this page is written when
-	 * viewed by user. Defaults to $this->getPageLanguage(), but if the user
-	 * specified a preferred variant, the variant will be used.
-	 *
-	 * This default implementation just returns $this->getPageLanguage( $title, $content ) unless
-	 * the user specified a preferred variant.
-	 *
-	 * Note that the pages view language is not cacheable, since it depends on user settings.
-	 *
-	 * Also note that the page language may or may not depend on the actual content of the page,
-	 * that is, this method may load the content in order to determine the language.
-	 *
-	 * @stable to override
-	 * @deprecated since 1.42 Use ParserOutput::getLanguage instead. See also OutputPage::getContLangForJS.
-	 * @since 1.21
-	 * @param Title $title The page to determine the language for.
-	 * @param Content|null $content The page's content, if you have it handy, to avoid reloading it.
-	 * @return Language The page's language for viewing
-	 */
-	public function getPageViewLanguage( Title $title, ?Content $content = null ) {
-		$pageLang = $this->getPageLanguage( $title, $content );
-
-		if ( $title->getNamespace() !== NS_MEDIAWIKI ) {
-			// If the user chooses a variant, the content is actually
-			// in a language whose code is the variant code.
-			$variant = $this->getLanguageConverter( $pageLang )->getPreferredVariant();
-			if ( $pageLang->getCode() !== $variant ) {
-				$pageLang = MediaWikiServices::getInstance()->getLanguageFactory()
-					->getLanguage( $variant );
-			}
-		}
-
-		return $pageLang;
-	}
-
-	/**
 	 * Determines whether the content type handled by this ContentHandler
 	 * can be used for the main slot of the given page.
 	 *
@@ -1025,7 +804,7 @@ abstract class ContentHandler {
 				return wfMessage( 'autosumm-changed-redirect-target',
 						$oldTarget->getFullText(),
 						$newTarget->getFullText() )
-					->rawParams( $truncatedtext )->inContentLanguage()->text();
+					->plaintextParams( $truncatedtext )->inContentLanguage()->text();
 			case 'removed-redirect':
 				$oldTarget = $oldContent->getRedirectTarget();
 				$truncatedtext = $newContent->getTextForSummary(
@@ -1035,13 +814,13 @@ abstract class ContentHandler {
 					- strlen( $oldTarget->getFullText() ) );
 
 				return wfMessage( 'autosumm-removed-redirect', $oldTarget->getFullText() )
-					->rawParams( $truncatedtext )->inContentLanguage()->text();
+					->plaintextParams( $truncatedtext )->inContentLanguage()->text();
 			case 'newpage':
 				// If they're making a new article, give its text, truncated, in the summary.
 				$truncatedtext = $newContent->getTextForSummary(
 					$summaryLimit - strlen( wfMessage( 'autosumm-new' )->inContentLanguage()->text() ) );
 
-				return wfMessage( 'autosumm-new' )->rawParams( $truncatedtext )
+				return wfMessage( 'autosumm-new' )->plaintextParams( $truncatedtext )
 					->inContentLanguage()->text();
 			case 'blank':
 				return wfMessage( 'autosumm-blank' )->inContentLanguage()->text();
@@ -1049,7 +828,7 @@ abstract class ContentHandler {
 				$truncatedtext = $newContent->getTextForSummary(
 					$summaryLimit - strlen( wfMessage( 'autosumm-replace' )->inContentLanguage()->text() ) );
 
-				return wfMessage( 'autosumm-replace' )->rawParams( $truncatedtext )
+				return wfMessage( 'autosumm-replace' )->plaintextParams( $truncatedtext )
 					->inContentLanguage()->text();
 			case 'newblank':
 				return wfMessage( 'autosumm-newblank' )->inContentLanguage()->text();
@@ -1084,7 +863,9 @@ abstract class ContentHandler {
 
 		// Core tags use the same keys as ones returned from $this->getChangeType()
 		// but prefixed with pseudo namespace 'mw-', so we add the prefix before checking
-		// if this type of change should be tagged
+		// if this type of change should be tagged. List of tags for grep:
+		// mw-blank, mw-new-redirect, mw-changed-redirect-target, mw-removed-redirect,
+		// mw-replace, mw-contentmodelchange
 		$tag = 'mw-' . $changeType;
 
 		// Not all change types are tagged, so we check against the list of defined tags.
@@ -1102,15 +883,11 @@ abstract class ContentHandler {
 	 * @since 1.21
 	 *
 	 * @param Title $title The page's title
-	 * @param bool &$hasHistory Whether the page has a history
 	 *
 	 * @return string|false String containing deletion reason or empty string, or
 	 *    boolean false if no revision occurred
 	 */
-	public function getAutoDeleteReason( Title $title, &$hasHistory = false ) {
-		if ( func_num_args() === 2 ) {
-			wfDeprecated( __METHOD__ . ': $hasHistory parameter', '1.38' );
-		}
+	public function getAutoDeleteReason( Title $title ) {
 		$dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
 		$revStore = MediaWikiServices::getInstance()->getRevisionStore();
 
@@ -1126,15 +903,19 @@ abstract class ContentHandler {
 		$blank = false;
 
 		// If the page is blank, use the text from the previous revision,
-		// which can only be blank if there's a move/import/protect dummy
-		// revision involved
 		if ( !$content || $content->isEmpty() ) {
 			$prev = $revStore->getPreviousRevision( $revRecord );
 
 			if ( $prev ) {
-				$revRecord = $prev;
-				$content = $prev->getContent( SlotRecord::MAIN );
-				$blank = true;
+				$prevContent = $prev->getContent( SlotRecord::MAIN );
+				if ( $prevContent && !$prevContent->isEmpty() ) {
+					$revRecord = $prev;
+					$content = $prevContent;
+					$blank = true;
+				}
+				// Else since the previous revision is also blank or revdelled
+				// (the blank case only happen due to a move/import/protect dummy revision)
+				// skip the "before blanking" logic and fall back to just `content was ""`
 			}
 		}
 
@@ -1155,7 +936,6 @@ abstract class ContentHandler {
 			return false;
 		}
 
-		$hasHistory = ( $res->numRows() > 1 );
 		$row = $res->fetchObject();
 
 		if ( $row ) { // $row is false if the only contributor is hidden
@@ -1173,8 +953,6 @@ abstract class ContentHandler {
 
 		// Generate the summary with a '$1' placeholder
 		if ( $blank ) {
-			// The current revision is blank and the one before is also
-			// blank. It's just not our lucky day
 			$reason = wfMessage( 'exbeforeblank', '$1' )->inContentLanguage()->text();
 		} else {
 			if ( $onlyAuthor ) {
@@ -1196,6 +974,12 @@ abstract class ContentHandler {
 		// Max content length = max comment length - length of the comment (excl. $1)
 		$maxLength = CommentStore::COMMENT_CHARACTER_LIMIT - ( strlen( $reason ) - 2 );
 		$text = $content ? $content->getTextForSummary( $maxLength ) : '';
+		if ( $blank && !$text ) {
+			// Don't display "content before blanking was ''" as misleading
+			// This can happen if the content before blanking was two unclosed square brackets, for example
+			// Do display `content was ""` if the page was always blank, though
+			return false;
+		}
 
 		// Now replace the '$1' placeholder
 		$reason = str_replace( '$1', $text, $reason );
@@ -1216,7 +1000,7 @@ abstract class ContentHandler {
 	 * @param Content $currentContent The current text
 	 * @param Content $undoContent The content of the revision to undo
 	 * @param Content $undoAfterContent Must be from an earlier revision than $undo
-	 * @param bool $undoIsLatest Set true if $undo is from the current revision (since 1.32)
+	 * @param bool $undoIsLatest Set true if $undo is from the latest revision (since 1.32)
 	 *
 	 * @return Content|false Content on success, false on failure
 	 */
@@ -1236,7 +1020,7 @@ abstract class ContentHandler {
 				// doing that will be confusing.
 				$this->checkModelID( $undoAfterContent->getModel() );
 			}
-		} catch ( MWException $e ) {
+		} catch ( UnexpectedContentModelException ) {
 			// If the revisions have different content models
 			// just return false
 			return false;
@@ -1511,13 +1295,14 @@ abstract class ContentHandler {
 		// TODO: MCR: ContentHandler should be called per slot, not for the whole page.
 		// See T190066.
 		$parserOptions = $page->makeParserOptions( 'canonical' );
+		$parserOptions->setUseParsoidForLinksUpdate();
 		$parserOptions->setRenderReason( 'ParserOutputForIndexing' );
 		$parserOutputAccess = MediaWikiServices::getInstance()->getParserOutputAccess();
 		return $parserOutputAccess->getParserOutput(
 			$page,
 			$parserOptions,
 			$revision,
-			ParserOutputAccess::OPT_NO_UPDATE_CACHE
+			[ ParserOutputAccess::OPT_NO_UPDATE_CACHE => true ],
 		)->getValue();
 	}
 
@@ -1538,7 +1323,7 @@ abstract class ContentHandler {
 			$revRecord = $page->getRevisionRecord();
 			if ( $revRecord == null ) {
 				$text = $page->getTitle()->getPrefixedText();
-				throw new MWException(
+				throw new RuntimeException(
 					"No revision could be loaded for page: $text" );
 			}
 		}
@@ -1717,7 +1502,12 @@ abstract class ContentHandler {
 		$parserOptions = $cpoParams->getParserOptions();
 
 		if ( $parserOptions->getIsPreview() ) {
-			$scopedCallback = $parserOptions->setupFakeRevision( $title, $content, $parserOptions->getUserIdentity() );
+			$scopedCallback = $parserOptions->setupFakeRevision(
+				$title,
+				$content,
+				$parserOptions->getUserIdentity(),
+				$cpoParams->getRevId() ?: 0
+			);
 		}
 
 		$hookRunner = new HookRunner( $services->getHookContainer() );
@@ -1727,6 +1517,8 @@ abstract class ContentHandler {
 		// Initialize to the page language
 		$po->setLanguage( $title->getPageLanguage() );
 
+		// Necessary use of a reference, because the fillParserOutput() call below also uses
+		// pass-by-reference and may reassign $po (5c9322ae06384a8845962ba7e3c499731110e7f0).
 		$parserOptions->registerWatcher( [ &$po, 'recordOption' ] );
 		if ( $hookRunner->onContentGetParserOutput(
 			// FIXME $cpoParams->getRevId() may be null here?

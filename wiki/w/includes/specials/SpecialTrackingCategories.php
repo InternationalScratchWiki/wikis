@@ -1,28 +1,14 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use MediaWiki\Cache\LinkBatchFactory;
 use MediaWiki\Category\TrackingCategories;
 use MediaWiki\Html\Html;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\SpecialPage\SpecialPage;
 
 /**
@@ -37,22 +23,14 @@ use MediaWiki\SpecialPage\SpecialPage;
  */
 class SpecialTrackingCategories extends SpecialPage {
 
-	private LinkBatchFactory $linkBatchFactory;
-	private TrackingCategories $trackingCategories;
-
-	/**
-	 * @param LinkBatchFactory $linkBatchFactory
-	 * @param TrackingCategories $trackingCategories
-	 */
 	public function __construct(
-		LinkBatchFactory $linkBatchFactory,
-		TrackingCategories $trackingCategories
+		private readonly LinkBatchFactory $linkBatchFactory,
+		private readonly TrackingCategories $trackingCategories
 	) {
 		parent::__construct( 'TrackingCategories' );
-		$this->linkBatchFactory = $linkBatchFactory;
-		$this->trackingCategories = $trackingCategories;
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$this->setHeaders();
 		$this->outputHeader();
@@ -64,7 +42,7 @@ class SpecialTrackingCategories extends SpecialPage {
 		] );
 		$this->getOutput()->addModules( 'jquery.tablesorter' );
 		$this->getOutput()->addHTML(
-			Html::openElement( 'table', [ 'class' => 'mw-datatable sortable',
+			Html::openElement( 'table', [ 'class' => [ 'mw-datatable', 'sortable' ],
 				'id' => 'mw-trackingcategories-table' ] ) . "\n" .
 			'<thead><tr>' .
 			Html::element( 'th', [], $this->msg( 'trackingcategories-msg' )->text() ) .
@@ -75,7 +53,7 @@ class SpecialTrackingCategories extends SpecialPage {
 
 		$categoryList = $this->trackingCategories->getTrackingCategories();
 
-		$batch = $this->linkBatchFactory->newLinkBatch();
+		$batch = $this->linkBatchFactory->newLinkBatch()->setCaller( __METHOD__ );
 		foreach ( $categoryList as $data ) {
 			$batch->addObj( $data['msg'] );
 			foreach ( $data['cats'] as $catTitle ) {
@@ -124,30 +102,31 @@ class SpecialTrackingCategories extends SpecialPage {
 				$descMsg = $this->msg( 'trackingcategories-nodesc' );
 			}
 
-			$this->getOutput()->addHTML(
-				Html::openElement( 'tr' ) .
-				Html::openElement( 'td', [ 'class' => 'mw-trackingcategories-name' ] ) .
-					$this->getLanguage()->commaList( array_unique( $allMsgs ) ) .
-				Html::closeElement( 'td' ) .
-				Html::openElement( 'td', [ 'class' => 'mw-trackingcategories-msg' ] ) .
-					$catMsgTitleText .
-				Html::closeElement( 'td' ) .
-				Html::openElement( 'td', [ 'class' => 'mw-trackingcategories-desc' ] ) .
-					$descMsg->parse() .
-				Html::closeElement( 'td' ) .
-				Html::closeElement( 'tr' )
-			);
+			$this->getOutput()->addHTML( Html::rawElement( 'tr', [],
+				Html::rawElement( 'td', [ 'class' => 'mw-trackingcategories-name' ],
+					$this->getLanguage()->commaList( array_unique( $allMsgs ) )
+				) .
+				Html::rawElement( 'td', [ 'class' => 'mw-trackingcategories-msg' ],
+					$catMsgTitleText
+				) .
+				Html::rawElement( 'td', [ 'class' => 'mw-trackingcategories-desc' ],
+					$descMsg->parse()
+				)
+			) );
 		}
 		$this->getOutput()->addHTML( Html::closeElement( 'table' ) );
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'pages';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialTrackingCategories::class, 'SpecialTrackingCategories' );
+// @codeCoverageIgnoreEnd

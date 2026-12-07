@@ -2,30 +2,16 @@
 /**
  * Copyright © 2007 Roan Kattouw <roan.kattouw@gmail.com>
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use MediaWiki\Cache\LinkBatchFactory;
+use MediaWiki\ChangeTags\ChangeTagsStore;
 use MediaWiki\CommentFormatter\RowCommentFormatter;
 use MediaWiki\CommentStore\CommentStore;
-use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\ParamValidator\TypeDef\UserDef;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\RevisionStore;
@@ -33,11 +19,15 @@ use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Storage\NameTableAccessException;
 use MediaWiki\Storage\NameTableStore;
 use MediaWiki\Title\Title;
+use Wikimedia\Message\MessageSpecifier;
+use Wikimedia\Message\MessageValue;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\EnumDef;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
 use Wikimedia\Rdbms\IExpression;
 use Wikimedia\Rdbms\LikeValue;
+use Wikimedia\Rdbms\Subquery;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Query module to enumerate all deleted revisions.
@@ -47,34 +37,24 @@ use Wikimedia\Rdbms\LikeValue;
  */
 class ApiQueryDeletedrevs extends ApiQueryBase {
 
-	private CommentStore $commentStore;
-	private RowCommentFormatter $commentFormatter;
-	private RevisionStore $revisionStore;
-	private NameTableStore $changeTagDefStore;
-	private LinkBatchFactory $linkBatchFactory;
-
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
-		CommentStore $commentStore,
-		RowCommentFormatter $commentFormatter,
-		RevisionStore $revisionStore,
-		NameTableStore $changeTagDefStore,
-		LinkBatchFactory $linkBatchFactory
+		private readonly CommentStore $commentStore,
+		private readonly RowCommentFormatter $commentFormatter,
+		private readonly RevisionStore $revisionStore,
+		private readonly NameTableStore $changeTagDefStore,
+		private readonly ChangeTagsStore $changeTagsStore,
+		private readonly LinkBatchFactory $linkBatchFactory,
 	) {
 		parent::__construct( $query, $moduleName, 'dr' );
-		$this->commentStore = $commentStore;
-		$this->commentFormatter = $commentFormatter;
-		$this->revisionStore = $revisionStore;
-		$this->changeTagDefStore = $changeTagDefStore;
-		$this->linkBatchFactory = $linkBatchFactory;
 	}
 
 	public function execute() {
 		// Before doing anything at all, let's check permissions
 		$this->checkUserRightsAny( 'deletedhistory' );
 
-		$this->addDeprecation( 'apiwarn-deprecation-deletedrevs', 'action=query&list=deletedrevs' );
+		$this->addDeprecation( $this->deprecationMsg(), 'action=query&list=deletedrevs' );
 
 		$user = $this->getUser();
 		$db = $this->getDB();
@@ -144,19 +124,49 @@ class ApiQueryDeletedrevs extends ApiQueryBase {
 
 		if ( $fld_tags ) {
 			$this->addFields( [
-				'ts_tags' => MediaWikiServices::getInstance()->getChangeTagsStore()
-					->makeTagSummarySubquery( 'archive' )
+				'ts_tags' => $this->changeTagsStore->makeTagSummarySubquery( 'archive', $this->getAuthority() )
 			] );
 		}
 
+		if ( $fld_sha1 ) {
+			$pairExpr = $db->buildGroupConcat(
+				$db->buildConcat( [ 'sr.role_name', $db->addQuotes( ':' ), 'c.content_sha1' ] ),
+				','
+			);
+			$sha1Subquery = $db->newSelectQueryBuilder()
+				->select( [
+					'ar_rev_id',
+					'ar_deleted',
+					'ar_slot_pairs' => $pairExpr,
+				] )
+				->from( 'archive' )
+				->join( 'slots', 's', [ 'ar_rev_id = s.slot_revision_id' ] )
+				->join( 'content', 'c', [ 's.slot_content_id = c.content_id' ] )
+				->join( 'slot_roles', 'sr', [ 's.slot_role_id = sr.role_id' ] )
+				->groupBy( [ 'ar_rev_id', 'ar_deleted' ] )
+				->caller( __METHOD__ )
+				->getSQL();
+
+			$this->addTables( [ 'arsha1' => new Subquery( $sha1Subquery ) ] );
+			$this->addFields( [
+				'ar_deleted' => 'arsha1.ar_deleted',
+				'ar_slot_pairs' => 'arsha1.ar_slot_pairs'
+			] );
+			$this->addJoinConds( [ 'arsha1' => [ 'LEFT JOIN', [ 'ar_rev_id = arsha1.ar_rev_id' ] ] ] );
+		}
+
 		if ( $params['tag'] !== null ) {
+			if ( !$this->changeTagsStore->canViewTag( $params['tag'], $this->getAuthority() ) ) {
+				$this->addWhere( '1=0' );
+			}
+
 			$this->addTables( 'change_tag' );
 			$this->addJoinConds(
 				[ 'change_tag' => [ 'JOIN', [ 'ar_rev_id=ct_rev_id' ] ] ]
 			);
 			try {
 				$this->addWhereFld( 'ct_tag_id', $this->changeTagDefStore->getId( $params['tag'] ) );
-			} catch ( NameTableAccessException $exception ) {
+			} catch ( NameTableAccessException ) {
 				// Return nothing.
 				$this->addWhere( '1=0' );
 			}
@@ -321,7 +331,7 @@ class ApiQueryDeletedrevs extends ApiQueryBase {
 			$rev = [];
 			$anyHidden = false;
 
-			$rev['timestamp'] = wfTimestamp( TS_ISO_8601, $row->ar_timestamp );
+			$rev['timestamp'] = wfTimestamp( TS::ISO_8601, $row->ar_timestamp );
 			if ( $fld_revid ) {
 				$rev['revid'] = (int)$row->ar_rev_id;
 			}
@@ -383,10 +393,29 @@ class ApiQueryDeletedrevs extends ApiQueryBase {
 					RevisionRecord::DELETED_TEXT,
 					$user
 				) ) {
-					if ( $row->ar_sha1 != '' ) {
-						$rev['sha1'] = \Wikimedia\base_convert( $row->ar_sha1, 36, 16, 40 );
-					} else {
-						$rev['sha1'] = '';
+					if ( $row->ar_slot_pairs !== null ) {
+						$combinedBase36 = '';
+						if ( $row->ar_slot_pairs !== '' ) {
+							$items = explode( ',', $row->ar_slot_pairs );
+							$slotHashes = [];
+							foreach ( $items as $item ) {
+								$parts = explode( ':', $item );
+								$slotHashes[$parts[0]] = $parts[1];
+							}
+							ksort( $slotHashes );
+
+							$accu = null;
+							foreach ( $slotHashes as $slotHash ) {
+								$accu = $accu === null
+									? $slotHash
+									: SlotRecord::base36Sha1( $accu . $slotHash );
+							}
+							$combinedBase36 = $accu ?? SlotRecord::base36Sha1( '' );
+						}
+
+						$rev['sha1'] = $combinedBase36 !== ''
+							? \Wikimedia\base_convert( $combinedBase36, 36, 16, 40 )
+							: '';
 					}
 				}
 			}
@@ -452,10 +481,12 @@ class ApiQueryDeletedrevs extends ApiQueryBase {
 		$result->addIndexedTagName( [ 'query', $this->getModuleName() ], 'page' );
 	}
 
-	public function isDeprecated() {
-		return true;
+	/** @inheritDoc */
+	public function deprecationMsg(): MessageSpecifier {
+		return new MessageValue( 'apiwarn-deprecation-deletedrevs' );
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		$smallLimit = $this->getMain()->canApiHighLimits() ? ApiBase::LIMIT_SML2 : ApiBase::LIMIT_SML1;
 		return [
@@ -545,6 +576,7 @@ class ApiQueryDeletedrevs extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		$title = Title::newMainPage();
 		$talkTitle = $title->getTalkPageIfDefined();
@@ -570,6 +602,7 @@ class ApiQueryDeletedrevs extends ApiQueryBase {
 		] );
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Deletedrevs';
 	}

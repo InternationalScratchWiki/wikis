@@ -2,8 +2,8 @@
 
 namespace MediaWiki\Search\SearchWidgets;
 
-use ISearchResultSet;
 use MediaWiki\Html\Html;
+use MediaWiki\Search\ISearchResultSet;
 use MediaWiki\Specials\SpecialSearch;
 
 /**
@@ -11,8 +11,7 @@ use MediaWiki\Specials\SpecialSearch;
  * a suggested search was run instead of the one provided.
  */
 class DidYouMeanWidget {
-	/** @var SpecialSearch */
-	protected $specialSearch;
+	protected SpecialSearch $specialSearch;
 
 	public function __construct( SpecialSearch $specialSearch ) {
 		$this->specialSearch = $specialSearch;

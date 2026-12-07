@@ -1,8 +1,9 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Specials\Hook;
 
 use MediaWiki\Pager\ContributionsPager;
+use stdClass;
 
 // phpcs:disable Squiz.Classes.ValidClassName.NotCamelCaps
 /**
@@ -18,7 +19,7 @@ interface ContribsPager__reallyDoQueryHook {
 	 *
 	 * @since 1.35
 	 *
-	 * @param array &$data an array of results of all contribs queries
+	 * @param array<iterable<stdClass>> &$data An array of results of all contribs queries
 	 * @param ContributionsPager $pager The ContributionsPager object hooked into
 	 * @param string $offset Index offset, inclusive
 	 * @param int $limit Exact query limit
@@ -29,3 +30,6 @@ interface ContribsPager__reallyDoQueryHook {
 		$limit, $descending
 	);
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ContribsPager__reallyDoQueryHook::class, 'MediaWiki\\Hook\\ContribsPager__reallyDoQueryHook' );

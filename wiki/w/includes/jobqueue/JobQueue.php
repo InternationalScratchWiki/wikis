@@ -1,42 +1,33 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-use Liuggio\StatsdClient\Factory\StatsdDataFactoryInterface;
-use MediaWiki\JobQueue\JobFactory;
+namespace MediaWiki\JobQueue;
+
+use ArrayIterator;
+use Exception;
+use MediaWiki\JobQueue\Exceptions\JobQueueError;
+use MediaWiki\JobQueue\Exceptions\JobQueueReadOnlyError;
+use MediaWiki\JobQueue\Jobs\DuplicateJob;
 use MediaWiki\MediaWikiServices;
-use Wikimedia\ObjectCache\WANObjectCache;
+use Wikimedia\ObjectCache\BagOStuff;
 use Wikimedia\RequestTimeout\TimeoutException;
-use Wikimedia\Stats\NullStatsdDataFactory;
+use Wikimedia\Stats\StatsFactory;
 use Wikimedia\UUID\GlobalIdGenerator;
 
 /**
  * @defgroup JobQueue JobQueue
  *
  *
- * See [the architecture doc](@ref jobqueuearch) for more information.
+ * See [the architecture doc](@ref jobqueuearch) at jobqueue/README.md for more information.
  */
 
 /**
  * Base class for queueing and running background jobs from a storage backend.
  *
- * See [the architecture doc](@ref jobqueuearch) for more information.
+ * See [the architecture doc](@ref jobqueuearch) at jobqueue/README.md for more information.
  *
  * @ingroup JobQueue
  * @since 1.21
@@ -55,13 +46,13 @@ abstract class JobQueue {
 	protected $maxTries;
 	/** @var string|false Read only rationale (or false if r/w) */
 	protected $readOnlyReason;
-	/** @var StatsdDataFactoryInterface */
+	/** @var StatsFactory */
 	protected $stats;
 	/** @var GlobalIdGenerator */
 	protected $idGenerator;
 
-	/** @var WANObjectCache */
-	protected $wanCache;
+	/** @var BagOStuff */
+	protected $localClusterCache;
 
 	/** @var bool */
 	protected $typeAgnostic;
@@ -81,15 +72,14 @@ abstract class JobQueue {
 	 * 	 - type : A job type, 'default' if typeAgnostic is set
 	 *   - domain : A DB domain ID
 	 *   - idGenerator : A GlobalIdGenerator instance.
-	 *   - wanCache : An instance of WANObjectCache to use for caching [default: none]
-	 *   - stats : An instance of StatsdDataFactoryInterface [default: none]
+	 *   - localClusterCache : An instance of LocalClusterCache to use for caching [default: none]
+	 *   - stats : An instance of StatsFactory [default: none]
 	 *   - claimTTL : Seconds a job can be claimed for exclusive execution [default: forever]
 	 *   - maxTries : Total times a job can be tried, assuming claims expire [default: 3]
 	 *   - order : Queue order, one of ("fifo", "timestamp", "random") [default: variable]
 	 *   - readOnlyReason : Mark the queue as read-only with this reason [default: false]
 	 *   - typeAgnostic : If the jobqueue should operate agnostic to the job types
 	 * @throws JobQueueError
-	 *
 	 */
 	protected function __construct( array $params ) {
 		$this->domain = $params['domain'] ?? $params['wiki']; // b/c
@@ -105,8 +95,10 @@ abstract class JobQueue {
 			throw new JobQueueError( __CLASS__ . " does not support '{$this->order}' order." );
 		}
 		$this->readOnlyReason = $params['readOnlyReason'] ?? false;
-		$this->stats = $params['stats'] ?? new NullStatsdDataFactory();
-		$this->wanCache = $params['wanCache'] ?? WANObjectCache::newEmpty();
+		$this->stats = $params['stats'] ?? StatsFactory::newNull();
+		$services = MediaWikiServices::getInstance();
+		$this->localClusterCache = $params['localClusterCache'] ??
+			$services->getObjectCacheFactory()->getLocalClusterInstance();
 		$this->idGenerator = $params['idGenerator'];
 		if ( ( $params['typeAgnostic'] ?? false ) && !$this->supportsTypeAgnostic() ) {
 			throw new JobQueueError( __CLASS__ . " does not support type agnostic queues." );
@@ -116,7 +108,7 @@ abstract class JobQueue {
 			$this->type = 'default';
 		}
 
-		$this->jobFactory = MediaWikiServices::getInstance()->getJobFactory();
+		$this->jobFactory = $services->getJobFactory();
 	}
 
 	/**
@@ -141,7 +133,7 @@ abstract class JobQueue {
 	 *      attempted up to three times before being discarded.
 	 *   - readOnlyReason : Set this to a string to make the queue read-only. [optional]
 	 *   - idGenerator : A GlobalIdGenerator instance.
-	 *   - stats  : A StatsdDataFactoryInterface. [optional]
+	 *   - stats  : A StatsFactory. [optional]
 	 *
 	 * Queue classes should throw an exception if they do not support the options given.
 	 *
@@ -178,7 +170,7 @@ abstract class JobQueue {
 	}
 
 	/**
-	 * @return string One of (random, timestamp, fifo, undefined)
+	 * @return string One of the allowed values from {@link supportedOrders}
 	 */
 	final public function getOrder() {
 		return $this->order;
@@ -187,14 +179,14 @@ abstract class JobQueue {
 	/**
 	 * Get the allowed queue orders for configuration validation
 	 *
-	 * @return array Subset of (random, timestamp, fifo, undefined)
+	 * @return string[] Subset of [ "fifo", "timestamp", "random", "undefined" ]
 	 */
 	abstract protected function supportedOrders();
 
 	/**
 	 * Get the default queue order to use if configuration does not specify one
 	 *
-	 * @return string One of (random, timestamp, fifo, undefined)
+	 * @return string One of "fifo", "timestamp", "random", or "undefined"
 	 */
 	abstract protected function optimalOrder();
 
@@ -392,6 +384,7 @@ abstract class JobQueue {
 	 * @see JobQueue::batchPush()
 	 * @param IJobSpecification[] $jobs
 	 * @param int $flags
+	 * @throws JobQueueError
 	 */
 	abstract protected function doBatchPush( array $jobs, $flags );
 
@@ -416,7 +409,7 @@ abstract class JobQueue {
 			}
 		} catch ( TimeoutException $e ) {
 			throw $e;
-		} catch ( Exception $e ) {
+		} catch ( Exception ) {
 			// don't lose jobs over this
 		}
 
@@ -460,7 +453,7 @@ abstract class JobQueue {
 	 *
 	 * This requires that $job has two special fields in the "params" array:
 	 *   - rootJobSignature : hash (e.g. SHA1) that identifies the task
-	 *   - rootJobTimestamp : TS_MW timestamp of this instance of the task
+	 *   - rootJobTimestamp : TS::MW timestamp of this instance of the task
 	 *
 	 * A "root job" is a conceptual job that consist of potentially many smaller jobs
 	 * that are actually inserted into the queue. For example, "refreshLinks" jobs are
@@ -509,13 +502,13 @@ abstract class JobQueue {
 		// insert fails, the de-duplication registration will be aborted. Having only the
 		// de-duplication registration succeed would cause jobs to become no-ops without
 		// any actual jobs that made them redundant.
-		$timestamp = $this->wanCache->get( $key ); // last known timestamp of such a root job
+		$timestamp = $this->localClusterCache->get( $key ); // last known timestamp of such a root job
 		if ( $timestamp !== false && $timestamp >= $params['rootJobTimestamp'] ) {
 			return true; // a newer version of this root job was enqueued
 		}
 
 		// Update the timestamp of the last root job started at the location...
-		return $this->wanCache->set( $key, $params['rootJobTimestamp'], self::ROOTJOB_TTL );
+		return $this->localClusterCache->set( $key, $params['rootJobTimestamp'], self::ROOTJOB_TTL );
 	}
 
 	/**
@@ -545,10 +538,10 @@ abstract class JobQueue {
 
 		$key = $this->getRootJobCacheKey( $params['rootJobSignature'], $job->getType() );
 		// Get the last time this root job was enqueued
-		$timestamp = $this->wanCache->get( $key );
+		$timestamp = $this->localClusterCache->get( $key );
 		if ( $timestamp === false || $params['rootJobTimestamp'] > $timestamp ) {
 			// Update the timestamp of the last known root job started at the location...
-			$this->wanCache->set( $key, $params['rootJobTimestamp'], self::ROOTJOB_TTL );
+			$this->localClusterCache->set( $key, $params['rootJobTimestamp'], self::ROOTJOB_TTL );
 		}
 
 		// Check if a new root job was started at the location after this one's...
@@ -561,11 +554,10 @@ abstract class JobQueue {
 	 * @return string
 	 */
 	protected function getRootJobCacheKey( $signature, $type ) {
-		return $this->wanCache->makeGlobalKey(
-			'jobqueue',
+		return $this->localClusterCache->makeGlobalKey(
+			'jobqueue-rootjob',
 			$this->domain,
 			$type,
-			'rootjob',
 			$signature
 		);
 	}
@@ -634,7 +626,7 @@ abstract class JobQueue {
 	 * This does not include jobs that are currently acquired or delayed.
 	 * Note: results may be stale if the queue is concurrently modified.
 	 *
-	 * @return Iterator<RunnableJob>
+	 * @return \Iterator<RunnableJob>
 	 * @throws JobQueueError
 	 */
 	abstract public function getAllQueuedJobs();
@@ -644,7 +636,7 @@ abstract class JobQueue {
 	 * Note: results may be stale if the queue is concurrently modified.
 	 *
 	 * @stable to override
-	 * @return Iterator<RunnableJob>
+	 * @return \Iterator<RunnableJob>
 	 * @throws JobQueueError
 	 * @since 1.22
 	 */
@@ -659,7 +651,7 @@ abstract class JobQueue {
 	 * will be returned due to jobs being acknowledged and deleted
 	 *
 	 * @stable to override
-	 * @return Iterator<RunnableJob>
+	 * @return \Iterator<RunnableJob>
 	 * @throws JobQueueError
 	 * @since 1.26
 	 */
@@ -671,7 +663,7 @@ abstract class JobQueue {
 	 * Get an iterator to traverse over all abandoned jobs in this queue
 	 *
 	 * @stable to override
-	 * @return Iterator<RunnableJob>
+	 * @return \Iterator<RunnableJob>
 	 * @throws JobQueueError
 	 * @since 1.25
 	 */
@@ -769,16 +761,18 @@ abstract class JobQueue {
 	}
 
 	/**
-	 * Call StatsdDataFactoryInterface::updateCount() for the queue overall and for the queue type
+	 * Call StatsFactory::incrementBy() for the queue overall and for the queue type
 	 *
-	 * @param string $key Event type
+	 * @param string $event Event type
 	 * @param string $type Job type
 	 * @param int $delta
-	 * @since 1.22
+	 * @since 1.44
 	 */
-	protected function incrStats( $key, $type, $delta = 1 ) {
-		$this->stats->updateCount( "jobqueue.{$key}.all", $delta );
-		$this->stats->updateCount( "jobqueue.{$key}.{$type}", $delta );
+	protected function incrStats( $event, $type, $delta = 1 ) {
+		$this->stats->getCounter( 'jobqueue_events_total' )
+			->setLabel( 'event', $event )
+			->setLabel( 'type', $type )
+			->incrementBy( $delta );
 	}
 
 	/**
@@ -791,3 +785,6 @@ abstract class JobQueue {
 		return false;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( JobQueue::class, 'JobQueue' );

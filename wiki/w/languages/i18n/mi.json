@@ -1,6 +1,7 @@
 {
 	"@metadata": {
 		"authors": [
+			"AmazingJus",
 			"Iketsi",
 			"Kiharoa",
 			"Kiwi128",
@@ -9,30 +10,9 @@
 			"Sonia",
 			"Tok Pisin",
 			"Ultron90",
-			"Xð",
-			"AmazingJus"
+			"Xð"
 		]
 	},
-	"sunday": "Rātapu",
-	"monday": "Rāhina",
-	"tuesday": "Rātū",
-	"wednesday": "Rāapa",
-	"thursday": "Rāpare",
-	"friday": "Rāmere",
-	"saturday": "Rāhoroi",
-	"january": "Kohi-tātea",
-	"february": "Hui-tanguru",
-	"march": "Poutū-te-rangi",
-	"april": "Paenga-whāwhā",
-	"may_long": "Haratua",
-	"june": "Pipiri",
-	"july": "Hōngongoi",
-	"august": "Here-turi-kōkā",
-	"september": "Mahuru",
-	"october": "Whiringa-ā-nuku",
-	"november": "Whiringa-ā-rangi",
-	"december": "Hakihea",
-	"december-gen": "Hakihea",
 	"pagecategories": "{{PLURAL:$1|Rōpū|Ngā rōpū}}",
 	"hidden-categories": "{{PLURAL:$1|Rōpū matahuna|Ngā rōpū matahuna}}",
 	"cancel": "Whakakore",
@@ -93,8 +73,6 @@
 	"viewpagelogs": "Tiro ngā taki mo tenei whārangi",
 	"mergelog": "Te taki hanumi",
 	"searchprofile-articles": "Ngā whārangi ihirangi",
-	"action-edit": "takatā tēnei whārangi",
-	"action-protect": "Whakangungua",
 	"recentchanges": "Huringa hou",
 	"recentchanges-summary": "Ka whakaaturia i raro iho nei ngā '''huringa hou''' o tēnei Wiki.",
 	"rcshowhidebots-hide": "Huna",

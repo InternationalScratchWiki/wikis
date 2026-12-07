@@ -3,23 +3,29 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Tokens;
 
-use stdClass;
 use Wikimedia\Assert\Assert;
-use Wikimedia\JsonCodec\JsonCodec;
+use Wikimedia\JsonCodec\Hint;
+use Wikimedia\JsonCodec\JsonCodecable;
+use Wikimedia\JsonCodec\JsonCodecableTrait;
+use Wikimedia\Parsoid\Core\Source;
+use Wikimedia\Parsoid\Core\SourceRange;
+use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\NodeData\DataMw;
 use Wikimedia\Parsoid\NodeData\DataParsoid;
-use Wikimedia\Parsoid\Utils\DOMDataUtils;
-use Wikimedia\Parsoid\Wt2Html\Frame;
+use Wikimedia\Parsoid\Utils\CompatJsonCodec;
+use Wikimedia\Parsoid\Utils\Utils;
 
 /**
  * Catch-all class for all token types.
  */
-abstract class Token implements \JsonSerializable {
+abstract class Token implements JsonCodecable, \JsonSerializable {
+	use JsonCodecableTrait;
+
 	public DataParsoid $dataParsoid;
 	public ?DataMw $dataMw = null;
 
-	/** @var KV[] */
-	public $attribs;
+	/** @var ?array<KV> */
+	public ?array $attribs = null;
 
 	protected function __construct(
 		?DataParsoid $dataParsoid, ?DataMw $dataMw
@@ -28,19 +34,52 @@ abstract class Token implements \JsonSerializable {
 		$this->dataMw = $dataMw;
 	}
 
+	public function __clone() {
+		// Deep clone non-primitive properties
+		$this->dataParsoid = clone $this->dataParsoid;
+		if ( $this->dataMw !== null ) {
+			$this->dataMw = clone $this->dataMw;
+		}
+		if ( $this->attribs !== null ) {
+			$this->attribs = Utils::cloneArray( $this->attribs );
+		}
+	}
+
 	/**
 	 * @inheritDoc
 	 */
 	#[\ReturnTypeWillChange]
 	abstract public function jsonSerialize();
 
-	/**
-	 * Get a name for the token.
-	 * Derived classes can override this.
-	 * @return string
-	 */
-	public function getName(): string {
-		return $this->getType();
+	/** @inheritDoc */
+	public function toJsonArray(): array {
+		return $this->jsonSerialize();
+	}
+
+	/** @inheritDoc */
+	public static function jsonClassHintFor( string $keyName ) {
+		return match ( $keyName ) {
+			'dataParsoid' => DataParsoid::hint(),
+			'dataMw' => DataMw::hint(),
+			'attribs' => Hint::build( KV::class, Hint::LIST ),
+			'nestedTokens' => new Hint( self::hint(), Hint::LIST ),
+			default => null
+		};
+	}
+
+	/** @inheritDoc */
+	public static function newFromJsonArray( array $json ) {
+		$type = $json['type'] ?? '\\';
+		Assert::invariant( !str_contains( $type, '\\' ), 'Bad type' );
+		$classParts = explode( '\\', self::class );
+		array_pop( $classParts );
+		$type = implode( '\\', [ ...$classParts, $type ] );
+		Assert::invariant( $type !== self::class, 'Bad type' );
+		return $type::newFromJsonArray( $json );
+	}
+
+	public static function hint(): Hint {
+		return Hint::build( self::class, Hint::INHERITED );
 	}
 
 	/**
@@ -78,7 +117,7 @@ abstract class Token implements \JsonSerializable {
 	 */
 	public function addNormalizedAttribute( string $name, $value, $origValue ): void {
 		$this->addAttribute( $name, $value );
-		$this->setShadowInfo( $name, $value, $origValue );
+		$this->setShadowInfoIfModified( $name, $value, $origValue );
 	}
 
 	/**
@@ -140,12 +179,23 @@ abstract class Token implements \JsonSerializable {
 	 * @param mixed $origValue
 	 */
 	public function setShadowInfo( string $name, $value, $origValue ): void {
+		$this->dataParsoid->a ??= [];
+		$this->dataParsoid->a[$name] = $value;
+		$this->dataParsoid->sa ??= [];
+		$this->dataParsoid->sa[$name] = $origValue;
+	}
+
+	/**
+	 * Store the original value of an attribute in a token's dataParsoid.
+	 *
+	 * @param string $name
+	 * @param mixed $value
+	 * @param mixed $origValue
+	 */
+	public function setShadowInfoIfModified( string $name, $value, $origValue ): void {
 		// Don't shadow if value is the same or the orig is null
 		if ( $value !== $origValue && $origValue !== null ) {
-			$this->dataParsoid->a ??= [];
-			$this->dataParsoid->a[$name] = $value;
-			$this->dataParsoid->sa ??= [];
-			$this->dataParsoid->sa[$name] = $origValue;
+			$this->setShadowInfo( $name, $value, $origValue );
 		}
 	}
 
@@ -155,8 +205,9 @@ abstract class Token implements \JsonSerializable {
 	 * context to be set to a token.
 	 *
 	 * @param string $name
-	 * @return array Information about the shadow info attached to this attribute:
-	 *   - value: (string|Token|array<Token|string>)
+	 * @return array{value: string|Token|array<Token|KV|string>, modified: bool, fromsrc: bool}
+	 *  Information about the shadow info attached to this attribute:
+	 *   - value: (string|Token|array<Token|KV|string>)
 	 *     When modified is false and fromsrc is true, this is always a string.
 	 *   - modified: (bool)
 	 *   - fromsrc: (bool)
@@ -171,7 +222,7 @@ abstract class Token implements \JsonSerializable {
 			return [
 				"value" => $curVal,
 				// Mark as modified if a new element
-				"modified" => $this->dataParsoid->isModified(),
+				"modified" => $this->dataParsoid->isEmpty(),
 				"fromsrc" => false
 			];
 		} elseif ( $this->dataParsoid->a[$name] !== $curVal ) {
@@ -204,7 +255,7 @@ abstract class Token implements \JsonSerializable {
 	 */
 	public function removeAttribute( string $name ): void {
 		foreach ( $this->attribs as $i => $kv ) {
-			if ( mb_strtolower( $kv->k ) === $name ) {
+			if ( is_string( $kv->k ) && mb_strtolower( $kv->k ) === $name ) {
 				unset( $this->attribs[$i] );
 			}
 		}
@@ -239,67 +290,16 @@ abstract class Token implements \JsonSerializable {
 	/**
 	 * Get the wikitext source of a token.
 	 *
-	 * @param Frame $frame
+	 * @param Source ...$source Optional Source, for context.
 	 * @return string
 	 */
-	public function getWTSource( Frame $frame ): string {
+	public function getWTSource( Source ...$source ): string {
 		$tsr = $this->dataParsoid->tsr ?? null;
 		if ( !( $tsr instanceof SourceRange ) ) {
 			throw new InvalidTokenException( 'Expected token to have tsr info.' );
 		}
-		$srcText = $frame->getSrcText();
 		Assert::invariant( $tsr->end >= $tsr->start, 'Bad TSR' );
-		return $tsr->substr( $srcText );
-	}
-
-	/**
-	 * Create key value set from an array
-	 *
-	 * @param array $a
-	 * @return array
-	 */
-	private static function kvsFromArray( array $a ): array {
-		$kvs = [];
-		foreach ( $a as $e ) {
-			if ( is_array( $e["k"] ?? null ) ) {
-				self::rebuildNestedTokens( $e["k"] );
-			}
-			$v = $e['v'] ?? null;
-			if ( is_array( $v ) ) {
-				// $v is either an array of Tokens or an array of KVs
-				if ( count( $v ) > 0 ) {
-					if ( is_array( $v[0] ) && array_key_exists( 'k', $v[0] ) ) {
-						$v = self::kvsFromArray( $v );
-					} else {
-						self::rebuildNestedTokens( $v );
-					}
-				}
-			}
-			$so = $e["srcOffsets"] ?? null;
-			if ( $so ) {
-				$so = KVSourceRange::newFromJsonArray( $so );
-			}
-			$kvs[] = new KV(
-				$e["k"] ?? null,
-				$v,
-				$so,
-				$e["ksrc"] ?? null,
-				$e["vsrc"] ?? null
-			);
-		}
-		return $kvs;
-	}
-
-	/**
-	 * @param iterable|stdClass|DataParsoid &$a
-	 */
-	private static function rebuildNestedTokens( &$a ): void {
-		// objects do not count as iterables in PHP but can be iterated nevertheless
-		// @phan-suppress-next-line PhanTypeSuspiciousNonTraversableForeach
-		foreach ( $a as &$v ) {
-			$v = self::getToken( $v );
-		}
-		unset( $v ); // Future-proof protection
+		return $tsr->substr( ...$source );
 	}
 
 	/**
@@ -312,70 +312,11 @@ abstract class Token implements \JsonSerializable {
 		if ( !$input ) {
 			return $input;
 		}
-
-		if ( is_array( $input ) && isset( $input['type'] ) ) {
-			$codec = new JsonCodec();
-			if ( isset( $input['dataParsoid'] ) ) {
-				$da = $codec->newFromJsonArray(
-					$input['dataParsoid'],
-					DOMDataUtils::getCodecHints()['data-parsoid']
-				);
-			} else {
-				$da = null;
-			}
-			if ( isset( $input['dataMw'] ) ) {
-				$dmw = $codec->newFromJsonArray(
-					$input['dataMw'],
-					DOMDataUtils::getCodecHints()['data-mw']
-				);
-			} else {
-				$dmw = null;
-			}
-			// In theory this should be refactored to use JsonCodecable
-			// and remove the ad-hoc deserialization code here.
-			switch ( $input['type'] ) {
-				case "SelfclosingTagTk":
-					$token = new SelfclosingTagTk( $input['name'], self::kvsFromArray( $input['attribs'] ), $da, $dmw );
-					break;
-				case "TagTk":
-					$token = new TagTk( $input['name'], self::kvsFromArray( $input['attribs'] ), $da, $dmw );
-					break;
-				case "EndTagTk":
-					$token = new EndTagTk( $input['name'], self::kvsFromArray( $input['attribs'] ), $da, $dmw );
-					break;
-				case "NlTk":
-					$token = new NlTk( $da->tsr ?? null, $da, $dmw );
-					break;
-				case "EOFTk":
-					$token = new EOFTk();
-					break;
-				case "CommentTk":
-					$token = new CommentTk( $input["value"], $da, $dmw );
-					break;
-				default:
-					// Looks like data-parsoid can have a 'type' property in some cases
-					// We can change that usage and then throw an exception here
-					$token = &$input;
-			}
-		} elseif ( is_array( $input ) ) {
-			$token = &$input;
-		} else {
-			$token = $input;
-		}
-
-		if ( is_array( $token ) ) {
-			self::rebuildNestedTokens( $token );
-		} elseif ( $token instanceof Token ) {
-			if ( !empty( $token->attribs ) ) {
-				self::rebuildNestedTokens( $token->attribs );
-			}
-			self::rebuildNestedTokens( $token->dataParsoid );
-		}
-
-		return $token;
+		$codec = new CompatJsonCodec();
+		return $codec->newFromJsonArray( $input, self::hint() );
 	}
 
-	public function fetchExpandedAttrValue( string $key ): ?string {
+	public function fetchExpandedAttrValue( string $key ): ?DocumentFragment {
 		if ( preg_match(
 			'/mw:ExpandedAttrs/', $this->getAttributeV( 'typeof' ) ?? ''
 		) ) {
@@ -384,7 +325,7 @@ abstract class Token implements \JsonSerializable {
 				return null;
 			}
 			foreach ( $dmw->attribs as $attr ) {
-				if ( ( $attr->key['txt'] ?? null ) === $key ) {
+				if ( $attr->getKeyString() === $key ) {
 					return $attr->value['html'] ?? null;
 				}
 			}

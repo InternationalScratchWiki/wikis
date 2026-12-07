@@ -1,21 +1,7 @@
 <?php
 
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @since 1.28
  */
@@ -24,9 +10,9 @@ namespace MediaWiki\Api;
 
 use LogicException;
 use MediaWiki\Context\IContextSource;
-use SearchEngine;
-use SearchEngineConfig;
-use SearchEngineFactory;
+use MediaWiki\Search\SearchEngine;
+use MediaWiki\Search\SearchEngineConfig;
+use MediaWiki\Search\SearchEngineFactory;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
 
@@ -36,16 +22,15 @@ use Wikimedia\ParamValidator\TypeDef\IntegerDef;
  */
 trait SearchApi {
 
-	private SearchEngineConfig $searchEngineConfig;
-	private SearchEngineFactory $searchEngineFactory;
+	private ?SearchEngineConfig $searchEngineConfig = null;
+	private ?SearchEngineFactory $searchEngineFactory = null;
 
 	private function checkDependenciesSet() {
 		// Since this is a trait, we can't have a constructor where the services
 		// that we need are injected. Instead, the api modules that use this trait
 		// are responsible for setting them (since api modules *can* have services
 		// injected). Double check that the api module did indeed set them
-		// @phan-suppress-next-line PhanRedundantCondition Phan trusts the type hints too much
-		if ( !isset( $this->searchEngineConfig ) || !isset( $this->searchEngineFactory ) ) {
+		if ( $this->searchEngineConfig === null || $this->searchEngineFactory === null ) {
 			throw new LogicException(
 				'SearchApi requires both a SearchEngineConfig and SearchEngineFactory to be set'
 			);

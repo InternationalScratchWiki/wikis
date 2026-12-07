@@ -5,31 +5,19 @@
  * Copyright © 2002, 2004 Brooke Vibber <bvibber@wikimedia.org>
  * https://www.mediawiki.org/
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\Logging;
 
 use MediaWiki\Context\RequestContext;
 use MediaWiki\Language\Language;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
+use MediaWiki\Skin\Skin;
 use MediaWiki\SpecialPage\SpecialPage;
-use MediaWiki\StubObject\StubUserLang;
 use MediaWiki\Title\Title;
 use MediaWiki\User\User;
 use MediaWiki\User\UserIdentity;
@@ -104,12 +92,14 @@ class LogPage {
 	 * @return int The log_id of the inserted log entry
 	 */
 	protected function saveContent() {
-		$logRestrictions = MediaWikiServices::getInstance()->getMainConfig()->get( MainConfigNames::LogRestrictions );
-
-		$dbw = MediaWikiServices::getInstance()->getConnectionProvider()->getPrimaryDatabase();
+		$services = MediaWikiServices::getInstance();
+		$logRestrictions = $services->getMainConfig()->get( MainConfigNames::LogRestrictions );
+		$recentChangeStore = $services->getRecentChangeStore();
+		$recentChangeRCFeedNotifier = $services->getRecentChangeRCFeedNotifier();
+		$dbw = $services->getConnectionProvider()->getPrimaryDatabase();
 
 		$now = wfTimestampNow();
-		$actorId = MediaWikiServices::getInstance()->getActorNormalization()
+		$actorId = $services->getActorNormalization()
 			->acquireActorId( $this->performer, $dbw );
 		$data = [
 			'log_type' => $this->type,
@@ -121,7 +111,7 @@ class LogPage {
 			'log_page' => $this->target->getArticleID(),
 			'log_params' => $this->params
 		];
-		$data += MediaWikiServices::getInstance()->getCommentStore()->insert(
+		$data += $services->getCommentStore()->insert(
 			$dbw,
 			'log_comment',
 			$this->comment
@@ -132,30 +122,30 @@ class LogPage {
 			->caller( __METHOD__ )->execute();
 		$newId = $dbw->insertId();
 
-		# And update recentchanges
+		// Don't add private logs to RC or send them to UDP
+		if ( isset( $logRestrictions[$this->type] ) && $logRestrictions[$this->type] != '*' ) {
+			return $newId;
+		}
+
 		if ( $this->updateRecentChanges ) {
 			$titleObj = SpecialPage::getTitleFor( 'Log', $this->type );
 
-			RecentChange::notifyLog(
+			$recentChange = $recentChangeStore->createLogRecentChange(
 				$now, $titleObj, $this->performer, $this->getRcComment(), '',
 				$this->type, $this->action, $this->target, $this->comment,
 				$this->params, $newId, $this->getRcCommentIRC()
 			);
+			$recentChangeStore->insertRecentChange( $recentChange );
 		} elseif ( $this->sendToUDP ) {
-			# Don't send private logs to UDP
-			if ( isset( $logRestrictions[$this->type] ) && $logRestrictions[$this->type] != '*' ) {
-				return $newId;
-			}
-
 			// Notify external application via UDP.
 			// We send this to IRC but do not want to add it the RC table.
 			$titleObj = SpecialPage::getTitleFor( 'Log', $this->type );
-			$rc = RecentChange::newLogEntry(
+			$recentChange = $recentChangeStore->createLogRecentChange(
 				$now, $titleObj, $this->performer, $this->getRcComment(), '',
 				$this->type, $this->action, $this->target, $this->comment,
 				$this->params, $newId, $this->getRcCommentIRC()
 			);
-			$rc->notifyRCFeeds();
+			$recentChangeRCFeedNotifier->notifyRCFeeds( $recentChange );
 		}
 
 		return $newId;
@@ -246,7 +236,6 @@ class LogPage {
 	public static function actionText( $type, $action, $title = null, $skin = null,
 		$params = [], $filterWikilinks = false
 	) {
-		global $wgLang;
 		$config = MediaWikiServices::getInstance()->getMainConfig();
 		$key = "$type/$action";
 
@@ -264,10 +253,7 @@ class LogPage {
 			$langObj = MediaWikiServices::getInstance()->getContentLanguage();
 			$langObjOrNull = null;
 		} else {
-			// TODO Is $skin->getLanguage() safe here?
-			StubUserLang::unstub( $wgLang );
-			$langObj = $wgLang;
-			$langObjOrNull = $wgLang;
+			$langObj = $langObjOrNull = $skin->getLanguage();
 		}
 		if ( $title === null ) {
 			$rv = wfMessage( $message )->inLanguage( $langObj )->escaped();
@@ -384,37 +370,15 @@ class LogPage {
 	}
 
 	/**
-	 * Add relations to log_search table
-	 *
-	 * @param string $field
-	 * @param array $values
-	 * @param int $logid
-	 * @return bool
-	 */
-	public function addRelations( $field, $values, $logid ) {
-		if ( !strlen( $field ) || !$values ) {
-			return false;
-		}
-		$insert = MediaWikiServices::getInstance()->getConnectionProvider()->getPrimaryDatabase()
-			->newInsertQueryBuilder()
-			->insertInto( 'log_search' )
-			->ignore();
-		foreach ( $values as $value ) {
-			$insert->row( [ 'ls_field' => $field, 'ls_value' => $value, 'ls_log_id' => $logid ] );
-		}
-		$insert->caller( __METHOD__ )->execute();
-
-		return true;
-	}
-
-	/**
 	 * Create a blob from a parameter array
 	 *
 	 * @param array $params
 	 * @return string
 	 */
 	public static function makeParamBlob( $params ) {
-		return implode( "\n", $params );
+		$params = array_values( $params );
+		$params['_legacy_'] = true;
+		return LogEntryBase::makeParamBlob( $params );
 	}
 
 	/**
@@ -481,3 +445,6 @@ class LogPage {
 		return $restriction !== '' && $restriction !== '*';
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( LogPage::class, 'LogPage' );

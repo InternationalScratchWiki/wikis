@@ -1,25 +1,7 @@
 <?php
-
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Content
- *
- * @author Art Baltai
  */
 
 namespace MediaWiki\Content;
@@ -27,40 +9,25 @@ namespace MediaWiki\Content;
 use InvalidArgumentException;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
-use MWUnknownContentModelException;
 use Psr\Log\LoggerInterface;
 use Wikimedia\ObjectFactory\ObjectFactory;
 
 /**
- * Class ContentHandlerFactory
- * @package MediaWiki\Content
- * @ingroup Content
  * @since 1.35
+ * @ingroup Content
+ * @author Art Baltai
  */
 final class ContentHandlerFactory implements IContentHandlerFactory {
-
-	/**
-	 * @var string[]|callable[]
-	 */
-	private $handlerSpecs;
 
 	/**
 	 * @var ContentHandler[] Registry of ContentHandler instances by model id
 	 */
 	private $handlersByModel = [];
-
-	/** @var ObjectFactory */
-	private $objectFactory;
-
-	/** @var HookRunner */
-	private $hookRunner;
-
-	/** @var LoggerInterface */
-	private $logger;
+	private readonly HookRunner $hookRunner;
 
 	/**
 	 * @since 1.35
-	 * @internal Use @see MediaWikiServices::getContentHandlerFactory
+	 * @internal Please use MediaWikiServices::getContentHandlerFactory instead
 	 *
 	 * @param string[]|callable[] $handlerSpecs An associative array mapping each known
 	 *   content model to the ObjectFactory spec used to construct its ContentHandler.
@@ -70,22 +37,19 @@ final class ContentHandlerFactory implements IContentHandlerFactory {
 	 * @param LoggerInterface $logger
 	 */
 	public function __construct(
-		array $handlerSpecs,
-		ObjectFactory $objectFactory,
+		private array $handlerSpecs,
+		private readonly ObjectFactory $objectFactory,
 		HookContainer $hookContainer,
-		LoggerInterface $logger
+		private readonly LoggerInterface $logger,
 	) {
-		$this->handlerSpecs = $handlerSpecs;
-		$this->objectFactory = $objectFactory;
 		$this->hookRunner = new HookRunner( $hookContainer );
-		$this->logger = $logger;
 	}
 
 	/**
 	 * @param string $modelID
 	 *
 	 * @return ContentHandler
-	 * @throws MWUnknownContentModelException If no handler is known for the model ID.
+	 * @throws UnknownContentModelException If no handler is known for the model ID.
 	 */
 	public function getContentHandler( string $modelID ): ContentHandler {
 		if ( empty( $this->handlersByModel[$modelID] ) ) {
@@ -106,7 +70,6 @@ final class ContentHandlerFactory implements IContentHandlerFactory {
 	 * @param callable|string $handlerSpec
 	 *
 	 * @internal
-	 *
 	 */
 	public function defineContentHandler( string $modelID, $handlerSpec ): void {
 		if ( !is_callable( $handlerSpec ) && !is_string( $handlerSpec ) ) {
@@ -152,11 +115,6 @@ final class ContentHandlerFactory implements IContentHandlerFactory {
 		return array_keys( $formats );
 	}
 
-	/**
-	 * @param string $modelID
-	 *
-	 * @return bool
-	 */
 	public function isDefinedModel( string $modelID ): bool {
 		return in_array( $modelID, $this->getContentModels(), true );
 	}
@@ -169,7 +127,7 @@ final class ContentHandlerFactory implements IContentHandlerFactory {
 	 *
 	 * @return ContentHandler The ContentHandler singleton for handling the model given by the ID.
 	 *
-	 * @throws MWUnknownContentModelException If no handler is known for the model ID.
+	 * @throws UnknownContentModelException If no handler is known for the model ID.
 	 */
 	private function createForModelID( string $modelID ): ContentHandler {
 		$handlerSpec = $this->handlerSpecs[$modelID] ?? null;
@@ -182,13 +140,13 @@ final class ContentHandlerFactory implements IContentHandlerFactory {
 
 	/**
 	 * @param string $modelID
-	 * @param ContentHandler $contentHandler
+	 * @param ContentHandler|null $contentHandler
 	 *
-	 * @throws MWUnknownContentModelException
+	 * @throws UnknownContentModelException
 	 */
 	private function validateContentHandler( string $modelID, $contentHandler ): void {
 		if ( $contentHandler === null ) {
-			throw new MWUnknownContentModelException( $modelID );
+			throw new UnknownContentModelException( $modelID );
 		}
 
 		if ( !is_object( $contentHandler ) ) {
@@ -210,7 +168,7 @@ final class ContentHandlerFactory implements IContentHandlerFactory {
 	 * @param callable|string $handlerSpec
 	 *
 	 * @return ContentHandler
-	 * @throws MWUnknownContentModelException
+	 * @throws UnknownContentModelException
 	 */
 	private function createContentHandlerFromHandlerSpec(
 		string $modelID, $handlerSpec
@@ -237,11 +195,10 @@ final class ContentHandlerFactory implements IContentHandlerFactory {
 	 * @param string $modelID
 	 *
 	 * @return ContentHandler
-	 * @throws MWUnknownContentModelException
+	 * @throws UnknownContentModelException
 	 */
 	private function createContentHandlerFromHook( string $modelID ): ContentHandler {
 		$contentHandler = null;
-		// @phan-suppress-next-line PhanTypeMismatchArgument Type mismatch on pass-by-ref args
 		$this->hookRunner->onContentHandlerForModelID( $modelID, $contentHandler );
 		$this->validateContentHandler( $modelID, $contentHandler );
 

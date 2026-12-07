@@ -26,6 +26,8 @@ class SiteConfig extends ApiSiteConfig {
 	/** @var array overrides parent-class server info */
 	private $serverData;
 
+	private array $wt2htmlLimitOverrides = [];
+
 	/** @var array overrides parent-class info */
 	public $allowedExternalImagePrefixes = [ '' ];
 
@@ -40,6 +42,18 @@ class SiteConfig extends ApiSiteConfig {
 
 	/** @var LoggerInterface */
 	public $suppressLogger;
+
+	/**
+	 * If set, generate Parsoid v3 parser function output for all parser
+	 * functions, not just for the output of PFragmentHandlers.
+	 *
+	 * Individual parser tests can change this using:
+	 * ```
+	 * !!config
+	 * wgParsoidExperimentalParserFunctionOutput=true
+	 * ```
+	 */
+	public bool $v3pf;
 
 	/** @var string|false */
 	private $externalLinkTarget = false;
@@ -63,7 +77,12 @@ class SiteConfig extends ApiSiteConfig {
 		$this->suppressLogger->pushHandler( $filterHandler );
 	}
 
-	public function reset() {
+	/** @inheritDoc */
+	protected function getCustomSiteConfigFileName(): string {
+		return ParserHook::getParserTestConfigFileName();
+	}
+
+	public function reset(): void {
 		parent::reset();
 
 		// adjust config to match that used for PHP tests
@@ -107,14 +126,16 @@ class SiteConfig extends ApiSiteConfig {
 		// Reset other values to defaults
 		$this->responsiveReferences = [ 'enabled' => true, 'threshold' => 10 ];
 		$this->disableSubpagesForNS( 0 );
-		$this->unregisterParserTestExtension( new StyleTag() );
-		$this->unregisterParserTestExtension( new RawHTML() );
-		$this->unregisterParserTestExtension( new ParserHook() );
-		$this->unregisterParserTestExtension( new DummyAnnotation() );
-		$this->unregisterParserTestExtension( new I18nTag() );
 		$this->thumbsize = null;
 		$this->externalLinkTarget = false;
 		$this->noFollowConfig = null;
+		$this->v3pf = false;
+
+		// reset wt2htmlLimit overrides
+		foreach ( $this->wt2htmlLimitOverrides as $limitName => $limitValue ) {
+			$this->wt2htmlLimits[$limitName] = $limitValue;
+		}
+		$this->wt2htmlLimitOverrides = [];
 	}
 
 	private function deleteNamespace( string $name ): void {
@@ -204,16 +225,12 @@ class SiteConfig extends ApiSiteConfig {
 
 	/** @inheritDoc */
 	public function getMWConfigValue( string $key ) {
-		switch ( $key ) {
-			case 'CiteResponsiveReferences':
-				return $this->responsiveReferences['enabled'];
-
-			case 'CiteResponsiveReferencesThreshold':
-				return $this->responsiveReferences['threshold'];
-
-			default:
-				return null;
-		}
+		return match ( $key ) {
+			'CiteResponsiveReferences' => $this->responsiveReferences['enabled'],
+			'CiteResponsiveReferencesThreshold' => $this->responsiveReferences['threshold'],
+			'ParsoidExperimentalParserFunctionOutput' => $this->v3pf,
+			default => null
+		};
 	}
 
 	public function setInterwikiMagic( bool $val ): void {
@@ -256,44 +273,14 @@ class SiteConfig extends ApiSiteConfig {
 
 	/**
 	 * Register an extension for use in parser tests
-	 * @param ExtensionModule $ext
+	 * @param class-string<ExtensionModule> $extClass
+	 * @return callable():void a cleanup function to unregister this extension
 	 */
-	public function registerParserTestExtension( ExtensionModule $ext ): void {
-		$this->getExtConfig(); // ensure $this->extConfig is initialized
-		$this->processExtensionModule( $ext );
-	}
-
-	/**
-	 * Unregister a previously registered extension.
-	 * @param ExtensionModule $ext
-	 */
-	private function unregisterParserTestExtension( ExtensionModule $ext ): void {
-		$extConfig = $ext->getConfig();
-		$name = $extConfig['name'];
-
-		$this->getExtConfig(); // ensure $this->extConfig is initialized
-		foreach ( ( $extConfig['tags'] ?? [] ) as $tagConfig ) {
-			$lowerTagName = mb_strtolower( $tagConfig['name'] );
-			unset( $this->extConfig['allTags'][$lowerTagName] );
-			unset( $this->extConfig['parsoidExtTags'][$lowerTagName] );
-		}
-
-		foreach ( ( $extConfig['annotations'] ?? [] ) as $annotationTag ) {
-			$lowerTagName = mb_strtolower( $annotationTag );
-			unset( $this->extConfig['allTags'][$lowerTagName] );
-			unset( $this->extConfig['annotationTags'][$lowerTagName] );
-		}
-
-		if ( isset( $extConfig['domProcessors'] ) ) {
-			unset( $this->extConfig['domProcessors'][$name] );
-		}
-
-		/*
-		 * FIXME: Unsetting contentmodels is also tricky with the current
-		 * state tracked during registration. We will have to reprocess all
-		 * extensions or maintain a linked list of applicable extensions
-		 * for every content model
-		 */
+	public function registerParserTestExtension( string $extClass ): callable {
+		$extId = $this->registerExtensionModule( $extClass );
+		return function () use ( $extId ): void {
+			$this->unregisterExtensionModule( $extId );
+		};
 	}
 
 	/**
@@ -325,8 +312,26 @@ class SiteConfig extends ApiSiteConfig {
 	 */
 	public function getNoFollowConfig(): array {
 		if ( $this->noFollowConfig === null ) {
-			$this->noFollowConfig = parent::getNoFollowConfig();
+			// Defaults for parser tests (not API values)
+			$this->noFollowConfig = [
+				'nofollow' => true,
+				'nsexceptions' => [],
+				'domainexceptions' => [ 'mediawiki.org' ],
+			];
 		}
 		return $this->noFollowConfig;
+	}
+
+	/**
+	 * Override for set limits for testing purposes
+	 * @param string $limitName overridden limit
+	 * @param int $newLimit new limit
+	 * @return void
+	 */
+	public function setWt2htmlLimit( string $limitName, int $newLimit ): void {
+		if ( !isset( $this->wt2htmlLimitOverrides[$limitName] ) ) {
+			$this->wt2htmlLimitOverrides[$limitName] = $this->wt2htmlLimits[$limitName];
+		}
+		$this->wt2htmlLimits[$limitName] = $newLimit;
 	}
 }

@@ -17,9 +17,9 @@
 			"NGC 54",
 			"Paloi Sciurala",
 			"Strainu",
+			"Vellion Eagle",
 			"WebSourceContentRO",
-			"Wintereu",
-			"Vellion Eagle"
+			"Wintereu"
 		]
 	},
 	"preferences": "Preferințe",
@@ -92,7 +92,7 @@
 	"prefs-help-email": "Adresa de e-mail este opțională, dar este necesară pentru recuperarea parolei în cazul în care o uitați.",
 	"prefs-help-email-required": "Adresa de e-mail este necesară.",
 	"prefs-help-email-others": "Puteți de asemenea permite altora să vă contacteze prin intermediul paginii dumneavoastră de utilizator fără a vă divulga identitatea.",
-	"tog-requireemail": "Trimite e-mail-uri de resetare a parolei doar atunci când sunt furnizate atât adresa de e-mail cât și numele de utilizator.",
+	"tog-requireemail": "Trimite e-mail-uri de resetare a parolei doar atunci când sunt furnizate atât adresa de e-mail cât și numele de utilizator",
 	"prefs-help-requireemail": "Acest lucru îmbunătățește intimitatea și ajută la prevenirea mesajelor nesolicitate.",
 	"noemailprefs": "Nu a fost specificată o adresă de email, următoarele nu vor funcționa.",
 	"emailnotauthenticated": "Adresa dumneavoastră de e-mail nu este autentificată încă. Niciun e-mail nu va fi trimis pentru niciuna din întrebuințările următoare.",
@@ -212,6 +212,8 @@
 	"rcfilters-watchlist-preference-label": "Folosește versiunea fără JavaScript",
 	"rcfilters-watchlist-preference-help": "Încarcă [[{{#special:Watchlist}}|lista de pagini urmărite]] fără căutare cu filtre sau evidențierea sintaxei.",
 	"prefs-changeswatchlist": "Schimbări afișate",
+	"tog-watchstar-expiry": "Perioada de timp implicită în lista de urmărire pentru paginile adăugate manual:",
+	"tog-watch-expiry": "Perioada de timp implicită:",
 	"tog-watchlisthideminor": "Ascunde modificările minore din lista de pagini urmărite",
 	"tog-watchlisthidebots": "Ascunde modificările roboților din lista de pagini urmărite",
 	"tog-watchlisthideown": "Ascunde modificările mele din lista de pagini urmărite",
@@ -239,6 +241,7 @@
 	"search-thumbnail-extra-namespaces-label": "Afișează miniaturi ale imaginilor la Special:Căutare pe desktop",
 	"search-thumbnail-extra-namespaces-message": "Afișează miniaturi pentru {{PLURAL:$2|spațiul|spațiile}} de nume $1 în pagina {{#special:search}}",
 	"prefs-advancedsearchoptions": "Opțiuni avansate",
+	"prefs-misc": "Parametri diverși",
 	"prefs-reset-intro": "Poți folosi această pagină pentru a reseta preferințele la valorile implicite.\nAcțiunea nu este reversibilă.",
 	"prefs-reset-confirm": "Da, aș vrea resetarea preferințelor mele.",
 	"restoreprefs": "Restaurează toate setările implicite (în toate secțiunile)"

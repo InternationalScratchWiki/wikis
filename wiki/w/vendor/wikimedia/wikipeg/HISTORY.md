@@ -1,5 +1,55 @@
 # Release History
 
+## 6.1.1 (2026-02-14)
+* Update tests from (unsupported) jasmine-node to jasmine 6.0.0.
+
+## 6.1.0 (2026-02-13)
+* Add 'labeled expression parameter' which allows parameterizing a rule
+  by the (string) value of a labeled expression.  This is particularly
+  useful for parsing matched syntax elements, like XML tags.
+* Add the ability to assert that a parameter has a specific value.
+  Previously assertions were limited to truthy/falsey.
+* Add `optimizePureActions` option to the PEG compiler which enables an
+  optimization to skip execution of rule action blocks whose values
+  are never used.  A new `[pure]` rule attribute can enable or disable
+  this optimization on an individual rule.  For example,
+  `[pure=false]` ensures execution of that rule's action block(s) on a
+  successful match, even if the rule result is discarded.
+
+## 6.0.0 (2025-08-14)
+* Bump minimum required PHP version to 8.1
+* Zero-or-more or one-or-more repetitions of character classes are now
+  optimized using a regular expression match of multiple characters,
+  which can greatly increase performance.
+* Simple rules (character classes, repetitions of character classes)
+  are now inlined by default, which can reduce the memory used by the
+  backtracking cache and increase performance.
+* Backtracking out of a failed rule will now erase the effects on rule
+  reference variables, in the same way that it restores the value of
+  non-reference parser rule variables.
+* Bug fix to default array creation for sequence rules
+* New options to PEG compiler: `allowLoops`, `commonLang`,
+  `noInlining`, `allowUselessChoice`, and `noAlwaysMatch`.
+* Remove unnecessary failure-reporting checks (T224086)
+* Remove failure checks on rules which always match
+* Implemented Unicode Simple Case Folding algorithm for
+  case-insensitive matches, and the `caselessRestrict`
+  option to modify this for ASCII ranges.
+* Optimize match failure where it is possible to determine that a
+  match is impossible by looking only at the first character of the
+  match.
+* Add picked operator (`@`).
+* Add rule attributes: [name], [inline], [cache], [empty], [unreachable]
+* Deprecate old `rule "name" = ...` syntax for named rules in favor of
+  `rule [name="name"] = ...`.
+
+## 5.0.0 (2025-04-28)
+* Improve function and property documentation
+* Mark some DefaultTracer methods as protected
+* PHP dependency updates (mediawiki-codesniffer, php-parallel-lint, minus-x,
+  phpunit, mediawiki-phan-config)
+* JS dependency updates (eslint, requirejs, cross-spawn)
+
 ## 4.0.2 (2025-04-28)
 * Same as 4.0.0
 
@@ -9,8 +59,8 @@
 ## 4.0.0 (2024-03-04)
 * Use a class instead of an assoc array for cache entry
 * Switch phan to special library mode
-* PHP dependency updates (eslint, mediawiki-codesniffer, mediawiki-phan-config, phpunit)
-* JS dependency updates (word-wrap)
+* PHP dependency updates (mediawiki-codesniffer, mediawiki-phan-config, phpunit)
+* JS dependency updates (eslint, word-wrap)
 
 ## 3.0.0 (2022-11-10)
 * Drop class aliases for old \WikiPEG namespace.

@@ -1,31 +1,19 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
 use MediaWiki\Language\LanguageCode;
-use MediaWiki\Languages\LanguageConverterFactory;
-use MediaWiki\Languages\LanguageFactory;
-use MediaWiki\Languages\LanguageFallback;
-use MediaWiki\Languages\LanguageNameUtils;
+use MediaWiki\Language\LanguageConverterFactory;
+use MediaWiki\Language\LanguageFactory;
+use MediaWiki\Language\LanguageFallback;
+use MediaWiki\Language\LanguageFallbackMode;
+use MediaWiki\Language\LanguageNameUtils;
 use MediaWiki\Message\Message;
+use Wikimedia\Message\ListType;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
 
@@ -47,24 +35,15 @@ class ApiQueryLanguageinfo extends ApiQueryBase {
 	 */
 	private const MAX_EXECUTE_SECONDS = 3;
 
-	private LanguageFactory $languageFactory;
-	private LanguageNameUtils $languageNameUtils;
-	private LanguageFallback $languageFallback;
-	private LanguageConverterFactory $languageConverterFactory;
-
 	public function __construct(
 		ApiQuery $queryModule,
 		string $moduleName,
-		LanguageFactory $languageFactory,
-		LanguageNameUtils $languageNameUtils,
-		LanguageFallback $languageFallback,
-		LanguageConverterFactory $languageConverterFactory
+		private readonly LanguageFactory $languageFactory,
+		private readonly LanguageNameUtils $languageNameUtils,
+		private readonly LanguageFallback $languageFallback,
+		private readonly LanguageConverterFactory $languageConverterFactory,
 	) {
 		parent::__construct( $queryModule, $moduleName, 'li' );
-		$this->languageFactory = $languageFactory;
-		$this->languageNameUtils = $languageNameUtils;
-		$this->languageFallback = $languageFallback;
-		$this->languageConverterFactory = $languageConverterFactory;
 	}
 
 	public function execute() {
@@ -80,6 +59,11 @@ class ApiQueryLanguageinfo extends ApiQueryBase {
 		$includeVariantnames = isset( $props['variantnames'] );
 		$includeFallbacks = isset( $props['fallbacks'] );
 		$includeVariants = isset( $props['variants'] );
+		$includeDigitTransforms = isset( $props['digittransforms'] );
+		$includeDigitGroupingPattern = isset( $props['digitgroupingpattern'] );
+		$includeMinimumGroupingDigits = isset( $props['minimumgroupingdigits'] );
+		$includeNamespaceNames = isset( $props['namespacenames'] );
+		$includeNamespaceAliases = isset( $props['namespacealiases'] );
 
 		$targetLanguageCode = $this->getLanguage()->getCode();
 		$include = LanguageNameUtils::ALL;
@@ -108,7 +92,7 @@ class ApiQueryLanguageinfo extends ApiQueryBase {
 				$this->addWarning( [
 					'apiwarn-unrecognizedvalues',
 					$this->encodeParamName( 'code' ),
-					Message::listParam( $unrecognizedCodes, 'comma' ),
+					Message::listParam( $unrecognizedCodes, ListType::COMMA ),
 					count( $unrecognizedCodes ),
 				] );
 			}
@@ -175,7 +159,7 @@ class ApiQueryLanguageinfo extends ApiQueryBase {
 				$fallbacks = $this->languageFallback->getAll(
 					$languageCode,
 					// allow users to distinguish between implicit and explicit 'en' fallbacks
-					LanguageFallback::STRICT
+					LanguageFallbackMode::STRICT
 				);
 				ApiResult::setIndexedTagName( $fallbacks, 'fb' );
 				$info['fallbacks'] = $fallbacks;
@@ -198,6 +182,36 @@ class ApiQueryLanguageinfo extends ApiQueryBase {
 				}
 			}
 
+			if ( $includeDigitTransforms ) {
+				$language = $this->languageFactory->getLanguage( $languageCode );
+				$digittransforms = $language->digitTransformTable();
+				if ( !$digittransforms ) {
+					$digittransforms = [];
+				}
+				ApiResult::setIndexedTagName( $digittransforms, 'dig' );
+				$info['digittransforms'] = $digittransforms;
+			}
+
+			if ( $includeDigitGroupingPattern ) {
+				$language = $this->languageFactory->getLanguage( $languageCode );
+				$info['digitgroupingpattern'] = $language->digitGroupingPattern() ?? '#,##0.###';
+			}
+
+			if ( $includeMinimumGroupingDigits ) {
+				$language = $this->languageFactory->getLanguage( $languageCode );
+				$info['minimumgroupingdigits'] = $language->minimumGroupingDigits();
+			}
+
+			if ( $includeNamespaceNames ) {
+				$language = $this->languageFactory->getLanguage( $languageCode );
+				$info['namespacenames'] = $language->getNamespaces();
+			}
+
+			if ( $includeNamespaceAliases ) {
+				$language = $this->languageFactory->getLanguage( $languageCode );
+				$info['namespacealiases'] = $language->getNamespaceAliases();
+			}
+
 			$fit = $result->addValue( $rootPath, $languageCode, $info );
 			if ( !$fit ) {
 				$this->setContinueEnumParameter( 'continue', $languageCode );
@@ -206,10 +220,12 @@ class ApiQueryLanguageinfo extends ApiQueryBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		return 'public';
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'prop' => [
@@ -224,6 +240,11 @@ class ApiQueryLanguageinfo extends ApiQueryBase {
 					'variantnames',
 					'fallbacks',
 					'variants',
+					'digittransforms',
+					'digitgroupingpattern',
+					'minimumgroupingdigits',
+					'namespacenames',
+					'namespacealiases',
 				],
 				self::PARAM_HELP_MSG_PER_VALUE => [],
 			],
@@ -237,6 +258,7 @@ class ApiQueryLanguageinfo extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		$pathUrl = 'action=' . $this->getQuery()->getModuleName() .
 			'&meta=' . $this->getModuleName();

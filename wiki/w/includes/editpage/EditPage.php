@@ -1,65 +1,43 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\EditPage;
 
-use Article;
 use BadMethodCallException;
-use CategoryPage;
-use ErrorPageError;
-use LogPage;
-use ManualLogEntry;
+use MediaWiki\Actions\WatchAction;
 use MediaWiki\Auth\AuthManager;
-use MediaWiki\Block\BlockErrorFormatter;
-use MediaWiki\Cache\LinkBatchFactory;
 use MediaWiki\CommentStore\CommentStore;
-use MediaWiki\CommentStore\CommentStoreComment;
 use MediaWiki\Config\Config;
 use MediaWiki\Content\Content;
 use MediaWiki\Content\ContentHandler;
+use MediaWiki\Content\ContentSerializationException;
 use MediaWiki\Content\IContentHandlerFactory;
-use MediaWiki\Content\TextContent;
+use MediaWiki\Content\UnknownContentModelException;
+use MediaWiki\Content\UnsupportedContentFormatException;
 use MediaWiki\Context\DerivativeContext;
 use MediaWiki\Context\IContextSource;
-use MediaWiki\Debug\DeprecationHelper;
-use MediaWiki\Deferred\DeferredUpdates;
 use MediaWiki\EditPage\Constraint\AccidentalRecreationConstraint;
-use MediaWiki\EditPage\Constraint\ChangeTagsConstraint;
-use MediaWiki\EditPage\Constraint\ContentModelChangeConstraint;
+use MediaWiki\EditPage\Constraint\AuthorizationConstraint;
 use MediaWiki\EditPage\Constraint\DefaultTextConstraint;
 use MediaWiki\EditPage\Constraint\EditConstraintFactory;
 use MediaWiki\EditPage\Constraint\EditConstraintRunner;
-use MediaWiki\EditPage\Constraint\EditFilterMergedContentHookConstraint;
 use MediaWiki\EditPage\Constraint\ExistingSectionEditConstraint;
-use MediaWiki\EditPage\Constraint\IEditConstraint;
-use MediaWiki\EditPage\Constraint\ImageRedirectConstraint;
-use MediaWiki\EditPage\Constraint\MissingCommentConstraint;
 use MediaWiki\EditPage\Constraint\NewSectionMissingSubjectConstraint;
-use MediaWiki\EditPage\Constraint\PageSizeConstraint;
-use MediaWiki\EditPage\Constraint\SelfRedirectConstraint;
+use MediaWiki\EditPage\Constraint\RedirectConstraint;
+use MediaWiki\EditPage\Constraint\RevisionDeletedConstraint;
 use MediaWiki\EditPage\Constraint\SpamRegexConstraint;
-use MediaWiki\EditPage\Constraint\UnicodeConstraint;
-use MediaWiki\EditPage\Constraint\UserBlockConstraint;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Exception\PermissionsError;
+use MediaWiki\Exception\ReadOnlyError;
+use MediaWiki\Exception\ThrottledError;
+use MediaWiki\Exception\UserBlockedError;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\HookContainer\ProtectedHookAccessorTrait;
 use MediaWiki\Html\Html;
+use MediaWiki\Language\MessageLocalizer;
 use MediaWiki\Language\RawMessage;
 use MediaWiki\Linker\Linker;
 use MediaWiki\Linker\LinkRenderer;
@@ -67,59 +45,67 @@ use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
+use MediaWiki\Page\Article;
+use MediaWiki\Page\CategoryPage;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Page\PageReference;
-use MediaWiki\Page\RedirectLookup;
-use MediaWiki\Page\WikiPageFactory;
+use MediaWiki\Page\WikiPage;
+use MediaWiki\PageEdit\PageEditFactory;
+use MediaWiki\PageEdit\PageEditInputs;
+use MediaWiki\PageEdit\PageEditStatus;
+use MediaWiki\Parser\Parser;
 use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Parser\ParserOutput;
+use MediaWiki\Parser\ParserOutputLinkTypes;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Permissions\PermissionManager;
 use MediaWiki\Permissions\PermissionStatus;
 use MediaWiki\Permissions\RestrictionStore;
+use MediaWiki\Request\DerivativeRequest;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\RevisionStore;
 use MediaWiki\Revision\RevisionStoreRecord;
 use MediaWiki\Revision\SlotRecord;
+use MediaWiki\Session\SessionManager;
+use MediaWiki\ShadowPage\ShadowPageLoader;
+use MediaWiki\Skin\Skin;
 use MediaWiki\Status\Status;
-use MediaWiki\Storage\EditResult;
 use MediaWiki\Title\Title;
+use MediaWiki\Title\TitleValue;
 use MediaWiki\User\ExternalUserNames;
 use MediaWiki\User\Options\UserOptionsLookup;
+use MediaWiki\User\Registration\UserRegistrationLookup;
 use MediaWiki\User\TempUser\CreateStatus;
 use MediaWiki\User\TempUser\TempUserCreator;
 use MediaWiki\User\User;
+use MediaWiki\User\UserEditTracker;
 use MediaWiki\User\UserFactory;
 use MediaWiki\User\UserIdentity;
-use MediaWiki\User\UserNameUtils;
+use MediaWiki\User\UserIdentityUtils;
+use MediaWiki\Watchlist\WatchedItem;
 use MediaWiki\Watchlist\WatchedItemStoreInterface;
+use MediaWiki\Watchlist\WatchlistLabelStore;
 use MediaWiki\Watchlist\WatchlistManager;
-use MessageLocalizer;
-use MWContentSerializationException;
-use MWException;
-use MWUnknownContentModelException;
+use MediaWiki\Widget\MenuTagMultiselectWidget;
 use OOUI;
 use OOUI\ButtonWidget;
 use OOUI\CheckboxInputWidget;
+use OOUI\CheckboxMultiselectInputWidget;
 use OOUI\DropdownInputWidget;
 use OOUI\FieldLayout;
-use PermissionsError;
-use ReadOnlyError;
-use RecentChange;
 use RuntimeException;
-use Skin;
-use stdClass;
-use ThrottledError;
-use UserBlockedError;
-use WatchAction;
+use StatusValue;
 use Wikimedia\Assert\Assert;
+use Wikimedia\HtmlArmor\HtmlArmor;
+use Wikimedia\Message\MessageSpecifier;
 use Wikimedia\Message\MessageValue;
 use Wikimedia\ParamValidator\TypeDef\ExpiryDef;
+use Wikimedia\Parsoid\Parsoid;
 use Wikimedia\Rdbms\IConnectionProvider;
-use Wikimedia\Rdbms\IDBAccessObject;
-use Wikimedia\Rdbms\SelectQueryBuilder;
-use WikiPage;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * The HTML user interface for page editing.
@@ -130,7 +116,7 @@ use WikiPage;
  * EditPage cares about two distinct titles:
  * - $this->mContextTitle is the page that forms submit to, links point to,
  *   redirects go to, etc.
- * - $this->mTitle (as well as $mArticle) is the page in the database that is
+ * - $this->page->getTitle() (as well as $mArticle) is the page in the database that is
  *   actually being edited.
  *
  * These are usually the same, but they are now allowed to be different.
@@ -145,13 +131,13 @@ use WikiPage;
  */
 #[\AllowDynamicProperties]
 class EditPage implements IEditObject {
-	use DeprecationHelper;
 	use ProtectedHookAccessorTrait;
+	use DataStashTrait;
 
 	/**
 	 * Used for Unicode support checks
 	 */
-	public const UNICODE_CHECK = UnicodeConstraint::VALID_UNICODE;
+	public const UNICODE_CHECK = 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ';
 
 	/**
 	 * HTML id and name for the beginning of the edit form.
@@ -190,31 +176,17 @@ class EditPage implements IEditObject {
 	/** @var WikiPage */
 	private $page;
 
-	/**
-	 * @var Title
-	 */
-	private $mTitle;
-
 	/** @var null|Title */
 	private $mContextTitle = null;
 
-	/**
-	 * @deprecated since 1.38 for public usage; no replacement
-	 * @var string
-	 */
-	public $action = 'submit';
-
-	/** @var bool Whether an edit conflict needs to be resolved. Detected based on whether
+	/** Whether an edit conflict needs to be resolved. Detected based on whether
 	 * $editRevId is different than the latest revision. When a conflict has successfully
 	 * been resolved by a 3-way-merge, this field is set to false.
 	 */
-	public $isConflict = false;
+	public bool $isConflict = false;
 
-	/** @var bool New page or new section */
-	private $isNew = false;
-
-	/** @var bool */
-	private $deletedSinceEdit;
+	/** New page or new section */
+	private bool $isNew = false;
 
 	/** @var string */
 	public $formtype;
@@ -225,113 +197,83 @@ class EditPage implements IEditObject {
 	 */
 	public $firsttime;
 
-	/** @var stdClass|null */
-	private $lastDelete;
+	/** Whether stashed data was retrieved to populate the values of the current request */
+	private bool $stashedDataRetrieved = false;
 
-	/** @var bool */
-	private $mTokenOk = false;
+	private bool $mTokenOk = false;
 
-	/** @var bool */
-	private $mTriedSave = false;
+	private bool $mTriedSave = false;
 
-	/** @var bool */
-	private $incompleteForm = false;
+	private bool $incompleteForm = false;
 
-	/** @var bool */
-	private $tooBig = false;
+	private bool $missingSummary = false;
 
-	/** @var bool */
-	private $missingComment = false;
+	private bool $allowBlankSummary = false;
 
-	/** @var bool */
-	private $missingSummary = false;
+	private bool $blankArticle = false;
 
-	/** @var bool */
-	private $allowBlankSummary = false;
+	private bool $allowBlankArticle = false;
 
-	/** @var bool */
-	protected $blankArticle = false;
+	/** @var ?Title */
+	private $problematicRedirectTarget = null;
 
-	/** @var bool */
-	private $allowBlankArticle = false;
+	/** @var ?Title */
+	private $allowedProblematicRedirectTarget = null;
 
-	/** @var bool */
-	private $selfRedirect = false;
+	private bool $ignoreProblematicRedirects = false;
 
-	/** @var bool */
-	private $allowSelfRedirect = false;
+	private string $autoSumm = '';
 
-	/** @var string */
-	private $autoSumm = '';
+	private ?ParserOutput $mParserOutput = null;
 
-	/** @var string */
-	private $hookError = '';
-
-	/** @var ParserOutput */
-	private $mParserOutput;
-
-	/**
-	 * @var RevisionRecord|false|null
-	 *
-	 * A RevisionRecord corresponding to $this->editRevId or $this->edittime
-	 */
-	private $mExpectedParentRevision = false;
-
-	/** @var bool */
-	public $mShowSummaryField = true;
+	public bool $mShowSummaryField = true;
 
 	# Form values
 
-	/** @var bool */
-	public $save = false;
+	public bool $save = false;
 
-	/** @var bool */
-	public $preview = false;
+	public bool $preview = false;
 
-	/** @var bool */
-	private $diff = false;
+	private bool $diff = false;
 
-	/** @var bool */
-	private $minoredit = false;
+	private bool $minoredit = false;
 
-	/** @var bool */
-	private $watchthis = false;
+	private bool $watchthis = false;
 
-	/** @var bool Corresponds to $wgWatchlistExpiry */
-	private $watchlistExpiryEnabled;
+	/** Corresponds to $wgWatchlistExpiry */
+	private bool $watchlistExpiryEnabled;
 
-	private WatchedItemStoreInterface $watchedItemStore;
+	/** The expiry time of the watch item, or null if it is not watched temporarily. */
+	private ?string $watchlistExpiry = null;
 
-	/** @var string|null The expiry time of the watch item, or null if it is not watched temporarily. */
-	private $watchlistExpiry;
+	/** Corresponds to $wgEnableWatchlistLabels */
+	private bool $watchlistLabelsEnabled;
 
-	/** @var bool */
-	private $recreate = false;
+	/** @var ?int[] Watchlist label IDs submitted in the form, or null if not submitted */
+	private ?array $watchlistLabels = null;
 
-	/** @var string
-	 * Page content input field.
-	 */
-	public $textbox1 = '';
+	private bool $recreate = false;
 
-	/** @var string */
-	public $textbox2 = '';
-
-	/** @var string */
-	public $summary = '';
+	private bool $ignoreRevisionDeletedWarning = false;
 
 	/**
-	 * @var bool
-	 * If true, hide the summary field.
+	 * Page content input field.
 	 */
-	private $nosummary = false;
+	public string $textbox1 = '';
 
-	/** @var string|null
+	public string $summary = '';
+
+	/** If true, hide the summary field. */
+	private bool $nosummary = false;
+
+	/**
 	 * Timestamp of the latest revision of the page when editing was initiated
 	 * on the client.
 	 */
-	public $edittime = '';
+	public ?string $edittime = '';
 
-	/** @var int|null Revision ID of the latest revision of the page when editing
+	/**
+	 * Revision ID of the latest revision of the page when editing
 	 * was initiated on the client.  This is used to detect and resolve edit
 	 * conflicts.
 	 *
@@ -342,51 +284,43 @@ class EditPage implements IEditObject {
 	 * @see $oldid
 	 * @see getExpectedParentRevision()
 	 */
-	private $editRevId = null;
+	private ?int $editRevId = null;
 
-	/** @var string */
-	public $section = '';
+	public string $section = '';
 
-	/** @var string|null */
-	public $sectiontitle = null;
+	public ?string $sectiontitle = null;
 
-	/** @var string|null */
-	private $newSectionAnchor = null;
-
-	/** @var string|null
+	/**
 	 * Timestamp from the first time the edit form was rendered.
 	 */
-	public $starttime = '';
+	public ?string $starttime = '';
 
-	/** @var int Revision ID the edit is based on, or 0 if it's the current revision.
+	/**
+	 * Revision ID the edit is based on, or 0 if it's the latest revision.
 	 * FIXME: This isn't used in conflict resolution--provide a better
 	 * justification or merge with parentRevId.
 	 * @see $editRevId
 	 */
-	public $oldid = 0;
+	public int $oldid = 0;
 
 	/**
-	 * @var int Revision ID the edit is based on, adjusted when an edit conflict is resolved.
+	 * Revision ID the edit is based on, adjusted when an edit conflict is resolved.
 	 * @see $editRevId
 	 * @see $oldid
 	 * @see getparentRevId()
 	 */
-	private $parentRevId = 0;
+	private int $parentRevId = 0;
 
-	/** @var int|null */
-	private $scrolltop = null;
+	private ?int $scrolltop = null;
 
-	/** @var bool */
-	private $markAsBot = true;
+	private bool $markAsBot = true;
 
-	/** @var string */
-	public $contentModel;
+	public string $contentModel;
 
-	/** @var null|string */
-	public $contentFormat = null;
+	public ?string $contentFormat = null;
 
-	/** @var null|array */
-	private $changeTags = null;
+	/** @var string[] */
+	private array $changeTags = [];
 
 	# Placeholders for text injection by hooks (must be HTML)
 	# extensions should take care to _append_ to the present value
@@ -408,59 +342,55 @@ class EditPage implements IEditObject {
 	/** @var string */
 	public $previewTextAfterContent = '';
 
-	/** @var bool should be set to true whenever an article was successfully altered. */
-	public $didSave = false;
-	/** @var int */
-	public $undidRev = 0;
-	/** @var int */
-	private $undoAfter = 0;
+	/** Should be set to true whenever an article was successfully altered. */
+	public bool $didSave = false;
+	public int $undidRev = 0;
+	private int $undoAfter = 0;
 
-	/** @var bool */
-	public $suppressIntro = false;
+	public bool $suppressIntro = false;
 
-	/** @var bool */
-	private $edit;
-
-	/** @var int|false */
-	private $contentLength = false;
+	private int|false $contentLength = false;
 
 	/**
-	 * @var bool Set in ApiEditPage, based on ContentHandler::allowsDirectApiEditing
+	 * Set in ApiEditPage, based on ContentHandler::allowsDirectApiEditing
 	 */
-	private $enableApiEditOverride = false;
+	private bool $enableApiEditOverride = false;
 
-	/**
-	 * @var IContextSource
-	 */
-	protected $context;
+	protected DerivativeContext $context;
 
-	/**
-	 * @var bool Whether an old revision is edited
-	 */
-	private $isOldRev = false;
+	/** Whether an old revision is edited */
+	private bool $isOldRev = false;
 
-	/**
-	 * @var string|null What the user submitted in the 'wpUnicodeCheck' field
-	 */
-	private $unicodeCheck;
+	/** What the user submitted in the 'wpUnicodeCheck' field */
+	private string $unicodeCheck = '';
 
 	/** @var callable|null */
 	private $editConflictHelperFactory = null;
 	private ?TextConflictHelper $editConflictHelper = null;
 
-	private IContentHandlerFactory $contentHandlerFactory;
-	private PermissionManager $permManager;
-	private RevisionStore $revisionStore;
-	private WikiPageFactory $wikiPageFactory;
-	private WatchlistManager $watchlistManager;
-	private UserNameUtils $userNameUtils;
-	private RedirectLookup $redirectLookup;
-	private UserOptionsLookup $userOptionsLookup;
-	private TempUserCreator $tempUserCreator;
-	private UserFactory $userFactory;
-	private IConnectionProvider $connectionProvider;
-	private BlockErrorFormatter $blockErrorFormatter;
 	private AuthManager $authManager;
+	private EditConstraintFactory $constraintFactory;
+	private IContentHandlerFactory $contentHandlerFactory;
+	private IConnectionProvider $dbProvider;
+	private LinkBatchFactory $linkBatchFactory;
+	private LinkRenderer $linkRenderer;
+	private PageEditFactory $pageEditFactory;
+	private PageEditingHelper $pageEditingHelper;
+	private PermissionManager $permManager;
+	private RestrictionStore $restrictionStore;
+	private RevisionStore $revisionStore;
+	private SessionManager $sessionManager;
+	private ShadowPageLoader $shadowPageLoader;
+	private TempUserCreator $tempUserCreator;
+	private TextboxBuilder $textboxBuilder;
+	private UserEditTracker $userEditTracker;
+	private UserFactory $userFactory;
+	private UserIdentityUtils $userIdentityUtils;
+	private UserOptionsLookup $userOptionsLookup;
+	private UserRegistrationLookup $userRegistrationLookup;
+	private WatchedItemStoreInterface $watchedItemStore;
+	private WatchlistLabelStore $watchlistLabelStore;
+	private WatchlistManager $watchlistManager;
 
 	/** @var User|null */
 	private $placeholderTempUser;
@@ -471,22 +401,20 @@ class EditPage implements IEditObject {
 	/** @var User|null */
 	private $savedTempUser;
 
-	/** @var bool Whether temp user creation will be attempted */
-	private $tempUserCreateActive = false;
+	/** Whether temp user creation will be attempted */
+	private bool $tempUserCreateActive = false;
 
-	/** @var string|null If a temp user name was acquired, this is the name */
-	private $tempUserName;
+	/** If a temp user name was acquired, this is the name */
+	private ?string $tempUserName = null;
 
-	/** @var bool Whether temp user creation was successful */
-	private $tempUserCreateDone = false;
+	/** Whether temp user creation was successful */
+	private bool $tempUserCreateDone = false;
 
-	/** @var bool Whether temp username acquisition failed (false indicates no failure or not attempted) */
-	private $unableToAcquireTempName = false;
+	/** Whether temp username acquisition failed (false indicates no failure or not attempted) */
+	private bool $unableToAcquireTempName = false;
 
-	private LinkRenderer $linkRenderer;
-	private LinkBatchFactory $linkBatchFactory;
-	private RestrictionStore $restrictionStore;
-	private CommentStore $commentStore;
+	/** Whether reauthentication is required for saving the edit (operation name, or null) */
+	private ?string $reauthRequired = null;
 
 	/**
 	 * @stable to call
@@ -495,7 +423,6 @@ class EditPage implements IEditObject {
 	public function __construct( Article $article ) {
 		$this->mArticle = $article;
 		$this->page = $article->getPage(); // model object
-		$this->mTitle = $article->getTitle();
 
 		// Make sure the local context is in sync with other member variables.
 		// Particularly make sure everything is using the same WikiPage instance.
@@ -504,38 +431,41 @@ class EditPage implements IEditObject {
 		// facility in WikiPage::prepareContentForEdit.
 		$this->context = new DerivativeContext( $article->getContext() );
 		$this->context->setWikiPage( $this->page );
-		$this->context->setTitle( $this->mTitle );
-
-		$this->contentModel = $this->mTitle->getContentModel();
 
 		$services = MediaWikiServices::getInstance();
+		$this->authManager = $services->getAuthManager();
+		$this->constraintFactory = $services->getService( '_EditConstraintFactory' );
 		$this->contentHandlerFactory = $services->getContentHandlerFactory();
+		$this->dbProvider = $services->getConnectionProvider();
+		$this->linkBatchFactory = $services->getLinkBatchFactory();
+		$this->linkRenderer = $services->getLinkRenderer();
+		$this->pageEditFactory = $services->getService( '_PageEditFactory' );
+		$this->pageEditingHelper = $services->getService( '_PageEditingHelper' );
+		$this->permManager = $services->getPermissionManager();
+		$this->restrictionStore = $services->getRestrictionStore();
+		$this->revisionStore = $services->getRevisionStore();
+		$this->sessionManager = $services->getSessionManager();
+		$this->shadowPageLoader = $services->getShadowPageLoader();
+		$this->tempUserCreator = $services->getTempUserCreator();
+		$this->textboxBuilder = $services->getTextboxBuilder();
+		$this->userEditTracker = $services->getUserEditTracker();
+		$this->userFactory = $services->getUserFactory();
+		$this->userIdentityUtils = $services->getUserIdentityUtils();
+		$this->userOptionsLookup = $services->getUserOptionsLookup();
+		$this->userRegistrationLookup = $services->getUserRegistrationLookup();
+		$this->watchedItemStore = $services->getWatchedItemStore();
+		$this->watchlistLabelStore = $services->getWatchlistLabelStore();
+		$this->watchlistManager = $services->getWatchlistManager();
+
+		$this->watchlistExpiryEnabled = $this->getContext()->getConfig() instanceof Config
+			&& $this->getContext()->getConfig()->get( MainConfigNames::WatchlistExpiry );
+		$this->watchlistLabelsEnabled = $this->getContext()->getConfig() instanceof Config
+			&& $this->getContext()->getConfig()->get( MainConfigNames::EnableWatchlistLabels );
+
+		$this->contentModel = $this->getTitle()->getContentModel();
 		$this->contentFormat = $this->contentHandlerFactory
 			->getContentHandler( $this->contentModel )
 			->getDefaultFormat();
-		$this->permManager = $services->getPermissionManager();
-		$this->revisionStore = $services->getRevisionStore();
-		$this->watchlistExpiryEnabled = $this->getContext()->getConfig() instanceof Config
-			&& $this->getContext()->getConfig()->get( MainConfigNames::WatchlistExpiry );
-		$this->watchedItemStore = $services->getWatchedItemStore();
-		$this->wikiPageFactory = $services->getWikiPageFactory();
-		$this->watchlistManager = $services->getWatchlistManager();
-		$this->userNameUtils = $services->getUserNameUtils();
-		$this->redirectLookup = $services->getRedirectLookup();
-		$this->userOptionsLookup = $services->getUserOptionsLookup();
-		$this->tempUserCreator = $services->getTempUserCreator();
-		$this->userFactory = $services->getUserFactory();
-		$this->linkRenderer = $services->getLinkRenderer();
-		$this->linkBatchFactory = $services->getLinkBatchFactory();
-		$this->restrictionStore = $services->getRestrictionStore();
-		$this->commentStore = $services->getCommentStore();
-		$this->connectionProvider = $services->getConnectionProvider();
-		$this->blockErrorFormatter = $services->getFormatterFactory()
-			->getBlockErrorFormatter( $this->context );
-		$this->authManager = $services->getAuthManager();
-
-		// XXX: Restore this deprecation as soon as TwoColConflict is fixed (T305028)
-		// $this->deprecatePublicProperty( 'textbox2', '1.38', __CLASS__ );
 	}
 
 	/**
@@ -558,7 +488,7 @@ class EditPage implements IEditObject {
 	 * @return Title
 	 */
 	public function getTitle() {
-		return $this->mTitle;
+		return $this->page->getTitle();
 	}
 
 	/**
@@ -581,26 +511,26 @@ class EditPage implements IEditObject {
 	}
 
 	/**
-	 * Returns if the given content model is editable.
-	 *
-	 * @param string $modelId The ID of the content model to test. Use CONTENT_MODEL_XXX constants.
-	 * @return bool
-	 * @throws MWUnknownContentModelException If $modelId has no known handler
-	 */
-	private function isSupportedContentModel( string $modelId ): bool {
-		return $this->enableApiEditOverride === true ||
-			$this->contentHandlerFactory->getContentHandler( $modelId )->supportsDirectEditing();
-	}
-
-	/**
 	 * Allow editing of content that supports API direct editing, but not general
 	 * direct editing. Set to false by default.
 	 * @internal Must only be used by ApiEditPage
-	 *
-	 * @param bool $enableOverride
 	 */
-	public function setApiEditOverride( $enableOverride ) {
+	public function setApiEditOverride( bool $enableOverride ): void {
 		$this->enableApiEditOverride = $enableOverride;
+	}
+
+	/**
+	 * Overriden for DataStashTrait
+	 */
+	protected function handleRetrievedData( array $data ): void {
+		$data = array_diff_key(
+			$data,
+			// Unset wpEditToken and wpSave, as we only want to show a diff for this request.
+			[ 'wpEditToken' => true, 'wpSave' => true ]
+		);
+		$data['wpDiff'] = '1';
+		$request = new DerivativeRequest( $this->context->getRequest(), $data );
+		$this->context->setRequest( $request );
 	}
 
 	/**
@@ -622,14 +552,18 @@ class EditPage implements IEditObject {
 
 		wfDebug( __METHOD__ . ": enter" );
 
-		$request = $this->context->getRequest();
 		// If they used redlink=1 and the page exists, redirect to the main article
-		if ( $request->getBool( 'redlink' ) && $this->mTitle->exists() ) {
-			$this->context->getOutput()->redirect( $this->mTitle->getFullURL() );
+		if ( $this->context->getRequest()->getBool( 'redlink' ) && $this->page->exists() ) {
+			$this->context->getOutput()->redirect( $this->getTitle()->getFullURL() );
 			return;
 		}
 
-		$this->importFormData( $request );
+		// check for stashed form data for post-submit reauths, set
+		// EditPage request context if data exists, prior to importFormData
+		$this->setStashKey( self::EDITFORM_ID . ':' . $this->getTitle()->getPrefixedDBkey() );
+		$this->stashedDataRetrieved = $this->retrieveStashedData();
+		$this->importFormData();
+
 		$this->firsttime = false;
 
 		$readOnlyMode = MediaWikiServices::getInstance()->getReadOnlyMode();
@@ -663,26 +597,27 @@ class EditPage implements IEditObject {
 		$status = $this->getEditPermissionStatus(
 			$this->save ? PermissionManager::RIGOR_SECURE : PermissionManager::RIGOR_FULL
 		);
-		if ( !$status->isGood() ) {
+		if ( !$status->isGood() && $this->formtype !== 'save' ) {
 			wfDebug( __METHOD__ . ": User can't edit" );
 
 			$user = $this->context->getUser();
 			if ( $user->getBlock() && !$readOnlyMode->isReadOnly() ) {
 				// Auto-block user's IP if the account was "hard" blocked
-				DeferredUpdates::addCallableUpdate( static function () use ( $user ) {
-					$user->spreadAnyEditBlock();
-				} );
+				$user->scheduleSpreadBlock();
 			}
 			$this->displayPermissionStatus( $status );
 
 			return;
 		}
 
+		$this->reauthRequired = $status->getReauthOperation();
+		$checkedReauthOps = $status->getCheckedReauthOperations();
+
 		$revRecord = $this->mArticle->fetchRevisionRecord();
 		// Disallow editing revisions with content models different from the current one
 		// Undo edits being an exception in order to allow reverting content model changes.
 		$revContentModel = $revRecord ?
-			$revRecord->getSlot( SlotRecord::MAIN, RevisionRecord::RAW )->getModel() :
+			$revRecord->getMainContentModel() :
 			false;
 		if ( $revContentModel && $revContentModel !== $this->contentModel ) {
 			$prevRevRecord = null;
@@ -695,9 +630,7 @@ class EditPage implements IEditObject {
 					null;
 
 				$prevContentModel = $prevRevRecord ?
-					$prevRevRecord
-						->getSlot( SlotRecord::MAIN, RevisionRecord::RAW )
-						->getModel() :
+					$prevRevRecord->getMainContentModel() :
 					'';
 			}
 
@@ -725,8 +658,35 @@ class EditPage implements IEditObject {
 		# in the back door with a hand-edited submission URL.
 
 		if ( $this->formtype === 'save' ) {
+			$this->setStashKey( self::EDITFORM_ID . ':' . $this->getTitle()->getPrefixedDBkey() );
+
+			if ( $this->reauthRequired !== null ) {
+				// reauth at the attempted post/form save, stash user-submitted data
+				$queryParams = $this->stashDataOnPost();
+				$this->doReauthRedirect( $status, $queryParams );
+			}
+
+			$this->destroyStashedData();
+
+			// we need to check this again here, for other potential issues, since
+			// we're not checking formtype == save for the same validation above
+			if ( !$status->isGood() ) {
+				wfDebug( __METHOD__ . ": User can't edit" );
+				$user = $this->context->getUser();
+				if ( $user->getBlock() && !$readOnlyMode->isReadOnly() ) {
+					// Auto-block user's IP if the account was "hard" blocked
+					$user->scheduleSpreadBlock();
+				}
+				$this->displayPermissionStatus( $status );
+				return;
+			}
+
 			$resultDetails = null;
 			$status = $this->attemptSave( $resultDetails );
+			if ( !( $status instanceof PageEditStatus ) ) {
+				// Hooks and subclasses can cause attemptSave to return a normal Status, so cast it if necessary
+				$status = PageEditStatus::cast( $status );
+			}
 			if ( !$this->handleStatus( $status, $resultDetails ) ) {
 				return;
 			}
@@ -739,13 +699,13 @@ class EditPage implements IEditObject {
 				return;
 			}
 
-			if ( $this->mTitle->getArticleID() ) {
+			if ( $this->page->getId() ) {
 				$this->getHookRunner()->onEditFormInitialText( $this );
 			}
 		}
 
 		// If we're displaying an old revision, and there are differences between it and the
-		// current revision outside the main slot, then we can't allow the old revision to be
+		// latest revision outside the main slot, then we can't allow the old revision to be
 		// editable, as what would happen to the non-main-slot data if someone saves the old
 		// revision is undefined.
 		// When this is the case, display a read-only version of the page instead, with a link
@@ -757,14 +717,15 @@ class EditPage implements IEditObject {
 			&& ( WikiPage::hasDifferencesOutsideMainSlot(
 					$revRecord,
 					$curRevisionRecord
-				) || !$this->isSupportedContentModel(
+				) || !$this->pageEditingHelper->isSupportedContentModel(
 					$revRecord->getSlot(
 						SlotRecord::MAIN,
 						RevisionRecord::RAW
-					)->getModel()
+					)->getModel(),
+					$this->enableApiEditOverride
 				) )
 		) {
-			$restoreLink = $this->mTitle->getFullURL(
+			$restoreLink = $this->getTitle()->getFullURL(
 				[
 					'action' => 'mcrrestore',
 					'restore' => $revRecord->getId(),
@@ -779,6 +740,18 @@ class EditPage implements IEditObject {
 			);
 			return;
 		}
+
+		// Attach AuthPopup whenever the edit action is reauth-gated on this
+		// wiki, even if the user's reauthentication is currently valid — it
+		// may expire while they sit on the form (T430197). The client uses
+		// wgReauthCurrentlyRequired to decide whether to open the popup
+		// immediately on submit or to verify with the server first.
+		$reauthOperation = $this->reauthRequired ?? ( $checkedReauthOps[0] ?? null );
+		$this->enableReauthPopup(
+			'mediawiki.editPage.reauthPopup',
+			$reauthOperation,
+			$this->reauthRequired !== null
+		);
 
 		$this->showEditForm();
 	}
@@ -798,6 +771,40 @@ class EditPage implements IEditObject {
 			return Status::newGood();
 		}
 		$user = $this->context->getUser();
+
+		// Log out any user using an expired temporary account, so that we can give them a new temporary account.
+		// As described in T389485, we need to do this because the maintenance script to expire temporary accounts
+		// may fail to run or not be configured to run.
+		if ( $user->isTemp() ) {
+			$expireAfterDays = $this->tempUserCreator->getExpireAfterDays();
+			if ( $expireAfterDays ) {
+				$expirationCutoff = (int)ConvertibleTimestamp::now( TS::UNIX ) - ( 86_400 * $expireAfterDays );
+
+				// If the user was created before the expiration cutoff, then log them out, expire any other existing
+				// sessions, and revoke any access to the account that may exist.
+				// If no registration is set then do nothing, as if registration date system is broken it would
+				// cause a new temporary account for each edit.
+				$firstUserRegistration = $this->userRegistrationLookup->getFirstRegistration( $user );
+				if (
+					$firstUserRegistration &&
+					ConvertibleTimestamp::convert( TS::UNIX, $firstUserRegistration ) < $expirationCutoff
+				) {
+					// Log the user out of the expired temporary account.
+					$user->logout();
+
+					// Clear any stashed temporary account name (if any is set), as we want a new name for the user.
+					$session = $this->context->getRequest()->getSession();
+					$session->set( 'TempUser:name', null );
+					$session->save();
+
+					// Invalidate any sessions for the expired temporary account
+					$this->sessionManager->invalidateSessionsForUser(
+						$this->userFactory->newFromUserIdentity( $user )
+					);
+				}
+			}
+		}
+
 		if ( $this->tempUserCreator->shouldAutoCreate( $user, 'edit' ) ) {
 			if ( $doAcquire ) {
 				$name = $this->tempUserCreator->acquireAndStashName(
@@ -820,19 +827,18 @@ class EditPage implements IEditObject {
 	/**
 	 * If automatic user creation is enabled, create the user.
 	 *
-	 * This is a helper for internalAttemptSavePrivate().
+	 * This is a helper for internalAttemptSave().
 	 *
 	 * If the edit is a null edit, the user will not be created.
-	 *
-	 * @return Status
 	 */
 	private function createTempUser(): Status {
 		if ( !$this->tempUserCreateActive ) {
 			return Status::newGood();
 		}
+		$request = $this->context->getRequest();
 		$status = $this->tempUserCreator->create(
 			$this->tempUserName,
-			$this->context->getRequest()
+			$request
 		);
 		if ( $status->isOK() ) {
 			$this->placeholderTempUser = null;
@@ -841,6 +847,13 @@ class EditPage implements IEditObject {
 			$this->authManager->setRequestContextUserFromSessionUser();
 			$this->tempUserCreateDone = true;
 		}
+		LoggerFactory::getInstance( 'authevents' )->info(
+			'Temporary account creation attempt: {user}',
+			[
+				'user' => $this->tempUserName,
+				'success' => $status->isOK(),
+			] + $request->getSecurityLogContext( $status->isOK() ? $status->getUser() : null )
+		);
 		return $status;
 	}
 
@@ -852,8 +865,6 @@ class EditPage implements IEditObject {
 	 * are unsuitable for anything that uses or exposes the name, like
 	 * throttling. The only thing a placeholder user is good for is fooling the
 	 * permissions system into allowing edits by anons.
-	 *
-	 * @return Authority
 	 */
 	private function getAuthority(): Authority {
 		return $this->getUserForPermissions();
@@ -880,16 +891,14 @@ class EditPage implements IEditObject {
 	/**
 	 * Get the user for preview or PST purposes. During the temporary user
 	 * creation flow this may be an unsaved temporary user.
-	 *
-	 * @return User
 	 */
-	private function getUserForPreview() {
+	private function getUserForPreview(): UserIdentity {
 		if ( $this->savedTempUser ) {
 			return $this->savedTempUser;
 		} elseif ( $this->unsavedTempUser ) {
 			return $this->unsavedTempUser;
 		} elseif ( $this->firsttime && $this->placeholderTempUser ) {
-			// Mostly a GET request and no temp user was aquired,
+			// Mostly a GET request and no temp user was acquired,
 			// but needed for pst or content transform for preview,
 			// fallback to a placeholder for this situation (T330943)
 			return $this->placeholderTempUser;
@@ -904,10 +913,8 @@ class EditPage implements IEditObject {
 	/**
 	 * Get the user suitable for permanent attribution in the database. This
 	 * asserts that an anonymous user won't be used in IP masking mode.
-	 *
-	 * @return User
 	 */
-	private function getUserForSave() {
+	private function getUserForSave(): UserIdentity {
 		if ( $this->savedTempUser ) {
 			return $this->savedTempUser;
 		} elseif ( $this->tempUserCreateActive ) {
@@ -927,7 +934,7 @@ class EditPage implements IEditObject {
 		return $this->permManager->getPermissionStatus(
 			'edit',
 			$user,
-			$this->mTitle,
+			$this->getTitle(),
 			$rigor
 		);
 	}
@@ -949,19 +956,17 @@ class EditPage implements IEditObject {
 			// The edit page was reached via a red link.
 			// Redirect to the article page and let them click the edit tab if
 			// they really want a permission error.
-			$out->redirect( $this->mTitle->getFullURL() );
+			$out->redirect( $this->getTitle()->getFullURL() );
 			return;
 		}
 
 		$content = $this->getContentObject();
 
-		// Use the normal message if there's nothing to display
-		// We used to only do this if $this->firsttime was truthy, and there was no content
-		// or the content was empty, but sometimes there was no content even if it not the
-		// first time, we can't use displayViewSourcePage if there is no content (T281400)
-		if ( !$content || ( $this->firsttime && $content->isEmpty() ) ) {
-			$action = $this->mTitle->exists() ? 'edit' :
-				( $this->mTitle->isTalkPage() ? 'createtalk' : 'createpage' );
+		// Use the normal message if there's nothing to display:
+		// page or section does not exist (T249978), and the user isn't in the middle of an edit
+		if ( !$content || ( $this->firsttime && !$this->page->exists() && $content->isEmpty() ) ) {
+			$action = $this->page->exists() ? 'edit' :
+				( $this->getTitle()->isTalkPage() ? 'createtalk' : 'createpage' );
 			throw new PermissionsError( $action, $status );
 		}
 
@@ -1001,11 +1006,14 @@ class EditPage implements IEditObject {
 			$text = $this->textbox1;
 			$out->addWikiMsg( 'viewyourtext' );
 		} else {
+			// Convert the content to editable text, or serialize using the default format if the content model is not
+			// supported (e.g. for an old revision with a different model)
 			try {
-				$text = $this->toEditText( $content );
-			} catch ( MWException $e ) {
-				# Serialize using the default format if the content model is not supported
-				# (e.g. for an old revision with a different model)
+				$text = $this->pageEditingHelper->toEditText(
+					$content, $this->contentFormat, $this->enableApiEditOverride
+				) ?? $content->serialize();
+			} catch ( UnsupportedContentFormatException ) {
+				// T419883: If the content format isn't supported, Content::serialize throws an exception
 				$text = $content->serialize();
 			}
 			$out->addWikiMsg( 'viewsourcetext' );
@@ -1020,8 +1028,8 @@ class EditPage implements IEditObject {
 		$out->addModules( 'mediawiki.action.edit.collapsibleFooter' );
 
 		$out->addHTML( $this->editFormTextBottom );
-		if ( $this->mTitle->exists() ) {
-			$out->returnToMain( null, $this->mTitle );
+		if ( $this->page->exists() ) {
+			$out->returnToMain( null, $this->page );
 		}
 	}
 
@@ -1040,23 +1048,24 @@ class EditPage implements IEditObject {
 			// security reasons
 			return false;
 		}
-		if ( $request->getVal( 'preview' ) === 'yes' ) {
+		$preview = $request->getRawVal( 'preview' );
+		if ( $preview === 'yes' ) {
 			// Explicit override from request
 			return true;
-		} elseif ( $request->getVal( 'preview' ) === 'no' ) {
+		} elseif ( $preview === 'no' ) {
 			// Explicit override from request
 			return false;
 		} elseif ( $this->section === 'new' ) {
 			// Nothing *to* preview for new sections
 			return false;
-		} elseif ( ( $request->getCheck( 'preload' ) || $this->mTitle->exists() )
+		} elseif ( ( $request->getCheck( 'preload' ) || $this->page->exists() )
 			&& $this->userOptionsLookup->getOption( $this->context->getUser(), 'previewonfirst' )
 		) {
 			// Standard preference behavior
 			return true;
-		} elseif ( !$this->mTitle->exists()
-			&& isset( $previewOnOpenNamespaces[$this->mTitle->getNamespace()] )
-			&& $previewOnOpenNamespaces[$this->mTitle->getNamespace()]
+		} elseif ( !$this->page->exists()
+			&& isset( $previewOnOpenNamespaces[$this->page->getNamespace()] )
+			&& $previewOnOpenNamespaces[$this->page->getNamespace()]
 		) {
 			// Categories are special
 			return true;
@@ -1067,7 +1076,7 @@ class EditPage implements IEditObject {
 
 	/**
 	 * Section editing is supported when the page content model allows
-	 * section edit and we are editing current revision.
+	 * section edit and we are editing latest revision.
 	 *
 	 * @return bool True if this edit page supports sections, false otherwise.
 	 */
@@ -1076,7 +1085,7 @@ class EditPage implements IEditObject {
 
 		// $currentRev is null for non-existing pages, use the page default content model.
 		$revContentModel = $currentRev
-			? $currentRev->getSlot( SlotRecord::MAIN, RevisionRecord::RAW )->getModel()
+			? $currentRev->getMainContentModel()
 			: $this->page->getContentModel();
 
 		return (
@@ -1087,20 +1096,25 @@ class EditPage implements IEditObject {
 
 	/**
 	 * This function collects the form data and uses it to populate various member variables.
-	 * @param WebRequest &$request
+	 * @param WebRequest|null $request Supplying this parameter is deprecated since 1.47.
 	 * @throws ErrorPageError
 	 */
-	public function importFormData( &$request ) {
+	public function importFormData( $request = null ) {
+		if ( $request !== null ) {
+			wfDeprecated( __METHOD__ . ' with non-null $request', '1.47' );
+		}
+		$request ??= $this->getContext()->getRequest();
+
 		# Section edit can come from either the form or a link
 		$this->section = $request->getVal( 'wpSection', $request->getVal( 'section', '' ) );
 
-		if ( $this->section !== null && $this->section !== '' && !$this->isSectionEditSupported() ) {
+		if ( $this->section !== '' && !$this->isSectionEditSupported() ) {
 			throw new ErrorPageError( 'sectioneditnotsupported-title', 'sectioneditnotsupported-text' );
 		}
 
-		$this->isNew = !$this->mTitle->exists() || $this->section === 'new';
+		$this->isNew = !$this->page->exists() || $this->section === 'new';
 
-		if ( $request->wasPosted() ) {
+		if ( $request->wasPosted() || $this->stashedDataRetrieved ) {
 			$this->importFormDataPosted( $request );
 		} else {
 			# Not a posted form? Start with nothing.
@@ -1111,7 +1125,6 @@ class EditPage implements IEditObject {
 			$this->edittime = '';
 			$this->editRevId = null;
 			$this->starttime = wfTimestampNow();
-			$this->edit = false;
 			$this->preview = false;
 			$this->save = false;
 			$this->diff = false;
@@ -1128,7 +1141,7 @@ class EditPage implements IEditObject {
 			if ( $this->section === 'new' && $request->getCheck( 'preloadtitle' ) ) {
 				$this->sectiontitle = $request->getVal( 'preloadtitle' );
 				$this->setNewSectionSummary();
-			} elseif ( $this->section !== 'new' && $request->getVal( 'summary' ) !== '' ) {
+			} elseif ( $this->section !== 'new' && $request->getRawVal( 'summary' ) !== '' ) {
 				$this->summary = $request->getText( 'summary' );
 				if ( $this->summary !== '' ) {
 					// If a summary has been preset using &summary= we don't want to prompt for
@@ -1143,7 +1156,13 @@ class EditPage implements IEditObject {
 			}
 		}
 
-		$this->oldid = $request->getInt( 'oldid' );
+		if ( $request !== $this->getContext()->getRequest() ) {
+			// TODO Remove this once the $request parameter has been removed from this method
+			$this->oldid = $request->getInt( 'oldid' );
+		} else {
+			// Article::getOldID falls back to the request if no oldid is set
+			$this->oldid = $this->mArticle->getOldID();
+		}
 		$this->parentRevId = $request->getInt( 'parentRevId' );
 
 		$this->markAsBot = $request->getBool( 'bot', true );
@@ -1156,7 +1175,7 @@ class EditPage implements IEditObject {
 
 		try {
 			$handler = $this->contentHandlerFactory->getContentHandler( $this->contentModel );
-		} catch ( MWUnknownContentModelException $e ) {
+		} catch ( UnknownContentModelException ) {
 			throw new ErrorPageError(
 				'editpage-invalidcontentmodel-title',
 				'editpage-invalidcontentmodel-text',
@@ -1179,9 +1198,6 @@ class EditPage implements IEditObject {
 		$this->getHookRunner()->onEditPage__importFormData( $this, $request );
 	}
 
-	/**
-	 * @param WebRequest $request
-	 */
 	private function importFormDataPosted( WebRequest $request ): void {
 		# These fields need to be checked for encoding.
 		# Also remove trailing whitespace, but don't remove _initial_
@@ -1228,7 +1244,6 @@ class EditPage implements IEditObject {
 			$this->sectiontitle = preg_replace( '/^\s*=+\s*(.*?)\s*=+\s*$/', '$1', $this->sectiontitle );
 		}
 
-		// @phan-suppress-next-line PhanSuspiciousValueComparison
 		if ( $this->section === 'new' ) {
 			$this->setNewSectionSummary();
 		}
@@ -1298,38 +1313,39 @@ class EditPage implements IEditObject {
 
 		$this->recreate = $request->getCheck( 'wpRecreate' );
 
-		$user = $this->context->getUser();
+		$this->ignoreRevisionDeletedWarning = $request->getCheck( 'wpIgnoreRevisionDeleted' );
 
 		$this->minoredit = $request->getCheck( 'wpMinoredit' );
 		$this->watchthis = $request->getCheck( 'wpWatchthis' );
-		$expiry = $request->getText( 'wpWatchlistExpiry' );
-		if ( $this->watchlistExpiryEnabled && $expiry !== '' ) {
+		$submittedExpiry = $request->getText( 'wpWatchlistExpiry' );
+		if ( $this->watchlistExpiryEnabled && $submittedExpiry !== '' ) {
 			// This parsing of the user-posted expiry is done for both preview and saving. This
 			// is necessary because ApiEditPage uses preview when it saves (yuck!). Note that it
 			// only works because the unnormalized value is retrieved again below in
 			// getCheckboxesDefinitionForWatchlist().
-			$expiry = ExpiryDef::normalizeExpiry( $expiry, TS_ISO_8601 );
-			if ( $expiry !== false ) {
-				$this->watchlistExpiry = $expiry;
+			$submittedExpiry = ExpiryDef::normalizeExpiry( $submittedExpiry, TS::ISO_8601 );
+			if ( $submittedExpiry !== false ) {
+				$this->watchlistExpiry = $submittedExpiry;
 			}
 		}
-
-		# Don't force edit summaries when a user is editing their own user or talk page
-		if ( ( $this->mTitle->getNamespace() === NS_USER || $this->mTitle->getNamespace() === NS_USER_TALK )
-			&& $this->mTitle->getText() === $user->getName()
-		) {
-			$this->allowBlankSummary = true;
-		} else {
-			$this->allowBlankSummary = $request->getBool( 'wpIgnoreBlankSummary' )
-				|| !$this->userOptionsLookup->getOption( $user, 'forceeditsummary' );
+		if ( $this->watchlistLabelsEnabled ) {
+			$watchlistLabelsSubmitted = $request->getCheck( 'wpWatchlistLabelsSubmitted' );
+			$this->watchlistLabels = $watchlistLabelsSubmitted
+				? $request->getIntArray( 'wpWatchlistLabels', [] )
+				: null;
 		}
 
 		$this->autoSumm = $request->getText( 'wpAutoSummary' );
 
+		$this->allowBlankSummary = $request->getBool( 'wpIgnoreBlankSummary' );
 		$this->allowBlankArticle = $request->getBool( 'wpIgnoreBlankArticle' );
-		$this->allowSelfRedirect = $request->getBool( 'wpIgnoreSelfRedirect' );
+		$allowedProblematicRedirectTargetText = $request->getText( 'wpAllowedProblematicRedirectTarget' );
+		$this->allowedProblematicRedirectTarget = $allowedProblematicRedirectTargetText === ''
+			? null : Title::newFromText( $allowedProblematicRedirectTargetText );
+		$this->ignoreProblematicRedirects = $request->getBool( 'wpIgnoreProblematicRedirects' );
 
 		$changeTags = $request->getVal( 'wpChangeTags' );
+		$changeTagsAfterPreview = $request->getVal( 'wpChangeTagsAfterPreview' );
 		if ( $changeTags === null || $changeTags === '' ) {
 			$this->changeTags = [];
 		} else {
@@ -1339,6 +1355,14 @@ class EditPage implements IEditObject {
 					explode( ',', $changeTags )
 				)
 			);
+		}
+		if ( $changeTagsAfterPreview !== null && $changeTagsAfterPreview !== '' ) {
+			$this->changeTags = array_merge( $this->changeTags, array_filter(
+				array_map(
+					'trim',
+					explode( ',', $changeTagsAfterPreview )
+				)
+			) );
 		}
 	}
 
@@ -1374,14 +1398,14 @@ class EditPage implements IEditObject {
 		}
 
 		if ( !$content ) {
-			$out = $this->context->getOutput();
-			$this->editFormPageTop .= Html::errorBox(
-				$out->parseAsInterface( $this->context->msg( 'missing-revision-content',
-					$this->oldid,
-					Message::plaintextParam( $this->mTitle->getPrefixedText() )
-				) )
-			);
-		} elseif ( !$this->isSupportedContentModel( $content->getModel() ) ) {
+			$this->editFormPageTop .= Html::errorBox( $this->context->msg(
+				'missing-revision-content',
+				$this->oldid,
+				wfEscapeWikiText( $this->getTitle()->getPrefixedText() )
+			)->parse() );
+		} elseif ( !$this->pageEditingHelper->isSupportedContentModel(
+			$content->getModel(), $this->enableApiEditOverride,
+		) ) {
 			$modelMsg = $this->getContext()->msg( 'content-model-' . $content->getModel() );
 			$modelName = $modelMsg->exists() ? $modelMsg->text() : $content->getModel();
 
@@ -1395,8 +1419,10 @@ class EditPage implements IEditObject {
 		}
 
 		try {
-			$this->textbox1 = $this->toEditText( $content );
-		} catch ( MWException ) {
+			$this->textbox1 = $this->pageEditingHelper->toEditText(
+				$content, $this->contentFormat, $this->enableApiEditOverride
+			) ?? $content->serialize();
+		} catch ( UnsupportedContentFormatException ) {
 			// T391524: If the content format isn't supported, Content::serialize throws an exception
 			$this->textbox1 = $content->serialize();
 		}
@@ -1407,10 +1433,10 @@ class EditPage implements IEditObject {
 		if ( $this->userOptionsLookup->getOption( $user, 'watchdefault' ) ) {
 			# Watch all edits
 			$this->watchthis = true;
-		} elseif ( $this->userOptionsLookup->getOption( $user, 'watchcreations' ) && !$this->mTitle->exists() ) {
+		} elseif ( $this->userOptionsLookup->getOption( $user, 'watchcreations' ) && !$this->page->exists() ) {
 			# Watch creations
 			$this->watchthis = true;
-		} elseif ( $this->watchlistManager->isWatched( $user, $this->mTitle ) ) {
+		} elseif ( $this->watchlistManager->isWatched( $user, $this->page ) ) {
 			# Already watched
 			$this->watchthis = true;
 		}
@@ -1420,9 +1446,6 @@ class EditPage implements IEditObject {
 		}
 		if ( !$this->isNew && $this->userOptionsLookup->getOption( $user, 'minordefault' ) ) {
 			$this->minoredit = true;
-		}
-		if ( $this->textbox1 === false ) {
-			return false;
 		}
 		return true;
 	}
@@ -1439,18 +1462,24 @@ class EditPage implements IEditObject {
 		$content = false;
 
 		// For non-existent articles and new sections, use preload text if any.
-		if ( !$this->mTitle->exists() || $this->section === 'new' ) {
+		if ( !$this->page->exists() || $this->section === 'new' ) {
 			$content = $services->getPreloadedContentBuilder()->getPreloadedContent(
-				$this->mTitle->toPageIdentity(),
+				$this->page,
 				$this->context->getUser(),
 				$request->getVal( 'preload' ),
-				$request->getArray( 'preloadparams', [] ),
+				array_filter( $request->getArray( 'preloadparams', [] ), is_string( ... ) ),
 				$request->getVal( 'section' )
 			);
 		// For existing pages, get text based on "undo" or section parameters.
 		} elseif ( $this->section !== '' ) {
 			// Get section edit text (returns $def_text for invalid sections)
-			$orig = $this->getOriginalContent( $this->getAuthority() );
+			$orig = $this->pageEditingHelper->getOriginalContent(
+				$this->getAuthority(),
+				$this->page,
+				$this->mArticle->fetchRevisionRecord(),
+				$this->contentModel,
+				$this->section,
+			);
 			$content = $orig ? $orig->getSection( $this->section ) : null;
 
 			if ( !$content ) {
@@ -1463,8 +1492,8 @@ class EditPage implements IEditObject {
 			if ( $undo > 0 && $undoafter > 0 ) {
 				// The use of getRevisionByTitle() is intentional, as allowing access to
 				// arbitrary revisions on arbitrary pages bypass partial visibility restrictions (T297322).
-				$undorev = $this->revisionStore->getRevisionByTitle( $this->mTitle, $undo );
-				$oldrev = $this->revisionStore->getRevisionByTitle( $this->mTitle, $undoafter );
+				$undorev = $this->revisionStore->getRevisionByTitle( $this->page, $undo );
+				$oldrev = $this->revisionStore->getRevisionByTitle( $this->page, $undoafter );
 				$undoMsg = null;
 
 				# Make sure it's the right page,
@@ -1475,19 +1504,19 @@ class EditPage implements IEditObject {
 					!$oldrev->isDeleted( RevisionRecord::DELETED_TEXT )
 				) {
 					if ( WikiPage::hasDifferencesOutsideMainSlot( $undorev, $oldrev )
-						|| !$this->isSupportedContentModel(
-							$oldrev->getSlot( SlotRecord::MAIN, RevisionRecord::RAW )->getModel()
+						|| !$this->pageEditingHelper->isSupportedContentModel(
+							$oldrev->getMainContentModel(), $this->enableApiEditOverride
 						)
 					) {
 						// Hack for undo while EditPage can't handle multi-slot editing
-						$this->context->getOutput()->redirect( $this->mTitle->getFullURL( [
+						$this->context->getOutput()->redirect( $this->getTitle()->getFullURL( [
 							'action' => 'mcrundo',
 							'undo' => $undo,
 							'undoafter' => $undoafter,
 						] ) );
 						return false;
 					} else {
-						$content = $this->getUndoContent( $undorev, $oldrev, $undoMsg );
+						$content = $this->pageEditingHelper->getUndoContent( $this->page, $undorev, $oldrev, $undoMsg );
 					}
 
 					if ( $undoMsg === null ) {
@@ -1498,7 +1527,7 @@ class EditPage implements IEditObject {
 						);
 						$contentTransformer = $services->getContentTransformer();
 						$newContent = $contentTransformer->preSaveTransform(
-							$content, $this->mTitle, $this->getUserForPreview(), $parserOptions
+							$content, $this->page, $this->getUserForPreview(), $parserOptions
 						);
 
 						if ( $newContent->getModel() !== $oldContent->getModel() ) {
@@ -1527,7 +1556,7 @@ class EditPage implements IEditObject {
 						} else {
 							# Inform the user of our success and set an automatic edit summary
 							$undoMsg = 'success';
-							$this->generateUndoEditSummary( $oldrev, $undo, $undorev, $services );
+							$this->generateUndoEditSummary( $oldrev, $undo, $undorev );
 							$this->undidRev = $undo;
 							$this->undoAfter = $undoafter;
 							$this->formtype = 'diff';
@@ -1543,18 +1572,26 @@ class EditPage implements IEditObject {
 				$out = $this->context->getOutput();
 				// Messages: undo-success, undo-failure, undo-main-slot-only, undo-norev,
 				// undo-nochange.
-				$class = ( $undoMsg === 'success' ? '' : 'error ' ) . "mw-undo-{$undoMsg}";
+				$class = "mw-undo-{$undoMsg}";
+				$html = $this->context->msg( 'undo-' . $undoMsg )->parse();
+				if ( $undoMsg !== 'success' ) {
+					$html = Html::errorBox( $html );
+				}
 				$this->editFormPageTop .= Html::rawElement(
 					'div',
 					[ 'class' => $class ],
-					$out->parseAsInterface(
-						$this->context->msg( 'undo-' . $undoMsg )->plain()
-					)
+					$html
 				);
 			}
 
 			if ( $content === false ) {
-				$content = $this->getOriginalContent( $this->getAuthority() );
+				$content = $this->pageEditingHelper->getOriginalContent(
+					$this->getAuthority(),
+					$this->page,
+					$this->mArticle->fetchRevisionRecord(),
+					$this->contentModel,
+					$this->section,
+				);
 			}
 		}
 
@@ -1565,28 +1602,27 @@ class EditPage implements IEditObject {
 	 * When using the "undo" action, generate a default edit summary and save it
 	 * to $this->summary
 	 *
-	 * @param RevisionRecord|null $oldrev The revision in the URI "undoafter" field
+	 * @param RevisionRecord|null $oldRev The revision in the URI "undoafter" field
 	 * @param int $undo The integer in the URI "undo" field
-	 * @param RevisionRecord|null $undorev The revision in the URI "undo" field
-	 * @param MediaWikiServices $services Service container
-	 * @return void
+	 * @param RevisionRecord|null $undoRev The revision in the URI "undo" field
 	 */
-	private function generateUndoEditSummary( ?RevisionRecord $oldrev, int $undo,
-		?RevisionRecord $undorev, MediaWikiServices $services
-	) {
-		// If we just undid one rev, use an autosummary
-		$firstrev = $this->revisionStore->getNextRevision( $oldrev );
-		if ( $firstrev && $firstrev->getId() == $undo ) {
-			$userText = $undorev->getUser() ?
-				$undorev->getUser()->getName() :
-				'';
-			if ( $userText === '' ) {
+	private function generateUndoEditSummary(
+		?RevisionRecord $oldRev,
+		int $undo,
+		?RevisionRecord $undoRev,
+	): void {
+		// Generate an autosummary
+		$firstRev = $this->revisionStore->getNextRevision( $oldRev );
+		if ( $firstRev && $firstRev->getId() == $undo ) {
+			// Undid just one revision
+			$userText = $undoRev->getUser()?->getName();
+			if ( $userText === null ) {
 				$undoSummary = $this->context->msg(
 					'undo-summary-username-hidden',
 					$undo
 				)->inContentLanguage()->text();
-			// Handle external users (imported revisions)
 			} elseif ( ExternalUserNames::isExternal( $userText ) ) {
+				// Handle external users (imported revisions)
 				$userLinkTitle = ExternalUserNames::getUserLinkTitle( $userText );
 				if ( $userLinkTitle ) {
 					$userLink = $userLinkTitle->getPrefixedText();
@@ -1605,9 +1641,9 @@ class EditPage implements IEditObject {
 				}
 			} else {
 				$undoIsAnon =
-					!$undorev->getUser() ||
-					!$undorev->getUser()->isRegistered();
-				$disableAnonTalk = $services->getMainConfig()->get( MainConfigNames::DisableAnonTalk );
+					!$undoRev->getUser() ||
+					!$undoRev->getUser()->isRegistered();
+				$disableAnonTalk = $this->context->getConfig()->get( MainConfigNames::DisableAnonTalk );
 				$undoMessage = ( $undoIsAnon && $disableAnonTalk ) ?
 					'undo-summary-anon' :
 					'undo-summary';
@@ -1617,84 +1653,29 @@ class EditPage implements IEditObject {
 					$userText
 				)->inContentLanguage()->text();
 			}
-			if ( $this->summary === '' ) {
-				$this->summary = $undoSummary;
-			} else {
-				$this->summary = $undoSummary . $this->context->msg( 'colon-separator' )
-					->inContentLanguage()->text() . $this->summary;
-			}
+		} else {
+			// Undid multiple revisions
+			$firstRevisionId = $firstRev->getId();
+			$lastRevisionId = $undoRev->getId();
+			$revisionCount = $this->revisionStore->countRevisionsBetween(
+				$firstRev->getPageId(),
+				$firstRev,
+				$undoRev,
+				null,
+				[ RevisionStore::INCLUDE_BOTH, RevisionStore::INCLUDE_DELETED_REVISIONS ]
+			);
+			$undoSummary = $this->context->msg( 'undo-summary-multiple' )
+				->numParams( $revisionCount )
+				->params( $firstRevisionId, $lastRevisionId )
+				->inContentLanguage()
+				->text();
 		}
-	}
-
-	/**
-	 * Returns the result of a three-way merge when undoing changes.
-	 *
-	 * @param RevisionRecord $undoRev Newest revision being undone. Corresponds to `undo`
-	 *        URL parameter.
-	 * @param RevisionRecord $oldRev Revision that is being restored. Corresponds to
-	 *        `undoafter` URL parameter.
-	 * @param ?string &$error If false is returned, this will be set to "norev"
-	 *   if the revision failed to load, or "failure" if the content handler
-	 *   failed to merge the required changes.
-	 *
-	 * @return Content|false
-	 */
-	private function getUndoContent( RevisionRecord $undoRev, RevisionRecord $oldRev, &$error ) {
-		$handler = $this->contentHandlerFactory
-			->getContentHandler( $undoRev->getSlot(
-				SlotRecord::MAIN,
-				RevisionRecord::RAW
-			)->getModel() );
-		$currentContent = $this->page->getRevisionRecord()
-			->getContent( SlotRecord::MAIN );
-		$undoContent = $undoRev->getContent( SlotRecord::MAIN );
-		$undoAfterContent = $oldRev->getContent( SlotRecord::MAIN );
-		$undoIsLatest = $this->page->getRevisionRecord()->getId() === $undoRev->getId();
-		if ( $currentContent === null
-			|| $undoContent === null
-			|| $undoAfterContent === null
-		) {
-			$error = 'norev';
-			return false;
+		if ( $this->summary === '' ) {
+			$this->summary = $undoSummary;
+		} else {
+			$this->summary = $undoSummary . $this->context->msg( 'colon-separator' )
+				->inContentLanguage()->text() . $this->summary;
 		}
-
-		$content = $handler->getUndoContent(
-			$currentContent,
-			$undoContent,
-			$undoAfterContent,
-			$undoIsLatest
-		);
-		if ( $content === false ) {
-			$error = 'failure';
-		}
-		return $content;
-	}
-
-	/**
-	 * Get the content of the wanted revision, without section extraction.
-	 *
-	 * The result of this function can be used to compare user's input with
-	 * section replaced in its context (using WikiPage::replaceSectionAtRev())
-	 * to the original text of the edit.
-	 *
-	 * This differs from Article::getContent() that when a missing revision is
-	 * encountered the result will be null and not the
-	 * 'missing-revision' message.
-	 *
-	 * @param Authority $performer to get the revision for
-	 * @return Content|null
-	 */
-	private function getOriginalContent( Authority $performer ): ?Content {
-		if ( $this->section === 'new' ) {
-			return $this->getCurrentContent();
-		}
-		$revRecord = $this->mArticle->fetchRevisionRecord();
-		if ( $revRecord === null ) {
-			return $this->contentHandlerFactory
-				->getContentHandler( $this->contentModel )
-				->makeEmptyContent();
-		}
-		return $revRecord->getContent( SlotRecord::MAIN, RevisionRecord::FOR_THIS_USER, $performer );
 	}
 
 	/**
@@ -1725,19 +1706,7 @@ class EditPage implements IEditObject {
 	 * @return Content
 	 */
 	protected function getCurrentContent() {
-		$revRecord = $this->page->getRevisionRecord();
-		$content = $revRecord ? $revRecord->getContent(
-			SlotRecord::MAIN,
-			RevisionRecord::RAW
-		) : null;
-
-		if ( $content === null ) {
-			return $this->contentHandlerFactory
-				->getContentHandler( $this->contentModel )
-				->makeEmptyContent();
-		}
-
-		return $content;
+		return $this->pageEditingHelper->getCurrentContent( $this->contentModel, $this->page );
 	}
 
 	/**
@@ -1787,22 +1756,19 @@ class EditPage implements IEditObject {
 
 	/**
 	 * Attempt submission
-	 * @param array|false &$resultDetails See docs for $result in internalAttemptSavePrivate @phan-output-reference
+	 * @param array|false &$resultDetails See docs for $result in internalAttemptSave @phan-output-reference
 	 * @throws UserBlockedError|ReadOnlyError|ThrottledError|PermissionsError
-	 * @return Status
+	 * @return StatusValue
 	 */
 	public function attemptSave( &$resultDetails = false ) {
-		// Allow bots to exempt some edits from bot flagging
-		$markAsBot = $this->markAsBot
-			&& $this->getAuthority()->isAllowed( 'bot' );
+		$status = $this->internalAttemptSave( $resultDetails );
+		if ( !$status->isOK() ) {
+			$this->handleFailedConstraint( $status );
+		}
 
-		// Allow trusted users to mark some edits as minor
-		$markAsMinor = $this->minoredit && !$this->isNew
-			&& $this->getAuthority()->isAllowed( 'minoredit' );
-
-		$status = $this->internalAttemptSavePrivate( $resultDetails, $markAsBot, $markAsMinor );
-
-		$this->getHookRunner()->onEditPage__attemptSave_after( $this, $status, $resultDetails );
+		// Status::wrap() takes references to all internal variables, allowing hook handlers to modify
+		// the $status, without changing the hook interface to use the PageEditStatus type.
+		$this->getHookRunner()->onEditPage__attemptSave_after( $this, Status::wrap( $status ), $resultDetails );
 
 		return $status;
 	}
@@ -1821,17 +1787,17 @@ class EditPage implements IEditObject {
 	/**
 	 * Handle status, such as after attempt save
 	 *
-	 * @param Status $status
+	 * @param PageEditStatus $status
 	 * @param array|false $resultDetails
 	 *
 	 * @throws ErrorPageError
 	 * @return bool False, if output is done, true if rest of the form should be displayed
 	 */
-	private function handleStatus( Status $status, $resultDetails ): bool {
+	private function handleStatus( PageEditStatus $status, $resultDetails ): bool {
 		$statusValue = is_int( $status->value ) ? $status->value : 0;
 
 		/**
-		 * @todo FIXME: once the interface for internalAttemptSavePrivate() is made
+		 * @todo FIXME: once the interface for internalAttemptSave() is made
 		 *   nicer, this should use the message in $status
 		 */
 		if ( $statusValue === self::AS_SUCCESS_UPDATE
@@ -1852,30 +1818,21 @@ class EditPage implements IEditObject {
 		$request = $this->context->getRequest();
 		$extraQueryRedirect = $request->getVal( 'wpExtraQueryRedirect' );
 
+		$status->throwErrorIfSet();
+
 		switch ( $statusValue ) {
-			case self::AS_HOOK_ERROR_EXPECTED:
-			case self::AS_CONTENT_TOO_BIG:
-			case self::AS_ARTICLE_WAS_DELETED:
+			// For status codes that provide their own error/warning messages, we display the errors and warnings in
+			// message boxes.
+			default:
+				$out->addHTML( $this->formatConstraintStatus( $status ) );
+				return true;
+
+			// There is a UI for edit conflicts, so we don't need to show a message box.
 			case self::AS_CONFLICT_DETECTED:
-			case self::AS_SUMMARY_NEEDED:
-			case self::AS_TEXTBOX_EMPTY:
-			case self::AS_MAX_ARTICLE_SIZE_EXCEEDED:
-			case self::AS_END:
-			case self::AS_BLANK_ARTICLE:
-			case self::AS_SELF_REDIRECT:
-			case self::AS_REVISION_WAS_DELETED:
 				return true;
 
 			case self::AS_HOOK_ERROR:
 				return false;
-
-			case self::AS_PARSE_ERROR:
-			case self::AS_UNICODE_NOT_SUPPORTED:
-			case self::AS_UNABLE_TO_ACQUIRE_TEMP_ACCOUNT:
-				$out->wrapWikiTextAsInterface( 'error',
-					$status->getWikiText( false, false, $this->context->getLanguage() )
-				);
-				return true;
 
 			case self::AS_SUCCESS_NEW_ARTICLE:
 				$queryParts = [];
@@ -1885,7 +1842,7 @@ class EditPage implements IEditObject {
 				if ( $extraQueryRedirect ) {
 					$queryParts[] = $extraQueryRedirect;
 				}
-				$anchor = $resultDetails['sectionanchor'] ?? '';
+				$anchor = $resultDetails['sectionanchor'];
 				$this->doPostEditRedirect( implode( '&', $queryParts ), $anchor );
 				return false;
 
@@ -1912,62 +1869,46 @@ class EditPage implements IEditObject {
 			case self::AS_SPAM_ERROR:
 				$this->spamPageWithContent( $resultDetails['spam'] ?? false );
 				return false;
-
-			case self::AS_BLOCKED_PAGE_FOR_USER:
-				throw new UserBlockedError(
-					// @phan-suppress-next-line PhanTypeMismatchArgumentNullable Block is checked and not null
-					$this->context->getUser()->getBlock(),
-					$this->context->getUser(),
-					$this->context->getLanguage(),
-					$request->getIP()
-				);
-
-			case self::AS_IMAGE_REDIRECT_ANON:
-			case self::AS_IMAGE_REDIRECT_LOGGED:
-				throw new PermissionsError( 'upload' );
-
-			case self::AS_READ_ONLY_PAGE_ANON:
-			case self::AS_READ_ONLY_PAGE_LOGGED:
-				throw new PermissionsError( 'edit' );
-
-			case self::AS_READ_ONLY_PAGE:
-				throw new ReadOnlyError;
-
-			case self::AS_RATE_LIMITED:
-				$out->wrapWikiTextAsInterface( 'error',
-					wfMessage( 'actionthrottledtext' )->plain()
-				);
-				return true;
-
-			case self::AS_NO_CREATE_PERMISSION:
-				$permission = $this->mTitle->isTalkPage() ? 'createtalk' : 'createpage';
-				throw new PermissionsError( $permission );
-
-			case self::AS_NO_CHANGE_CONTENT_MODEL:
-				throw new PermissionsError( 'editcontentmodel' );
-
-			default:
-				// We don't recognize $statusValue. The only way that can happen
-				// is if an extension hook aborted from inside ArticleSave.
-				// Render the status object into $this->hookError
-				// FIXME this sucks, we should just use the Status object throughout
-				$this->hookError = Html::errorBox(
-					"\n" . $status->getWikiText( false, false, $this->context->getLanguage() )
-				);
-				return true;
 		}
 	}
 
 	/**
-	 * Emit the post-save redirect. The URL is modifiable with a hook.
-	 *
-	 * @param string $query
-	 * @param string $anchor
-	 * @return void
+	 * Wrap warning/error messages in styled message boxes.
+	 * @return string Html
 	 */
-	private function doPostEditRedirect( $query, $anchor ) {
+	private function formatConstraintStatus( StatusValue $status ): string {
+		return $this->createMessageBox( $status->getMessages( 'error' ), 'error' ) .
+			$this->createMessageBox( $status->getMessages( 'warning' ), 'warning' );
+	}
+
+	/**
+	 * Create a message box containing multiple messages.
+	 * @param MessageSpecifier[] $messages
+	 * @param string $type `warning` or `error`
+	 */
+	private function createMessageBox( array $messages, string $type ): string {
+		if ( !$messages ) {
+			// Don't create a box if there are no messages
+			return '';
+		}
+
+		$html = implode(
+			Html::openElement( 'br' ),
+			array_map( fn ( $msg ) => $this->context->msg( $msg )->parse(), $messages )
+		);
+
+		if ( $type === 'warning' ) {
+			return Html::warningBox( $html );
+		}
+		return Html::errorBox( $html );
+	}
+
+	/**
+	 * Emit the post-save redirect. The URL is modifiable with a hook.
+	 */
+	private function doPostEditRedirect( string $query, string $anchor ): void {
 		$out = $this->context->getOutput();
-		$url = $this->mTitle->getFullURL( $query ) . $anchor;
+		$url = $this->getTitle()->getFullURL( $query ) . $anchor;
 		$user = $this->getUserForSave();
 		// If the temporary account was created in this request,
 		// or if the temporary account has zero edits (implying
@@ -1978,12 +1919,12 @@ class EditPage implements IEditObject {
 		// the top-level redirect if this a first edit on
 		// a wiki that is not the user's home wiki.
 		$shouldRedirectForTempUser = $this->tempUserCreateDone ||
-			( $user->isTemp() && ( $user->getEditCount() === 0 ) );
+			( $this->userIdentityUtils->isTemp( $user ) && $this->userEditTracker->getUserEditCount( $user ) === 0 );
 		if ( $shouldRedirectForTempUser ) {
 			$this->getHookRunner()->onTempUserCreatedRedirect(
 				$this->context->getRequest()->getSession(),
 				$user,
-				$this->mTitle->getPrefixedDBkey(),
+				$this->getTitle()->getPrefixedDBkey(),
 				$query,
 				$anchor,
 				$url
@@ -2002,37 +1943,17 @@ class EditPage implements IEditObject {
 		$services = MediaWikiServices::getInstance();
 		$parser = $services->getParser();
 		$textFormatter = $services->getMessageFormatterFactory()->getTextFormatter(
-			$services->getContentLanguage()->getCode()
+			$services->getContentLanguageCode()->toString()
 		);
 
-		if ( $this->sectiontitle !== '' ) {
-			$this->newSectionAnchor = $this->guessSectionName( $this->sectiontitle );
-			// If no edit summary was specified, create one automatically from the section
-			// title and have it link to the new section. Otherwise, respect the summary as
-			// passed.
-			if ( $this->summary === '' ) {
-				$messageValue = MessageValue::new( 'newsectionsummary' )
-					->plaintextParams( $parser->stripSectionName( $this->sectiontitle ) );
-				$this->summary = $textFormatter->format( $messageValue );
-			}
-		} else {
-			$this->newSectionAnchor = '';
+		// If no edit summary was specified and the section title is not empty, create
+		// a summary automatically from the section title and have it link to the new section.
+		// Otherwise, respect the summary as passed.
+		if ( $this->sectiontitle !== '' && $this->summary === '' ) {
+			$messageValue = MessageValue::new( 'newsectionsummary' )
+				->plaintextParams( $parser->stripSectionName( $this->sectiontitle ) );
+			$this->summary = $textFormatter->format( $messageValue );
 		}
-	}
-
-	/**
-	 * Deprecated public access to attempting save, see documentation on
-	 * internalAttemptSavePrivate()
-	 *
-	 * @deprecated since 1.43
-	 * @param array &$result
-	 * @param bool $markAsBot
-	 * @param bool $markAsMinor
-	 * @return Status
-	 */
-	public function internalAttemptSave( &$result, $markAsBot = false, $markAsMinor = false ) {
-		wfDeprecated( __METHOD__, '1.43' );
-		return $this->internalAttemptSavePrivate( $result, $markAsBot, $markAsMinor );
 	}
 
 	/**
@@ -2047,11 +1968,8 @@ class EditPage implements IEditObject {
 	 *     false otherwise.
 	 *   - redirect (bool): Set if doUserEditContent is OK. True if resulting
 	 *     revision is a redirect.
-	 * @param bool $markAsBot True if edit is being made under the bot right
-	 *     and the bot wishes the edit to be marked as such.
-	 * @param bool $markAsMinor True if edit should be marked as minor.
 	 *
-	 * @return Status Status object, possibly with a message, but always with
+	 * @return PageEditStatus Status object, possibly with a message, but always with
 	 *   one of the AS_* constants in $status->value,
 	 *
 	 * @todo FIXME: This interface is TERRIBLE, but hard to get rid of due to
@@ -2061,12 +1979,11 @@ class EditPage implements IEditObject {
 	 *   AS_BLOCKED_PAGE_FOR_USER. All that stuff needs to be cleaned up some
 	 * time.
 	 */
-	private function internalAttemptSavePrivate( &$result, $markAsBot = false, $markAsMinor = false ) {
+	private function internalAttemptSave( &$result ) {
 		// If an attempt to acquire a temporary name failed, don't attempt to do anything else.
 		if ( $this->unableToAcquireTempName ) {
-			$status = Status::newFatal( 'temp-user-unable-to-acquire' );
-			$status->value = self::AS_UNABLE_TO_ACQUIRE_TEMP_ACCOUNT;
-			return $status;
+			return PageEditStatus::newFatal( 'temp-user-unable-to-acquire' )
+				->setValue( self::AS_UNABLE_TO_ACQUIRE_TEMP_ACCOUNT );
 		}
 		// Auto-create the temporary account user, if the feature is enabled.
 		// We create the account before any constraint checks or edit hooks fire, to ensure
@@ -2076,696 +1993,139 @@ class EditPage implements IEditObject {
 		// eventually successful account creation)
 		$tempAccountStatus = $this->createTempUser();
 		if ( !$tempAccountStatus->isOK() ) {
-			return $tempAccountStatus;
+			return PageEditStatus::cast( $tempAccountStatus );
 		}
 		if ( $tempAccountStatus instanceof CreateStatus ) {
 			$result['savedTempUser'] = $tempAccountStatus->getUser();
 		}
 
-		$useNPPatrol = MediaWikiServices::getInstance()->getMainConfig()->get( MainConfigNames::UseNPPatrol );
-		$useRCPatrol = MediaWikiServices::getInstance()->getMainConfig()->get( MainConfigNames::UseRCPatrol );
 		if ( !$this->getHookRunner()->onEditPage__attemptSave( $this ) ) {
 			wfDebug( "Hook 'EditPage::attemptSave' aborted article saving" );
-			$status = Status::newFatal( 'hookaborted' );
-			$status->value = self::AS_HOOK_ERROR;
-			return $status;
+			return PageEditStatus::newFatal( 'hookaborted' )
+				->setValue( self::AS_HOOK_ERROR );
 		}
 
-		if ( !$this->getHookRunner()->onEditFilter( $this, $this->textbox1, $this->section,
-			$this->hookError, $this->summary )
-		) {
-			# Error messages etc. could be handled within the hook...
-			$status = Status::newFatal( 'hookaborted' );
-			$status->value = self::AS_HOOK_ERROR;
-			return $status;
-		} elseif ( $this->hookError ) {
-			# ...or the hook could be expecting us to produce an error
-			$status = Status::newFatal( 'hookaborted' );
-			$status->value = self::AS_HOOK_ERROR_EXPECTED;
-			return $status;
+		if ( $this->unicodeCheck !== self::UNICODE_CHECK ) {
+			return PageEditStatus::newFatal( 'unicode-support-fail' )
+				->setValue( self::AS_UNICODE_NOT_SUPPORTED );
 		}
 
-		try {
-			# Construct Content object
-			$textbox_content = $this->toEditContent( $this->textbox1 );
-		} catch ( MWContentSerializationException $ex ) {
-			$status = Status::newFatal(
-				'content-failed-to-parse',
-				$this->contentModel,
-				$this->contentFormat,
-				$ex->getMessage()
+		$antispam = $this->getContext()->getRequest()->getText( 'wpAntispam' );
+		if ( $antispam !== '' ) {
+			LoggerFactory::getInstance( 'SimpleAntiSpam' )->debug(
+				'{name} editing "{title}" submitted bogus field "{input}"',
+				[
+					// Use the context user since there is no permissions aspect
+					'name' => $this->context->getUser()->getName(),
+					'title' => $this->page,
+					'input' => $antispam,
+				]
 			);
-			$status->value = self::AS_PARSE_ERROR;
-			return $status;
+			return PageEditStatus::newFatal( 'spamprotectionmatch', '' )
+				->setValue( self::AS_SPAM_ERROR );
 		}
 
-		$this->contentLength = strlen( $this->textbox1 );
+		$allowBlankSummary = $this->allowBlankSummary || ( $this->nosummary && $this->section === 'new' );
 
-		$requestUser = $this->context->getUser();
-		$authority = $this->getAuthority();
-		$pstUser = $this->getUserForPreview();
+		$inputs = ( new PageEditInputs(
+			authority: $this->getAuthority(),
+			contentModel: $this->contentModel,
+			context: $this->context,
+			page: $this->page,
+			summary: $this->summary,
+			textbox1: $this->textbox1,
+		) )->setAllowBlankArticle( $this->allowBlankArticle )
+			->setAllowBlankSummary( $allowBlankSummary )
+			->setAllowedProblematicRedirectTarget( $this->allowedProblematicRedirectTarget )
+			->setAutoSumm( $this->autoSumm )
+			->setChangeTags( $this->changeTags )
+			->setContentFormat( $this->contentFormat )
+			->setContextPage( $this->mContextTitle )
+			->setEdittime( $this->edittime )
+			->setEditRevId( $this->editRevId )
+			->setEnableApiEditOverride( $this->enableApiEditOverride )
+			->setIgnoreProblematicRedirects( $this->ignoreProblematicRedirects )
+			->setIgnoreRevisionDeletedWarning( $this->ignoreRevisionDeletedWarning )
+			->setMarkAsBot( $this->markAsBot )
+			->setMarkAsMinor( $this->minoredit )
+			->setOldid( $this->oldid )
+			->setParentRevId( $this->parentRevId )
+			->setRecreate( $this->recreate )
+			->setSection( $this->section )
+			->setSectiontitle( $this->sectiontitle )
+			->setStarttime( $this->starttime )
+			->setUndidRev( $this->undidRev )
+			->setUndoAfter( $this->undoAfter )
+			->setUserForPreview( $this->getUserForPreview() )
+			->setUserForSave( $this->getUserForSave() )
+			->setWatchlistExpiry( $this->watchlistExpiry )
+			->setWatchlistLabels( $this->watchlistLabels )
+			->setWatchthis( $this->watchthis );
 
-		$changingContentModel = false;
-		if ( $this->contentModel !== $this->mTitle->getContentModel() ) {
-			$changingContentModel = true;
-			$oldContentModel = $this->mTitle->getContentModel();
-		}
+		$pageEdit = $this->pageEditFactory->newPageEdit( $inputs );
+		$pageEditResult = $pageEdit->edit();
 
-		// BEGINNING OF MIGRATION TO EDITCONSTRAINT SYSTEM (see T157658)
-		/** @var EditConstraintFactory $constraintFactory */
-		$constraintFactory = MediaWikiServices::getInstance()->getService( '_EditConstraintFactory' );
-		$constraintRunner = new EditConstraintRunner();
+		// PageEdit writes to those properties, so update them for backwards compatibility
+		$this->contentLength = $pageEditResult->getContentLength();
+		$this->isConflict = $pageEditResult->isConflict();
+		$this->parentRevId = $pageEditResult->getParentRevId();
+		$this->section = $pageEditResult->getSection();
+		$this->textbox1 = $pageEditResult->getTextbox1();
 
-		// UnicodeConstraint: ensure that `$this->unicodeCheck` is the correct unicode
-		$constraintRunner->addConstraint(
-			new UnicodeConstraint( $this->unicodeCheck )
-		);
-
-		// SimpleAntiSpamConstraint: ensure that the context request does not have
-		// `wpAntispam` set
-		// Use $user since there is no permissions aspect
-		$constraintRunner->addConstraint(
-			$constraintFactory->newSimpleAntiSpamConstraint(
-				$this->context->getRequest()->getText( 'wpAntispam' ),
-				$requestUser,
-				$this->mTitle
-			)
-		);
-
-		// SpamRegexConstraint: ensure that the summary and text don't match the spam regex
-		$constraintRunner->addConstraint(
-			$constraintFactory->newSpamRegexConstraint(
-				$this->summary,
-				$this->sectiontitle,
-				$this->textbox1,
-				$this->context->getRequest()->getIP(),
-				$this->mTitle
-			)
-		);
-
-		$constraintRunner->addConstraint(
-			$constraintFactory->newUserBlockConstraint( $this->mTitle, $requestUser )
-		);
-		$constraintRunner->addConstraint(
-			new ContentModelChangeConstraint(
-				$authority,
-				$this->mTitle,
-				$this->contentModel
-			)
-		);
-
-		$constraintRunner->addConstraint(
-			$constraintFactory->newReadOnlyConstraint()
-		);
-		$constraintRunner->addConstraint(
-			$constraintFactory->newUserRateLimitConstraint(
-				$requestUser->toRateLimitSubject(),
-				$this->mTitle->getContentModel(),
-				$this->contentModel
-			)
-		);
-		$constraintRunner->addConstraint(
-			// Same constraint is used to check size before and after merging the
-			// edits, which use different failure codes
-			$constraintFactory->newPageSizeConstraint(
-				$this->contentLength,
-				PageSizeConstraint::BEFORE_MERGE
-			)
-		);
-		$constraintRunner->addConstraint(
-			new ChangeTagsConstraint( $authority, $this->changeTags )
-		);
-
-		// If the article has been deleted while editing, don't save it without
-		// confirmation
-		$constraintRunner->addConstraint(
-			new AccidentalRecreationConstraint(
-				$this->wasDeletedSinceLastEdit(),
-				$this->recreate
-			)
-		);
-
-		// Load the page data from the primary DB. If anything changes in the meantime,
-		// we detect it by using page_latest like a token in a 1 try compare-and-swap.
-		$this->page->loadPageData( IDBAccessObject::READ_LATEST );
-		$new = !$this->page->exists();
-
-		// We do this last, as some of the other constraints are more specific
-		$constraintRunner->addConstraint(
-			$constraintFactory->newEditRightConstraint( $this->getUserForPermissions(), $this->mTitle, $new )
-		);
-
-		// Check the constraints
-		if ( !$constraintRunner->checkConstraints() ) {
-			$failed = $constraintRunner->getFailedConstraint();
+		if ( !$pageEditResult->getStatus()->isOK() ) {
+			$failed = $pageEditResult->getStatus()->getFailedConstraint();
 
 			// Need to check SpamRegexConstraint here, to avoid needing to pass
 			// $result by reference again
 			if ( $failed instanceof SpamRegexConstraint ) {
 				$result['spam'] = $failed->getMatch();
 			} else {
-				$this->handleFailedConstraint( $failed );
+				$this->handleFailedConstraint( $pageEditResult->getStatus() );
 			}
-
-			return Status::wrap( $failed->getLegacyStatus() );
-		}
-		// END OF MIGRATION TO EDITCONSTRAINT SYSTEM (continued below)
-
-		$flags = EDIT_AUTOSUMMARY |
-			( $new ? EDIT_NEW : EDIT_UPDATE ) |
-			( $markAsMinor ? EDIT_MINOR : 0 ) |
-			( $markAsBot ? EDIT_FORCE_BOT : 0 );
-
-		if ( $new ) {
-			$content = $textbox_content;
-
-			$result['sectionanchor'] = '';
-			if ( $this->section === 'new' ) {
-				if ( $this->sectiontitle !== null ) {
-					// Insert the section title above the content.
-					$content = $content->addSectionHeader( $this->sectiontitle );
-				}
-				$result['sectionanchor'] = $this->newSectionAnchor;
-			}
-
-			$pageUpdater = $this->page->newPageUpdater( $pstUser )
-				// @phan-suppress-next-line PhanTypeMismatchArgumentNullable False positive
-				->setContent( SlotRecord::MAIN, $content );
-			$preparedUpdate = $pageUpdater->prepareUpdate( $flags );
-
-			// BEGINNING OF MIGRATION TO EDITCONSTRAINT SYSTEM (see T157658)
-			// Create a new runner to avoid rechecking the prior constraints, use the same factory
-			$constraintRunner = new EditConstraintRunner();
-
-			// Don't save a new page if it's blank or if it's a MediaWiki:
-			// message with content equivalent to default (allow empty pages
-			// in this case to disable messages, see T52124)
-			$constraintRunner->addConstraint(
-				new DefaultTextConstraint(
-					$this->mTitle,
-					$this->allowBlankArticle,
-					$this->textbox1
-				)
-			);
-
-			$constraintRunner->addConstraint(
-				$constraintFactory->newEditFilterMergedContentHookConstraint(
-					$content,
-					$this->context,
-					$this->summary,
-					$markAsMinor,
-					$this->context->getLanguage(),
-					$pstUser
-				)
-			);
-
-			// Check the constraints
-			if ( !$constraintRunner->checkConstraints() ) {
-				$failed = $constraintRunner->getFailedConstraint();
-				$this->handleFailedConstraint( $failed );
-				return Status::wrap( $failed->getLegacyStatus() );
-			}
-			// END OF MIGRATION TO EDITCONSTRAINT SYSTEM (continued below)
-		} else { # not $new
-
-			# Article exists. Check for edit conflict.
-
-			$timestamp = $this->page->getTimestamp();
-			$latest = $this->page->getLatest();
-
-			wfDebug( "timestamp: {$timestamp}, edittime: {$this->edittime}" );
-			wfDebug( "revision: {$latest}, editRevId: {$this->editRevId}" );
-
-			$editConflictLogger = LoggerFactory::getInstance( 'EditConflict' );
-			// An edit conflict is detected if the current revision is different from the
-			// revision that was current when editing was initiated on the client.
-			// This is checked based on the timestamp and revision ID.
-			// TODO: the timestamp based check can probably go away now.
-			if ( ( $this->edittime !== null && $this->edittime != $timestamp )
-				|| ( $this->editRevId !== null && $this->editRevId != $latest )
-			) {
-				$this->isConflict = true;
-				if ( $this->section === 'new' ) {
-					if ( $this->page->getUserText() === $requestUser->getName() &&
-						$this->page->getComment() === $this->summary
-					) {
-						// Probably a duplicate submission of a new comment.
-						// This can happen when CDN resends a request after
-						// a timeout but the first one actually went through.
-						$editConflictLogger->debug(
-							'Duplicate new section submission; trigger edit conflict!'
-						);
-					} else {
-						// New comment; suppress conflict.
-						$this->isConflict = false;
-						$editConflictLogger->debug( 'Conflict suppressed; new section' );
-					}
-				} elseif ( $this->section === ''
-					&& $this->edittime
-					&& $this->revisionStore->userWasLastToEdit(
-						$this->connectionProvider->getPrimaryDatabase(),
-						$this->mTitle->getArticleID(),
-						$requestUser->getId(),
-						$this->edittime
-					)
-				) {
-					# Suppress edit conflict with self, except for section edits where merging is required.
-					$editConflictLogger->debug( 'Suppressing edit conflict, same user.' );
-					$this->isConflict = false;
-				}
-			}
-
-			if ( $this->isConflict ) {
-				$editConflictLogger->debug(
-					'Conflict! Getting section {section} for time {editTime}'
-					. ' (id {editRevId}, article time {timestamp})',
-					[
-						'section' => $this->section,
-						'editTime' => $this->edittime,
-						'editRevId' => $this->editRevId,
-						'timestamp' => $timestamp,
-					]
-				);
-				// @TODO: replaceSectionAtRev() with base ID (not prior current) for ?oldid=X case
-				// ...or disable section editing for non-current revisions (not exposed anyway).
-				if ( $this->editRevId !== null ) {
-					$content = $this->page->replaceSectionAtRev(
-						$this->section,
-						$textbox_content,
-						$this->sectiontitle,
-						$this->editRevId
-					);
-				} else {
-					$content = $this->page->replaceSectionContent(
-						$this->section,
-						$textbox_content,
-						$this->sectiontitle,
-						$this->edittime
-					);
-				}
-			} else {
-				$editConflictLogger->debug(
-					'Getting section {section}',
-					[ 'section' => $this->section ]
-				);
-				$content = $this->page->replaceSectionAtRev(
-					$this->section,
-					$textbox_content,
-					$this->sectiontitle
-				);
-			}
-
-			if ( $content === null ) {
-				$editConflictLogger->debug( 'Activating conflict; section replace failed.' );
-				$this->isConflict = true;
-				$content = $textbox_content; // do not try to merge here!
-			} elseif ( $this->isConflict ) {
-				// Attempt merge
-				$mergedChange = $this->mergeChangesIntoContent( $content );
-				if ( $mergedChange !== false ) {
-					// Successful merge! Maybe we should tell the user the good news?
-					$content = $mergedChange[0];
-					$this->parentRevId = $mergedChange[1];
-					$this->isConflict = false;
-					$editConflictLogger->debug( 'Suppressing edit conflict, successful merge.' );
-				} else {
-					$this->section = '';
-					$this->textbox1 = ( $content instanceof TextContent ) ? $content->getText() : '';
-					$editConflictLogger->debug( 'Keeping edit conflict, failed merge.' );
-				}
-			}
-
-			if ( $this->isConflict ) {
-				return Status::newGood( self::AS_CONFLICT_DETECTED )->setOK( false );
-			}
-
-			$pageUpdater = $this->page->newPageUpdater( $pstUser )
-				->setContent( SlotRecord::MAIN, $content );
-			$preparedUpdate = $pageUpdater->prepareUpdate( $flags );
-
-			// BEGINNING OF MIGRATION TO EDITCONSTRAINT SYSTEM (see T157658)
-			// Create a new runner to avoid rechecking the prior constraints, use the same factory
-			$constraintRunner = new EditConstraintRunner();
-			$constraintRunner->addConstraint(
-				$constraintFactory->newEditFilterMergedContentHookConstraint(
-					$content,
-					$this->context,
-					$this->summary,
-					$markAsMinor,
-					$this->context->getLanguage(),
-					$pstUser
-				)
-			);
-			$constraintRunner->addConstraint(
-				new NewSectionMissingSubjectConstraint(
-					$this->section,
-					$this->sectiontitle ?? '',
-					$this->allowBlankSummary
-				)
-			);
-			$constraintRunner->addConstraint(
-				new MissingCommentConstraint( $this->section, $this->textbox1 )
-			);
-			$constraintRunner->addConstraint(
-				new ExistingSectionEditConstraint(
-					$this->section,
-					$this->summary,
-					$this->autoSumm,
-					$this->allowBlankSummary,
-					$content,
-					$this->getOriginalContent( $authority )
-				)
-			);
-			// Check the constraints
-			if ( !$constraintRunner->checkConstraints() ) {
-				$failed = $constraintRunner->getFailedConstraint();
-				$this->handleFailedConstraint( $failed );
-				return Status::wrap( $failed->getLegacyStatus() );
-			}
-			// END OF MIGRATION TO EDITCONSTRAINT SYSTEM (continued below)
-
-			# All's well
-			$sectionAnchor = '';
-			if ( $this->section === 'new' ) {
-				$sectionAnchor = $this->newSectionAnchor;
-			} elseif ( $this->section !== '' ) {
-				# Try to get a section anchor from the section source, redirect
-				# to edited section if header found.
-				# XXX: Might be better to integrate this into WikiPage::replaceSectionAtRev
-				# for duplicate heading checking and maybe parsing.
-				$hasmatch = preg_match( "/^ *([=]{1,6})(.*?)(\\1) *\\n/i", $this->textbox1, $matches );
-				# We can't deal with anchors, includes, html etc in the header for now,
-				# headline would need to be parsed to improve this.
-				if ( $hasmatch && $matches[2] !== '' ) {
-					$sectionAnchor = $this->guessSectionName( $matches[2] );
-				}
-			}
-			$result['sectionanchor'] = $sectionAnchor;
-
-			// Save errors may fall down to the edit form, but we've now
-			// merged the section into full text. Clear the section field
-			// so that later submission of conflict forms won't try to
-			// replace that into a duplicated mess.
-			$this->textbox1 = $this->toEditText( $content );
-			$this->section = '';
 		}
 
-		// Check for length errors again now that the section is merged in
-		$this->contentLength = strlen( $this->toEditText( $content ) );
-
-		// BEGINNING OF MIGRATION TO EDITCONSTRAINT SYSTEM (see T157658)
-
-		$postPstContent = $preparedUpdate->getRawContent( SlotRecord::MAIN );
-
-		// Create a new runner to avoid rechecking the prior constraints, use the same factory
-		$constraintRunner = new EditConstraintRunner();
-
-		$constraintRunner->addConstraint(
-			new ImageRedirectConstraint(
-				$postPstContent,
-				$this->mTitle,
-				$authority
-			)
-		);
-
-		$constraintRunner->addConstraint(
-			new SelfRedirectConstraint(
-				$this->allowSelfRedirect,
-				$content,
-				$this->getCurrentContent(),
-				$this->getTitle()
-			)
-		);
-
-		$constraintRunner->addConstraint(
-			// Same constraint is used to check size before and after merging the
-			// edits, which use different failure codes
-			$constraintFactory->newPageSizeConstraint(
-				$this->contentLength,
-				PageSizeConstraint::AFTER_MERGE
-			)
-		);
-		// Check the constraints
-		if ( !$constraintRunner->checkConstraints() ) {
-			$failed = $constraintRunner->getFailedConstraint();
-			$this->handleFailedConstraint( $failed );
-			return Status::wrap( $failed->getLegacyStatus() );
+		$result['sectionanchor'] = $pageEditResult->getSectionanchor();
+		if ( $pageEditResult->isNullEdit() !== null ) {
+			$result['nullEdit'] = $pageEditResult->isNullEdit();
 		}
-		// END OF MIGRATION TO EDITCONSTRAINT SYSTEM
-
-		if ( $this->undidRev && $this->isUndoClean( $content ) ) {
-			// As the user can change the edit's content before saving, we only mark
-			// "clean" undos as reverts. This is to avoid abuse by marking irrelevant
-			// edits as undos.
-			$pageUpdater
-				->setOriginalRevisionId( $this->undoAfter ?: false )
-				->markAsRevert(
-					EditResult::REVERT_UNDO,
-					$this->undidRev,
-					$this->undoAfter ?: null
-				);
+		if ( $pageEditResult->isRedirect() !== null ) {
+			$result['redirect'] = $pageEditResult->isRedirect();
 		}
 
-		$needsPatrol = $useRCPatrol || ( $useNPPatrol && !$this->page->exists() );
-		if ( $needsPatrol && $authority->authorizeWrite( 'autopatrol', $this->getTitle() ) ) {
-			$pageUpdater->setRcPatrolStatus( RecentChange::PRC_AUTOPATROLLED );
-		}
-
-		$pageUpdater
-			->addTags( $this->changeTags )
-			->saveRevision(
-				CommentStoreComment::newUnsavedComment( trim( $this->summary ) ),
-				$flags
-			);
-		$doEditStatus = $pageUpdater->getStatus();
-
-		if ( !$doEditStatus->isOK() ) {
-			// Failure from doEdit()
-			// Show the edit conflict page for certain recognized errors from doEdit(),
-			// but don't show it for errors from extension hooks
-			if (
-				$doEditStatus->failedBecausePageMissing() ||
-				$doEditStatus->failedBecausePageExists() ||
-				$doEditStatus->failedBecauseOfConflict()
-			) {
-				$this->isConflict = true;
-				// Destroys data doEdit() put in $status->value but who cares
-				$doEditStatus->value = self::AS_END;
-			}
-			return $doEditStatus;
-		}
-
-		$result['nullEdit'] = !$doEditStatus->wasRevisionCreated();
-		if ( $result['nullEdit'] ) {
-			// We didn't know if it was a null edit until now, so bump the rate limit now
-			$limitSubject = $requestUser->toRateLimitSubject();
-			MediaWikiServices::getInstance()->getRateLimiter()->limit( $limitSubject, 'linkpurge' );
-		}
-		$result['redirect'] = $content->isRedirect();
-
-		$this->updateWatchlist();
-
-		// If the content model changed, add a log entry
-		if ( $changingContentModel ) {
-			$this->addContentModelChangeLogEntry(
-				$this->getUserForSave(),
-				// @phan-suppress-next-next-line PhanPossiblyUndeclaredVariable
-				// $oldContentModel is set when $changingContentModel is true
-				$new ? false : $oldContentModel,
-				$this->contentModel,
-				$this->summary
-			);
-		}
-
-		// Instead of carrying the same status object throughout, it is created right
-		// when it is returned, either at an earlier point due to an error or here
-		// due to a successful edit.
-		$statusCode = ( $new ? self::AS_SUCCESS_NEW_ARTICLE : self::AS_SUCCESS_UPDATE );
-		return Status::newGood( $statusCode );
+		return $pageEditResult->getStatus();
 	}
 
 	/**
 	 * Apply the specific updates needed for the EditPage fields based on which constraint
-	 * failed, rather than interspersing this logic throughout internalAttemptSavePrivate at
+	 * failed, rather than interspersing this logic throughout internalAttemptSave at
 	 * each of the points the constraints are checked. Eventually, this will act on the
 	 * result from the backend.
-	 *
-	 * @param IEditConstraint $failed
 	 */
-	private function handleFailedConstraint( IEditConstraint $failed ): void {
-		if ( $failed instanceof PageSizeConstraint ) {
-			// Error will be displayed by showEditForm()
-			$this->tooBig = true;
-		} elseif ( $failed instanceof UserBlockConstraint ) {
+	private function handleFailedConstraint( PageEditStatus $status ): void {
+		$failed = $status->getFailedConstraint();
+		if ( $failed instanceof AuthorizationConstraint ) {
 			// Auto-block user's IP if the account was "hard" blocked
-			if ( !MediaWikiServices::getInstance()->getReadOnlyMode()->isReadOnly() ) {
+			if (
+				!MediaWikiServices::getInstance()->getReadOnlyMode()->isReadOnly()
+				&& $status->value === self::AS_BLOCKED_PAGE_FOR_USER
+			) {
 				$this->context->getUser()->spreadAnyEditBlock();
 			}
 		} elseif ( $failed instanceof DefaultTextConstraint ) {
 			$this->blankArticle = true;
-		} elseif ( $failed instanceof EditFilterMergedContentHookConstraint ) {
-			$this->hookError = $failed->getHookError();
 		} elseif (
-			// ExistingSectionEditConstraint also checks for revisions deleted
-			// since the edit was loaded, which doesn't indicate a missing summary
-			(
-				$failed instanceof ExistingSectionEditConstraint
-				&& $failed->getLegacyStatus()->value === self::AS_SUMMARY_NEEDED
-			) ||
+			$failed instanceof ExistingSectionEditConstraint ||
 			$failed instanceof NewSectionMissingSubjectConstraint
 		) {
 			$this->missingSummary = true;
-		} elseif ( $failed instanceof MissingCommentConstraint ) {
-			$this->missingComment = true;
-		} elseif ( $failed instanceof SelfRedirectConstraint ) {
-			$this->selfRedirect = true;
+			$this->allowBlankSummary = true;
+		} elseif ( $failed instanceof RedirectConstraint ) {
+			$this->problematicRedirectTarget = $failed->problematicTarget;
+		} elseif ( $failed instanceof AccidentalRecreationConstraint ) {
+			$this->recreate = true;
+		} elseif ( $failed instanceof RevisionDeletedConstraint ) {
+			$this->ignoreRevisionDeletedWarning = true;
 		}
-	}
-
-	/**
-	 * Does checks and compares the automatically generated undo content with the
-	 * one that was submitted by the user. If they match, the undo is considered "clean".
-	 * Otherwise there is no guarantee if anything was reverted at all, as the user could
-	 * even swap out entire content.
-	 *
-	 * @param Content $content
-	 *
-	 * @return bool
-	 */
-	private function isUndoClean( Content $content ): bool {
-		// Check whether the undo was "clean", that is the user has not modified
-		// the automatically generated content.
-		$undoRev = $this->revisionStore->getRevisionById( $this->undidRev );
-		if ( $undoRev === null ) {
-			return false;
-		}
-
-		if ( $this->undoAfter ) {
-			$oldRev = $this->revisionStore->getRevisionById( $this->undoAfter );
-		} else {
-			$oldRev = $this->revisionStore->getPreviousRevision( $undoRev );
-		}
-
-		if ( $oldRev === null ||
-			$undoRev->isDeleted( RevisionRecord::DELETED_TEXT ) ||
-			$oldRev->isDeleted( RevisionRecord::DELETED_TEXT )
-		) {
-			return false;
-		}
-
-		$undoContent = $this->getUndoContent( $undoRev, $oldRev, $undoError );
-		if ( !$undoContent ) {
-			return false;
-		}
-
-		// Do a pre-save transform on the retrieved undo content
-		$services = MediaWikiServices::getInstance();
-		$contentLanguage = $services->getContentLanguage();
-		$user = $this->getUserForPreview();
-		$parserOptions = ParserOptions::newFromUserAndLang( $user, $contentLanguage );
-		$contentTransformer = $services->getContentTransformer();
-		$undoContent = $contentTransformer->preSaveTransform( $undoContent, $this->mTitle, $user, $parserOptions );
-
-		if ( $undoContent->equals( $content ) ) {
-			return true;
-		}
-		return false;
-	}
-
-	/**
-	 * @param UserIdentity $user
-	 * @param string|false $oldModel false if the page is being newly created
-	 * @param string $newModel
-	 * @param string $reason
-	 */
-	private function addContentModelChangeLogEntry( UserIdentity $user, $oldModel, $newModel, $reason = "" ): void {
-		$new = $oldModel === false;
-		$log = new ManualLogEntry( 'contentmodel', $new ? 'new' : 'change' );
-		$log->setPerformer( $user );
-		$log->setTarget( $this->mTitle );
-		$log->setComment( is_string( $reason ) ? $reason : "" );
-		$log->setParameters( [
-			'4::oldmodel' => $oldModel,
-			'5::newmodel' => $newModel
-		] );
-		$logid = $log->insert();
-		$log->publish( $logid );
-	}
-
-	/**
-	 * Register the change of watch status
-	 */
-	private function updateWatchlist(): void {
-		if ( $this->tempUserCreateActive ) {
-			return;
-		}
-		$user = $this->getUserForSave();
-		if ( !$user->isNamed() ) {
-			return;
-		}
-
-		$title = $this->mTitle;
-		$watch = $this->watchthis;
-		$watchlistExpiry = $this->watchlistExpiry;
-
-		// This can't run as a DeferredUpdate due to a possible race condition
-		// when the post-edit redirect happens if the pendingUpdates queue is
-		// too large to finish in time (T259564)
-		$this->watchlistManager->setWatch( $watch, $user, $title, $watchlistExpiry );
-
-		$this->watchedItemStore->maybeEnqueueWatchlistExpiryJob();
-	}
-
-	/**
-	 * Attempts to do 3-way merge of edit content with a base revision
-	 * and current content, in case of edit conflict, in whichever way appropriate
-	 * for the content type.
-	 *
-	 * @param Content $editContent
-	 *
-	 * @return array|false either `false` or an array of the new Content and the
-	 *   updated parent revision id
-	 */
-	private function mergeChangesIntoContent( Content $editContent ) {
-		// This is the revision that was current at the time editing was initiated on the client,
-		// even if the edit was based on an old revision.
-		$baseRevRecord = $this->getExpectedParentRevision();
-		$baseContent = $baseRevRecord ?
-			$baseRevRecord->getContent( SlotRecord::MAIN ) :
-			null;
-
-		if ( $baseContent === null ) {
-			return false;
-		} elseif ( $baseRevRecord->isCurrent() ) {
-			// Impossible to have a conflict when the user just edited the latest revision. This can
-			// happen e.g. when $wgDiff3 is badly configured.
-			return [ $editContent, $baseRevRecord->getId() ];
-		}
-
-		// The current state, we want to merge updates into it
-		$currentRevisionRecord = $this->revisionStore->getRevisionByTitle(
-			$this->mTitle,
-			0,
-			IDBAccessObject::READ_LATEST
-		);
-		$currentContent = $currentRevisionRecord
-			? $currentRevisionRecord->getContent( SlotRecord::MAIN )
-			: null;
-
-		if ( $currentContent === null ) {
-			return false;
-		}
-
-		$mergedContent = $this->contentHandlerFactory
-			->getContentHandler( $baseContent->getModel() )
-			->merge3( $baseContent, $editContent, $currentContent );
-
-		if ( $mergedContent ) {
-			// Also need to update parentRevId to what we just merged.
-			return [ $mergedContent, $currentRevisionRecord->getId() ];
-		}
-
-		return false;
 	}
 
 	/**
@@ -2773,35 +2133,36 @@ class EditPage implements IEditObject {
 	 * editing was initiated on the client even if the edit was based on an old revision
 	 *
 	 * @since 1.35
-	 * @return RevisionRecord|null Current revision when editing was initiated on the client
+	 * @return RevisionRecord|null Latest revision when editing was initiated on the client
 	 */
-	public function getExpectedParentRevision() {
-		if ( $this->mExpectedParentRevision === false ) {
-			$revRecord = null;
-			if ( $this->editRevId ) {
-				$revRecord = $this->revisionStore->getRevisionById(
-					$this->editRevId,
-					IDBAccessObject::READ_LATEST
-				);
-			} elseif ( $this->edittime ) {
-				$revRecord = $this->revisionStore->getRevisionByTimestamp(
-					$this->getTitle(),
-					$this->edittime,
-					IDBAccessObject::READ_LATEST
-				);
-			}
-			$this->mExpectedParentRevision = $revRecord;
-		}
-		return $this->mExpectedParentRevision;
+	public function getExpectedParentRevision(): ?RevisionRecord {
+		return $this->pageEditingHelper->getExpectedParentRevision(
+			$this->editRevId,
+			$this->edittime,
+			$this->page,
+		);
 	}
 
 	public function setHeaders() {
 		$out = $this->context->getOutput();
 
+		# Indicate to client-side JS (Visual Editor in particular) whether
+		# Parsoid would be used to render this article, so previews of the
+		# edit can match. Mirrors Article::showMissingArticle().
+		if ( $this->getArticle()->getParserOptions()->getUseParsoid() ) {
+			$out->addJsConfigVars(
+				'wgParsoidHtmlVersion',
+				Parsoid::defaultHTMLVersion()
+			);
+		}
+
 		$out->addModules( 'mediawiki.action.edit' );
-		$out->addModuleStyles( 'mediawiki.action.edit.styles' );
-		$out->addModuleStyles( 'mediawiki.editfont.styles' );
-		$out->addModuleStyles( 'mediawiki.interface.helpers.styles' );
+		$out->addModuleStyles( [
+			'mediawiki.action.edit.styles',
+			'mediawiki.codex.messagebox.styles',
+			'mediawiki.editfont.styles',
+			'mediawiki.interface.helpers.styles',
+		] );
 
 		$user = $this->context->getUser();
 
@@ -2831,24 +2192,28 @@ class EditPage implements IEditObject {
 			$msg = $this->section === 'new' ? 'editingcomment' : 'editingsection';
 		} else {
 			$msg = $contextTitle->exists()
-				|| ( $contextTitle->getNamespace() === NS_MEDIAWIKI
-					&& $contextTitle->getDefaultMessageText() !== false
-				)
+				|| $this->shadowPageLoader->get( $contextTitle )?->existsForEdit()
 				? 'editing'
 				: 'creating';
 		}
 
 		# Use the title defined by DISPLAYTITLE magic word when present
-		# NOTE: getDisplayTitle() returns HTML while getPrefixedText() returns plain text.
-		#       Escape ::getPrefixedText() so that we have HTML in all cases,
-		#       and pass as a "raw" parameter to ::setPageTitleMsg().
-		$displayTitle = isset( $this->mParserOutput ) ? $this->mParserOutput->getDisplayTitle() : false;
-		if ( $displayTitle === false ) {
-			$displayTitle = htmlspecialchars(
-				$contextTitle->getPrefixedText(), ENT_QUOTES, 'UTF-8', false
-			);
-		} else {
-			$out->setDisplayTitle( $displayTitle );
+		$displayTitleParts = $this->mParserOutput?->getDisplayTitleParts();
+		$displayTitle = Parser::formatPageTitle(
+			# Title parts
+			$displayTitleParts[0] ??
+				str_replace( '_', ' ', $contextTitle->getNsText() ),
+			$displayTitleParts[1] ?? ':',
+			$displayTitleParts[2] ?? $contextTitle->getText(),
+			# We're using the page language, but it might be more accurate
+			# to use the variant in the case of a displaytitle.
+			$contextTitle->getPageLanguage(),
+		);
+		if ( $displayTitleParts !== null ) {
+			$out->setDisplayTitleParts( ...[
+				...$displayTitleParts,
+				new HtmlArmor( $displayTitle ),
+			] );
 		}
 
 		// Enclose the title with an element. This is used on live preview to update the
@@ -2902,13 +2267,13 @@ class EditPage implements IEditObject {
 			IntroMessageBuilder::MORE_FRAMES,
 			$skip,
 			$this->context,
-			$this->mTitle->toPageIdentity(),
+			$this->page,
 			$this->mArticle->fetchRevisionRecord(),
 			$this->context->getUser(),
 			$this->context->getRequest()->getVal( 'editintro' ),
 			wfArrayToCgi(
 				array_diff_key(
-					$this->context->getRequest()->getValues(),
+					$this->context->getRequest()->getQueryValues(),
 					[ 'title' => true, 'returnto' => true, 'returntoquery' => true ]
 				)
 			),
@@ -2922,53 +2287,20 @@ class EditPage implements IEditObject {
 	}
 
 	/**
-	 * Gets an editable textual representation of $content.
-	 * The textual representation can be turned by into a Content object by the
-	 * toEditContent() method.
-	 *
-	 * If $content is null or false or a string, $content is returned unchanged.
-	 *
-	 * If the given Content object is not of a type that can be edited using
-	 * the text base EditPage, an exception will be raised. Set
-	 * $this->allowNonTextContent to true to allow editing of non-textual
-	 * content.
-	 *
-	 * @param Content|null|false|string $content
-	 * @return string The editable text form of the content.
-	 *
-	 * @throws MWException If $content is not an instance of TextContent and
-	 *   $this->allowNonTextContent is not true.
-	 */
-	private function toEditText( $content ) {
-		if ( $content === null || $content === false ) {
-			return '';
-		}
-		if ( is_string( $content ) ) {
-			return $content;
-		}
-
-		if ( !$this->isSupportedContentModel( $content->getModel() ) ) {
-			throw new MWException( 'This content model is not supported: ' . $content->getModel() );
-		}
-
-		return $content->serialize( $this->contentFormat );
-	}
-
-	/**
 	 * Turns the given text into a Content object by unserializing it.
 	 *
 	 * If the resulting Content object is not of a type that can be edited using
 	 * the text base EditPage, an exception will be raised. Set
-	 * $this->allowNonTextContent to true to allow editing of non-textual
+	 * $this->enableApiEditOverride to true to allow editing of non-textual
 	 * content.
 	 *
 	 * @param string|null|false $text Text to unserialize
 	 * @return Content|false|null The content object created from $text. If $text was false
 	 *   or null, then false or null will be returned instead.
 	 *
-	 * @throws MWException If unserializing the text results in a Content
+	 * @throws NotDirectlyEditableException If unserializing the text results in a Content
 	 *   object that is not an instance of TextContent and
-	 *   $this->allowNonTextContent is not true.
+	 *   $this->enableApiEditOverride is not true.
 	 */
 	protected function toEditContent( $text ) {
 		if ( $text === false || $text === null ) {
@@ -2977,12 +2309,21 @@ class EditPage implements IEditObject {
 
 		$content = ContentHandler::makeContent( $text, $this->getTitle(),
 			$this->contentModel, $this->contentFormat );
-
-		if ( !$this->isSupportedContentModel( $content->getModel() ) ) {
-			throw new MWException( 'This content model is not supported: ' . $content->getModel() );
-		}
-
+		$this->assertSupportedContent( $content );
 		return $content;
+	}
+
+	/**
+	 * Throw an exception if the content can't be directly edited
+	 *
+	 * @throws NotDirectlyEditableException
+	 */
+	private function assertSupportedContent( Content $content ): void {
+		if ( !$this->pageEditingHelper->isSupportedContentModel(
+			$content->getModel(), $this->enableApiEditOverride
+		) ) {
+			throw new NotDirectlyEditableException( 'This content model is not supported: ' . $content->getModel() );
+		}
 	}
 
 	/**
@@ -3030,14 +2371,6 @@ class EditPage implements IEditObject {
 
 		$out->addHTML( $this->editFormTextTop );
 
-		if ( $this->formtype !== 'save' && $this->wasDeletedSinceLastEdit() ) {
-			$out->addHTML( Html::errorBox(
-				$out->msg( 'deletedwhileediting' )->parse(),
-				'',
-				'mw-deleted-while-editing'
-			) );
-		}
-
 		// @todo add EditForm plugin interface and use it here!
 		//       search for textarea1 and textarea2, and allow EditForm to override all uses.
 		$out->addHTML( Html::openElement(
@@ -3081,58 +2414,16 @@ class EditPage implements IEditObject {
 		// Put these up at the top to ensure they aren't lost on early form submission
 		$this->showFormBeforeText();
 
-		if ( $this->formtype === 'save' && $this->wasDeletedSinceLastEdit() ) {
-			$username = $this->lastDelete->actor_name;
-			$comment = $this->commentStore->getComment( 'log_comment', $this->lastDelete )->text;
-
-			// It is better to not parse the comment at all than to have templates expanded in the middle
-			// TODO: can the label be moved outside of the div so that wrapWikiMsg could be used?
-			$key = $comment === ''
-				? 'confirmrecreate-noreason'
-				: 'confirmrecreate';
-			$out->addHTML( Html::rawElement(
-				'div',
-				[ 'class' => 'mw-confirm-recreate' ],
-				$this->context->msg( $key )
-					->params( $username )
-					->plaintextParams( $comment )
-					->parse() .
-					Html::rawElement(
-						'div',
-						[],
-						Html::check(
-							'wpRecreate',
-							false,
-							[ 'title' => Linker::titleAttrib( 'recreate' ), 'tabindex' => 1, 'id' => 'wpRecreate' ]
-						)
-						. "\u{00A0}" .
-						Html::label(
-							$this->context->msg( 'recreate' )->text(),
-							'wpRecreate',
-							[ 'title' => Linker::titleAttrib( 'recreate' ) ]
-						)
-					)
-			) );
-		}
-
 		# When the summary is hidden, also hide them on preview/show changes
 		if ( $this->nosummary ) {
 			$out->addHTML( Html::hidden( 'nosummary', true ) );
 		}
 
-		# If a blank edit summary was previously provided, and the appropriate
-		# user preference is active, pass a hidden tag as wpIgnoreBlankSummary. This will stop the
+		# If a blank edit summary was previously provided and an edit constraint fails
+		# because of it, pass a hidden tag as wpIgnoreBlankSummary. This will stop the
 		# user being bounced back more than once in the event that a summary
 		# is not required.
-		# ####
-		# For a bit more sophisticated detection of blank summaries, hash the
-		# automatic one and pass that in the hidden field wpAutoSummary.
-		if (
-			$this->missingSummary ||
-			// @phan-suppress-next-line PhanSuspiciousValueComparison
-			( $this->section === 'new' && $this->nosummary ) ||
-			$this->allowBlankSummary
-		) {
+		if ( $this->allowBlankSummary ) {
 			$out->addHTML( Html::hidden( 'wpIgnoreBlankSummary', true ) );
 		}
 
@@ -3142,9 +2433,20 @@ class EditPage implements IEditObject {
 		if ( $this->undoAfter ) {
 			$out->addHTML( Html::hidden( 'wpUndoAfter', $this->undoAfter ) );
 		}
+		if ( $this->recreate ) {
+			$out->addHTML( Html::hidden( 'wpRecreate', $this->recreate ) );
+		}
+		if ( $this->ignoreRevisionDeletedWarning ) {
+			$out->addHTML( Html::hidden( 'wpIgnoreRevisionDeleted', $this->ignoreRevisionDeletedWarning ) );
+		}
 
-		if ( $this->selfRedirect ) {
-			$out->addHTML( Html::hidden( 'wpIgnoreSelfRedirect', true ) );
+		if ( $this->problematicRedirectTarget !== null ) {
+			// T395767, T395768: Save the target to a variable so the constraint can fail again if the redirect is
+			// still problematic but has changed between two save attempts
+			$out->addHTML( Html::hidden(
+				'wpAllowedProblematicRedirectTarget',
+				$this->problematicRedirectTarget->getFullText()
+			) );
 		}
 
 		$autosumm = $this->autoSumm !== '' ? $this->autoSumm : md5( $this->summary );
@@ -3155,6 +2457,9 @@ class EditPage implements IEditObject {
 
 		$out->addHTML( Html::hidden( 'format', $this->contentFormat ) );
 		$out->addHTML( Html::hidden( 'model', $this->contentModel ) );
+		if ( $this->changeTags ) {
+			$out->addHTML( Html::hidden( 'wpChangeTagsAfterPreview', implode( ',', $this->changeTags ) ) );
+		}
 
 		$out->enableOOUI();
 
@@ -3165,7 +2470,9 @@ class EditPage implements IEditObject {
 
 		$out->addHTML( $this->editFormTextBeforeContent );
 		if ( $this->isConflict ) {
-			$currentText = $this->toEditText( $this->getCurrentContent() );
+			$currentText = $this->pageEditingHelper->toEditText(
+				$this->getCurrentContent(), $this->contentFormat, $this->enableApiEditOverride
+			) ?? '';
 
 			$editConflictHelper = $this->getEditConflictHelper();
 			$editConflictHelper->setTextboxes( $this->textbox1, $currentText );
@@ -3173,12 +2480,11 @@ class EditPage implements IEditObject {
 			$editConflictHelper->setContentFormat( $this->contentFormat );
 			$out->addHTML( $editConflictHelper->getEditFormHtmlBeforeContent() );
 
-			$this->textbox2 = $this->textbox1;
 			$this->textbox1 = $currentText;
 		}
 
-		if ( !$this->mTitle->isUserConfigPage() ) {
-			$out->addHTML( self::getEditToolbar() );
+		if ( !$this->getTitle()->isUserConfigPage() ) {
+			$out->addHTML( self::getEditToolbar() ?? '' );
 		}
 
 		if ( $this->blankArticle ) {
@@ -3191,17 +2497,15 @@ class EditPage implements IEditObject {
 			// resolved between page source edits and custom ui edits using the
 			// custom edit ui.
 			$conflictTextBoxAttribs = [];
-			if ( $this->wasDeletedSinceLastEdit() ) {
-				$conflictTextBoxAttribs['style'] = 'display:none;';
-			} elseif ( $this->isOldRev ) {
+			if ( $this->isOldRev ) {
 				$conflictTextBoxAttribs['class'] = 'mw-textarea-oldrev';
 			}
 
 			// @phan-suppress-next-next-line PhanPossiblyUndeclaredVariable
-			// $editConflictHelper is declard, when isConflict is true
+			// $editConflictHelper is declared, when isConflict is true
 			$out->addHTML( $editConflictHelper->getEditConflictMainTextBox( $conflictTextBoxAttribs ) );
 			// @phan-suppress-next-next-line PhanPossiblyUndeclaredVariable
-			// $editConflictHelper is declard, when isConflict is true
+			// $editConflictHelper is declared, when isConflict is true
 			$out->addHTML( $editConflictHelper->getEditFormHtmlAfterContent() );
 		} else {
 			$this->showContentForm();
@@ -3232,15 +2536,16 @@ class EditPage implements IEditObject {
 		if ( $this->isConflict ) {
 			try {
 				$this->showConflict();
-			} catch ( MWContentSerializationException $ex ) {
+			} catch ( ContentSerializationException $ex ) {
 				// this can't really happen, but be nice if it does.
-				$msg = $this->context->msg(
-					'content-failed-to-parse',
-					$this->contentModel,
-					$this->contentFormat,
-					$ex->getMessage()
-				);
-				$out->wrapWikiTextAsInterface( 'error', $msg->plain() );
+				$out->addHTML( Html::errorBox(
+					$this->context->msg(
+						'content-failed-to-parse',
+						$this->contentModel,
+						$this->contentFormat,
+						$ex->getMessage()
+					)->parse()
+				) );
 			}
 		}
 
@@ -3273,7 +2578,7 @@ class EditPage implements IEditObject {
 	 * @param PageIdentity[] $templates
 	 * @return string HTML
 	 */
-	public function makeTemplatesOnThisPageList( array $templates ) {
+	public function makeTemplatesOnThisPageList( array $templates ): string {
 		$templateListFormatter = new TemplatesOnThisPageFormatter(
 			$this->context,
 			$this->linkRenderer,
@@ -3296,11 +2601,8 @@ class EditPage implements IEditObject {
 
 	/**
 	 * Extract the section title from current section text, if any.
-	 *
-	 * @param string $text
-	 * @return string|false
 	 */
-	private static function extractSectionTitle( $text ) {
+	private static function extractSectionTitle( string $text ): string|false {
 		if ( preg_match( "/^(=+)(.+)\\1\\s*(\n|$)/i", $text, $matches ) ) {
 			return MediaWikiServices::getInstance()->getParser()
 				->stripSectionName( trim( $matches[2] ) );
@@ -3311,7 +2613,6 @@ class EditPage implements IEditObject {
 
 	private function showHeader(): void {
 		$out = $this->context->getOutput();
-		$user = $this->context->getUser();
 		if ( $this->isConflict ) {
 			$this->addExplainConflictHeader();
 			$this->editRevId = $this->page->getLatest();
@@ -3319,86 +2620,49 @@ class EditPage implements IEditObject {
 			if ( $this->section !== '' && $this->section !== 'new' && $this->summary === '' &&
 				!$this->preview && !$this->diff
 			) {
-				$sectionTitle = self::extractSectionTitle( $this->textbox1 ); // FIXME: use Content object
-				if ( $sectionTitle !== false ) {
-					$this->summary = "/* $sectionTitle */ ";
+				// https://github.com/phan/phan/issues/5514
+				// @phan-suppress-next-line PhanImpossibleTypeComparison
+				if ( $this->section === '0' ) {
+					$this->summary = "/* */ ";
+				} else {
+					$sectionTitle = self::extractSectionTitle( $this->textbox1 ); // FIXME: use Content object
+					if ( $sectionTitle !== false && $sectionTitle !== '' ) {
+						$this->summary = "/* $sectionTitle */ ";
+					}
 				}
-			}
-
-			$buttonLabel = $this->context->msg( $this->getSubmitButtonLabel() )->text();
-
-			if ( $this->missingComment ) {
-				$out->wrapWikiMsg( "<div id='mw-missingcommenttext'>\n$1\n</div>", 'missingcommenttext' );
-			}
-
-			if ( $this->missingSummary && $this->section !== 'new' ) {
-				$out->wrapWikiMsg(
-					"<div id='mw-missingsummary'>\n$1\n</div>",
-					[ 'missingsummary', $buttonLabel ]
-				);
-			}
-
-			if ( $this->missingSummary && $this->section === 'new' ) {
-				$out->wrapWikiMsg(
-					"<div id='mw-missingcommentheader'>\n$1\n</div>",
-					[ 'missingcommentheader', $buttonLabel ]
-				);
-			}
-
-			if ( $this->blankArticle ) {
-				$out->wrapWikiMsg(
-					"<div id='mw-blankarticle'>\n$1\n</div>",
-					[ 'blankarticle', $buttonLabel ]
-				);
-			}
-
-			if ( $this->selfRedirect ) {
-				$out->wrapWikiMsg(
-					"<div id='mw-selfredirect'>\n$1\n</div>",
-					[ 'selfredirect', $buttonLabel ]
-				);
-			}
-
-			if ( $this->hookError !== '' ) {
-				$out->addWikiTextAsInterface( $this->hookError );
 			}
 
 			if ( $this->section != 'new' ) {
 				$revRecord = $this->mArticle->fetchRevisionRecord();
-				if ( $revRecord && $revRecord instanceof RevisionStoreRecord ) {
-					// Let sysop know that this will make private content public if saved
-
-					if ( !$revRecord->userCan( RevisionRecord::DELETED_TEXT, $user ) ) {
-						$out->addHTML(
-							Html::warningBox(
-								$out->msg( 'rev-deleted-text-permission', $this->mTitle->getPrefixedDBkey() )->parse(),
-								'plainlinks'
-							)
-						);
-					} elseif ( $revRecord->isDeleted( RevisionRecord::DELETED_TEXT ) ) {
-						$out->addHTML(
-							Html::warningBox(
-								// title used in wikilinks, should not contain whitespaces
-								$out->msg( 'rev-deleted-text-view', $this->mTitle->getPrefixedDBkey() )->parse(),
-								'plainlinks'
-							)
-						);
-					}
-
-					if ( !$revRecord->isCurrent() ) {
-						$this->mArticle->setOldSubtitle( $revRecord->getId() );
-						$this->isOldRev = true;
-					}
-				} elseif ( $this->mTitle->exists() ) {
-					// Something went wrong
-
-					$out->addHTML(
-						Html::errorBox(
-							$out->msg( 'missing-revision', $this->oldid )->parse()
-						)
-					);
+				if ( $revRecord instanceof RevisionStoreRecord && !$revRecord->isCurrent() ) {
+					$this->mArticle->setOldSubtitle( $revRecord->getId() );
+					$this->isOldRev = true;
 				}
 			}
+		}
+
+		if ( $this->formtype !== 'save' ) {
+			/** @var EditConstraintFactory $constraintFactory */
+			$constraintFactory = MediaWikiServices::getInstance()->getService( '_EditConstraintFactory' );
+			$constraintRunner = new EditConstraintRunner(
+				$constraintFactory->newAccidentalRecreationConstraint(
+					$this->getTitle(),
+					// Ignore wpRedirect so the warning is still shown after a save attempt
+					false,
+					$this->starttime,
+				),
+				new RevisionDeletedConstraint(
+					false,
+					$this->oldid,
+					$this->mArticle->fetchRevisionRecord(),
+					$this->section,
+					$this->getTitle(),
+					$this->context->getUser(),
+				),
+			);
+
+			// No call to $this->handleFailedConstraint() here to avoid setting wpRedirect
+			$out->addHTML( $this->formatConstraintStatus( $constraintRunner->checkAllConstraints() ) );
 		}
 
 		$this->addLongPageWarningHeader();
@@ -3407,9 +2671,6 @@ class EditPage implements IEditObject {
 	/**
 	 * Helper function for summary input functions, which returns the necessary
 	 * attributes for the input.
-	 *
-	 * @param array $inputAttrs Array of attrs to use on the input
-	 * @return array
 	 */
 	private function getSummaryInputAttributes( array $inputAttrs ): array {
 		// HTML maxlength uses "UTF-16 code units", which means that characters outside BMP
@@ -3483,7 +2744,7 @@ class EditPage implements IEditObject {
 				$isSubjectPreview ? $this->sectiontitle : $this->summary,
 				$labelText,
 				[ 'class' => $summaryClass ]
-			)
+			)->toString()
 		);
 	}
 
@@ -3491,7 +2752,6 @@ class EditPage implements IEditObject {
 	 * @param bool $isSubjectPreview True if this is the section subject/title
 	 *   up top, or false if this is the comment summary
 	 *   down below the textarea
-	 * @return string
 	 */
 	private function getSummaryPreview( bool $isSubjectPreview ): string {
 		// avoid spaces in preview, gets always trimmed on save
@@ -3502,7 +2762,7 @@ class EditPage implements IEditObject {
 
 		$commentFormatter = MediaWikiServices::getInstance()->getCommentFormatter();
 		$summary = $this->context->msg( 'summary-preview' )->parse()
-			. $commentFormatter->formatBlock( $summary, $this->mTitle, $isSubjectPreview );
+			. $commentFormatter->formatBlock( $summary, $this->getTitle(), $isSubjectPreview );
 		return Html::rawElement( 'div', [ 'class' => 'mw-summary-preview' ], $summary );
 	}
 
@@ -3548,24 +2808,18 @@ class EditPage implements IEditObject {
 	}
 
 	private function showTextbox1(): void {
-		if ( $this->formtype === 'save' && $this->wasDeletedSinceLastEdit() ) {
-			$attribs = [ 'style' => 'display:none;' ];
-		} else {
-			$builder = new TextboxBuilder();
-			$classes = $builder->getTextboxProtectionCSSClasses( $this->getTitle() );
+		$classes = $this->textboxBuilder->getTextboxProtectionCSSClasses( $this->getTitle() );
 
-			# Is an old revision being edited?
-			if ( $this->isOldRev ) {
-				$classes[] = 'mw-textarea-oldrev';
-			}
-
-			$attribs = [
-				'aria-label' => $this->context->msg( 'edit-textarea-aria-label' )->text(),
-				'tabindex' => 1
-			];
-
-			$attribs = $builder->mergeClassesIntoAttributes( $classes, $attribs );
+		# Is an old revision being edited?
+		if ( $this->isOldRev ) {
+			$classes[] = 'mw-textarea-oldrev';
 		}
+
+		$attribs = [
+			'aria-label' => $this->context->msg( 'edit-textarea-aria-label' )->text(),
+			'tabindex' => 1,
+			'class' => $classes,
+		];
 
 		$this->showTextbox(
 			$this->textbox1,
@@ -3574,17 +2828,16 @@ class EditPage implements IEditObject {
 		);
 	}
 
-	protected function showTextbox( $text, $name, $customAttribs = [] ) {
-		$builder = new TextboxBuilder();
-		$attribs = $builder->buildTextboxAttribs(
+	protected function showTextbox( string $text, string $name, array $customAttribs = [] ): void {
+		$attribs = $this->textboxBuilder->buildTextboxAttribs(
 			$name,
 			$customAttribs,
 			$this->context->getUser(),
-			$this->mTitle
+			$this->page
 		);
 
 		$this->context->getOutput()->addHTML(
-			Html::textarea( $name, $builder->addNewLineAtEnd( $text ), $attribs )
+			Html::textarea( $name, $this->textboxBuilder->addNewLineAtEnd( $text ), $attribs )
 		);
 	}
 
@@ -3609,14 +2862,15 @@ class EditPage implements IEditObject {
 		if ( $this->formtype === 'diff' ) {
 			try {
 				$this->showDiff();
-			} catch ( MWContentSerializationException $ex ) {
-				$msg = $this->context->msg(
-					'content-failed-to-parse',
-					$this->contentModel,
-					$this->contentFormat,
-					$ex->getMessage()
-				);
-				$out->wrapWikiTextAsInterface( 'error', $msg->plain() );
+			} catch ( ContentSerializationException $ex ) {
+				$out->addHTML( Html::errorBox(
+					$this->context->msg(
+						'content-failed-to-parse',
+						$this->contentModel,
+						$this->contentFormat,
+						$ex->getMessage()
+					)->parse()
+				) );
 			}
 		}
 	}
@@ -3648,16 +2902,15 @@ class EditPage implements IEditObject {
 	 * If this is a section edit, we'll replace the section as for final
 	 * save and then make a comparison.
 	 */
-	public function showDiff() {
+	public function showDiff(): void {
 		$oldtitlemsg = 'currentrev';
-		# if message does not exist, show diff against the preloaded default
-		if ( $this->mTitle->getNamespace() === NS_MEDIAWIKI && !$this->mTitle->exists() ) {
-			$oldtext = $this->mTitle->getDefaultMessageText();
-			if ( $oldtext !== false ) {
-				$oldtitlemsg = 'defaultmessagetext';
-				$oldContent = $this->toEditContent( $oldtext );
-			} else {
-				$oldContent = null;
+		# if page does not exist, show diff against the preloaded default
+		if ( !$this->page->exists() ) {
+			$oldShadow = $this->shadowPageLoader->get( $this->getTitle() );
+			$oldContent = $oldShadow?->getPreloadContent();
+			if ( $oldContent ) {
+				$this->assertSupportedContent( $oldContent );
+				$oldtitlemsg = $oldShadow->getDiffTitleMessage() ?? $oldtitlemsg;
 			}
 		} else {
 			$oldContent = $this->getCurrentContent();
@@ -3682,7 +2935,7 @@ class EditPage implements IEditObject {
 				MediaWikiServices::getInstance()->getContentLanguage() );
 			$services = MediaWikiServices::getInstance();
 			$contentTransformer = $services->getContentTransformer();
-			$newContent = $contentTransformer->preSaveTransform( $newContent, $this->mTitle, $user, $parserOptions );
+			$newContent = $contentTransformer->preSaveTransform( $newContent, $this->page, $user, $parserOptions );
 		}
 
 		if ( ( $oldContent && !$oldContent->isEmpty() ) || ( $newContent && !$newContent->isEmpty() ) ) {
@@ -3719,7 +2972,7 @@ class EditPage implements IEditObject {
 	 */
 	private function showTosSummary(): void {
 		$msgKey = 'editpage-tos-summary';
-		$this->getHookRunner()->onEditPageTosSummary( $this->mTitle, $msgKey );
+		$this->getHookRunner()->onEditPageTosSummary( $this->getTitle(), $msgKey );
 		$msg = $this->context->msg( $msgKey );
 		if ( !$msg->isDisabled() ) {
 			$this->context->getOutput()->addHTML( Html::rawElement(
@@ -3749,9 +3002,12 @@ class EditPage implements IEditObject {
 	 * @param string $format Output format, valid values are any function of a Message object
 	 *   (e.g. 'parse', 'plain')
 	 * @param MessageLocalizer $localizer
-	 * @return string
 	 */
-	public static function getCopyrightWarning( PageReference $page, string $format, MessageLocalizer $localizer ) {
+	public static function getCopyrightWarning(
+		PageReference $page,
+		string $format,
+		MessageLocalizer $localizer
+	): string {
 		$services = MediaWikiServices::getInstance();
 		$rightsText = $services->getMainConfig()->get( MainConfigNames::RightsText );
 		if ( $rightsText ) {
@@ -3780,7 +3036,7 @@ class EditPage implements IEditObject {
 	 * @param ParserOutput|null $output ParserOutput object from the parse
 	 * @return string HTML
 	 */
-	public static function getPreviewLimitReport( ?ParserOutput $output = null ) {
+	public static function getPreviewLimitReport( ?ParserOutput $output = null ): string {
 		if ( !$output || !$output->getLimitReportData() ) {
 			return '';
 		}
@@ -3799,9 +3055,22 @@ class EditPage implements IEditObject {
 
 		$hookRunner = new HookRunner( MediaWikiServices::getInstance()->getHookContainer() );
 		foreach ( $output->getLimitReportData() as $key => $value ) {
+			if ( in_array( $key, [
+				'cachereport-origin',
+				'cachereport-timestamp',
+				'cachereport-ttl',
+				'cachereport-transientcontent',
+				'limitreport-timingprofile',
+			] ) ) {
+				// These entries have non-numeric parameters, and can't be displayed by this code.
+				// They are used by the plaintext limit report (see RenderDebugInfo::debugInfo()).
+				// TODO: Display this information in the table somehow.
+				continue;
+			}
+
 			if ( $hookRunner->onParserLimitReportFormat( $key, $value, $limitReport, true, true ) ) {
 				$keyMsg = wfMessage( $key );
-				$valueMsg = wfMessage( [ "$key-value-html", "$key-value" ] );
+				$valueMsg = wfMessage( "$key-value" );
 				if ( !$valueMsg->exists() ) {
 					// This is formatted raw, not as localized number.
 					// If you want the parameter formatted as a number,
@@ -3813,10 +3082,10 @@ class EditPage implements IEditObject {
 					$valueMsg = $valueMsg->numParams( $value );
 				}
 				if ( !$keyMsg->isDisabled() && !$valueMsg->isDisabled() ) {
-					$limitReport .= Html::openElement( 'tr' ) .
+					$limitReport .= Html::rawElement( 'tr', [],
 						Html::rawElement( 'th', [], $keyMsg->parse() ) .
-						Html::rawElement( 'td', [], $valueMsg->parse() ) .
-						Html::closeElement( 'tr' );
+						Html::rawElement( 'td', [], $valueMsg->parse() )
+					);
 				}
 			}
 		}
@@ -3828,7 +3097,7 @@ class EditPage implements IEditObject {
 		return $limitReport;
 	}
 
-	protected function showStandardInputs( &$tabindex = 2 ) {
+	protected function showStandardInputs( int &$tabindex = 2 ): void {
 		$out = $this->context->getOutput();
 		$out->addHTML( "<div class='editOptions'>\n" );
 
@@ -3839,7 +3108,7 @@ class EditPage implements IEditObject {
 
 		// When previewing, override the selected dropdown option to select whatever was posted
 		// (if it's a valid option) rather than the current value for watchlistExpiry.
-		// See also above in $this->importFormData().
+		// See also above in $this->importFormDataPosted().
 		$expiryFromRequest = null;
 		if ( $this->preview || $this->diff || $this->isConflict ) {
 			$expiryFromRequest = $this->getContext()->getRequest()->getText( 'wpWatchlistExpiry' );
@@ -3849,12 +3118,28 @@ class EditPage implements IEditObject {
 			$tabindex,
 			[ 'minor' => $this->minoredit, 'watch' => $this->watchthis, 'wpWatchlistExpiry' => $expiryFromRequest ]
 		);
+		$watchlistLabelsWidget = $this->getWatchlistLabelsWidget( $tabindex );
+		$watchlistLabelClass = 'mw-watchlistlabels-component';
+		// Add a message (inline with the checkboxes) when the user doesn't have any labels.
+		if ( $this->context->getUser()->isNamed() && !$watchlistLabelsWidget && $this->watchlistLabelsEnabled ) {
+			$checkboxes['watchlistlabels'] = new OOUI\LabelWidget( [
+				'label' => new OOUI\HtmlSnippet( $this->context->msg( 'watchlistlabels-editpage-nolabels' )->parse() ),
+				'classes' => [ $watchlistLabelClass ],
+			] );
+		}
 		$checkboxesHTML = new OOUI\HorizontalLayout( [ 'items' => array_values( $checkboxes ) ] );
 
-		$out->addHTML( "<div class='editCheckboxes'>" . $checkboxesHTML . "</div>\n" );
+		$out->addHTML( Html::rawElement( 'div', [ 'class' => 'editCheckboxes' ], (string)$checkboxesHTML ) . "\n" );
+		if ( $watchlistLabelsWidget ) {
+			$out->addHTML( Html::rawElement(
+				'div',
+				[ 'class' => $watchlistLabelClass . ' mw-editpage-watchlistLabels' ],
+				Html::hidden( 'wpWatchlistLabelsSubmitted', 1 ) . (string)$watchlistLabelsWidget
+			) . "\n" );
+		}
 
 		// Show copyright warning.
-		$out->addHTML( self::getCopyrightWarning( $this->mTitle, 'parse', $this->context ) );
+		$out->addHTML( self::getCopyrightWarning( $this->page, 'parse', $this->context ) );
 		$out->addHTML( $this->editFormTextAfterWarn );
 
 		$out->addHTML( "<div class='editButtons'>\n" );
@@ -3892,9 +3177,6 @@ class EditPage implements IEditObject {
 		$this->getEditConflictHelper()->incrementConflictStats( $this->context->getUser() );
 	}
 
-	/**
-	 * @return string
-	 */
 	private function getHelpLink(): string {
 		$message = $this->context->msg( 'edithelppage' )->inContentLanguage()->text();
 		$editHelpUrl = Skin::makeInternalOrExternalUrl( $message );
@@ -3937,85 +3219,27 @@ class EditPage implements IEditObject {
 	 * @return string
 	 */
 	protected function getActionURL( Title $title ) {
-		return $title->getLocalURL( [ 'action' => $this->action ] );
-	}
+		$request = $this->context->getRequest();
+		$params = $request->getQueryValuesOnly();
 
-	/**
-	 * Check if a page was deleted while the user was editing it, before submit.
-	 * Note that we rely on the logging table, which hasn't been always there,
-	 * but that doesn't matter, because this only applies to brand new
-	 * deletes.
-	 * @return bool
-	 */
-	private function wasDeletedSinceLastEdit(): bool {
-		if ( $this->deletedSinceEdit !== null ) {
-			return $this->deletedSinceEdit;
-		}
-
-		$this->deletedSinceEdit = false;
-
-		if ( !$this->mTitle->exists() && $this->mTitle->hasDeletedEdits() ) {
-			$this->lastDelete = $this->getLastDelete();
-			if ( $this->lastDelete ) {
-				$deleteTime = wfTimestamp( TS_MW, $this->lastDelete->log_timestamp );
-				if ( $deleteTime > $this->starttime ) {
-					$this->deletedSinceEdit = true;
-				}
+		$allowedFormParams = [
+			'section', 'oldid', 'preloadtitle', 'undo', 'undoafter',
+			// Considered safe in all contexts
+			'uselang', 'useskin', 'useformat', 'variant', 'debug', 'safemode'
+		];
+		$formParams = [ 'action' => 'submit' ];
+		foreach ( $params as $arg => $val ) {
+			if ( in_array( $arg, $allowedFormParams, true ) ) {
+				$formParams[$arg] = $val;
 			}
 		}
 
-		return $this->deletedSinceEdit;
-	}
-
-	/**
-	 * Get the last log record of this page being deleted, if ever.  This is
-	 * used to detect whether a delete occurred during editing.
-	 * @return stdClass|null
-	 */
-	private function getLastDelete(): ?stdClass {
-		$dbr = $this->connectionProvider->getReplicaDatabase();
-		$commentQuery = $this->commentStore->getJoin( 'log_comment' );
-		$data = $dbr->newSelectQueryBuilder()
-			->select( [
-				'log_type',
-				'log_action',
-				'log_timestamp',
-				'log_namespace',
-				'log_title',
-				'log_params',
-				'log_deleted',
-				'actor_name'
-			] )
-			->from( 'logging' )
-			->join( 'actor', null, 'actor_id=log_actor' )
-			->where( [
-				'log_namespace' => $this->mTitle->getNamespace(),
-				'log_title' => $this->mTitle->getDBkey(),
-				'log_type' => 'delete',
-				'log_action' => 'delete',
-			] )
-			->orderBy( [ 'log_timestamp', 'log_id' ], SelectQueryBuilder::SORT_DESC )
-			->queryInfo( $commentQuery )
-			->caller( __METHOD__ )
-			->fetchRow();
-		// Quick paranoid permission checks...
-		if ( $data !== false ) {
-			if ( $data->log_deleted & LogPage::DELETED_USER ) {
-				$data->actor_name = $this->context->msg( 'rev-deleted-user' )->escaped();
-			}
-
-			if ( $data->log_deleted & LogPage::DELETED_COMMENT ) {
-				$data->log_comment_text = $this->context->msg( 'rev-deleted-comment' )->escaped();
-				$data->log_comment_data = null;
-			}
-		}
-
-		return $data ?: null;
+		return $title->getLocalURL( $formParams );
 	}
 
 	/**
 	 * Get the rendered text for previewing.
-	 * @throws MWException
+	 * @throws NotDirectlyEditableException
 	 * @return string
 	 */
 	public function getPreviewText() {
@@ -4039,7 +3263,8 @@ class EditPage implements IEditObject {
 			return $parsedNote;
 		}
 
-		$note = '';
+		$previewStatus = StatusValue::newGood();
+		$previewNoteHtml = '';
 
 		try {
 			$content = $this->toEditContent( $this->textbox1 );
@@ -4051,28 +3276,34 @@ class EditPage implements IEditObject {
 				return $previewHTML;
 			}
 
-			# provide a anchor link to the editform
-			$continueEditing = '<span class="mw-continue-editing">' .
-				'[[#' . self::EDITFORM_ID . '|' .
-				$this->context->getLanguage()->getArrow() . ' ' .
-				$this->context->msg( 'continue-editing' )->text() . ']]</span>';
+			$continueEditingHtml = Html::rawElement(
+				'span',
+				[ 'class' => 'mw-continue-editing' ],
+				$this->linkRenderer->makePreloadedLink(
+					new TitleValue( NS_MAIN, '', self::EDITFORM_ID ),
+					$this->context->getLanguage()->getArrow() . ' ' . $this->context->msg( 'continue-editing' )->text()
+				)
+			);
+
 			if ( $this->mTriedSave && !$this->mTokenOk ) {
-				$note = $this->context->msg( 'session_fail_preview' )->plain();
+				$previewStatus->fatal( 'session_fail_preview' );
 				$this->incrementEditFailureStats( 'session_loss' );
 			} elseif ( $this->incompleteForm ) {
-				$note = $this->context->msg( 'edit_form_incomplete' )->plain();
+				$previewStatus->fatal( 'edit_form_incomplete' );
 				if ( $this->mTriedSave ) {
 					$this->incrementEditFailureStats( 'incomplete_form' );
 				}
 			} else {
-				$note = $this->context->msg( 'previewnote' )->plain() . ' ' . $continueEditing;
+				$previewNoteHtml = Html::noticeBox(
+					$this->context->msg( 'previewnote' )->parse() . ' ' . $continueEditingHtml
+				);
 			}
 
 			# don't parse non-wikitext pages, show message about preview
-			if ( $this->mTitle->isUserConfigPage() || $this->mTitle->isSiteConfigPage() ) {
-				if ( $this->mTitle->isUserConfigPage() ) {
+			if ( $this->getTitle()->isUserConfigPage() || $this->getTitle()->isSiteConfigPage() ) {
+				if ( $this->getTitle()->isUserConfigPage() ) {
 					$level = 'user';
-				} elseif ( $this->mTitle->isSiteConfigPage() ) {
+				} elseif ( $this->getTitle()->isSiteConfigPage() ) {
 					$level = 'site';
 				} else {
 					$level = false;
@@ -4093,17 +3324,24 @@ class EditPage implements IEditObject {
 					if ( $level === 'user' && !$config->get( MainConfigNames::AllowUserJs ) ) {
 						$format = false;
 					}
+				} elseif ( $content->getModel() === CONTENT_MODEL_VUE ) {
+					$format = 'vue';
+					if ( $level === 'user' && !$config->get( MainConfigNames::AllowUserJs ) ) {
+						$format = false;
+					}
 				} else {
 					$format = false;
 				}
 
 				# Used messages to make sure grep find them:
-				# Messages: usercsspreview, userjsonpreview, userjspreview,
-				#   sitecsspreview, sitejsonpreview, sitejspreview
+				# Messages: usercsspreview, userjsonpreview, userjspreview, uservuepreview,
+				#   sitecsspreview, sitejsonpreview, sitejspreview, sitevuepreview
 				if ( $level && $format ) {
-					$note = "<div id='mw-{$level}{$format}preview'>" .
-						$this->context->msg( "{$level}{$format}preview" )->plain() .
-						' ' . $continueEditing . "</div>";
+					$previewNoteHtml = Html::noticeBox( Html::rawElement(
+						'div',
+						[ 'id' => "mw-{$level}{$format}preview" ],
+						$this->context->msg( "{$level}{$format}preview" )->parse() . $continueEditingHtml
+					) );
 				}
 			}
 
@@ -4123,18 +3361,32 @@ class EditPage implements IEditObject {
 				$out->addContentOverride( $this->getTitle(), $content );
 			}
 
-			if ( count( $parserOutput->getWarnings() ) ) {
-				$note .= "\n\n" . implode( "\n\n", $parserOutput->getWarnings() );
-			}
+			// T394016 - Run some edit constraints on page preview
+			/** @var EditConstraintFactory $constraintFactory */
+			$constraintFactory = MediaWikiServices::getInstance()->getService( '_EditConstraintFactory' );
+			$constraintRunner = new EditConstraintRunner();
 
-		} catch ( MWContentSerializationException $ex ) {
-			$m = $this->context->msg(
+			$constraintRunner->addConstraint( $constraintFactory->newRedirectConstraint(
+				null,
+				$content,
+				null,
+				$this->getTitle(),
+				MessageValue::new( 'edit-constraint-warning-wrapper' ),
+				$this->contentFormat,
+			) );
+
+			$previewStatus->merge( $constraintRunner->checkAllConstraints() );
+
+			foreach ( $parserOutput->getWarningMsgs() as $warning ) {
+				$previewStatus->warning( $warning );
+			}
+		} catch ( ContentSerializationException $ex ) {
+			$previewStatus->fatal(
 				'content-failed-to-parse',
 				$this->contentModel,
 				$this->contentFormat,
 				$ex->getMessage()
 			);
-			$note .= "\n\n" . $m->plain(); # gets parsed down below
 			$previewHTML = '';
 		}
 
@@ -4149,13 +3401,10 @@ class EditPage implements IEditObject {
 
 		$previewhead = Html::rawElement(
 			'div', [ 'class' => 'previewnote' ],
-			Html::rawElement(
+			Html::element(
 				'h2', [ 'id' => 'mw-previewheader' ],
-				$this->context->msg( 'preview' )->escaped()
-			) .
-			Html::warningBox(
-				$out->parseAsInterface( $note )
-			) . $conflict
+				$this->context->msg( 'preview' )->text()
+			) . $this->formatConstraintStatus( $previewStatus ) . $previewNoteHtml . $conflict
 		);
 
 		return $previewhead . $previewHTML . $this->previewTextAfterContent;
@@ -4167,19 +3416,18 @@ class EditPage implements IEditObject {
 			->setLabel( 'cause', $failureType )
 			->setLabel( 'namespace', 'n/a' )
 			->setLabel( 'user_bucket', 'n/a' )
-			->copyToStatsdAt( 'edit.failures.' . $failureType )
 			->increment();
 	}
 
 	/**
 	 * Get parser options for a preview
-	 * @return ParserOptions
 	 */
-	protected function getPreviewParserOptions() {
-		$parserOptions = $this->page->makeParserOptions( $this->context );
+	protected function getPreviewParserOptions(): ParserOptions {
+		$parserOptions = $this->mArticle->getParserOptions();
 		$parserOptions->setRenderReason( 'page-preview' );
 		$parserOptions->setIsPreview( true );
-		$parserOptions->setIsSectionPreview( $this->section !== null && $this->section !== '' );
+		$parserOptions->setIsSectionPreview( $this->section !== '' );
+		$parserOptions->setSuppressSectionEditLinks();
 
 		// XXX: we could call $parserOptions->setCurrentRevisionRecordCallback here to force the
 		// current revision to be null during PST, until setupFakeRevision is called on
@@ -4194,7 +3442,7 @@ class EditPage implements IEditObject {
 	 * to parse with different options, or to otherwise modify the preview HTML.
 	 *
 	 * @param Content $content The page content
-	 * @return array with keys:
+	 * @return array{parserOutput:ParserOutput,html:string} with keys:
 	 *   - parserOutput: The ParserOutput object
 	 *   - html: The HTML to be displayed
 	 */
@@ -4210,22 +3458,21 @@ class EditPage implements IEditObject {
 		$services = MediaWikiServices::getInstance();
 		$contentTransformer = $services->getContentTransformer();
 		$contentRenderer = $services->getContentRenderer();
-		$pstContent = $contentTransformer->preSaveTransform( $content, $this->mTitle, $user, $parserOptions );
-		$parserOutput = $contentRenderer->getParserOutput( $pstContent, $this->mTitle, null, $parserOptions );
+		$pstContent = $contentTransformer->preSaveTransform( $content, $this->page, $user, $parserOptions );
+		$parserOutput = $contentRenderer->getParserOutput( $pstContent, $this->page, null, $parserOptions );
 		$out = $this->context->getOutput();
 		$skin = $out->getSkin();
 		$skinOptions = $skin->getOptions();
 		// TODO T371004 move runOutputPipeline out of $parserOutput
 		// TODO T371022 ideally we clone here, but for now let's reproduce getText behaviour
-		$oldHtml = $parserOutput->getRawText();
+		$oldHtml = $parserOutput->getContentHolderText();
 		$html = $parserOutput->runOutputPipeline( $parserOptions, [
 			'allowClone' => 'false',
 			'userLang' => $skin->getLanguage(),
 			'injectTOC' => $skinOptions['toc'],
-			'enableSectionEditLinks' => false,
 			'includeDebugInfo' => true,
 		] )->getContentHolderText();
-		$parserOutput->setRawText( $oldHtml );
+		$parserOutput->setContentHolderText( $oldHtml );
 		return [
 			'parserOutput' => $parserOutput,
 			'html' => $html
@@ -4238,26 +3485,25 @@ class EditPage implements IEditObject {
 	public function getTemplates() {
 		if ( $this->preview || $this->section !== '' ) {
 			$templates = [];
-			if ( !isset( $this->mParserOutput ) ) {
+			if ( !$this->mParserOutput ) {
 				return $templates;
 			}
-			foreach ( $this->mParserOutput->getTemplates() as $ns => $template ) {
-				foreach ( $template as $dbk => $_ ) {
-					$templates[] = Title::makeTitle( $ns, $dbk );
-				}
+			foreach (
+				$this->mParserOutput->getLinkList( ParserOutputLinkTypes::TEMPLATE )
+				as [ 'link' => $link ]
+			) {
+				$templates[] = Title::newFromLinkTarget( $link );
 			}
 			return $templates;
 		} else {
-			return $this->mTitle->getTemplateLinksFrom();
+			return $this->getTitle()->getTemplateLinksFrom();
 		}
 	}
 
 	/**
 	 * Allow extensions to provide a toolbar.
-	 *
-	 * @return string|null
 	 */
-	public static function getEditToolbar() {
+	public static function getEditToolbar(): ?string {
 		$startingToolbar = '<div id="toolbar"></div>';
 		$toolbar = $startingToolbar;
 
@@ -4294,7 +3540,7 @@ class EditPage implements IEditObject {
 	 *   For checkboxes, the value is a bool that indicates the checked status of the checkbox.
 	 * @return array[]
 	 */
-	public function getCheckboxesDefinition( $values ) {
+	public function getCheckboxesDefinition( $values ): array {
 		$checkboxes = [];
 
 		$user = $this->context->getUser();
@@ -4344,15 +3590,43 @@ class EditPage implements IEditObject {
 		];
 		if ( $this->watchlistExpiryEnabled ) {
 			$watchedItem = $this->watchedItemStore->getWatchedItem( $this->getContext()->getUser(), $this->getTitle() );
-			$expiryOptions = WatchAction::getExpiryOptions( $this->getContext(), $watchedItem );
+			if ( $watchedItem instanceof WatchedItem && $watchedItem->getExpiry() === null ) {
+				// Not temporarily watched, so we always default to infinite.
+				$userPreferredExpiry = 'infinite';
+			} else {
+				$userPreferredExpiryOption = !$this->page->exists()
+					? 'watchcreations-expiry'
+					: 'watchdefault-expiry';
+				$userPreferredExpiry = $this->userOptionsLookup->getOption(
+					$this->getContext()->getUser(),
+					$userPreferredExpiryOption,
+					'infinite'
+				);
+			}
+
+			$expiryOptions = WatchAction::getExpiryOptions(
+				$this->getContext(),
+				$watchedItem,
+				$userPreferredExpiry
+			);
+
 			if ( $watchexpiry && in_array( $watchexpiry, $expiryOptions['options'] ) ) {
 				$expiryOptions['default'] = $watchexpiry;
 			}
+			// When previewing, override the selected dropdown option to select whatever was posted
+			// (if it's a valid option) rather than the current value for watchlistExpiry.
+			// See also above in $this->importFormDataPosted().
+			$expiryFromRequest = $this->getContext()->getRequest()->getText( 'wpWatchlistExpiry' );
+			if ( ( $this->preview || $this->diff ) && in_array( $expiryFromRequest, $expiryOptions['options'] ) ) {
+				$expiryOptions['default'] = $expiryFromRequest;
+			}
+
 			// Reformat the options to match what DropdownInputWidget wants.
 			$options = [];
 			foreach ( $expiryOptions['options'] as $label => $value ) {
 				$options[] = [ 'data' => $value, 'label' => $label ];
 			}
+
 			$fieldDefs['wpWatchlistExpiry'] = [
 				'id' => 'wpWatchlistExpiry',
 				'label-message' => 'confirm-watch-label',
@@ -4424,24 +3698,94 @@ class EditPage implements IEditObject {
 	}
 
 	/**
-	 * Get the message key of the label for the button to save the page
+	 * Build the watchlist labels MenuTagMultiselectWidget for the edit form.
 	 *
-	 * @return string
+	 * @param int &$tabindex Current tabindex
+	 * @return FieldLayout|null Widget layout for watchlist labels, or null if not applicable
 	 */
-	private function getSubmitButtonLabel(): string {
-		$labelAsPublish =
-			$this->context->getConfig()->get( MainConfigNames::EditSubmitButtonLabelPublish );
-
-		// Can't use $this->isNew as that's also true if we're adding a new section to an extant page
-		$newPage = !$this->mTitle->exists();
-
-		if ( $labelAsPublish ) {
-			$buttonLabelKey = $newPage ? 'publishpage' : 'publishchanges';
-		} else {
-			$buttonLabelKey = $newPage ? 'savearticle' : 'savechanges';
+	private function getWatchlistLabelsWidget( int &$tabindex ): ?FieldLayout {
+		if ( !$this->watchlistLabelsEnabled ) {
+			return null;
 		}
 
-		return $buttonLabelKey;
+		$user = $this->context->getUser();
+		if ( !$user->isNamed() ) {
+			return null;
+		}
+
+		$userLabels = $this->watchlistLabelStore->loadAllForUser( $user );
+		if ( !$userLabels ) {
+			return null;
+		}
+
+		$this->context->getOutput()->addModuleStyles( 'mediawiki.widgets.TagMultiselectWidget.styles' );
+		$this->context->getOutput()->addModules( 'mediawiki.widgets.MenuTagMultiselectWidget' );
+
+		// Determine which labels are currently selected.
+		// After the initial render, use submitted values to preserve state across retries.
+		if ( !$this->firsttime ) {
+			// getIntArray() should already return int[], but keep this non-null for static analysis.
+			$selectedLabelIds = (array)$this->getContext()->getRequest()->getIntArray( 'wpWatchlistLabels', [] );
+		} else {
+			// Use the labels currently assigned to this watched item.
+			$watchedItem = $this->watchedItemStore->getWatchedItem( $user, $this->page );
+			$selectedLabelIds = [];
+			// Keep this as int[] so array_map( strval(...) ) is always called with an array.
+			if ( $watchedItem instanceof WatchedItem ) {
+				foreach ( $watchedItem->getLabels() as $label ) {
+					$labelId = $label->getId();
+					if ( $labelId !== null ) {
+						$selectedLabelIds[] = $labelId;
+					}
+				}
+			}
+		}
+
+		// Build options for MenuTagMultiselectWidget (flat list, no group header).
+		$options = [];
+		foreach ( $userLabels as $label ) {
+			$options[] = [ 'data' => (string)$label->getId(), 'label' => $label->getName() ];
+		}
+
+		$selectedStrings = array_map( strval( ... ), $selectedLabelIds );
+
+		// Build no-JS fallback: a CheckboxMultiselectInputWidget
+		$noJsFallback = [ new CheckboxMultiselectInputWidget( [
+			'name' => 'wpWatchlistLabels[]',
+			'value' => $selectedStrings,
+			'options' => $options,
+		] ) ];
+
+		$widget = new MenuTagMultiselectWidget( [
+			'name' => 'wpWatchlistLabels',
+			'options' => [ '' => $options ],
+			'default' => $selectedStrings,
+			'noJsFallback' => $noJsFallback,
+			'infusable' => true,
+			'id' => 'wpWatchlistLabelsWidget',
+			'tabIndex' => ++$tabindex,
+			'allowReordering' => false,
+			'placeholder' => $this->context->msg( 'watchlistlabels-editpage-placeholder' )->text(),
+		] );
+
+		$helpMsg = $this->context->msg( 'watchlistlabels-editpage-help' );
+		$help = null;
+		if ( !$helpMsg->isDisabled() ) {
+			$help = new OOUI\HtmlSnippet( $helpMsg->parse() );
+		}
+		return new FieldLayout(
+			$widget,
+			[
+				'label' => new OOUI\HtmlSnippet(
+					$this->context->msg( 'watchlistlabels-editpage-label' )->parse()
+				),
+				'help' => $help,
+				'helpInline' => true,
+				'align' => 'top',
+				'id' => 'mw-editpage-watchlist-labels',
+				'classes' => [ 'mw-editpage-watchlistLabels' ],
+			]
+		);
 	}
 
 	/**
@@ -4450,7 +3794,7 @@ class EditPage implements IEditObject {
 	 *
 	 * @param int &$tabindex Current tabindex
 	 *
-	 * @return string[] Strings or objects with a __toString() implementation. Usually an array of
+	 * @return (string|\Stringable)[] Strings or objects with a __toString() implementation. Usually an array of
 	 *  {@see ButtonInputWidget}, but EditPageBeforeEditButtons hook handlers might inject something
 	 *  else.
 	 */
@@ -4460,7 +3804,7 @@ class EditPage implements IEditObject {
 		$labelAsPublish =
 			$this->context->getConfig()->get( MainConfigNames::EditSubmitButtonLabelPublish );
 
-		$buttonLabel = $this->context->msg( $this->getSubmitButtonLabel() )->text();
+		$buttonLabel = $this->context->msg( $this->pageEditingHelper->getSubmitButtonLabel( $this->page ) )->text();
 		$buttonTooltip = $labelAsPublish ? 'publish' : 'save';
 
 		$buttons['save'] = new OOUI\ButtonInputWidget( [
@@ -4468,8 +3812,6 @@ class EditPage implements IEditObject {
 			'tabIndex' => ++$tabindex,
 			'id' => 'wpSaveWidget',
 			'inputId' => 'wpSave',
-			// Support: IE 6 – Use <input>, otherwise it can't distinguish which button was clicked
-			'useInputTag' => true,
 			'flags' => [ 'progressive', 'primary' ],
 			'label' => $buttonLabel,
 			'infusable' => true,
@@ -4478,15 +3820,19 @@ class EditPage implements IEditObject {
 			'title' => Linker::titleAttrib( $buttonTooltip ),
 			// Messages used: accesskey-save, accesskey-publish
 			'accessKey' => Linker::accesskey( $buttonTooltip ),
+			'icon' => $this->reauthRequired ? 'lock' : null,
 		] );
+
+		// Make sure the lock icon is loaded if we need it
+		if ( $this->reauthRequired ) {
+			$this->context->getOutput()->addModuleStyles( 'oojs-ui.styles.icons-moderation' );
+		}
 
 		$buttons['preview'] = new OOUI\ButtonInputWidget( [
 			'name' => 'wpPreview',
 			'tabIndex' => ++$tabindex,
 			'id' => 'wpPreviewWidget',
 			'inputId' => 'wpPreview',
-			// Support: IE 6 – Use <input>, otherwise it can't distinguish which button was clicked
-			'useInputTag' => true,
 			'label' => $this->context->msg( 'showpreview' )->text(),
 			'infusable' => true,
 			'type' => 'submit',
@@ -4503,8 +3849,6 @@ class EditPage implements IEditObject {
 			'tabIndex' => ++$tabindex,
 			'id' => 'wpDiffWidget',
 			'inputId' => 'wpDiff',
-			// Support: IE 6 – Use <input>, otherwise it can't distinguish which button was clicked
-			'useInputTag' => true,
 			'label' => $this->context->msg( 'showdiff' )->text(),
 			'infusable' => true,
 			'type' => 'submit',
@@ -4535,17 +3879,15 @@ class EditPage implements IEditObject {
 		$this->getHookRunner()->onEditPageNoSuchSection( $this, $res );
 		$out->addHTML( $res );
 
-		$out->returnToMain( false, $this->mTitle );
+		$out->returnToMain( false, $this->page );
 	}
 
 	/**
 	 * Show "your edit contains spam" page with your diff and text
 	 *
-	 * @param string|array|false $match Text (or array of texts) which triggered one or more filters
+	 * @param string|string[]|false $match Text (or array of texts) which triggered one or more filters
 	 */
-	public function spamPageWithContent( $match = false ) {
-		$this->textbox2 = $this->textbox1;
-
+	public function spamPageWithContent( $match = false ): void {
 		$out = $this->context->getOutput();
 		$out->prepareErrorPage();
 		$out->setPageTitleMsg( $this->context->msg( 'spamprotectiontitle' ) );
@@ -4554,14 +3896,12 @@ class EditPage implements IEditObject {
 
 		if ( $match ) {
 			if ( is_array( $match ) ) {
-				$matchText = $this->context->getLanguage()->listToText( array_map( 'wfEscapeWikiText', $match ) );
+				$matchText = Message::listParam( array_map( wfEscapeWikiText( ... ), $match ) );
 			} else {
 				$matchText = wfEscapeWikiText( $match );
 			}
 
-			$spamText .= $this->context->msg( 'spamprotectionmatch' )
-				->params( $matchText )
-				->parseAsBlock();
+			$spamText .= $this->context->msg( 'spamprotectionmatch', $matchText )->parseAsBlock();
 		}
 		$out->addHTML( Html::rawElement(
 			'div',
@@ -4573,7 +3913,7 @@ class EditPage implements IEditObject {
 		$this->showDiff();
 
 		$out->wrapWikiMsg( '<h2>$1</h2>', "yourtext" );
-		$this->showTextbox( $this->textbox2, 'wpTextbox2', [ 'tabindex' => 6, 'readonly' ] );
+		$this->showTextbox( $this->textbox1, 'wpTextbox2', [ 'tabindex' => 6, 'readonly' ] );
 
 		$out->addReturnTo( $this->getContextTitle(), [ 'action' => 'edit' ] );
 	}
@@ -4584,25 +3924,13 @@ class EditPage implements IEditObject {
 		}
 
 		$out = $this->context->getOutput();
-		$maxArticleSize = $this->context->getConfig()->get( MainConfigNames::MaxArticleSize );
-		if ( $this->tooBig || $this->contentLength > $maxArticleSize * 1024 ) {
-			$lang = $this->context->getLanguage();
-			$out->wrapWikiMsg( "<div class='error' id='mw-edit-longpageerror'>\n$1\n</div>",
-				[
-					'longpageerror',
-					$lang->formatNum( round( $this->contentLength / 1024, 3 ) ),
-					$lang->formatNum( $maxArticleSize )
-				]
-			);
-		} else {
-			$longPageHint = $this->context->msg( 'longpage-hint' );
-			if ( !$longPageHint->isDisabled() ) {
-				$msgText = trim( $longPageHint->sizeParams( $this->contentLength )
-					->params( $this->contentLength ) // Keep this unformatted for math inside message
-					->text() );
-				if ( $msgText !== '' && $msgText !== '-' ) {
-					$out->addWikiTextAsInterface( "<div id='mw-edit-longpage-hint'>\n$msgText\n</div>" );
-				}
+		$longPageHint = $this->context->msg( 'longpage-hint' );
+		if ( !$longPageHint->isDisabled() ) {
+			$msgText = trim( $longPageHint->sizeParams( $this->contentLength )
+				->params( $this->contentLength ) // Keep this unformatted for math inside message
+				->parse() );
+			if ( $msgText !== '' && $msgText !== '-' ) {
+				$out->addHTML( "<div id='mw-edit-longpage-hint'>\n$msgText\n</div>" );
 			}
 		}
 	}
@@ -4614,35 +3942,10 @@ class EditPage implements IEditObject {
 	}
 
 	/**
-	 * Turns section name wikitext into anchors for use in HTTP redirects. Various
-	 * versions of Microsoft browsers misinterpret fragment encoding of Location: headers
-	 * resulting in mojibake in address bar. Redirect them to legacy section IDs,
-	 * if possible. All the other browsers get HTML5 if the wiki is configured for it, to
-	 * spread the new style links more efficiently.
-	 *
-	 * @param string $text
-	 * @return string
-	 */
-	private function guessSectionName( $text ): string {
-		// Detect Microsoft browsers
-		$userAgent = $this->context->getRequest()->getHeader( 'User-Agent' );
-		$parser = MediaWikiServices::getInstance()->getParser();
-		if ( $userAgent && preg_match( '/MSIE|Edge/', $userAgent ) ) {
-			// ...and redirect them to legacy encoding, if available
-			return $parser->guessLegacySectionNameFromWikiText( $text );
-		}
-		// Meanwhile, real browsers get real anchors
-		$name = $parser->guessSectionNameFromWikiText( $text );
-		// With one little caveat: per T216029, fragments in HTTP redirects need to be urlencoded,
-		// otherwise Chrome double-escapes the rest of the URL.
-		return '#' . urlencode( mb_substr( $name, 1 ) );
-	}
-
-	/**
 	 * @param callable $factory Factory function to create a {@see TextConflictHelper}
 	 * @since 1.31
 	 */
-	public function setEditConflictHelperFactory( callable $factory ) {
+	public function setEditConflictHelperFactory( callable $factory ): void {
 		Assert::precondition( !$this->editConflictHelperFactory,
 			'Can only have one extension that resolves edit conflicts' );
 		$this->editConflictHelperFactory = $factory;
@@ -4650,7 +3953,7 @@ class EditPage implements IEditObject {
 
 	private function getEditConflictHelper(): TextConflictHelper {
 		if ( !$this->editConflictHelper ) {
-			$label = $this->getSubmitButtonLabel();
+			$label = $this->pageEditingHelper->getSubmitButtonLabel( $this->page );
 			if ( $this->editConflictHelperFactory ) {
 				$this->editConflictHelper = ( $this->editConflictHelperFactory )( $label );
 			} else {
@@ -4666,6 +3969,3 @@ class EditPage implements IEditObject {
 		return $this->editConflictHelper;
 	}
 }
-
-/** @deprecated class alias since 1.40 */
-class_alias( EditPage::class, 'EditPage' );

@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Actions\Hook;
 
-use RawAction;
+use MediaWiki\Actions\RawAction;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -23,3 +23,6 @@ interface RawPageViewBeforeOutputHook {
 	 */
 	public function onRawPageViewBeforeOutput( $obj, &$text );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( RawPageViewBeforeOutputHook::class, 'MediaWiki\\Hook\\RawPageViewBeforeOutputHook' );

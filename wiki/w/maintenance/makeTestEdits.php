@@ -2,21 +2,7 @@
 /**
  * Make test edits for a user to populate a test wiki
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Maintenance
  */
@@ -25,6 +11,7 @@ require_once __DIR__ . '/Maintenance.php';
 // @codeCoverageIgnoreEnd
 
 use MediaWiki\Content\ContentHandler;
+use MediaWiki\Maintenance\Maintenance;
 use MediaWiki\Title\Title;
 use MediaWiki\User\User;
 
@@ -40,6 +27,7 @@ class MakeTestEdits extends Maintenance {
 		$this->addOption( 'user', 'User name', true, true );
 		$this->addOption( 'count', 'Number of edits', true, true );
 		$this->addOption( 'namespace', 'Namespace number', false, true );
+		$this->addOption( 'watchlist', 'Add edited pages to user watchlist', false, false );
 		$this->setBatchSize( 100 );
 	}
 
@@ -49,23 +37,44 @@ class MakeTestEdits extends Maintenance {
 			$this->fatalError( "No such user exists." );
 		}
 
-		$count = $this->getOption( 'count' );
+		$count = (int)$this->getOption( 'count' );
 		$namespace = (int)$this->getOption( 'namespace', 0 );
+		$batchSize = $this->getBatchSize();
 		$services = $this->getServiceContainer();
 		$wikiPageFactory = $services->getWikiPageFactory();
+		$watchedItemStore = $services->getWatchedItemStore();
 
-		for ( $i = 0; $i < $count; ++$i ) {
-			$title = Title::makeTitleSafe( $namespace, "Page " . wfRandomString( 2 ) );
-			$page = $wikiPageFactory->newFromTitle( $title );
-			$content = ContentHandler::makeContent( wfRandomString(), $title );
-			$summary = "Change " . wfRandomString( 6 );
-
-			$page->doUserEditContent( $content, $user, $summary );
-
-			$this->output( "Edited $title\n" );
-			if ( $i && ( $i % $this->getBatchSize() ) == 0 ) {
-				$this->waitForReplication();
+		/** @var iterable<Title[]> $titleBatches */
+		$titleBatches = $this->newBatchIterator(
+			static function () use ( $namespace, $count ) {
+				for ( $i = 0; $i < $count; ++$i ) {
+					yield Title::makeTitleSafe( $namespace, "Page " . wfRandomString( 2 ) );
+				}
 			}
+		);
+
+		$watchlist = $this->getOption( 'watchlist' );
+		foreach ( $titleBatches as $titleBatch ) {
+			$editedTitles = $watchlist ? [] : null;
+			$this->beginTransactionRound( __METHOD__ );
+			foreach ( $titleBatch as $title ) {
+				$page = $wikiPageFactory->newFromTitle( $title );
+				$content = ContentHandler::makeContent( wfRandomString(), $title );
+				$summary = "Change " . wfRandomString( 6 );
+
+				$page->doUserEditContent( $content, $user, $summary );
+
+				// Collect titles for watchlist if requested
+				if ( $watchlist ) {
+					$editedTitles[] = $title;
+				}
+
+				$this->output( "Edited $title\n" );
+			}
+			if ( $editedTitles ) {
+				$watchedItemStore->addWatchBatchForUser( $user, $editedTitles );
+			}
+			$this->commitTransactionRound( __METHOD__ );
 		}
 
 		$this->output( "Done\n" );

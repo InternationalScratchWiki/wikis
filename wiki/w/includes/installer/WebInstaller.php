@@ -2,21 +2,7 @@
 /**
  * Core installer web interface.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Installer
  */
@@ -24,15 +10,19 @@
 namespace MediaWiki\Installer;
 
 use Exception;
-use HtmlArmor;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\Html\Html;
-use MediaWiki\Languages\LanguageNameUtils;
+use MediaWiki\Installer\Task\TaskFactory;
+use MediaWiki\Installer\Task\TaskList;
+use MediaWiki\Installer\Task\TaskRunner;
+use MediaWiki\Language\LanguageNameUtils;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
+use MediaWiki\Request\ContentSecurityPolicy;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\Status\Status;
-use MediaWiki\Xml\Xml;
+use StatusValue;
+use Wikimedia\HtmlArmor\HtmlArmor;
 
 /**
  * Class for the core installer web interface.
@@ -148,9 +138,6 @@ class WebInstaller extends Installer {
 	 */
 	protected $currentPageName;
 
-	/**
-	 * @param WebRequest $request
-	 */
 	public function __construct( WebRequest $request ) {
 		parent::__construct();
 		$this->output = new WebInstallerOutput( $this );
@@ -324,15 +311,13 @@ class WebInstaller extends Installer {
 		}
 
 		$this->phpErrors = [];
-		set_error_handler( [ $this, 'errorHandler' ] );
+		set_error_handler( $this->errorHandler( ... ) );
 		try {
 			session_name( 'mw_installer_session' );
 			session_start( $options );
-		} catch ( Exception $e ) {
+		} finally {
 			restore_error_handler();
-			throw $e;
 		}
-		restore_error_handler();
 
 		if ( $this->phpErrors ) {
 			return false;
@@ -369,6 +354,7 @@ class WebInstaller extends Installer {
 		] ) );
 	}
 
+	/** @inheritDoc */
 	public function showError( $msg, ...$params ) {
 		if ( !( $msg instanceof Message ) ) {
 			$msg = wfMessage(
@@ -481,13 +467,13 @@ class WebInstaller extends Installer {
 	 * Initializes language-related variables.
 	 */
 	public function setupLanguage() {
-		global $wgLang, $wgLanguageCode;
+		global $wgLanguageCode;
 
 		if ( $this->getSession( 'test' ) === null && !$this->request->wasPosted() ) {
 			$wgLanguageCode = $this->getAcceptLanguage();
-			$wgLang = MediaWikiServices::getInstance()->getLanguageFactory()
+			$lang = MediaWikiServices::getInstance()->getLanguageFactory()
 				->getLanguage( $wgLanguageCode );
-			RequestContext::getMain()->setLanguage( $wgLang );
+			RequestContext::getMain()->setLanguage( $lang );
 			$this->setVar( 'wgLanguageCode', $wgLanguageCode );
 			$this->setVar( '_UserLang', $wgLanguageCode );
 		} else {
@@ -630,14 +616,14 @@ class WebInstaller extends Installer {
 	 * Get small text indented help for a preceding form field.
 	 * Parameters like wfMessage().
 	 *
-	 * @param string $msg
-	 * @param mixed ...$args
+	 * @param string $msg Message key
+	 * @param string|int|float ...$params Message parameters
 	 * @return string HTML
 	 * @return-taint escaped
 	 */
-	public function getHelpBox( $msg, ...$args ) {
-		$args = array_map( 'htmlspecialchars', $args );
-		$text = wfMessage( $msg, $args )->useDatabase( false )->plain();
+	public function getHelpBox( $msg, ...$params ) {
+		$params = array_map( 'htmlspecialchars', $params );
+		$text = wfMessage( $msg, $params )->useDatabase( false )->plain();
 		$html = $this->parse( $text, true );
 
 		return "<div class=\"config-help-field-container\">\n" .
@@ -648,16 +634,6 @@ class WebInstaller extends Installer {
 			"cdx-message cdx-message--block cdx-message--notice\" style=\"margin: 10px\">" .
 			"<div class=\"cdx-message__content\">" . $html . "</div></div>\n" .
 			"</div>\n";
-	}
-
-	/**
-	 * Output a help box.
-	 * @param string $msg Key for wfMessage()
-	 * @param mixed ...$params
-	 */
-	public function showHelpBox( $msg, ...$params ) {
-		$html = $this->getHelpBox( $msg, ...$params );
-		$this->output->addHTML( $html );
 	}
 
 	/**
@@ -677,6 +653,7 @@ class WebInstaller extends Installer {
 			"</div></div>\n";
 	}
 
+	/** @inheritDoc */
 	public function showSuccess( $msg, ...$params ) {
 		$html = '<div class="cdx-message cdx-message--block cdx-message--success">' .
 			'<span class="cdx-message__icon"></span><div class="cdx-message__content">' .
@@ -685,6 +662,7 @@ class WebInstaller extends Installer {
 		$this->output->addHTML( $html );
 	}
 
+	/** @inheritDoc */
 	public function showMessage( $msg, ...$params ) {
 		$html = '<div class="cdx-message cdx-message--block cdx-message--notice">' .
 			'<span class="cdx-message__icon"></span><div class="cdx-message__content">' .
@@ -693,6 +671,7 @@ class WebInstaller extends Installer {
 		$this->output->addHTML( $html );
 	}
 
+	/** @inheritDoc */
 	public function showWarning( $msg, ...$params ) {
 		$html = '<div class="cdx-message cdx-message--block cdx-message--warning">' .
 			'<span class="cdx-message__icon"></span><div class="cdx-message__content">' .
@@ -701,7 +680,8 @@ class WebInstaller extends Installer {
 		$this->output->addHTML( $html );
 	}
 
-	public function showStatusMessage( Status $status ) {
+	/** @inheritDoc */
+	public function showStatusMessage( StatusValue $status ) {
 		// Show errors at the top in web installer to make them easier to notice
 		foreach ( $status->getMessages( 'error' ) as $msg ) {
 			$this->showWarning( $msg );
@@ -737,7 +717,7 @@ class WebInstaller extends Installer {
 
 		return "<div class=\"config-block\">\n" .
 			"  <div class=\"config-block-label\">\n" .
-			Xml::tags( 'label',
+			Html::rawElement( 'label',
 				$attributes,
 				$labelText
 			) . "\n" .
@@ -784,12 +764,13 @@ class WebInstaller extends Installer {
 			$params['label'],
 			$params['controlName'],
 			"<div class=\"cdx-text-input\">" .
-			Xml::input(
+			Html::input(
 				$params['controlName'],
-				30, // intended to be overridden by CSS
 				$params['value'],
+				$params['attribs']['type'] ?? 'text',
 				$params['attribs'] + [
 					'id' => $params['controlName'],
+					'size' => 30, // intended to be overridden by CSS
 					'class' => 'cdx-text-input__input',
 					'tabindex' => $this->nextTabIndex()
 				]
@@ -831,13 +812,13 @@ class WebInstaller extends Installer {
 		return $this->label(
 			$params['label'],
 			$params['controlName'],
-			Xml::textarea(
+			Html::textarea(
 				$params['controlName'],
 				$params['value'],
-				30,
-				5,
 				$params['attribs'] + [
 					'id' => $params['controlName'],
+					'cols' => 30,
+					'rows' => 5,
 					'class' => 'config-input-text',
 					'tabindex' => $this->nextTabIndex()
 				]
@@ -878,21 +859,6 @@ class WebInstaller extends Installer {
 	}
 
 	/**
-	 * Add a class to an array of attributes. If the array already has a class,
-	 * append the new class to the list.
-	 *
-	 * @param array &$attribs
-	 * @param string $class
-	 */
-	private static function addClassAttrib( &$attribs, $class ) {
-		if ( isset( $attribs['class'] ) ) {
-			$attribs['class'] .= ' ' . $class;
-		} else {
-			$attribs['class'] = $class;
-		}
-	}
-
-	/**
 	 * Get a labelled checkbox to configure a boolean variable.
 	 *
 	 * @param mixed[] $params
@@ -927,11 +893,13 @@ class WebInstaller extends Installer {
 			$params['labelAttribs'] = [];
 		}
 		$labelText = $params['rawtext'] ?? $this->parse( wfMessage( $params['label'] )->plain() );
-		self::addClassAttrib( $params['attribs'], 'cdx-checkbox__input' );
-		self::addClassAttrib( $params['labelAttribs'], 'cdx-checkbox__label' );
+		$labelText = '<span class="cdx-label__label__text"> ' . $labelText . '</span>';
+		Html::addClass( $params['attribs']['class'], 'cdx-checkbox__input' );
+		Html::addClass( $params['labelAttribs']['class'], 'cdx-label__label' );
 
-		return "<div class=\"cdx-checkbox\" style=\"margin-top: 12px; margin-bottom: 2px;\">\n" .
-			Xml::check(
+		return "<div class=\"cdx-checkbox\" style=\"margin-top: 12px; margin-bottom: 2px;\">" .
+			"<div class=\"cdx-checkbox__wrapper\">\n" .
+			Html::check(
 				$params['controlName'],
 				$params['value'],
 				$params['attribs'] + [
@@ -940,6 +908,7 @@ class WebInstaller extends Installer {
 				]
 			) .
 			"<span class=\"cdx-checkbox__icon\"></span>" .
+			"<div class=\"cdx-checkbox__label cdx-label\">" .
 			Html::rawElement(
 				'label',
 				$params['labelAttribs'] + [
@@ -947,7 +916,7 @@ class WebInstaller extends Installer {
 				],
 				$labelText
 				) .
-			"</div>\n" . $params['help'];
+			"</div></div></div>\n" . $params['help'];
 	}
 
 	/**
@@ -1026,17 +995,24 @@ class WebInstaller extends Installer {
 			$id = $params['controlName'] . '_' . $value;
 			$itemAttribs['id'] = $id;
 			$itemAttribs['tabindex'] = $this->nextTabIndex();
-			self::addClassAttrib( $itemAttribs, 'cdx-radio__input' );
+			Html::addClass( $itemAttribs['class'], 'cdx-radio__input' );
 
+			$radioText = $this->parse(
+				isset( $params['itemLabels'] ) ?
+					wfMessage( $params['itemLabels'][$value] )->plain() :
+					wfMessage( $params['itemLabelPrefix'] . strtolower( $value ) )->plain()
+			);
 			$items[$value] =
 				'<span class="cdx-radio">' .
-				Xml::radio( $params['controlName'], $value, $checked, $itemAttribs ) .
-				"<span class=\"cdx-radio__icon\"></span>\u{00A0}" .
-				Xml::tags( 'label', [ 'for' => $id, 'class' => 'cdx-radio__label' ], $this->parse(
-					isset( $params['itemLabels'] ) ?
-						wfMessage( $params['itemLabels'][$value] )->plain() :
-						wfMessage( $params['itemLabelPrefix'] . strtolower( $value ) )->plain()
-				) ) . '</span>';
+				'<span class="cdx-radio__wrapper">' .
+				Html::radio( $params['controlName'], $checked, $itemAttribs + [ 'value' => $value ] ) .
+				'<span class="cdx-radio__icon"></span>' .
+				'<span class="cdx-radio__label cdx-label">' .
+				Html::rawElement(
+					'label',
+					[ 'for' => $id, 'class' => 'cdx-label__label' ],
+					'<span class="cdx-label__label__text">' . $radioText . '</span>'
+				) . '</span></span></span>';
 		}
 
 		return $items;
@@ -1045,11 +1021,11 @@ class WebInstaller extends Installer {
 	/**
 	 * Output an error or warning box using a Status object.
 	 *
-	 * @param Status $status
+	 * @param StatusValue $status
 	 */
 	public function showStatusBox( $status ) {
 		if ( !$status->isGood() ) {
-			$html = $status->getHTML();
+			$html = Status::wrap( $status )->getHTML();
 
 			if ( $status->isOK() ) {
 				$box = Html::warningBox( $html, 'config-warning-box' );
@@ -1161,8 +1137,8 @@ class WebInstaller extends Installer {
 		return parent::envCheckPath();
 	}
 
-	public function envPrepPath() {
-		parent::envPrepPath();
+	/** @inheritDoc */
+	protected function detectWebPaths() {
 		// PHP_SELF isn't available sometimes, such as when PHP is CGI but
 		// cgi.fix_pathinfo is disabled. In that case, fall back to SCRIPT_NAME
 		// to get the path to the current script... hopefully it's reliable. SIGH
@@ -1175,16 +1151,19 @@ class WebInstaller extends Installer {
 		if ( $path !== false ) {
 			$scriptPath = preg_replace( '{^(.*)/(mw-)?config.*$}', '$1', $path );
 
-			$this->setVar( 'wgScriptPath', "$scriptPath" );
-			// Update variables set from Setup.php that are derived from wgScriptPath
-			$this->setVar( 'wgScript', "$scriptPath/index.php" );
-			$this->setVar( 'wgLoadScript', "$scriptPath/load.php" );
-			$this->setVar( 'wgStylePath', "$scriptPath/skins" );
-			$this->setVar( 'wgLocalStylePath', "$scriptPath/skins" );
-			$this->setVar( 'wgExtensionAssetsPath', "$scriptPath/extensions" );
-			$this->setVar( 'wgUploadPath', "$scriptPath/images" );
-			$this->setVar( 'wgResourceBasePath', "$scriptPath" );
+			return [
+				'wgScriptPath' => "$scriptPath",
+				// Update variables set from Setup.php that are derived from wgScriptPath
+				'wgScript' => "$scriptPath/index.php",
+				'wgLoadScript' => "$scriptPath/load.php",
+				'wgStylePath' => "$scriptPath/skins",
+				'wgLocalStylePath' => "$scriptPath/skins",
+				'wgExtensionAssetsPath' => "$scriptPath/extensions",
+				'wgUploadPath' => "$scriptPath/images",
+				'wgResourceBasePath' => "$scriptPath",
+			];
 		}
+		return [];
 	}
 
 	/**
@@ -1198,9 +1177,17 @@ class WebInstaller extends Installer {
 	}
 
 	/**
+	 * @return string
+	 */
+	public function getDefaultServer() {
+		return $this->envGetDefaultServer();
+	}
+
+	/**
 	 * Actually output LocalSettings.php for download
 	 */
 	private function outputLS() {
+		ContentSecurityPolicy::sendRestrictiveHeader();
 		$this->request->response()->header( 'Content-type: application/x-httpd-php' );
 		$this->request->response()->header(
 			'Content-Disposition: attachment; filename="LocalSettings.php"'
@@ -1219,6 +1206,7 @@ class WebInstaller extends Installer {
 	 */
 	public function outputCss() {
 		$this->request->response()->header( 'Content-type: text/css' );
+		ContentSecurityPolicy::sendRestrictiveHeader();
 		echo $this->output->getCSS();
 	}
 
@@ -1247,21 +1235,17 @@ class WebInstaller extends Installer {
 	public function doUpgrade() {
 		$dbInstaller = $this->getDBInstaller();
 		$dbInstaller->preUpgrade();
-		$this->restoreServices();
 
-		$ret = true;
-		ob_start( [ $this, 'outputHandler' ] );
-		$up = DatabaseUpdater::newForDB(
-			$dbInstaller->definitelyGetConnection( DatabaseInstaller::CONN_CREATE_TABLES ) );
+		$taskList = new TaskList;
+		$taskFactory = $this->getTaskFactory();
+		$taskFactory->registerWebUpgradeTasks( $taskList );
+		$taskRunner = new TaskRunner( $taskList, $taskFactory, TaskFactory::PROFILE_WEB_UPGRADE );
+
+		ob_start( $this->outputHandler( ... ) );
 		try {
-			$up->doUpdates();
-			$up->purgeCache();
+			$status = $taskRunner->execute();
+			$ret = $status->isOK();
 
-			// If they're going to possibly regenerate LocalSettings, we
-			// need to create the upgrade/secret keys. T28481
-			if ( !$this->getVar( '_ExistingDBSettings' ) ) {
-				$this->generateKeys();
-			}
 			$this->setVar( '_UpgradeDone', true );
 		} catch ( Exception $e ) {
 			// TODO: Should this use MWExceptionRenderer?
@@ -1274,7 +1258,7 @@ class WebInstaller extends Installer {
 		return $ret;
 	}
 
-	public function outputHandler( $string ) {
+	public function outputHandler( string $string ): string {
 		return htmlspecialchars( $string );
 	}
 

@@ -1,78 +1,39 @@
 <?php
 
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Block;
 
-use MediaWiki\Config\ServiceOptions;
-use MediaWiki\User\ActorStoreFactory;
-use MediaWiki\User\UserNameUtils;
-use Wikimedia\Rdbms\LBFactory;
+use MediaWiki\WikiMap\WikiMap;
 
 /**
+ * @deprecated since 1.44 use CrossWikiBlockTargetFactory
  * @since 1.42
  */
 class BlockUtilsFactory {
-	/**
-	 * @internal For use by ServiceWiring
-	 */
-	public const CONSTRUCTOR_OPTIONS = BlockUtils::CONSTRUCTOR_OPTIONS;
-
-	private ServiceOptions $options;
-	private ActorStoreFactory $actorStoreFactory;
-	private UserNameUtils $userNameUtils;
-	private LBFactory $loadBalancerFactory;
+	private CrossWikiBlockTargetFactory $crossWikiBlockTargetFactory;
 
 	/** @var BlockUtils[] */
 	private array $storeCache = [];
 
 	public function __construct(
-		ServiceOptions $options,
-		ActorStoreFactory $actorStoreFactory,
-		UserNameUtils $userNameUtils,
-		LBFactory $loadBalancerFactory
+		CrossWikiBlockTargetFactory $crossWikiBlockTargetFactory
 	) {
-		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
-
-		$this->options = $options;
-		$this->actorStoreFactory = $actorStoreFactory;
-		$this->userNameUtils = $userNameUtils;
-		$this->loadBalancerFactory = $loadBalancerFactory;
+		$this->crossWikiBlockTargetFactory = $crossWikiBlockTargetFactory;
 	}
 
-	/**
-	 * @param string|false $wikiId
-	 * @return BlockUtils
-	 */
-	public function getBlockUtils( $wikiId = Block::LOCAL ): BlockUtils {
-		if ( is_string( $wikiId ) && $this->loadBalancerFactory->getLocalDomainID() === $wikiId ) {
+	public function getBlockUtils( string|false $wikiId = Block::LOCAL ): BlockUtils {
+		if ( is_string( $wikiId ) && WikiMap::getCurrentWikiId() === $wikiId ) {
 			$wikiId = Block::LOCAL;
 		}
 
 		$storeCacheKey = $wikiId === Block::LOCAL ? 'LOCAL' : 'crosswikistore-' . $wikiId;
 		if ( !isset( $this->storeCache[$storeCacheKey] ) ) {
 			$this->storeCache[$storeCacheKey] = new BlockUtils(
-				$this->options,
-				$this->actorStoreFactory->getUserIdentityLookup( $wikiId ),
-				$this->userNameUtils,
-				$wikiId
+				$this->crossWikiBlockTargetFactory->getFactory( $wikiId )
 			);
 		}
 		return $this->storeCache[$storeCacheKey];

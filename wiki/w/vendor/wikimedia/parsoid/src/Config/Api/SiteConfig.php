@@ -4,12 +4,9 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Config\Api;
 
-use Liuggio\StatsdClient\Factory\StatsdDataFactoryInterface;
 use Wikimedia\Bcp47Code\Bcp47Code;
 use Wikimedia\Parsoid\Config\SiteConfig as ISiteConfig;
-use Wikimedia\Parsoid\Config\StubMetadataCollector;
-use Wikimedia\Parsoid\Core\ContentMetadataCollector;
-use Wikimedia\Parsoid\DOM\Document;
+use Wikimedia\Parsoid\Core\LinkTarget;
 use Wikimedia\Parsoid\Mocks\MockMetrics;
 use Wikimedia\Parsoid\Utils\ConfigUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
@@ -44,9 +41,6 @@ class SiteConfig extends ISiteConfig {
 
 	/** @var string */
 	private $savedRedirectRegexp;
-
-	/** @var string */
-	private $savedBswRegexp;
 
 	/** @var array<int,string> */
 	protected $nsNames = [];
@@ -88,6 +82,9 @@ class SiteConfig extends ISiteConfig {
 	private $apiVariables;
 
 	/** @var array|null */
+	private $apiDoubleUnderscores;
+
+	/** @var array|null */
 	private $apiFunctionHooks;
 
 	/** @var array|null */
@@ -102,8 +99,14 @@ class SiteConfig extends ISiteConfig {
 	/** @var int */
 	private $maxDepth = 40;
 
-	private $featureDetectionDone = false;
-	private $hasVideoInfo = false;
+	private bool $featureDetectionDone = false;
+	private bool $hasVideoInfo = false;
+
+	/** If set, generate Parsoid v3 parser function output for all parser functions */
+	private bool $v3pf;
+
+	/** @var ?MockMetrics */
+	private $metrics;
 
 	/** @var string[] Base parameters for a siteinfo query */
 	public const SITE_CONFIG_QUERY_PARAMS = [
@@ -111,7 +114,7 @@ class SiteConfig extends ISiteConfig {
 		'meta' => 'siteinfo',
 		'siprop' => 'general|protocols|namespaces|namespacealiases|magicwords|interwikimap|'
 			. 'languagevariants|defaultoptions|specialpagealiases|extensiontags|'
-			. 'functionhooks|variables',
+			. 'functionhooks|variables|doubleunderscores',
 	];
 
 	public function __construct( ApiHelper $api, array $opts ) {
@@ -138,9 +141,12 @@ class SiteConfig extends ISiteConfig {
 				$this->html2wtLimits, $opts['html2wtLimits']
 			);
 		}
+
+		$this->v3pf = $opts['v3pf'] ?? false;
+		$this->metrics ??= new MockMetrics();
 	}
 
-	protected function reset() {
+	protected function reset(): void {
 		$this->siteData = null;
 		$this->baseUri = null;
 		$this->relativeLinkPrefix = null;
@@ -207,6 +213,17 @@ class SiteConfig extends ISiteConfig {
 	}
 
 	/**
+	 * Let us do standalone development testing of features that need
+	 * custom siteconfig. For now, we need new magic words defined.
+	 * In the future, this file could include other custom config.
+	 *
+	 * @return string
+	 */
+	protected function getCustomSiteConfigFileName(): string {
+		return __DIR__ . "/standalone.siteconfig.json";
+	}
+
+	/**
 	 * Load site data from the Action API, if necessary
 	 */
 	private function loadSiteData(): void {
@@ -220,6 +237,13 @@ class SiteConfig extends ISiteConfig {
 		$this->widthOption = $data['general']['thumblimits'][$data['defaultoptions']['thumbsize']];
 		$this->protocols = $data['protocols'];
 		$this->apiVariables = $data['variables'];
+		$this->apiDoubleUnderscores = $data['doubleunderscores'] ?? [
+			// default list of behavior switches, for MW < 1.45
+			'notoc', 'nogallery', 'forcetoc', 'toc', 'noeditsection',
+			'newsectionlink', 'nonewsectionlink', 'hiddencat',
+			'index', 'noindex', 'staticredirect', 'notitleconvert',
+			'nocontentconvert', 'disambiguation',
+		];
 		$this->apiFunctionHooks = PHPUtils::makeSet( $data['functionhooks'] );
 
 		// Process namespace data from API
@@ -236,9 +260,15 @@ class SiteConfig extends ISiteConfig {
 		}
 
 		// Process magic word data from API
-		$bsws = [];
 		$this->paramMWs = [];
 		$this->allMWs = [];
+
+		// Fold custom magic words into the API response
+		$f = $this->getCustomSiteConfigFileName();
+		if ( file_exists( $f ) ) {
+			$config = json_decode( file_get_contents( $f ), true );
+			PHPUtils::pushArray( $data['magicwords'], $config['magicwords'] );
+		}
 
 		// Recast the API results in the format that core MediaWiki returns internally
 		// This enables us to use the Production SiteConfig without changes and add the
@@ -252,11 +282,7 @@ class SiteConfig extends ISiteConfig {
 			$allMWs = [];
 			foreach ( $mw['aliases'] as $alias ) {
 				$this->apiMagicWords[$mwName][] = $alias;
-				// Aliases for double underscore mws include the underscores
-				if ( substr( $alias, 0, 2 ) === '__' && substr( $alias, -2 ) === '__' ) {
-					$bsws[$cs][] = preg_quote( substr( $alias, 2, -2 ), '@' );
-				}
-				if ( strpos( $alias, '$1' ) !== false ) {
+				if ( str_contains( $alias, '$1' ) ) {
 					$pmws[$cs][] = strtr( preg_quote( $alias, '/' ), [ '\\$1' => "(.*?)" ] );
 				}
 				$allMWs[$cs][] = preg_quote( $alias, '/' );
@@ -267,8 +293,6 @@ class SiteConfig extends ISiteConfig {
 			}
 			$this->allMWs[$mwName] = '/^(?:' . $this->combineRegexArrays( $allMWs ) . ')$/D';
 		}
-
-		$bswRegexp = $this->combineRegexArrays( $bsws );
 
 		// Parse interwiki map data from the API
 		$this->interwikiMap = ConfigUtils::computeInterwikiMap( $data['interwikimap'] );
@@ -314,7 +338,7 @@ class SiteConfig extends ISiteConfig {
 		}
 
 		$redirect = '(?i:\#REDIRECT)';
-		$quote = static function ( $s ) {
+		$quote = static function ( string $s ): string {
 			$q = preg_quote( $s, '@' );
 			# Note that PHP < 7.3 doesn't escape # in preg_quote.  That means
 			# that the $redirect regexp will fail if used with the `x` flag.
@@ -343,7 +367,6 @@ class SiteConfig extends ISiteConfig {
 
 		$this->savedCategoryRegexp = "@{$category}@";
 		$this->savedRedirectRegexp = "@{$redirect}@";
-		$this->savedBswRegexp = "@{$bswRegexp}@";
 	}
 
 	public function galleryOptions(): array {
@@ -364,7 +387,7 @@ class SiteConfig extends ISiteConfig {
 
 		$url = $this->siteData['server'] . $this->siteData['articlepath'];
 
-		if ( substr( $url, -2 ) !== '$1' ) {
+		if ( !str_ends_with( $url, '$1' ) ) {
 			throw new \UnexpectedValueException( "Article path '$url' does not have '$1' at the end" );
 		}
 		$url = substr( $url, 0, -2 );
@@ -508,19 +531,14 @@ class SiteConfig extends ISiteConfig {
 	/** @inheritDoc */
 	public function getMWConfigValue( string $key ) {
 		$this->loadSiteData();
-		switch ( $key ) {
-			// Hardcoded values for these 2 keys
-			case 'CiteResponsiveReferences':
-				return $this->siteData['citeresponsivereferences'] ?? false;
-
-			case 'CiteResponsiveReferencesThreshold':
-				return 10;
-
+		return match ( $key ) {
+			'CiteResponsiveReferences' => $this->siteData['citeresponsivereferences'] ?? false,
+			'CiteResponsiveReferencesThreshold' => 10,
+			'ParsoidExperimentalParserFunctionOutput' => $this->v3pf,
 			// We can add more hardcoded keys based on testing needs
 			// but null is the default for keys unsupported in this mode.
-			default:
-				return null;
-		}
+			default => null
+		};
 	}
 
 	public function rtl(): bool {
@@ -549,35 +567,6 @@ class SiteConfig extends ISiteConfig {
 		return $this->siteData['server'];
 	}
 
-	/**
-	 * @inheritDoc
-	 */
-	public function exportMetadataToHeadBcp47(
-		Document $document,
-		ContentMetadataCollector $metadata,
-		string $defaultTitle,
-		Bcp47Code $lang
-	): void {
-		'@phan-var StubMetadataCollector $metadata'; // @var StubMetadataCollector $metadata
-		$moduleLoadURI = $this->server() . $this->scriptpath() . '/load.php';
-		// Parsoid/JS always made this protocol-relative, so match
-		// that (for now at least)
-		$moduleLoadURI = preg_replace( '#^https?://#', '//', $moduleLoadURI );
-		// Look for a displaytitle.
-		$displayTitle = $metadata->getPageProperty( 'displaytitle' ) ??
-			// Use the default title, properly escaped
-			Utils::escapeHtml( $defaultTitle );
-		$this->exportMetadataHelper(
-			$document,
-			$moduleLoadURI,
-			$metadata->getModules(),
-			$metadata->getModuleStyles(),
-			$metadata->getJsConfigVars(),
-			$displayTitle,
-			$lang
-		);
-	}
-
 	public function redirectRegexp(): string {
 		$this->loadSiteData();
 		return $this->savedRedirectRegexp;
@@ -586,11 +575,6 @@ class SiteConfig extends ISiteConfig {
 	public function categoryRegexp(): string {
 		$this->loadSiteData();
 		return $this->savedCategoryRegexp;
-	}
-
-	public function bswRegexp(): string {
-		$this->loadSiteData();
-		return $this->savedBswRegexp;
 	}
 
 	public function timezoneOffset(): int {
@@ -616,11 +600,17 @@ class SiteConfig extends ISiteConfig {
 	}
 
 	/** @inheritDoc */
+	protected function getDoubleUnderscoreIDs(): array {
+		$this->loadSiteData();
+		return $this->apiDoubleUnderscores;
+	}
+
+	/** @inheritDoc */
 	protected function haveComputedFunctionSynonyms(): bool {
 		return false;
 	}
 
-	private static $noHashFunctions = null;
+	private static ?array $noHashFunctions = null;
 
 	/** @inheritDoc */
 	protected function updateFunctionSynonym( string $func, string $magicword, bool $caseSensitive ): void {
@@ -634,30 +624,67 @@ class SiteConfig extends ISiteConfig {
 				// and also doesn't reflect no-hash functions registered by extensions
 				// via setFunctionHook calls. As such, you might run into GOTCHAs during
 				// debugging of production issues in standalone / API config mode.
+				// Keep this in sync with CoreParserFunctions::register in core.
 				self::$noHashFunctions = PHPUtils::makeSet( [
 					'ns', 'nse', 'urlencode', 'lcfirst', 'ucfirst', 'lc', 'uc',
 					'localurl', 'localurle', 'fullurl', 'fullurle', 'canonicalurl',
-					'canonicalurle', 'formatnum', 'grammar', 'gender', 'plural', 'bidi',
-					'numberofpages', 'numberofusers', 'numberofactiveusers',
-					'numberofarticles', 'numberoffiles', 'numberofadmins',
-					'numberingroup', 'numberofedits', 'language',
+					'canonicalurle', 'formatnum', 'grammar', 'gender', 'plural', 'formal',
+					'bidi', 'numberingroup', 'language',
 					'padleft', 'padright', 'anchorencode', 'defaultsort', 'filepath',
 					'pagesincategory', 'pagesize', 'protectionlevel', 'protectionexpiry',
-					'namespacee', 'namespacenumber', 'talkspace', 'talkspacee',
-					'subjectspace', 'subjectspacee', 'pagename', 'pagenamee',
-					'fullpagename', 'fullpagenamee', 'rootpagename', 'rootpagenamee',
-					'basepagename', 'basepagenamee', 'subpagename', 'subpagenamee',
-					'talkpagename', 'talkpagenamee', 'subjectpagename',
-					'subjectpagenamee', 'pageid', 'revisionid', 'revisionday',
+					# The following are the "parser function" forms of magic
+					# variables defined in CoreMagicVariables.  The no-args form will
+					# go through the magic variable code path (and be cached); the
+					# presence of arguments will cause the parser function form to
+					# be invoked. (Note that the actual implementation will pass
+					# a Parser object as first argument, in addition to the
+					# parser function parameters.)
+
+					# For this group, the first parameter to the parser function is
+					# "page title", and the no-args form (and the magic variable)
+					# defaults to "current page title".
+					'pagename', 'pagenamee',
+					'fullpagename', 'fullpagenamee',
+					'subpagename', 'subpagenamee',
+					'rootpagename', 'rootpagenamee',
+					'basepagename', 'basepagenamee',
+					'talkpagename', 'talkpagenamee',
+					'subjectpagename', 'subjectpagenamee',
+					'pageid', 'revisionid', 'revisionday',
 					'revisionday2', 'revisionmonth', 'revisionmonth1', 'revisionyear',
-					'revisiontimestamp', 'revisionuser', 'cascadingsources',
-					// Special callbacks in core
-					'namespace', 'int', 'displaytitle', 'pagesinnamespace',
+					'revisiontimestamp',
+					'revisionuser',
+					'cascadingsources',
+					'namespace', 'namespacee', 'namespacenumber', 'talkspace', 'talkspacee',
+					'subjectspace', 'subjectspacee',
+
+						# More parser functions corresponding to CoreMagicVariables.
+					# For this group, the first parameter to the parser function is
+					# "raw" (uses the 'raw' format if present) and the no-args form
+					# (and the magic variable) defaults to 'not raw'.
+					'numberofarticles', 'numberoffiles',
+					'numberofusers',
+					'numberofactiveusers',
+					'numberofpages',
+					'numberofadmins',
+					'numberofedits',
+
+					# These magic words already contain the hash, and the no-args form
+					# is the same as passing an empty first argument
+					'bcp47',
+					'dir',
+					'interwikilink',
+					'interlanguagelink',
+
+					# ###############################################
+					# The following are not from core's $noHash list
+					# but are instead special callbacks from core:
+					'int', 'displaytitle', 'pagesinnamespace',
 				] );
 			}
 
 			$syn = $func;
-			if ( substr( $syn, -1 ) === ':' ) {
+			if ( str_ends_with( $syn, ':' ) ) {
 				$syn = substr( $syn, 0, -1 );
 			}
 			if ( !isset( self::$noHashFunctions[$magicword] ) ) {
@@ -762,14 +789,7 @@ class SiteConfig extends ISiteConfig {
 		return $this->protocols;
 	}
 
-	/** @var ?MockMetrics */
-	private $metrics;
-
-	/** @inheritDoc */
-	public function metrics(): ?StatsdDataFactoryInterface {
-		if ( $this->metrics === null ) {
-			$this->metrics = new MockMetrics();
-		}
+	public function getMockMetrics(): MockMetrics {
 		return $this->metrics;
 	}
 
@@ -797,6 +817,29 @@ class SiteConfig extends ISiteConfig {
 		$this->metrics->timing( $name, $value );
 	}
 
+	/**
+	 * Record a histogram metric
+	 * @param string $name
+	 * @param float $value A time value in milliseconds
+	 * @param array $buckets The buckets used in this histogram
+	 * @param array $labels The metric labels
+	 * @return void
+	 */
+	public function observeHistogram( string $name, float $value, array $buckets, array $labels ) {
+		$this->metrics->histogram( $name, $value, $buckets, $labels );
+	}
+
+	/**
+	 * Generate mock histogram buckets
+	 *
+	 * @param float $mean
+	 * @param int $skip
+	 * @return list<float>
+	 */
+	public function getHistogramBuckets( float $mean, int $skip ) {
+		return [ 0., $mean, 2 * $mean ];
+	}
+
 	/** @inheritDoc */
 	public function getNoFollowConfig(): array {
 		$this->loadSiteData();
@@ -811,5 +854,12 @@ class SiteConfig extends ISiteConfig {
 	public function getExternalLinkTarget() {
 		$this->loadSiteData();
 		return $this->siteData['externallinktarget'] ?? false;
+	}
+
+	/** @inheritDoc */
+	public function getUploadUrl( LinkTarget $fileName ): string {
+		$specialUploadName = $this->getSpecialPageAliases( 'Upload' )[0] ?? 'Upload';
+		$encodedFileName = str_replace( [ '%3A', '%2A' ], [ ':', '*' ], urlencode( $fileName->getDBkey() ) );
+		return "./Special:$specialUploadName?wpDestFile={$encodedFileName}";
 	}
 }

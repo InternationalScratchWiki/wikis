@@ -2,26 +2,16 @@
 /**
  * Handler for GIF images.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
 
+namespace MediaWiki\Media;
+
+use Exception;
 use MediaWiki\Context\IContextSource;
+use MediaWiki\FileRepo\File\File;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use Wikimedia\RequestTimeout\TimeoutException;
@@ -37,6 +27,7 @@ class GIFHandler extends BitmapHandler {
 	 */
 	private const BROKEN_FILE = '0';
 
+	/** @inheritDoc */
 	public function getSizeAndMetadata( $state, $filename ) {
 		try {
 			$parsedGIFMetadata = BitmapMetadataHandler::GIF( $filename );
@@ -63,7 +54,7 @@ class GIFHandler extends BitmapHandler {
 	/**
 	 * @param File $image
 	 * @param IContextSource|false $context
-	 * @return array[]|false
+	 * @return array<string,array[]>|false
 	 */
 	public function formatMetadata( $image, $context = false ) {
 		$meta = $this->getCommonMetaArray( $image );
@@ -81,7 +72,7 @@ class GIFHandler extends BitmapHandler {
 	 */
 	public function getCommonMetaArray( File $image ) {
 		$meta = $image->getMetadataArray();
-		if ( !isset( $meta['metadata'] ) ) {
+		if ( !isset( $meta['metadata'] ) || !is_array( $meta['metadata'] ) ) {
 			return [];
 		}
 		unset( $meta['metadata']['_MW_GIF_VERSION'] );
@@ -128,10 +119,12 @@ class GIFHandler extends BitmapHandler {
 		return $this->getImageArea( $file ) <= $maxAnimatedGifArea;
 	}
 
+	/** @inheritDoc */
 	public function getMetadataType( $image ) {
 		return 'parsed-gif';
 	}
 
+	/** @inheritDoc */
 	public function isFileMetadataValid( $image ) {
 		$data = $image->getMetadataArray();
 		if ( $data === [ '_error' => self::BROKEN_FILE ] ) {
@@ -161,8 +154,7 @@ class GIFHandler extends BitmapHandler {
 	 * @return string
 	 */
 	public function getLongDesc( $image ) {
-		global $wgLang;
-
+		$lang = $this->getLanguage();
 		$original = parent::getLongDesc( $image );
 
 		$metadata = $image->getMetadataArray();
@@ -176,18 +168,19 @@ class GIFHandler extends BitmapHandler {
 		$info[] = $original;
 
 		if ( $metadata['looped'] ) {
-			$info[] = wfMessage( 'file-info-gif-looped' )->parse();
+			$info[] = wfMessage( 'file-info-gif-looped' )->inLanguage( $lang )->parse();
 		}
 
 		if ( $metadata['frameCount'] > 1 ) {
-			$info[] = wfMessage( 'file-info-gif-frames' )->numParams( $metadata['frameCount'] )->parse();
+			$info[] = wfMessage( 'file-info-gif-frames' )->numParams( $metadata['frameCount'] )
+				->inLanguage( $lang )->parse();
 		}
 
 		if ( $metadata['duration'] ) {
-			$info[] = $wgLang->formatTimePeriod( $metadata['duration'] );
+			$info[] = htmlspecialchars( $lang->formatTimePeriod( $metadata['duration'] ), ENT_QUOTES );
 		}
 
-		return $wgLang->commaList( $info );
+		return $lang->commaList( $info );
 	}
 
 	/**
@@ -207,3 +200,6 @@ class GIFHandler extends BitmapHandler {
 		return (float)$metadata['duration'];
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( GIFHandler::class, 'GIFHandler' );

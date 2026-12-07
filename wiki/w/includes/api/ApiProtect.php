@@ -2,33 +2,24 @@
 /**
  * Copyright © 2007 Roan Kattouw <roan.kattouw@gmail.com>
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use ChangeTags;
+use InvalidArgumentException;
+use MediaWiki\ChangeTags\ChangeTags;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Permissions\RestrictionStore;
 use MediaWiki\Title\Title;
 use MediaWiki\User\Options\UserOptionsLookup;
+use MediaWiki\Utils\MWTimestamp;
+use MediaWiki\Watchlist\WatchedItemStoreInterface;
 use MediaWiki\Watchlist\WatchlistManager;
 use Wikimedia\ParamValidator\ParamValidator;
+use Wikimedia\ParamValidator\TypeDef\ExpiryDef;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * @ingroup API
@@ -37,23 +28,22 @@ class ApiProtect extends ApiBase {
 
 	use ApiWatchlistTrait;
 
-	private RestrictionStore $restrictionStore;
-
 	public function __construct(
 		ApiMain $mainModule,
 		string $moduleName,
 		WatchlistManager $watchlistManager,
+		WatchedItemStoreInterface $watchedItemStore,
 		UserOptionsLookup $userOptionsLookup,
-		RestrictionStore $restrictionStore
+		private readonly RestrictionStore $restrictionStore,
 	) {
 		parent::__construct( $mainModule, $moduleName );
-		$this->restrictionStore = $restrictionStore;
 
 		// Variables needed in ApiWatchlistTrait trait
 		$this->watchlistExpiryEnabled = $this->getConfig()->get( MainConfigNames::WatchlistExpiry );
 		$this->watchlistMaxDuration =
 			$this->getConfig()->get( MainConfigNames::WatchlistExpiryMaxDuration );
 		$this->watchlistManager = $watchlistManager;
+		$this->watchedItemStore = $watchedItemStore;
 		$this->userOptionsLookup = $userOptionsLookup;
 	}
 
@@ -97,7 +87,7 @@ class ApiProtect extends ApiBase {
 		);
 
 		$protections = [];
-		$expiryarray = [];
+		$expiries = [];
 		$resultProtections = [];
 		foreach ( $params['protections'] as $i => $prot ) {
 			$p = explode( '=', $prot );
@@ -117,35 +107,30 @@ class ApiProtect extends ApiBase {
 				$this->dieWithError( [ 'apierror-protect-invalidlevel', wfEscapeWikiText( $p[1] ) ] );
 			}
 
-			if ( wfIsInfinity( $expiry[$i] ) ) {
-				$expiryarray[$p[0]] = 'infinity';
-			} else {
-				$exp = strtotime( $expiry[$i] );
-				if ( $exp < 0 || !$exp ) {
-					$this->dieWithError( [ 'apierror-invalidexpiry', wfEscapeWikiText( $expiry[$i] ) ] );
-				}
-
-				$exp = wfTimestamp( TS_MW, $exp );
-				if ( $exp < wfTimestampNow() ) {
-					$this->dieWithError( [ 'apierror-pastexpiry', wfEscapeWikiText( $expiry[$i] ) ] );
-				}
-				$expiryarray[$p[0]] = $exp;
+			try {
+				$expiries[$p[0]] = ExpiryDef::normalizeExpiry( $expiry[$i], TS::MW );
+			} catch ( InvalidArgumentException ) {
+				$this->dieWithError( [ 'apierror-invalidexpiry', wfEscapeWikiText( $expiry[$i] ) ] );
 			}
+			if ( $expiries[$p[0]] < MWTimestamp::now( TS::MW ) ) {
+				$this->dieWithError( [ 'apierror-pastexpiry', wfEscapeWikiText( $expiry[$i] ) ] );
+			}
+
 			$resultProtections[] = [
 				$p[0] => $protections[$p[0]],
-				'expiry' => ApiResult::formatExpiry( $expiryarray[$p[0]], 'infinite' ),
+				'expiry' => ApiResult::formatExpiry( $expiries[$p[0]], 'infinite' ),
 			];
 		}
 
 		$cascade = $params['cascade'];
 
 		$watch = $params['watch'] ? 'watch' : $params['watchlist'];
-		$watchlistExpiry = $this->getExpiryFromParams( $params );
+		$watchlistExpiry = $this->getExpiryFromParams( $params, $titleObj, $user );
 		$this->setWatch( $watch, $titleObj, $user, 'watchdefault', $watchlistExpiry );
 
 		$status = $pageObj->doUpdateRestrictions(
 			$protections,
-			$expiryarray,
+			$expiries,
 			$cascade,
 			$params['reason'],
 			$user,
@@ -168,14 +153,17 @@ class ApiProtect extends ApiBase {
 		$result->addValue( null, $this->getModuleName(), $res );
 	}
 
+	/** @inheritDoc */
 	public function mustBePosted() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isWriteMode() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'title' => [
@@ -206,10 +194,12 @@ class ApiProtect extends ApiBase {
 		] + $this->getWatchlistParams();
 	}
 
+	/** @inheritDoc */
 	public function needsToken() {
 		return 'csrf';
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		$title = Title::newMainPage()->getPrefixedText();
 		$mp = rawurlencode( $title );
@@ -227,6 +217,7 @@ class ApiProtect extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Protect';
 	}

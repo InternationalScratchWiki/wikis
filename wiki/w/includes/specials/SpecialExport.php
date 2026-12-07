@@ -2,26 +2,16 @@
 /**
  * Copyright © 2003-2008 Brooke Vibber <bvibber@wikimedia.org>
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
+use MediaWiki\Deferred\LinksUpdate\CategoryLinksTable;
+use MediaWiki\Deferred\LinksUpdate\PageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\TemplateLinksTable;
+use MediaWiki\Export\WikiExporter;
 use MediaWiki\Export\WikiExporterFactory;
 use MediaWiki\HTMLForm\Field\HTMLTextAreaField;
 use MediaWiki\HTMLForm\HTMLForm;
@@ -29,12 +19,14 @@ use MediaWiki\Linker\LinksMigration;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Page\PageIdentity;
+use MediaWiki\Request\ContentSecurityPolicy;
+use MediaWiki\Search\SearchEngineFactory;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleFormatter;
-use WikiExporter;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\SelectQueryBuilder;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * A special page that allows users to export pages in a XML file
@@ -48,30 +40,17 @@ class SpecialExport extends SpecialPage {
 	protected int $pageLinkDepth;
 	protected bool $templates;
 
-	private IConnectionProvider $dbProvider;
-	private WikiExporterFactory $wikiExporterFactory;
-	private TitleFormatter $titleFormatter;
-	private LinksMigration $linksMigration;
-
-	/**
-	 * @param IConnectionProvider $dbProvider
-	 * @param WikiExporterFactory $wikiExporterFactory
-	 * @param TitleFormatter $titleFormatter
-	 * @param LinksMigration $linksMigration
-	 */
 	public function __construct(
-		IConnectionProvider $dbProvider,
-		WikiExporterFactory $wikiExporterFactory,
-		TitleFormatter $titleFormatter,
-		LinksMigration $linksMigration
+		private readonly IConnectionProvider $dbProvider,
+		private readonly WikiExporterFactory $wikiExporterFactory,
+		private readonly TitleFormatter $titleFormatter,
+		private readonly LinksMigration $linksMigration,
+		private readonly SearchEngineFactory $searchEngineFactory,
 	) {
 		parent::__construct( 'Export' );
-		$this->dbProvider = $dbProvider;
-		$this->wikiExporterFactory = $wikiExporterFactory;
-		$this->titleFormatter = $titleFormatter;
-		$this->linksMigration = $linksMigration;
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$this->setHeaders();
 		$this->outputHeader();
@@ -146,7 +125,7 @@ class SpecialExport extends SpecialPage {
 			$rawOffset = $request->getVal( 'offset' );
 
 			if ( $rawOffset ) {
-				$offset = wfTimestamp( TS_MW, $rawOffset );
+				$offset = wfTimestamp( TS::MW, $rawOffset );
 			} else {
 				$offset = null;
 			}
@@ -214,6 +193,7 @@ class SpecialExport extends SpecialPage {
 			wfResetOutputBuffers();
 			$request->response()->header( 'Content-type: application/xml; charset=utf-8' );
 			$request->response()->header( 'X-Robots-Tag: noindex,nofollow' );
+			ContentSecurityPolicy::sendRestrictiveHeader();
 
 			if ( $request->getCheck( 'wpDownload' ) ) {
 				// Provide a sensible filename suggestion
@@ -222,8 +202,7 @@ class SpecialExport extends SpecialPage {
 				$request->response()->header( "Content-disposition: attachment;filename={$filename}" );
 			}
 
-			// @phan-suppress-next-next-line PhanPossiblyUndeclaredVariable
-			// @phan-suppress-next-line PhanTypeMismatchArgumentNullable history is set when used
+			// @phan-suppress-next-line PhanPossiblyUndeclaredVariable
 			$this->doExport( $page, $history, $list_authors, $exportall );
 
 			return;
@@ -454,14 +433,16 @@ class SpecialExport extends SpecialPage {
 
 		$name = $page->getDBkey();
 
-		$dbr = $this->dbProvider->getReplicaDatabase();
+		$dbr = $this->dbProvider->getReplicaDatabase( CategoryLinksTable::VIRTUAL_DOMAIN );
 		$res = $dbr->newSelectQueryBuilder()
 			->select( [ 'page_namespace', 'page_title' ] )
 			->from( 'page' )
 			->join( 'categorylinks', null, 'cl_from=page_id' )
-			->where( [ 'cl_to' => $name ] )
+			->join( 'linktarget', null, 'cl_target_id = lt_id' )
+			->where( [ 'lt_title' => $name, 'lt_namespace' => NS_CATEGORY ] )
 			->limit( $maxPages )
-			->caller( __METHOD__ )->fetchResultSet();
+			->caller( __METHOD__ )
+			->fetchResultSet();
 
 		$pages = [];
 
@@ -505,7 +486,7 @@ class SpecialExport extends SpecialPage {
 	protected function getTemplates( $inputPages, $pageSet ) {
 		[ $nsField, $titleField ] = $this->linksMigration->getTitleFields( 'templatelinks' );
 		$queryInfo = $this->linksMigration->getQueryInfo( 'templatelinks' );
-		$dbr = $this->dbProvider->getReplicaDatabase();
+		$dbr = $this->dbProvider->getReplicaDatabase( TemplateLinksTable::VIRTUAL_DOMAIN );
 		$queryBuilder = $dbr->newSelectQueryBuilder()
 			->caller( __METHOD__ )
 			->select( [ 'namespace' => $nsField, 'title' => $titleField ] )
@@ -568,7 +549,7 @@ class SpecialExport extends SpecialPage {
 		for ( ; $depth > 0; --$depth ) {
 			[ $nsField, $titleField ] = $this->linksMigration->getTitleFields( 'pagelinks' );
 			$queryInfo = $this->linksMigration->getQueryInfo( 'pagelinks' );
-			$dbr = $this->dbProvider->getReplicaDatabase();
+			$dbr = $this->dbProvider->getReplicaDatabase( PageLinksTable::VIRTUAL_DOMAIN );
 			$queryBuilder = $dbr->newSelectQueryBuilder()
 				->caller( __METHOD__ )
 				->select( [ 'namespace' => $nsField, 'title' => $titleField ] )
@@ -614,10 +595,18 @@ class SpecialExport extends SpecialPage {
 		return $pageSet;
 	}
 
+	/** @inheritDoc */
+	public function prefixSearchSubpages( $search, $limit, $offset ) {
+		return $this->prefixSearchString( $search, $limit, $offset, $this->searchEngineFactory );
+	}
+
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'pagetools';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialExport::class, 'SpecialExport' );
+// @codeCoverageIgnoreEnd

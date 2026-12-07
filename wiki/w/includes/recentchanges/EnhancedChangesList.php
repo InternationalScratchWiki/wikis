@@ -1,31 +1,23 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\RecentChanges;
+
+use DomainException;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Html\Html;
 use MediaWiki\Html\TemplateParser;
+use MediaWiki\Logging\LogPage;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Parser\Sanitizer;
+use MediaWiki\RecentChanges\ChangesListQuery\WatchlistLabelCondition;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
+use Wikimedia\HtmlArmor\HtmlArmor;
 
 /**
  * Generate a list of changes using an Enhanced system (uses javascript).
@@ -51,16 +43,17 @@ class EnhancedChangesList extends ChangesList {
 
 	/**
 	 * @param IContextSource $context
-	 * @param ChangesListFilterGroup[] $filterGroups Array of ChangesListFilterGroup objects (currently optional)
+	 * @param ChangesListFilterGroupContainer|null $filterGroups
 	 */
-	public function __construct( $context, array $filterGroups = [] ) {
+	public function __construct( $context, ?ChangesListFilterGroupContainer $filterGroups = null ) {
 		parent::__construct( $context, $filterGroups );
 
 		// message is set by the parent ChangesList class
 		$this->cacheEntryFactory = new RCCacheEntryFactory(
 			$context,
 			$this->message,
-			$this->linkRenderer
+			$this->linkRenderer,
+			$this->userLinkRenderer
 		);
 		$this->templateParser = new TemplateParser();
 	}
@@ -115,8 +108,6 @@ class EnhancedChangesList extends ChangesList {
 	/**
 	 * Put accumulated information into the cache, for later display.
 	 * Page moves go on their own line.
-	 *
-	 * @param RCCacheEntry $cacheEntry
 	 */
 	protected function addCacheEntry( RCCacheEntry $cacheEntry ) {
 		$cacheGroupingKey = $this->makeCacheGroupingKey( $cacheEntry );
@@ -124,8 +115,6 @@ class EnhancedChangesList extends ChangesList {
 	}
 
 	/**
-	 * @todo use rc_source to group, if set; fallback to rc_type
-	 *
 	 * @param RCCacheEntry $cacheEntry
 	 *
 	 * @return string
@@ -134,9 +123,9 @@ class EnhancedChangesList extends ChangesList {
 		$title = $cacheEntry->getTitle();
 		$cacheGroupingKey = $title->getPrefixedDBkey();
 
-		$type = $cacheEntry->mAttribs['rc_type'];
+		$source = $cacheEntry->mAttribs['rc_source'];
 
-		if ( $type == RC_LOG ) {
+		if ( $source == RecentChange::SRC_LOG ) {
 			// Group by log type
 			$cacheGroupingKey = SpecialPage::getTitleFor(
 				'Log',
@@ -204,11 +193,17 @@ class EnhancedChangesList extends ChangesList {
 			}
 			$username = $rcObj->getPerformerIdentity()->getName();
 			$userlink = $rcObj->userlink;
+
+			// Redact the username from tabulation if it is rc_deleted
+			if ( static::isDeleted( $rcObj, LogPage::DELETED_USER ) ) {
+				$username = '';
+			}
+
 			if ( !isset( $usercounts[$username] ) ) {
 				$usercounts[$username] = 0;
 				$userlinks[$username] = $userlink;
 			}
-			if ( $rcObj->mAttribs['rc_type'] != RC_LOG ) {
+			if ( $rcObj->mAttribs['rc_source'] !== RecentChange::SRC_LOG ) {
 				$allLogs = false;
 			}
 
@@ -225,7 +220,11 @@ class EnhancedChangesList extends ChangesList {
 				$formattedCount = $this->msg( 'ntimes' )->numParams( $count )->escaped();
 				$text .= ' ' . $this->msg( 'parentheses' )->rawParams( $formattedCount )->escaped();
 			}
-			$users[] = $text;
+			$users[] = Html::rawElement(
+				'span',
+				[ 'class' => 'mw-changeslist-user-in-group' ],
+				$text
+			);
 		}
 
 		# Article link
@@ -244,7 +243,7 @@ class EnhancedChangesList extends ChangesList {
 		$lines = [];
 		$filterClasses = [];
 		foreach ( $block as $i => $rcObj ) {
-			$line = $this->getLineData( $block, $rcObj );
+			$line = $this->getLineData( $block, $rcObj, [], false );
 			if ( !$line ) {
 				// completely ignore this RC entry if we don't want to render it
 				unset( $block[$i] );
@@ -289,6 +288,17 @@ class EnhancedChangesList extends ChangesList {
 			return '';
 		}
 
+		$labels = $this->getGroupLabels( $block, $tableClasses );
+		if ( $labels === '' ) {
+			foreach ( $block as $i => $rcObj ) {
+				$lineClasses = [];
+				$lineLabels = $this->getLabels( $rcObj, $lineClasses );
+				if ( $lineLabels !== '' ) {
+					$lines[$i]['data'][] = $lineLabels;
+				}
+			}
+		}
+
 		$logText = $this->getLogText( $block, [], $allLogs,
 			$collectedRcFlags['newpage'], $namehidden
 		);
@@ -316,7 +326,7 @@ class EnhancedChangesList extends ChangesList {
 
 		$prefix = '';
 		if ( is_callable( $this->changeLinePrefixer ) ) {
-			$prefix = call_user_func( $this->changeLinePrefixer, $block[0], $this, true );
+			$prefix = ( $this->changeLinePrefixer )( $block[0], $this, true );
 		}
 
 		$templateParams = [
@@ -325,6 +335,7 @@ class EnhancedChangesList extends ChangesList {
 			'charDifference' => $charDifference,
 			'collectedRcFlags' => $this->recentChangesFlags( $collectedRcFlags ),
 			'filterClasses' => $filterClasses,
+			'labels' => $labels,
 			'lines' => $lines,
 			'logText' => $logText,
 			'numberofWatchingusers' => $numberofWatchingusers,
@@ -348,12 +359,18 @@ class EnhancedChangesList extends ChangesList {
 	 * @param RCCacheEntry[] $block
 	 * @param RCCacheEntry $rcObj
 	 * @param array $queryParams
+	 * @param bool $includeLabels
 	 * @return array
 	 */
-	protected function getLineData( array $block, RCCacheEntry $rcObj, array $queryParams = [] ) {
+	protected function getLineData(
+		array $block,
+		RCCacheEntry $rcObj,
+		array $queryParams = [],
+		bool $includeLabels = true
+	) {
 		$RCShowChangedSize = $this->getConfig()->get( MainConfigNames::RCShowChangedSize );
 
-		$type = $rcObj->mAttribs['rc_type'];
+		$source = $rcObj->mAttribs['rc_source'];
 		$data = [];
 		$titleText = $rcObj->getTitle();
 		if ( !ChangesList::userCan( $rcObj, RevisionRecord::DELETED_TEXT, $this->getAuthority() ) ) {
@@ -370,14 +387,14 @@ class EnhancedChangesList extends ChangesList {
 		$separator = ' <span class="mw-changeslist-separator"></span> ';
 
 		$data['recentChangesFlags'] = [
-			'newpage' => $type == RC_NEW,
+			'newpage' => $source == RecentChange::SRC_NEW,
 			'minor' => $rcObj->mAttribs['rc_minor'],
 			'unpatrolled' => $rcObj->unpatrolled,
 			'bot' => $rcObj->mAttribs['rc_bot'],
 		];
 
 		# Log timestamp
-		if ( $type == RC_LOG ) {
+		if ( $source == RecentChange::SRC_LOG ) {
 			$link = htmlspecialchars( $rcObj->timestamp );
 			# Revision link
 		} elseif ( !ChangesList::userCan( $rcObj, RevisionRecord::DELETED_TEXT, $this->getAuthority() ) ) {
@@ -388,7 +405,7 @@ class EnhancedChangesList extends ChangesList {
 			if ( $rcObj->mAttribs['rc_this_oldid'] != 0 ) {
 				$params['oldid'] = $rcObj->mAttribs['rc_this_oldid'];
 			}
-			// FIXME: The link has incorrect "title=" when rc_type = RC_CATEGORIZE.
+			// FIXME: The link has incorrect "title=" when rc_source = RecentChange::SRC_CATEGORIZE.
 			// rc_cur_id refers to the page that was categorized
 			// whereas RecentChange::getTitle refers to the category.
 			$link = $this->linkRenderer->makeKnownLink(
@@ -404,7 +421,7 @@ class EnhancedChangesList extends ChangesList {
 		$data['timestampLink'] = $link;
 
 		$currentAndLastLinks = '';
-		if ( $type == RC_EDIT || $type == RC_NEW ) {
+		if ( $source == RecentChange::SRC_EDIT || $source == RecentChange::SRC_NEW ) {
 			$currentAndLastLinks .= ' ' . $this->msg( 'parentheses' )->rawParams(
 					$rcObj->curlink .
 					$this->message['pipe-separator'] .
@@ -423,7 +440,7 @@ class EnhancedChangesList extends ChangesList {
 			}
 		}
 
-		if ( $type == RC_LOG ) {
+		if ( $source == RecentChange::SRC_LOG ) {
 			$data['logEntry'] = $this->insertLogEntry( $rcObj );
 		} elseif ( $this->isCategorizationWithoutRevision( $rcObj ) ) {
 			$data['comment'] = $this->insertComment( $rcObj );
@@ -432,7 +449,7 @@ class EnhancedChangesList extends ChangesList {
 			$data['userLink'] = $rcObj->userlink;
 			$data['userTalkLink'] = $rcObj->usertalklink;
 			$data['comment'] = $this->insertComment( $rcObj );
-			if ( $type == RC_CATEGORIZE ) {
+			if ( $source == RecentChange::SRC_CATEGORIZE ) {
 				$data['historyLink'] = $this->getDiffHistLinks( $rcObj, false );
 			}
 			# Rollback, thanks etc...
@@ -441,6 +458,12 @@ class EnhancedChangesList extends ChangesList {
 
 		# Tags
 		$data['tags'] = $this->getTags( $rcObj, $classes );
+
+		# Watchlist labels
+		$labels = $this->getLabels( $rcObj, $classes );
+		if ( $includeLabels ) {
+			$data['labels'] = $labels;
+		}
 
 		$attribs = $this->getDataAttributes( $rcObj );
 
@@ -452,7 +475,7 @@ class EnhancedChangesList extends ChangesList {
 			return [];
 		}
 		$attribs = array_filter( $attribs,
-			[ Sanitizer::class, 'isReservedDataAttribute' ],
+			Sanitizer::isReservedDataAttribute( ... ),
 			ARRAY_FILTER_USE_KEY
 		);
 
@@ -476,6 +499,31 @@ class EnhancedChangesList extends ChangesList {
 		$lineParams['data'] = array_values( $data );
 
 		return $lineParams;
+	}
+
+	/**
+	 * @param RCCacheEntry[] $block
+	 * @param string[] &$classes
+	 * @return string
+	 */
+	protected function getGroupLabels( array $block, array &$classes ): string {
+		if ( !$block ) {
+			return '';
+		}
+
+		$firstLabelIds = (string)( $block[0]->mAttribs[WatchlistLabelCondition::LABEL_IDS] ?? '' );
+		if ( $firstLabelIds === '' ) {
+			return '';
+		}
+
+		foreach ( $block as $rcObj ) {
+			$labelIds = (string)( $rcObj->mAttribs[WatchlistLabelCondition::LABEL_IDS] ?? '' );
+			if ( $labelIds !== $firstLabelIds ) {
+				return '';
+			}
+		}
+
+		return $this->getLabels( $block[0], $classes );
 	}
 
 	/**
@@ -512,7 +560,7 @@ class EnhancedChangesList extends ChangesList {
 		foreach ( $block as $rcObj ) {
 			// Fields of categorization entries refer to the changed page
 			// rather than the category for which we are building the log text.
-			if ( $rcObj->mAttribs['rc_type'] == RC_CATEGORIZE ) {
+			if ( $rcObj->mAttribs['rc_source'] == RecentChange::SRC_CATEGORIZE ) {
 				continue;
 			}
 
@@ -618,7 +666,7 @@ class EnhancedChangesList extends ChangesList {
 	protected function recentChangesBlockLine( $rcObj ) {
 		$data = [];
 
-		$type = $rcObj->mAttribs['rc_type'];
+		$source = $rcObj->mAttribs['rc_source'];
 		$logType = $rcObj->mAttribs['rc_log_type'];
 		$classes = $this->getHTMLClasses( $rcObj, $rcObj->watched );
 		$classes[] = 'mw-enhanced-rc';
@@ -635,7 +683,7 @@ class EnhancedChangesList extends ChangesList {
 
 		# Flag and Timestamp
 		$data['recentChangesFlags'] = [
-			'newpage' => $type == RC_NEW,
+			'newpage' => $source == RecentChange::SRC_NEW,
 			'minor' => $rcObj->mAttribs['rc_minor'],
 			'unpatrolled' => $rcObj->unpatrolled,
 			'bot' => $rcObj->mAttribs['rc_bot'],
@@ -657,7 +705,7 @@ class EnhancedChangesList extends ChangesList {
 		}
 
 		# Diff and hist links
-		if ( $type != RC_LOG && $type != RC_CATEGORIZE ) {
+		if ( $source != RecentChange::SRC_LOG && $source != RecentChange::SRC_CATEGORIZE ) {
 			$data['historyLink'] = $this->getDiffHistLinks( $rcObj, false );
 		}
 		$data['separatorAfterLinks'] = ' <span class="mw-changeslist-separator"></span> ';
@@ -671,7 +719,7 @@ class EnhancedChangesList extends ChangesList {
 			}
 		}
 
-		if ( $type == RC_LOG ) {
+		if ( $source == RecentChange::SRC_LOG ) {
 			$data['logEntry'] = $this->insertLogEntry( $rcObj );
 		} elseif ( $this->isCategorizationWithoutRevision( $rcObj ) ) {
 			$data['comment'] = $this->insertComment( $rcObj );
@@ -679,7 +727,7 @@ class EnhancedChangesList extends ChangesList {
 			$data['userLink'] = $rcObj->userlink;
 			$data['userTalkLink'] = $rcObj->usertalklink;
 			$data['comment'] = $this->insertComment( $rcObj );
-			if ( $type == RC_CATEGORIZE ) {
+			if ( $source == RecentChange::SRC_CATEGORIZE ) {
 				$data['historyLink'] = $this->getDiffHistLinks( $rcObj, false );
 			}
 			$data['rollback'] = $this->getRollback( $rcObj );
@@ -687,6 +735,9 @@ class EnhancedChangesList extends ChangesList {
 
 		# Tags
 		$data['tags'] = $this->getTags( $rcObj, $classes );
+
+		# WatchlistLabels
+		$data['labels'] = $this->getLabels( $rcObj, $classes );
 
 		# Show how many people are watching this if enabled
 		$data['watchingUsers'] = $this->numberofWatchingusers( $rcObj->numberofWatchingusers );
@@ -708,7 +759,7 @@ class EnhancedChangesList extends ChangesList {
 
 		$prefix = '';
 		if ( is_callable( $this->changeLinePrefixer ) ) {
-			$prefix = call_user_func( $this->changeLinePrefixer, $rcObj, $this, false );
+			$prefix = ( $this->changeLinePrefixer )( $rcObj, $this, false );
 		}
 
 		$line = Html::openElement( 'table', $attribs ) . Html::openElement( 'tr' );
@@ -772,7 +823,7 @@ class EnhancedChangesList extends ChangesList {
 			wfDeprecated( __METHOD__ . ' with $query parameter', '1.36' );
 		}
 		$pageTitle = $rc->getTitle();
-		if ( $rc->getAttribute( 'rc_type' ) == RC_CATEGORIZE ) {
+		if ( $rc->getAttribute( 'rc_source' ) == RecentChange::SRC_CATEGORIZE ) {
 			// For categorizations we must swap the category title with the page title!
 			$pageTitle = Title::newFromID( $rc->getAttribute( 'rc_cur_id' ) );
 			if ( !$pageTitle ) {
@@ -817,33 +868,10 @@ class EnhancedChangesList extends ChangesList {
 
 		$blockOut = '';
 		foreach ( $this->rc_cache as $block ) {
-			$visibleBlock = [];
-			$hiddenBlock = [];
-
-			// T398706: Filter the block to prevent leaking hidden usernames
-			foreach ( $block as $rcObj ) {
-				if ( static::isDeleted( $rcObj, RevisionRecord::DELETED_USER ) ) {
-					$hiddenBlock[] = $rcObj;
-				} else {
-					$visibleBlock[] = $rcObj;
-				}
-			}
-
-			$visibleCount = count( $visibleBlock );
-
-			if ( $visibleCount > 0 ) {
-				$blockOut .= $visibleCount > 1 ?
-					$this->recentChangesBlockGroup( $visibleBlock ) :
-					$this->recentChangesBlockLine( array_shift( $visibleBlock ) );
-
-			}
-
-			$hiddenCount = count( $hiddenBlock );
-
-			if ( $hiddenCount > 0 ) {
-				$blockOut .= $hiddenCount > 1 ?
-					$this->recentChangesBlockGroup( $hiddenBlock ) :
-					$this->recentChangesBlockLine( array_shift( $hiddenBlock ) );
+			if ( count( $block ) < 2 ) {
+				$blockOut .= $this->recentChangesBlockLine( array_shift( $block ) );
+			} else {
+				$blockOut .= $this->recentChangesBlockGroup( $block );
 			}
 		}
 
@@ -863,3 +891,6 @@ class EnhancedChangesList extends ChangesList {
 		return $this->recentChangesBlock() . '</div>';
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( EnhancedChangesList::class, 'EnhancedChangesList' );

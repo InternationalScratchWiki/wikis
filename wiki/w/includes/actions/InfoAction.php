@@ -4,38 +4,32 @@
  *
  * Copyright © 2011 Alexandre Emsenhuber
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Actions
  */
 
-use MediaWiki\Cache\LinkBatchFactory;
+namespace MediaWiki\Actions;
+
 use MediaWiki\Category\Category;
 use MediaWiki\Content\ContentHandler;
 use MediaWiki\Context\IContextSource;
+use MediaWiki\Deferred\LinksUpdate\TemplateLinksTable;
 use MediaWiki\EditPage\TemplatesOnThisPageFormatter;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\Html\Html;
+use MediaWiki\Html\TocGeneratorTrait;
 use MediaWiki\Language\Language;
-use MediaWiki\Languages\LanguageNameUtils;
+use MediaWiki\Language\LanguageNameUtils;
+use MediaWiki\Language\MessageParser;
 use MediaWiki\Linker\Linker;
 use MediaWiki\Linker\LinkRenderer;
 use MediaWiki\Linker\LinksMigration;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
+use MediaWiki\Page\Article;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Page\PageProps;
 use MediaWiki\Page\RedirectLookup;
@@ -51,11 +45,11 @@ use MediaWiki\Title\Title;
 use MediaWiki\User\UserFactory;
 use MediaWiki\Watchlist\WatchedItemStoreInterface;
 use Wikimedia\ObjectCache\WANObjectCache;
-use Wikimedia\Rdbms\Database;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDBAccessObject;
 use Wikimedia\Rdbms\IExpression;
 use Wikimedia\Rdbms\LikeValue;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Displays information about a page.
@@ -63,62 +57,32 @@ use Wikimedia\Rdbms\LikeValue;
  * @ingroup Actions
  */
 class InfoAction extends FormlessAction {
-	private const VERSION = 1;
+	use TocGeneratorTrait;
 
-	private Language $contentLanguage;
-	private LanguageNameUtils $languageNameUtils;
-	private LinkBatchFactory $linkBatchFactory;
-	private LinkRenderer $linkRenderer;
-	private IConnectionProvider $dbProvider;
-	private MagicWordFactory $magicWordFactory;
-	private NamespaceInfo $namespaceInfo;
-	private PageProps $pageProps;
-	private RepoGroup $repoGroup;
-	private RevisionLookup $revisionLookup;
-	private WANObjectCache $wanObjectCache;
-	private WatchedItemStoreInterface $watchedItemStore;
-	private RedirectLookup $redirectLookup;
-	private RestrictionStore $restrictionStore;
-	private LinksMigration $linksMigration;
-	private UserFactory $userFactory;
+	private const VERSION = 1;
 
 	public function __construct(
 		Article $article,
 		IContextSource $context,
-		Language $contentLanguage,
-		LanguageNameUtils $languageNameUtils,
-		LinkBatchFactory $linkBatchFactory,
-		LinkRenderer $linkRenderer,
-		IConnectionProvider $dbProvider,
-		MagicWordFactory $magicWordFactory,
-		NamespaceInfo $namespaceInfo,
-		PageProps $pageProps,
-		RepoGroup $repoGroup,
-		RevisionLookup $revisionLookup,
-		WANObjectCache $wanObjectCache,
-		WatchedItemStoreInterface $watchedItemStore,
-		RedirectLookup $redirectLookup,
-		RestrictionStore $restrictionStore,
-		LinksMigration $linksMigration,
-		UserFactory $userFactory
+		private readonly Language $contentLanguage,
+		private readonly LanguageNameUtils $languageNameUtils,
+		private readonly LinkBatchFactory $linkBatchFactory,
+		private readonly LinkRenderer $linkRenderer,
+		private readonly IConnectionProvider $dbProvider,
+		private readonly MagicWordFactory $magicWordFactory,
+		private readonly MessageParser $messageParser,
+		private readonly NamespaceInfo $namespaceInfo,
+		private readonly PageProps $pageProps,
+		private readonly RepoGroup $repoGroup,
+		private readonly RevisionLookup $revisionLookup,
+		private readonly WANObjectCache $wanObjectCache,
+		private readonly WatchedItemStoreInterface $watchedItemStore,
+		private readonly RedirectLookup $redirectLookup,
+		private readonly RestrictionStore $restrictionStore,
+		private readonly LinksMigration $linksMigration,
+		private readonly UserFactory $userFactory,
 	) {
 		parent::__construct( $article, $context );
-		$this->contentLanguage = $contentLanguage;
-		$this->languageNameUtils = $languageNameUtils;
-		$this->linkBatchFactory = $linkBatchFactory;
-		$this->linkRenderer = $linkRenderer;
-		$this->dbProvider = $dbProvider;
-		$this->magicWordFactory = $magicWordFactory;
-		$this->namespaceInfo = $namespaceInfo;
-		$this->pageProps = $pageProps;
-		$this->repoGroup = $repoGroup;
-		$this->revisionLookup = $revisionLookup;
-		$this->wanObjectCache = $wanObjectCache;
-		$this->watchedItemStore = $watchedItemStore;
-		$this->redirectLookup = $redirectLookup;
-		$this->restrictionStore = $restrictionStore;
-		$this->linksMigration = $linksMigration;
-		$this->userFactory = $userFactory;
 	}
 
 	/** @inheritDoc */
@@ -181,21 +145,19 @@ class InfoAction extends FormlessAction {
 			}
 		}
 
-		// Page header
-		$msg = $this->msg( 'pageinfo-header' );
-		$content = $msg->isDisabled() ? '' : $msg->parse();
-
 		// Get page information
 		$pageInfo = $this->pageInfo();
 
 		// Allow extensions to add additional information
 		$this->getHookRunner()->onInfoAction( $this->getContext(), $pageInfo );
 
+		$content = '';
 		// Render page information
 		foreach ( $pageInfo as $header => $infoTable ) {
 			// Messages:
 			// pageinfo-header-basic, pageinfo-header-edits, pageinfo-header-restrictions,
 			// pageinfo-header-properties, pageinfo-category-info
+			$this->addTocSection( id: "mw-pageinfo-$header", msg: "pageinfo-$header" );
 			$content .= $this->makeHeader(
 				$this->msg( "pageinfo-$header" )->text(),
 				"mw-pageinfo-$header"
@@ -220,9 +182,35 @@ class InfoAction extends FormlessAction {
 		}
 
 		// Page footer
-		if ( !$this->msg( 'pageinfo-footer' )->isDisabled() ) {
-			$content .= $this->msg( 'pageinfo-footer' )->parse();
+		$message = $this->msg( 'pageinfo-footer' );
+		if ( !$message->isDisabled() ) {
+			// Parse the message like this in order to include custom headings in the TOC.
+			// In the future when T66969 is resolved, perhaps we can make this simpler.
+			$parserOutput = $this->messageParser->parse(
+				$message->plain(),
+				$this->getTitle(),
+				/*linestart*/ true,
+				/*interface*/ true,
+				$message->getLanguage()
+			);
+			$content .= $parserOutput->getContentHolderText();
+
+			if ( $parserOutput->getTOCData() ) {
+				foreach ( $parserOutput->getTOCData()->getSections() as $s ) {
+					$this->addTocSection( $s->anchor, 'rawmessage', $s->line );
+				}
+			}
 		}
+
+		// Insert page header above the TOC (on skins using the old TOC style)
+		$msg = $this->msg( 'pageinfo-header' );
+		if ( !$msg->isDisabled() ) {
+			$this->getOutput()->addHTML( $msg->parseAsBlock() );
+		}
+
+		// Add TOC (this must be done after the addTocSection() calls for compatibility
+		// with old TOC style, e.g. on Minerva or Monobook).
+		$this->getOutput()->addTOCPlaceholder( $this->getTocData() );
 
 		return $content;
 	}
@@ -259,9 +247,8 @@ class InfoAction extends FormlessAction {
 				'tr',
 				[
 					'id' => $id === null ? null : 'mw-' . $id,
-					'style' => 'vertical-align: top;',
 				],
-				Html::rawElement( 'td', [], $name ) .
+				Html::rawElement( 'th', [ 'scope' => 'row' ], $name ) .
 					Html::rawElement( 'td', [], $value )
 			);
 	}
@@ -292,8 +279,7 @@ class InfoAction extends FormlessAction {
 		$pageProperties = $this->pageProps->getAllProperties( $title )[$id] ?? [];
 
 		// Basic information
-		$pageInfo = [];
-		$pageInfo['header-basic'] = [];
+		$pageInfo = [ 'header-basic' => [] ];
 
 		// Display title
 		// Nothing enforces that the page property is safe HTML, so sanitize it
@@ -369,7 +355,8 @@ class InfoAction extends FormlessAction {
 		// Content model of the page
 		$modelHtml = htmlspecialchars( ContentHandler::getLocalizedName( $title->getContentModel() ) );
 		// If the user can change it, add a link to Special:ChangeContentModel
-		if ( $this->getAuthority()->probablyCan( 'editcontentmodel', $title ) ) {
+		$perm = $title->exists() ? 'editcontentmodel' : 'createwithcontentmodel';
+		if ( $this->getAuthority()->probablyCan( $perm, $title ) ) {
 			$modelHtml .= $this->msg( 'word-separator' )->escaped();
 			$modelHtml .= $this->msg( 'parentheses' )->rawParams( $linkRenderer->makeLink(
 				SpecialPage::getTitleValueFor( 'ChangeContentModel', $title->getPrefixedText() ),
@@ -524,7 +511,7 @@ class InfoAction extends FormlessAction {
 			$fileObj = $this->repoGroup->findFile( $title );
 			if ( $fileObj !== false ) {
 				// Convert the base-36 sha1 value obtained from database to base-16
-				$output = Wikimedia\base_convert( $fileObj->getSha1(), 36, 16, 40 );
+				$output = \Wikimedia\base_convert( $fileObj->getSha1(), 36, 16, 40 );
 				$pageInfo['header-basic'][] = [
 					$this->msg( 'pageinfo-file-hash' ),
 					$output
@@ -621,20 +608,19 @@ class InfoAction extends FormlessAction {
 
 		$firstRev = $this->revisionLookup->getFirstRevision( $this->getTitle() );
 		$lastRev = $this->getWikiPage()->getRevisionRecord();
-		$batch = $this->linkBatchFactory->newLinkBatch();
+		$batch = $this->linkBatchFactory->newLinkBatch()
+			->setCaller( __METHOD__ );
 		if ( $firstRev ) {
 			$firstRevUser = $firstRev->getUser( RevisionRecord::FOR_THIS_USER, $user );
 			if ( $firstRevUser ) {
-				$batch->add( NS_USER, $firstRevUser->getName() );
-				$batch->add( NS_USER_TALK, $firstRevUser->getName() );
+				$batch->addUser( $firstRevUser );
 			}
 		}
 
 		if ( $lastRev ) {
 			$lastRevUser = $lastRev->getUser( RevisionRecord::FOR_THIS_USER, $user );
 			if ( $lastRevUser ) {
-				$batch->add( NS_USER, $lastRevUser->getName() );
-				$batch->add( NS_USER_TALK, $lastRevUser->getName() );
+				$batch->addUser( $lastRevUser );
 			}
 		}
 
@@ -843,6 +829,10 @@ class InfoAction extends FormlessAction {
 			$rights[] = 'edituserjs';
 		} elseif ( $title->isUserJsonConfigPage() ) {
 			$rights[] = 'edituserjson';
+		} elseif ( $title->inNamespace( NS_USER )
+			&& $this->context->getConfig()->get( MainConfigNames::RestrictUserPageEditing )
+		) {
+			$rights[] = 'editalluserpages';
 		} else {
 			$namespaceProtection = $this->context->getConfig()->get( MainConfigNames::NamespaceProtection );
 			$right = $namespaceProtection[$title->getNamespace()] ?? null;
@@ -872,12 +862,11 @@ class InfoAction extends FormlessAction {
 		return $cache->getWithSetCallback(
 			self::getCacheKey( $cache, $page->getTitle(), $page->getLatest() ),
 			WANObjectCache::TTL_WEEK,
-			function ( $oldValue, &$ttl, &$setOpts ) use ( $page, $config, $fname ) {
+			function () use ( $page, $config, $fname ) {
 				$title = $page->getTitle();
 				$id = $title->getArticleID();
 
 				$dbr = $this->dbProvider->getReplicaDatabase();
-				$setOpts += Database::getCacheSetOptions( $dbr );
 
 				$field = 'rev_actor';
 				$pageField = 'rev_page';
@@ -888,7 +877,7 @@ class InfoAction extends FormlessAction {
 				$result['watchers'] = $watchedItemStore->countWatchers( $title );
 
 				if ( $config->get( MainConfigNames::ShowUpdatedMarker ) ) {
-					$updated = (int)wfTimestamp( TS_UNIX, $page->getTimestamp() );
+					$updated = (int)wfTimestamp( TS::UNIX, $page->getTimestamp() );
 					$result['visitingWatchers'] = $watchedItemStore->countVisitingWatchers(
 						$title,
 						$updated - $config->get( MainConfigNames::WatchersMaxAge )
@@ -975,11 +964,12 @@ class InfoAction extends FormlessAction {
 						+ $result['subpages']['nonredirects'];
 				}
 
+				$dbrTemplateLinks = $this->dbProvider->getReplicaDatabase( TemplateLinksTable::VIRTUAL_DOMAIN );
 				// Counts for the number of transclusion links (to/from)
 				if ( $config->get( MainConfigNames::MiserMode ) ) {
 					$result['transclusion']['to'] = 0;
 				} else {
-					$result['transclusion']['to'] = (int)$dbr->newSelectQueryBuilder()
+					$result['transclusion']['to'] = (int)$dbrTemplateLinks->newSelectQueryBuilder()
 						->select( 'COUNT(tl_from)' )
 						->from( 'templatelinks' )
 						->where( $this->linksMigration->getLinksConditions( 'templatelinks', $title ) )
@@ -987,7 +977,7 @@ class InfoAction extends FormlessAction {
 						->fetchField();
 				}
 
-				$result['transclusion']['from'] = (int)$dbr->newSelectQueryBuilder()
+				$result['transclusion']['from'] = (int)$dbrTemplateLinks->newSelectQueryBuilder()
 					->select( 'COUNT(*)' )
 					->from( 'templatelinks' )
 					->where( [ 'tl_from' => $title->getArticleID() ] )
@@ -1002,7 +992,7 @@ class InfoAction extends FormlessAction {
 	/**
 	 * Returns the name that goes in the "<h1>" page title.
 	 *
-	 * @return string
+	 * @return Message
 	 */
 	protected function getPageTitle() {
 		return $this->msg( 'pageinfo-title' )->plaintextParams( $this->getTitle()->getPrefixedText() );
@@ -1027,3 +1017,6 @@ class InfoAction extends FormlessAction {
 		return $cache->makeKey( 'infoaction', md5( (string)$page ), $revId, self::VERSION );
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( InfoAction::class, 'InfoAction' );

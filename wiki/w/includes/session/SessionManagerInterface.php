@@ -1,45 +1,31 @@
 <?php
 /**
- * MediaWiki\Session entry point interface
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Session
  */
 
 namespace MediaWiki\Session;
 
 use MediaWiki\Request\WebRequest;
 use MediaWiki\User\User;
+use MediaWiki\User\UserIdentity;
 use Psr\Log\LoggerAwareInterface;
 
 /**
+ * MediaWiki\Session entry point interface
+ *
  * This exists to make IDEs happy, so they don't see the
  * internal-but-required-to-be-public methods on SessionManager.
  *
- * @ingroup Session
  * @since 1.27
+ * @ingroup Session
  */
 interface SessionManagerInterface extends LoggerAwareInterface {
 	/**
 	 * Fetch the session for a request (or a new empty session if none is
 	 * attached to it)
 	 *
-	 * @note You probably want to use $request->getSession() instead. It's more
+	 * @internal For WebRequest only. Use $request->getSession() instead. It's more
 	 *  efficient and doesn't break FauxRequests or sessions that were changed
 	 *  by $this->getSessionById() or $this->getEmptySession().
 	 * @param WebRequest $request Any existing associated session will be reset
@@ -81,8 +67,6 @@ interface SessionManagerInterface extends LoggerAwareInterface {
 	 * After calling this, existing sessions should be invalid. For mutable
 	 * session providers, this generally means the user has to log in again;
 	 * for immutable providers, it generally means the loss of session data.
-	 *
-	 * @param User $user
 	 */
 	public function invalidateSessionsForUser( User $user );
 
@@ -106,4 +90,32 @@ interface SessionManagerInterface extends LoggerAwareInterface {
 	 */
 	public function getVaryCookies();
 
+	/**
+	 * Gathers the OpenAPI security schemes from all registered SessionProviders.
+	 *
+	 * @since 1.47
+	 * @return array<string, array> An associative array of security schemes for the OpenAPI
+	 *   components.securitySchemes object.
+	 */
+	public function getAllOpenApiSecuritySchemes(): array;
+
+	/**
+	 * Return a set of key-value pairs applicable for use as claims in a JSON Web Token.
+	 *
+	 * @param UserIdentity $user The user who is the subject of the claim.
+	 * @return array A set of JWT claims (key-value pairs) as a JSON array.
+	 *
+	 * @since 1.47
+	 */
+	public function getJwtData( UserIdentity $user ): array;
+
+	/**
+	 * Return a string that can be used to identify a user (e.g. in a JWT 'sub' field).
+	 *
+	 * @param UserIdentity $user The user who is the subject of the claim.
+	 * @return string identifier of the form `mw:<scope>:<id>` for non-anonymous users, mw:anon for anons.
+	 *
+	 * @since 1.47
+	 */
+	public function getSubjectIdentifier( UserIdentity $user ): string;
 }

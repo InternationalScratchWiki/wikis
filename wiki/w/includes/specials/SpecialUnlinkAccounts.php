@@ -2,9 +2,9 @@
 
 namespace MediaWiki\Specials;
 
-use ErrorPageError;
 use MediaWiki\Auth\AuthenticationResponse;
 use MediaWiki\Auth\AuthManager;
+use MediaWiki\Exception\ErrorPageError;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Session\SessionManager;
 use MediaWiki\SpecialPage\AuthManagerSpecialPage;
@@ -19,11 +19,11 @@ class SpecialUnlinkAccounts extends AuthManagerSpecialPage {
 	/** @inheritDoc */
 	protected static $allowedActions = [ AuthManager::ACTION_UNLINK ];
 
-	/**
-	 * @param AuthManager $authManager
-	 */
-	public function __construct( AuthManager $authManager ) {
-		parent::__construct( 'UnlinkAccounts', 'editmyprivateinfo' );
+	public function __construct(
+		AuthManager $authManager,
+		private readonly SessionManager $sessionManager,
+	) {
+		parent::__construct( 'UnlinkAccounts' );
 		$this->setAuthManager( $authManager );
 	}
 
@@ -32,10 +32,12 @@ class SpecialUnlinkAccounts extends AuthManagerSpecialPage {
 		return 'editmyprivateinfo';
 	}
 
+	/** @inheritDoc */
 	protected function getLoginSecurityLevel() {
 		return 'UnlinkAccount';
 	}
 
+	/** @inheritDoc */
 	protected function getDefaultAction( $subPage ) {
 		return AuthManager::ACTION_UNLINK;
 	}
@@ -48,14 +50,17 @@ class SpecialUnlinkAccounts extends AuthManagerSpecialPage {
 		return 'login';
 	}
 
+	/** @inheritDoc */
 	public function isListed() {
 		return $this->getAuthManager()->canLinkAccounts();
 	}
 
+	/** @inheritDoc */
 	protected function getRequestBlacklist() {
 		return $this->getConfig()->get( MainConfigNames::RemoveCredentialsBlacklist );
 	}
 
+	/** @inheritDoc */
 	public function execute( $subPage ) {
 		$this->setHeaders();
 		$this->checkPermissions();
@@ -93,20 +98,21 @@ class SpecialUnlinkAccounts extends AuthManagerSpecialPage {
 		}
 
 		$status = StatusValue::newGood();
-		$status->warning( $this->msg( 'unlinkaccounts-success' ) );
+		$status->warning( 'unlinkaccounts-success' );
 		$this->loadAuth( $subPage, null, true ); // update requests so the unlinked one doesn't show up
 
 		// Reset sessions - if the user unlinked an account because it was compromised,
 		// log attackers out from sessions obtained via that account.
 		$session = $this->getRequest()->getSession();
 		$user = $this->getUser();
-		SessionManager::singleton()->invalidateSessionsForUser( $user );
+		$this->sessionManager->invalidateSessionsForUser( $user );
 		$session->setUser( $user );
 		$session->resetId();
 
 		$this->displayForm( $status );
 	}
 
+	/** @inheritDoc */
 	public function handleFormSubmit( $data ) {
 		// unlink requests do not accept user input so repeat parent code but skip call to
 		// AuthenticationRequest::loadRequestsFromSubmission
@@ -115,8 +121,10 @@ class SpecialUnlinkAccounts extends AuthManagerSpecialPage {
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialUnlinkAccounts::class, 'SpecialUnlinkAccounts' );
+// @codeCoverageIgnoreEnd

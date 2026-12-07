@@ -1,33 +1,32 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Page;
+
+use MediaWiki\Deferred\LinksUpdate\ImageLinksTable;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\FileRepo;
 use MediaWiki\Html\Html;
 use MediaWiki\Language\LanguageCode;
+use MediaWiki\Language\RawMessage;
 use MediaWiki\Linker\Linker;
+use MediaWiki\Logging\LogEventsList;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Output\OutputPage;
+use MediaWiki\Parser\Parser;
+use MediaWiki\Parser\Sanitizer;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleArrayFromResult;
-use MediaWiki\Xml\Xml;
+use MediaWiki\Upload\UploadBase;
+use stdClass;
+use Wikimedia\Parsoid\Core\SectionMetadata;
+use Wikimedia\Parsoid\Core\TOCData;
 use Wikimedia\Rdbms\IResultWrapper;
 
 /**
@@ -37,7 +36,7 @@ use Wikimedia\Rdbms\IResultWrapper;
  * @method WikiFilePage getPage()
  */
 class ImagePage extends Article {
-	use MediaFileTrait;
+	use \MediaWiki\FileRepo\File\MediaFileTrait;
 
 	/** @var File|false Only temporary false, most code can assume this is a File */
 	private $displayImg;
@@ -52,13 +51,12 @@ class ImagePage extends Article {
 	protected $mExtraDescription = false;
 
 	/**
-	 * @param Title $title
-	 * @return WikiFilePage
+	 * @var array[]|null The file page's structural table of contents sections
+	 *   while view() builds the combined file TOC, or null when no combined TOC
+	 *   is being rendered. Used by ::modifyTextOptions() to suppress the file
+	 *   description's separate inline TOC.
 	 */
-	protected function newPage( Title $title ) {
-		// Overload mPage with a file-specific page
-		return new WikiFilePage( $title );
-	}
+	private ?array $tocSections = null;
 
 	/**
 	 * @param File $file
@@ -138,8 +136,16 @@ class ImagePage extends Article {
 			$formattedMetadata = false;
 		}
 
+		$this->tocSections = null;
 		if ( !$diff && $this->displayImg->exists() ) {
-			$out->addHTML( $this->showTOC( (bool)$formattedMetadata ) );
+			// Collect the file page's structural sections; they are combined with
+			// the description's headings into a single TOC at the end of view().
+			// Setting this also suppresses the description's own inline TOC.
+			$this->tocSections = $this->getFileTOCSections( (bool)$formattedMetadata );
+			// Deprecated since 1.47: kept as an empty element (hidden via CSS) so
+			// that gadgets and user scripts which use `#filetoc` as an insertion
+			// point keep working.
+			$out->addHTML( Html::element( 'ul', [ 'id' => 'filetoc' ] ) . "\n" );
 		}
 
 		if ( !$diff ) {
@@ -160,7 +166,7 @@ class ImagePage extends Article {
 			$out->setPageTitle( $this->getTitle()->getPrefixedText() );
 			$this->getPage()->doViewUpdates(
 				$context->getAuthority(),
-				$this->getOldID()
+				$this->fetchRevisionRecord()
 			);
 		}
 
@@ -183,9 +189,11 @@ class ImagePage extends Article {
 		$this->imageHistory();
 		// TODO: Cleanup the following
 
-		$out->addHTML( Xml::element( 'h2',
+		$out->addHTML( Html::element(
+			'h2',
 			[ 'id' => 'filelinks' ],
-				$context->msg( 'imagelinks' )->text() ) . "\n" );
+			$context->msg( 'imagelinks' )->text() ) . "\n"
+		);
 		$this->imageDupes();
 		# @todo FIXME: For some freaky reason, we can't redirect to foreign images.
 		# Yet we return metadata about the target. Definitely an issue in the FileRepo
@@ -199,15 +207,31 @@ class ImagePage extends Article {
 		}
 
 		if ( $formattedMetadata ) {
-			$out->addHTML( Xml::element(
-				'h2',
-				[ 'id' => 'metadata' ],
-					$context->msg( 'metadata' )->text() ) . "\n" );
-			$out->wrapWikiTextAsInterface(
-				'mw-imagepage-section-metadata',
+			$out->addHTML(
+				Html::element(
+					'h2',
+					[ 'id' => 'metadata' ],
+					$context->msg( 'metadata' )->text()
+				) . "\n"
+			);
+			$out->addHTML( Html::openElement( 'div', [ 'class' => 'mw-imagepage-section-metadata' ] ) );
+			$out->addWikiTextAsInterface(
 				$this->makeMetadataTable( $formattedMetadata )
 			);
+			$out->addHTML( Html::closeElement( 'div' ) );
 			$out->addModules( [ 'mediawiki.action.view.metadata' ] );
+		}
+
+		// Build the unified TOC, merging the description's headings (collected by
+		// parent::view()) after the leading "File" entry. It feeds the sidebar for
+		// skins with a built-in TOC, and an inline TOC placed directly below the
+		// file display (#file) for the rest.
+		if ( $this->tocSections !== null ) {
+			$descriptionSections = $out->getTOCData()?->getSections() ?? [];
+			$out->addTOCPlaceholder(
+				$this->buildTOCData( $this->tocSections, $descriptionSections ),
+				Parser::TOC_PLACEHOLDER
+			);
 		}
 
 		// Add remote Filepage.css
@@ -232,38 +256,54 @@ class ImagePage extends Article {
 	}
 
 	/**
-	 * Create the TOC
+	 * @inheritDoc
 	 *
-	 * @param bool $metadata Whether or not to show the metadata link
-	 * @return string
+	 * Suppresses the file description's own inline table of contents while the
+	 * file page renders its combined table of contents (i.e. once
+	 * $this->tocSections has been collected in ::view()); its headings are merged
+	 * into that combined TOC instead.
 	 */
-	protected function showTOC( $metadata ) {
+	protected function modifyTextOptions( OutputPage $outputPage, array &$textOptions ): void {
+		if ( $this->tocSections !== null ) {
+			$textOptions['allowTOC'] = false;
+		}
+	}
+
+	/**
+	 * Collect the structural sections of the file page (File, File history, File
+	 * usage and, optionally, Metadata) as table of contents entries.
+	 *
+	 * The ImagePageShowTOC hook is fired here so that extensions can contribute
+	 * additional entries, exactly as for the legacy `#filetoc`.
+	 *
+	 * @param bool $metadata Whether or not to include the metadata link
+	 * @return array<array{anchor:string,linkAnchor:string,line:string}> Section
+	 *   descriptors in page order, with the "File" entry first
+	 */
+	private function getFileTOCSections( bool $metadata ): array {
 		$r = [
 			Html::rawElement(
 				'li',
 				[],
-				Html::rawElement(
-					'a',
+				Html::element( 'a',
 					[ 'href' => '#file' ],
-					$this->getContext()->msg( 'file-anchor-link' )->escaped()
+					$this->getContext()->msg( 'file-anchor-link' )->text()
 				)
 			),
 			Html::rawElement(
 				'li',
 				[],
-				Html::rawElement(
-					'a',
+				Html::element( 'a',
 					[ 'href' => '#filehistory' ],
-					$this->getContext()->msg( 'filehist' )->escaped()
+					$this->getContext()->msg( 'filehist' )->text()
 				)
 			),
 			Html::rawElement(
 				'li',
 				[],
-				Html::rawElement(
-					'a',
+				Html::element( 'a',
 					[ 'href' => '#filelinks' ],
-					$this->getContext()->msg( 'imagelinks' )->escaped()
+					$this->getContext()->msg( 'imagelinks' )->text()
 				)
 			),
 		];
@@ -274,18 +314,68 @@ class ImagePage extends Article {
 			$r[] = Html::rawElement(
 				'li',
 				[],
-				Html::rawElement(
-					'a',
+				Html::element( 'a',
 					[ 'href' => '#metadata' ],
-					$this->getContext()->msg( 'metadata' )->escaped()
+					$this->getContext()->msg( 'metadata' )->text()
 				)
 			);
 		}
 
-		return Html::rawElement( 'ul', [
-			'id' => 'filetoc',
-			'role' => 'navigation'
-		], implode( "\n", $r ) );
+		// Turn the `<li>` list (which may have been extended via the hook) into
+		// section descriptors. Entries that don't contain an anchor link can't be
+		// represented in the TOC and are skipped.
+		$sections = [];
+		foreach ( $r as $li ) {
+			if ( preg_match( '/<a\b[^>]*href="#([^"]*)"[^>]*>(.*?)<\/a>/is', $li, $m ) ) {
+				$sections[] = [
+					'anchor' => rawurldecode( $m[1] ),
+					'linkAnchor' => $m[1],
+					'line' => $m[2],
+				];
+			}
+		}
+
+		return $sections;
+	}
+
+	/**
+	 * Assemble the file page table of contents data.
+	 *
+	 * The description's own section headings, if any, are inserted immediately
+	 * after the leading "File" entry so the resulting order matches the page
+	 * layout: File, description sections, File history, File usage, Metadata.
+	 *
+	 * @param array<array{anchor:string,linkAnchor:string,line:string}> $tocSections
+	 *   Structural section descriptors from ::getFileTOCSections()
+	 * @param SectionMetadata[] $descriptionSections Section metadata produced by the
+	 *   parser for the file description text
+	 * @return TOCData
+	 */
+	private function buildTOCData( array $tocSections, array $descriptionSections ): TOCData {
+		// Merge the structural sections with the description's headings, inserting
+		// the latter right after the leading "File" entry.
+		$sections = [];
+		foreach ( $tocSections as $i => $section ) {
+			$sections[] = new SectionMetadata(
+				0, 2, $section['line'], '', '', null, null,
+				$section['anchor'], $section['linkAnchor']
+			);
+			if ( $i === 0 ) {
+				foreach ( $descriptionSections as $descriptionSection ) {
+					$sections[] = clone $descriptionSection;
+				}
+			}
+		}
+
+		$tocData = new TOCData();
+		$prevHLevel = 0;
+		foreach ( $sections as $section ) {
+			$tocData->addSection( $section );
+			$tocData->processHeading( $prevHLevel, $section->hLevel, $section );
+			$prevHLevel = $section->hLevel;
+		}
+
+		return $tocData;
 	}
 
 	/**
@@ -293,7 +383,7 @@ class ImagePage extends Article {
 	 *
 	 * @todo FIXME: Bad interface, see note on MediaHandler::formatMetadata().
 	 *
-	 * @param array $metadata The array containing the Exif data
+	 * @param array<string,array[]> $metadata The array containing the Exif data
 	 * @return string The metadata table. This is treated as Wikitext (!)
 	 */
 	protected function makeMetadataTable( $metadata ) {
@@ -355,7 +445,6 @@ class ImagePage extends Article {
 		$enableUploads = $mainConfig->get( MainConfigNames::EnableUploads );
 		$send404Code = $mainConfig->get( MainConfigNames::Send404Code );
 		$svgMaxSize = $mainConfig->get( MainConfigNames::SVGMaxSize );
-		$enableLegacyMediaDOM = $mainConfig->get( MainConfigNames::ParserEnableLegacyMediaDOM );
 		$this->loadFile();
 		$out = $context->getOutput();
 		$user = $context->getUser();
@@ -385,9 +474,6 @@ class ImagePage extends Article {
 			$height_orig = $this->displayImg->getHeight( $page );
 			$height = $height_orig;
 
-			$filename = wfEscapeWikiText( $this->displayImg->getName() );
-			$linktext = $filename;
-
 			$this->getHookRunner()->onImageOpenShowImageInlineBefore( $this, $out );
 
 			if ( $this->displayImg->allowInlineDisplay() ) {
@@ -397,22 +483,27 @@ class ImagePage extends Article {
 				) {
 					// SVG that is rendered native doesn't need these links
 					$msgsmall = '';
-				} elseif ( $width > $maxWidth ||
-					$height > $maxHeight ||
-					$this->displayImg->isVectorized()
-				) {
-					// "Download high res version" link below the image
-					// $msgsize = $this->getContext()->msg( 'file-info-size', $width_orig, $height_orig,
-					//   Language::formatSize( $this->displayImg->getSize() ), $mime )->escaped();
-					// We'll show a thumbnail of this image
-					[ $width, $height ] = $this->displayImg->getDisplayWidthHeight(
-						$maxWidth, $maxHeight, $page
-					);
-					$linktext = $context->msg( 'show-big-image' )->escaped();
+				} elseif ( $width == 0 && $height == 0 ) {
+					# Some sort of audio file that doesn't have dimensions
+					# Don't output a no hi res message for such a file
+					$msgsmall = '';
+				} else {
+					if ( $width > $maxWidth ||
+						$height > $maxHeight ||
+						$this->displayImg->isVectorized()
+					) {
+						// We'll show a thumbnail of this image
+						[ $width, $height ] = $this->displayImg->getDisplayWidthHeight(
+							$maxWidth, $maxHeight, $page
+						);
+					}
 
-					$thumbSizes = $this->getThumbSizes( $width_orig, $height_orig );
-					// Generate thumbnails or thumbnail links as needed...
+					$sizeLinkBigImagePreview = $this->makeSizeLink( $params, $width, $height );
+					$msgsmall = $this->getThumbPrevText( $params, $sizeLinkBigImagePreview );
+
+					// Link to other sizes as needed
 					$otherSizes = [];
+					$thumbSizes = $this->getThumbSizes( $width_orig, $height_orig );
 					foreach ( $thumbSizes as $size ) {
 						// We include a thumbnail size in the list, if it is
 						// less than or equal to the original size of the image
@@ -435,10 +526,11 @@ class ImagePage extends Article {
 							}
 						}
 					}
-					$otherSizes = array_unique( $otherSizes );
-
-					$sizeLinkBigImagePreview = $this->makeSizeLink( $params, $width, $height );
-					$msgsmall = $this->getThumbPrevText( $params, $sizeLinkBigImagePreview );
+					// Different requested sizes can produce the same thumbnail; list each
+					// once, and drop it if it's already shown as the preview above (T432193).
+					$otherSizes = array_values(
+						array_diff( array_unique( $otherSizes ), [ $sizeLinkBigImagePreview ] )
+					);
 					if ( count( $otherSizes ) ) {
 						$msgsmall .= ' ' .
 						Html::rawElement(
@@ -450,13 +542,6 @@ class ImagePage extends Article {
 								->parse()
 						);
 					}
-				} elseif ( $width == 0 && $height == 0 ) {
-					# Some sort of audio file that doesn't have dimensions
-					# Don't output a no hi res message for such a file
-					$msgsmall = '';
-				} else {
-					# Image is small enough to show full size on image page
-					$msgsmall = $this->getContext()->msg( 'file-nohires' )->parse();
 				}
 
 				$params['width'] = $width;
@@ -498,9 +583,7 @@ class ImagePage extends Article {
 				if ( $isMulti ) {
 					$linkPrev = $linkNext = '';
 					$count = $this->displayImg->pageCount();
-					if ( !$enableLegacyMediaDOM ) {
-						$out->addModules( 'mediawiki.page.media' );
-					}
+					$out->addModules( 'mediawiki.page.media' );
 
 					if ( $page > 1 ) {
 						$label = $context->msg( 'imgmultipageprev' )->text();
@@ -552,9 +635,13 @@ class ImagePage extends Article {
 					];
 					$options = [];
 					for ( $i = 1; $i <= $count; $i++ ) {
-						$options[] = Xml::option( $lang->formatNum( $i ), (string)$i, $i == $page );
+						$options[] = Html::element(
+							'option',
+							[ 'value' => (string)$i, 'selected' => $i == $page ],
+							$lang->formatNum( $i )
+						);
 					}
-					$select = Xml::tags( 'select',
+					$select = Html::rawElement( 'select',
 						[ 'id' => 'pageselector', 'name' => 'page' ],
 						implode( "\n", $options ) );
 
@@ -566,7 +653,7 @@ class ImagePage extends Article {
 							Html::hidden( 'title', $this->getTitle()->getPrefixedDBkey() ) .
 							$context->msg( 'imgmultigoto' )->rawParams( $select )->parse() .
 							$context->msg( 'word-separator' )->escaped() .
-							Xml::submitButton( $context->msg( 'imgmultigo' )->text() )
+							Html::submitButton( $context->msg( 'imgmultigo' )->text() )
 						) .
 						"$thumbPrevPage\n$thumbNextPage\n$linkNext</div></div>"
 					);
@@ -584,8 +671,6 @@ class ImagePage extends Article {
 				);
 			}
 
-			$longDesc = $context->msg( 'parentheses', $this->displayImg->getLongDesc() )->text();
-
 			$handler = $this->displayImg->getHandler();
 
 			// If this is a filetype with potential issues, warn the user.
@@ -602,26 +687,41 @@ class ImagePage extends Article {
 				}
 			}
 
-			$medialink = "[[Media:$filename|$linktext]]";
+			$filename = wfEscapeWikiText( $this->displayImg->getName() );
+			$linktext = $context->msg( 'show-big-image' )->escaped();
+			$medialink = $context->msg( new RawMessage( "[[Media:$filename|$linktext]]" ) )->parse();
+			if ( !$this->displayImg->isSafeFile() ) {
+				$medialink = Html::rawElement( 'span', [ 'class' => 'dangerousLink' ], $medialink );
+			}
+
+			// File::getLongDesc() is documented to return HTML, but many handlers used to incorrectly
+			// return plain text (T395834), so sanitize it in case the same bug is present in extensions.
+			$unsafeLongDesc = $this->displayImg->getLongDesc( $lang );
+			$longDesc = Sanitizer::removeSomeTags( $unsafeLongDesc );
+			$longDesc = $context->msg( 'parentheses' )->rawParams( $longDesc )->escaped();
+
+			$out->addHTML(
+				Html::rawElement( 'div', [ 'class' => 'fullMedia' ],
+					// <bdi> is needed here to separate the file name, which
+					// most likely ends in Latin characters, from the description,
+					// which may begin with the file type. In RTL environment
+					// this will get messy.
+					Html::rawElement( 'bdi', [ 'dir' => $sitedir ], $medialink ) .
+					' ' .
+					Html::rawElement( 'span', [ 'class' => 'fileInfo' ], $longDesc )
+				)
+			);
 
 			if ( !$this->displayImg->isSafeFile() ) {
-				$warning = $context->msg( 'mediawarning' )->plain();
-				// <bdi> is needed here to separate the file name, which
-				// most likely ends in Latin characters, from the description,
-				// which may begin with the file type. In RTL environment
-				// this will get messy.
-				$out->wrapWikiTextAsInterface( 'fullMedia', <<<EOT
-<bdi dir="$sitedir"><span class="dangerousLink">$medialink</span></bdi> <span class="fileInfo">$longDesc</span>
-EOT
-				);
-				// phpcs:enable
-				$out->wrapWikiTextAsInterface( 'mediaWarning', $warning );
-			} else {
-				$out->wrapWikiTextAsInterface( 'fullMedia', <<<EOT
-<bdi dir="$sitedir">$medialink</bdi> <span class="fileInfo">$longDesc</span>
-EOT
+				$out->addHTML(
+					Html::rawElement( 'div', [ 'class' => 'mediaWarning' ], $context->msg( 'mediawarning' )->parse() )
 				);
 			}
+
+			// Anchor the combined table of contents below the file display and
+			// the .fullMedia line describing it. ::view() replaces this marker
+			// once the TOC has been assembled.
+			$out->addHTML( Parser::TOC_PLACEHOLDER . "\n" );
 
 			$renderLangOptions = $this->displayImg->getAvailableLanguages();
 			if ( count( $renderLangOptions ) >= 1 ) {
@@ -634,14 +734,15 @@ EOT
 				// customize it on a per file-type basis
 				// (aka say things like use format X instead).
 				// additionally have a specific message for
-				// file-no-thumb-animation-gif
+				// file-no-thumb-animation-gif and file-no-thumb-animation-webp
 				$ext = $this->displayImg->getExtension();
-				$noAnimMesg = wfMessageFallback(
-					'file-no-thumb-animation-' . $ext,
-					'file-no-thumb-animation'
-				)->setContext( $context )->plain();
-
-				$out->wrapWikiTextAsInterface( 'mw-noanimatethumb', $noAnimMesg );
+				$out->wrapWikiMsg(
+					Html::element( 'div', [ 'class' => 'mw-noanimatethumb' ], '$1' ),
+					wfMessageFallback(
+						'file-no-thumb-animation-' . $ext,
+						'file-no-thumb-animation'
+					)
+				);
 			}
 
 			if ( !$this->displayImg->isLocal() ) {
@@ -744,16 +845,33 @@ EOT
 		$params['width'] = $width;
 		$params['height'] = $height;
 		$thumbnail = $this->displayImg->transform( $params );
-		if ( $thumbnail && !$thumbnail->isError() ) {
-			return Html::rawElement( 'a', [
-				'href' => $thumbnail->getUrl(),
-				'class' => 'mw-thumbnail-link'
-				], $this->getContext()->msg( 'show-big-image-size' )->numParams(
-					$thumbnail->getWidth(), $thumbnail->getHeight()
-				)->parse() );
-		} else {
+		if ( !$thumbnail || $thumbnail->isError() ) {
 			return '';
 		}
+
+		// Label the link with the size of the thumbnail that the URL points at,
+		// Ask the handler what it produced instead of re-evaluating rounding/clamping
+		// rules. The rules differ per format and depend on config like $wgImageLimits
+		// (T432193) and $wgThumbnailSteps (T401668).
+		$labelWidth = $thumbnail->getWidth();
+		$labelHeight = $thumbnail->getHeight();
+		$physicalParams = $params;
+		$handler = $this->displayImg->getHandler();
+		if ( $handler
+			&& $handler->normaliseParams( $this->displayImg, $physicalParams )
+			&& isset( $physicalParams['physicalWidth'] )
+			&& isset( $physicalParams['physicalHeight'] )
+		) {
+			$labelWidth = $physicalParams['physicalWidth'];
+			$labelHeight = $physicalParams['physicalHeight'];
+		}
+
+		return Html::rawElement( 'a', [
+			'href' => $thumbnail->getUrl(),
+			'class' => 'mw-thumbnail-link'
+			], $this->getContext()->msg( 'show-big-image-size' )->numParams(
+				$labelWidth, $labelHeight
+			)->parse() );
 	}
 
 	/**
@@ -792,7 +910,7 @@ EOT
 		}
 	}
 
-	public function getUploadUrl() {
+	public function getUploadUrl(): string {
 		$this->loadFile();
 		$uploadTitle = SpecialPage::getTitleFor( 'Upload' );
 		return $uploadTitle->getFullURL( [
@@ -821,12 +939,11 @@ EOT
 				$this->getFile() )
 		) {
 			// "Upload a new version of this file" link
-			$ulink = $this->linkRenderer->makeExternalLink(
-				$this->getUploadUrl(),
-				$this->getContext()->msg( 'uploadnewversion-linktext' ),
-				$this->getTitle()
-			);
-			$attrs = [ 'class' => 'plainlinks', 'id' => 'mw-imagepage-reupload-link' ];
+			$ulink = Html::element( 'a', [
+				'href' => $this->getUploadUrl(),
+				'class' => 'cdx-button cdx-button--fake-button cdx-button--fake-button--enabled',
+			], $this->getContext()->msg( 'uploadnewversion-linktext' )->text() );
+			$attrs = [ 'id' => 'mw-imagepage-reupload-link' ];
 			$linkPara = Html::rawElement( 'p', $attrs, $ulink );
 		} else {
 			// "You cannot overwrite this file." message
@@ -874,14 +991,18 @@ EOT
 	 * @return IResultWrapper
 	 */
 	protected function queryImageLinks( $target, $limit ) {
-		return $this->dbProvider->getReplicaDatabase()->newSelectQueryBuilder()
-			->select( [ 'page_namespace', 'page_title', 'il_to' ] )
+		$dbr = $this->dbProvider->getReplicaDatabase( ImageLinksTable::VIRTUAL_DOMAIN );
+
+		return $dbr->newSelectQueryBuilder()
+			->select( [ 'lt_title', 'page_namespace', 'page_title' ] )
 			->from( 'imagelinks' )
+			->join( 'linktarget', null, 'il_target_id = lt_id' )
 			->join( 'page', null, 'il_from = page_id' )
-			->where( [ 'il_to' => $target ] )
+			->where( [ 'lt_title' => $target, 'lt_namespace' => NS_FILE ] )
 			->orderBy( 'il_from' )
 			->limit( $limit + 1 )
-			->caller( __METHOD__ )->fetchResultSet();
+			->caller( __METHOD__ )
+			->fetchResultSet();
 	}
 
 	protected function imageLinks() {
@@ -889,6 +1010,7 @@ EOT
 
 		$out = $this->getContext()->getOutput();
 
+		$linkBatch = MediaWikiServices::getInstance()->getLinkBatchFactory()->newLinkBatch()->setCaller( __METHOD__ );
 		$rows = [];
 		$redirects = [];
 		foreach ( $this->getTitle()->getRedirectsHere( NS_FILE ) as $redir ) {
@@ -897,11 +1019,13 @@ EOT
 				'page_namespace' => NS_FILE,
 				'page_title' => $redir->getDBkey(),
 			];
+			$linkBatch->add( NS_FILE, $redir->getDBkey() );
 		}
 
 		$res = $this->queryImageLinks( $this->getTitle()->getDBkey(), $limit + 1 );
 		foreach ( $res as $row ) {
 			$rows[] = $row;
+			$linkBatch->add( $row->page_namespace, $row->page_title );
 		}
 		$count = count( $rows );
 
@@ -910,8 +1034,9 @@ EOT
 			$res = $this->queryImageLinks( array_keys( $redirects ),
 				$limit - count( $rows ) + 1 );
 			foreach ( $res as $row ) {
-				$redirects[$row->il_to][] = $row;
+				$redirects[$row->lt_title][] = $row;
 				$count++;
+				$linkBatch->add( $row->page_namespace, $row->page_title );
 			}
 			$hasMore = ( $res->numRows() + count( $rows ) ) > $limit;
 		}
@@ -924,6 +1049,8 @@ EOT
 			);
 			return;
 		}
+
+		$linkBatch->execute();
 
 		$out->addHTML( "<div id='mw-imagepage-section-linkstoimage'>\n" );
 		if ( !$hasMore ) {
@@ -941,7 +1068,7 @@ EOT
 				[ 'class' => 'mw-imagepage-linkstoimage' ] ) . "\n"
 		);
 		// Sort the list by namespace:title
-		usort( $rows, [ $this, 'compare' ] );
+		usort( $rows, $this->compare( ... ) );
 
 		// Create links for every element
 		$currentCount = 0;
@@ -1100,10 +1227,10 @@ EOT
 		// Allow for the default case in an svg <switch> that is displayed if no
 		// systemLanguage attribute matches
 		$opts .= "\n" .
-			Xml::option(
-				$context->msg( 'img-lang-default' )->text(),
-				'und',
-				$matchedRenderLang === null || $matchedRenderLang === 'und'
+			Html::element(
+				'option',
+				[ 'value' => 'und', 'selected' => $matchedRenderLang === null || $matchedRenderLang === 'und' ],
+				$context->msg( 'img-lang-default' )->text()
 			);
 
 		$select = Html::rawElement(
@@ -1111,7 +1238,7 @@ EOT
 			[ 'id' => 'mw-imglangselector', 'name' => 'lang' ],
 			$opts
 		);
-		$submit = Xml::submitButton( $context->msg( 'img-lang-go' )->text() );
+		$submit = Html::submitButton( $context->msg( 'img-lang-go' )->text(), [] );
 
 		$formContents = $context->msg( 'img-lang-info' )
 			->rawParams( $select, $submit )
@@ -1140,12 +1267,7 @@ EOT
 		} else {
 			$display = $lang;
 		}
-		return "\n" .
-			Xml::option(
-				$display,
-				$lang,
-				$selected
-			);
+		return "\n" . Html::element( 'option', [ 'value' => $lang, 'selected' => $selected ], $display );
 	}
 
 	/**
@@ -1217,3 +1339,6 @@ EOT
 	}
 
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ImagePage::class, 'ImagePage' );

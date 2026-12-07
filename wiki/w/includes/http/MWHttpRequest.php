@@ -1,31 +1,24 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Http;
+
+use InvalidArgumentException;
+use LogicException;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Profiler\Profiler;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\Status\Status;
 use MediaWiki\Utils\UrlUtils;
 use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
+use StatusValue;
+use Wikimedia\CookieJar;
 use Wikimedia\Http\TelemetryHeadersInterface;
 
 /**
@@ -73,6 +66,8 @@ abstract class MWHttpRequest implements LoggerAwareInterface {
 	protected $maxRedirects = 5;
 	/** @var bool */
 	protected $followRedirects = false;
+	/** @var callable|null */
+	protected $redirectValidator = null;
 	/** @var int */
 	protected $connectTimeout;
 
@@ -90,37 +85,28 @@ abstract class MWHttpRequest implements LoggerAwareInterface {
 	/** @var string[][] */
 	protected $respHeaders = [];
 
-	/** @var StatusValue */
-	protected $status;
+	protected readonly StatusValue $status;
 
-	/**
-	 * @var Profiler
-	 */
-	protected $profiler;
+	protected readonly string $profileName;
 
-	/**
-	 * @var string
-	 */
-	protected $profileName;
+	protected LoggerInterface $logger;
 
-	/**
-	 * @var LoggerInterface
-	 */
-	protected $logger;
-
-	private UrlUtils $urlUtils;
+	private readonly UrlUtils $urlUtils;
 
 	/**
 	 * @param string $url Url to use. If protocol-relative, will be expanded to an http:// URL
 	 * @param array $options extra params to pass (see HttpRequestFactory::create())
 	 * @phpcs:ignore Generic.Files.LineLength
-	 * @phan-param array{timeout?:int|string,connectTimeout?:int|string,postData?:array,proxy?:string,noProxy?:bool,sslVerifyHost?:bool,sslVerifyCert?:bool,caInfo?:string,maxRedirects?:int,followRedirects?:bool,userAgent?:string,logger?:LoggerInterface,username?:string,password?:string,originalRequest?:WebRequest|array{ip:string,userAgent:string},method?:string} $options
+	 * @phan-param array{timeout?:int|string,connectTimeout?:int|string,postData?:array,proxy?:string,noProxy?:bool,sslVerifyHost?:bool,sslVerifyCert?:bool,caInfo?:string,maxRedirects?:int,followRedirects?:bool,redirectValidator?:callable,userAgent?:string,logger?:LoggerInterface,username?:string,password?:string,originalRequest?:WebRequest|array{ip:string,userAgent:string},method?:string} $options
 	 * @param string $caller The method making this request, for profiling @phan-mandatory-param
 	 * @param Profiler|null $profiler An instance of the profiler for profiling, or null
-	 * @throws Exception
+	 * @throws \Exception
 	 */
 	public function __construct(
-		$url, array $options, $caller = __METHOD__, ?Profiler $profiler = null
+		$url,
+		array $options,
+		string $caller = __METHOD__,
+		protected readonly ?Profiler $profiler = null,
 	) {
 		$this->urlUtils = MediaWikiServices::getInstance()->getUrlUtils();
 		if ( !array_key_exists( 'timeout', $options )
@@ -154,7 +140,7 @@ abstract class MWHttpRequest implements LoggerAwareInterface {
 		}
 
 		$members = [ "postData", "proxy", "noProxy", "sslVerifyHost", "caInfo",
-				"method", "followRedirects", "maxRedirects", "sslVerifyCert", "callback" ];
+				"method", "followRedirects", "maxRedirects", "redirectValidator", "sslVerifyCert", "callback" ];
 
 		foreach ( $members as $o ) {
 			if ( isset( $options[$o] ) ) {
@@ -173,14 +159,10 @@ abstract class MWHttpRequest implements LoggerAwareInterface {
 		}
 
 		// Profile based on what's calling us
-		$this->profiler = $profiler;
 		$this->profileName = $caller;
 	}
 
-	/**
-	 * @param LoggerInterface $logger
-	 */
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
 	}
 
@@ -287,15 +269,12 @@ abstract class MWHttpRequest implements LoggerAwareInterface {
 	}
 
 	/**
-	 * Check if the URL can be served by localhost
+	 * Check if the URL can be served by a local endpoint
 	 *
 	 * @param string $url Full url to check
 	 * @return bool
 	 */
 	private static function isLocalURL( $url ) {
-		if ( MW_ENTRY_POINT === 'cli' ) {
-			return false;
-		}
 		$localVirtualHosts = MediaWikiServices::getInstance()->getMainConfig()->get(
 			MainConfigNames::LocalVirtualHosts );
 
@@ -345,28 +324,6 @@ abstract class MWHttpRequest implements LoggerAwareInterface {
 	}
 
 	/**
-	 * Get an array of the headers
-	 * @return array
-	 */
-	protected function getHeaderList() {
-		$list = [];
-
-		if ( $this->cookieJar ) {
-			$this->reqHeaders['Cookie'] =
-				$this->cookieJar->serializeToHttpRequest(
-					$this->parsedUrl['path'],
-					$this->parsedUrl['host']
-				);
-		}
-
-		foreach ( $this->reqHeaders as $name => $value ) {
-			$list[] = "$name: $value";
-		}
-
-		return $list;
-	}
-
-	/**
 	 * Set a read callback to accept data read from the HTTP request.
 	 * By default, data is appended to an internal buffer which can be
 	 * retrieved through $req->getContent().
@@ -397,7 +354,7 @@ abstract class MWHttpRequest implements LoggerAwareInterface {
 	 */
 	protected function doSetCallback( $callback ) {
 		if ( $callback === null ) {
-			$callback = [ $this, 'read' ];
+			$callback = $this->read( ... );
 		} elseif ( !is_callable( $callback ) ) {
 			$this->status->fatal( 'http-internal-error' );
 			throw new InvalidArgumentException( __METHOD__ . ': invalid callback' );
@@ -572,8 +529,6 @@ abstract class MWHttpRequest implements LoggerAwareInterface {
 	 * Tells the MWHttpRequest object to use this pre-loaded CookieJar.
 	 *
 	 * To read response cookies from the jar, getCookieJar must be called first.
-	 *
-	 * @param CookieJar $jar
 	 */
 	public function setCookieJar( CookieJar $jar ) {
 		$this->cookieJar = $jar;
@@ -602,9 +557,7 @@ abstract class MWHttpRequest implements LoggerAwareInterface {
 	 * @param array $attr
 	 */
 	public function setCookie( $name, $value, array $attr = [] ) {
-		if ( !$this->cookieJar ) {
-			$this->cookieJar = new CookieJar;
-		}
+		$this->cookieJar ??= new CookieJar;
 
 		if ( $this->parsedUrl && !isset( $attr['domain'] ) ) {
 			$attr['domain'] = $this->parsedUrl['host'];
@@ -617,14 +570,12 @@ abstract class MWHttpRequest implements LoggerAwareInterface {
 	 * Parse the cookies in the response headers and store them in the cookie jar.
 	 */
 	protected function parseCookies() {
-		if ( !$this->cookieJar ) {
-			$this->cookieJar = new CookieJar;
-		}
+		$this->cookieJar ??= new CookieJar;
 
 		if ( isset( $this->respHeaders['set-cookie'] ) ) {
 			$url = parse_url( $this->getFinalUrl() );
 			if ( !isset( $url['host'] ) ) {
-				$this->status->fatal( 'http-invalid-url', $url );
+				$this->status->fatal( 'http-invalid-url', $this->getFinalUrl() );
 			} else {
 				foreach ( $this->respHeaders['set-cookie'] as $cookie ) {
 					$this->cookieJar->parseCookieResponseHeader( $cookie, $url['host'] );
@@ -748,3 +699,6 @@ abstract class MWHttpRequest implements LoggerAwareInterface {
 		);
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( MWHttpRequest::class, 'MWHttpRequest' );

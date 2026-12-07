@@ -5,6 +5,8 @@ namespace Wikimedia\Parsoid\Wt2Html\TT;
 
 use Wikimedia\Assert\Assert;
 use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\Source;
+use Wikimedia\Parsoid\Core\SourceRange;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\NodeData\DataParsoid;
 use Wikimedia\Parsoid\NodeData\ParamInfo;
@@ -12,54 +14,62 @@ use Wikimedia\Parsoid\NodeData\TemplateInfo;
 use Wikimedia\Parsoid\Tokens\CommentTk;
 use Wikimedia\Parsoid\Tokens\KV;
 use Wikimedia\Parsoid\Tokens\NlTk;
+use Wikimedia\Parsoid\Tokens\PreprocTk;
 use Wikimedia\Parsoid\Tokens\SelfclosingTagTk;
-use Wikimedia\Parsoid\Tokens\SourceRange;
 use Wikimedia\Parsoid\Tokens\Token;
+use Wikimedia\Parsoid\Tokens\XMLTagTk;
 use Wikimedia\Parsoid\Utils\ContentUtils;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PipelineUtils;
 use Wikimedia\Parsoid\Utils\TokenUtils;
 use Wikimedia\Parsoid\Wt2Html\Frame;
+use Wikimedia\Parsoid\Wt2Html\PegTokenizer;
 
 /**
  * A helper class for TemplateHandler that encapsulates template-like syntax
  * with the appropriate meta tags, adding argument info data.
  */
 class TemplateEncapsulator {
-	/** @var Env */
-	private $env;
-	/** @var Frame */
-	private $frame;
-	/** @var string */
-	private $wrapperType;
-	/** @var string */
-	private $wrappedObjectId;
-	/** @var Token */
-	public $token;
-	/** @var string|null */
-	public $variableName;
-	/** @var string|null */
-	public $parserFunctionName;
-	/** @var string|null */
-	public $resolvedTemplateTarget;
+	private Env $env;
+	private Frame $frame;
+	private PegTokenizer $tokenizer;
+	private string $wrapperType;
+	private string $aboutId;
+	public XMLTagTk $token;
+	public ?string $variableName = null;
+	public ?string $parserFunctionName = null;
+	public ?string $templateTarget = null;
+	public ?string $resolvedTemplateTitle = null;
+	public ?int $resolvedTemplateRevision = null;
+	// Should we use the "legacy" parser function format?
+	public bool $isOldParserFunction = true;
 
-	public function __construct(
-		Env $env, Frame $frame, Token $token, string $wrapperType
-	) {
+	public function __construct( Env $env, Frame $frame, XMLTagTk $token, string $wrapperType ) {
 		$this->env = $env;
 		$this->frame = $frame;
+		$this->tokenizer = new PegTokenizer( $env );
 		$this->token = $token;
 		$this->wrapperType = $wrapperType;
-		$this->wrappedObjectId = $env->newObjectId();
+		$this->aboutId = $env->newAboutId();
+		/*
+		 * Are we generating v3 parser function output for all parser functions
+		 * or just for the output of PFragmentHandlers?
+		 */
+		// @phan-suppress-next-line PhanDeprecatedFunction
+		if ( (bool)$this->env->getSiteConfig()->getMWConfigValue(
+			'ParsoidExperimentalParserFunctionOutput'
+		) ) {
+			$this->isOldParserFunction = false;
+		}
 	}
 
 	/**
 	 * Main entry point.
 	 * Encapsulate the template element, including the arguments.
 	 *
-	 * @param array $tokens
-	 * @return array
+	 * @param array<string|Token> $tokens
+	 * @return array<string|Token>
 	 */
 	public function encapTokens( array $tokens ): array {
 		$toks = $this->getEncapsulationInfo( $tokens );
@@ -69,7 +79,6 @@ class TemplateEncapsulator {
 		if ( $this->env->getSiteConfig()->addHTMLTemplateParameters() ) {
 			// Parse the parameters that need parsing
 			foreach ( $tplInfo->paramInfos as $paramInfo ) {
-				$paramTokens = null;
 				if ( $paramInfo->named ) {
 					$paramTokens = $this->token->getAttributeV( $paramInfo->k );
 				} else {
@@ -114,20 +123,235 @@ class TemplateEncapsulator {
 	 */
 	private function getTemplateInfo(): TemplateInfo {
 		$ret = new TemplateInfo;
-		$src = $this->frame->getSrcText();
+		$src = $this->frame->getSource();
 		$params = $this->token->attribs;
+
+		// Add in tpl-target/pf-name info
+		// Only one of these will be set.
+		if ( $this->variableName !== null ) {
+			$ret->func = $this->variableName;
+			$ret->type = 'old-parserfunction';
+		} elseif ( $this->parserFunctionName !== null ) {
+			$ret->func = $this->parserFunctionName;
+			$ret->type = $this->isOldParserFunction ?
+				'old-parserfunction' : 'parserfunction';
+		} elseif ( $this->templateTarget !== null ) {
+			$ret->href = $this->templateTarget;
+			$ret->resolvedTitle = $this->resolvedTemplateTitle;
+			$ret->resolvedRevId = $this->resolvedTemplateRevision;
+		}
+
+		// If this was tokenized as a 'template3' the ParamInfos are
+		// prepared from the "preprocessed" arguments.
+		if ( $this->token->getName() === 'template3' ) {
+			$ret->paramInfos =
+				$this->prepareTemplate3ParamInfos( $src, $ret, $params );
+			return $ret;
+		}
+
+		// For 'template' tokens we need to construct ParamInfo from
+		// the the tokenized arguments.
+		$tgtSrcOffsets = $params[0]->srcOffsets;
+		if ( $tgtSrcOffsets ) {
+			$tplTgtWT = $tgtSrcOffsets->key->substr( $src );
+			$ret->targetWt = $tplTgtWT;
+		}
+
+		// Parser functions in the legacy parser do not support named
+		// parameters (T204307).  (Our new V3 parser functions do,
+		// but only if tokenized as a 'template3'.)
+		$onlyNumericParams = $ret->func;
+
+		$ret->paramInfos = $onlyNumericParams ?
+			$this->preparePfParamInfos( $src, $ret, $params ) :
+			$this->prepareTplParamInfos( $src, $params );
+
+		return $ret;
+	}
+
+	/**
+	 * Prepare TemplateInfo/ParamInfo information for a parser function
+	 * transclusion.
+	 *
+	 * @param Source $src
+	 * @param TemplateInfo $ti Used to update $ti->targetWt when the
+	 *   first argument is delimited by a colon.
+	 * @param array<KV> $params
+	 * @return list<ParamInfo>
+	 */
+	private function preparePfParamInfos( Source $src, TemplateInfo $ti, array $params ): array {
+		$paramInfos = [];
+		$argIndex = 1;
+
+		// Use `preproc_pieces` rule to split off colon-separated first
+		// argument.
+		$targetTsr = $params[0]->srcOffsets?->key;
+		$targetContents = $this->tokenizer->tokenizeAs(
+			$ti->targetWt, "preproc_pieces", false
+		);
+		'@phan-var false|array<string|PreprocTk> $targetContents';
+		[ $name, $colon, $arg0 ] = $targetContents !== false ? array_pad(
+			PreprocTk::splitContentsBy(
+				// Japanese uses a double-wide colon to separate parser
+				// function arguments.
+				[ ':', '：' ],
+				PreprocTk::newContentsKV( $targetContents, $targetTsr ),
+				1
+			), 3, null
+		) : [ null, null, null ];
+		if ( $colon ) {
+			$ti->targetWt = PreprocTk::printContents( $name, false );
+			$arg0 = PreprocTk::printContents( $arg0, false );
+			$srcOffsets = null;
+			if ( $targetTsr ) {
+				$srcOffsets = (
+					new SourceRange(
+						$targetTsr->end - strlen( $arg0 ), $targetTsr->end,
+						$targetTsr->source
+					)
+				)->expandTsrV();
+			}
+			$k = (string)$argIndex;
+			$argIndex++;
+			$paramInfo = new ParamInfo( $k, $srcOffsets );
+			$paramInfo->valueWt = $arg0;
+			$paramInfos[] = $paramInfo;
+		}
+
+		// $params[0] was the colon-separated combination of the pf name
+		// and the first argument; we've handled that already.  Start with
+		// $params[1]
+		for ( $i = 1, $n = count( $params );  $i < $n;  $i++ ) {
+			$param = $params[$i];
+
+			$srcOffsets = $param->srcOffsets?->span()->expandTsrV();
+			if ( $srcOffsets !== null ) {
+				$vSrc = $srcOffsets->value->substr( $src );
+			} else {
+				$vSrc = ( $param->k ? $param->k . '=' : '' ) . $param->v;
+			}
+
+			$k = (string)$argIndex;
+			$argIndex++;
+
+			$paramInfo = new ParamInfo( $k, $srcOffsets );
+			$paramInfo->valueWt = $vSrc;
+
+			$paramInfos[] = $paramInfo;
+		}
+
+		return $paramInfos;
+	}
+
+	/**
+	 * Prepare TemplateInfo/ParamInfo information for a transclusion
+	 * tokenized as `template3`.
+	 *
+	 * @param Source $src
+	 * @param TemplateInfo $ti Used to update $ti->targetWt when the
+	 *   first argument is delimited by a colon.
+	 * @param array<KV> $params
+	 * @return list<ParamInfo>
+	 */
+	private function prepareTemplate3ParamInfos(
+		Source $src, TemplateInfo $ti, array $params
+	): array {
+		// For parser functions, split first argument at colon
+		$hasColon = null;
+		if ( $ti->func ) {
+			$params = self::adjustParserFunctionArg0( $params, $hasColon );
+		}
+		$arg0 = array_shift( $params );
+		$ti->targetWt = PreprocTk::printContents(
+			PreprocTk::newContentsKV( $arg0->k, null ), false
+		);
+		// Create argument ParamInfo
+		$stringify = static fn ( $contents ) => PreprocTk::printContents(
+			PreprocTk::newContentsKV( $contents, null ), false
+		);
+		$unnamedIdx = 1;
+		$paramInfos = array_map( function ( $param ) use ( $stringify, &$unnamedIdx ) {
+			$named = $param->srcOffsets->key->end !== $param->srcOffsets->value->start;
+			$v = $stringify( $param->v );
+			$srcOffsets = $param->srcOffsets;
+			if ( $this->isOldParserFunction && $named ) {
+				// We don't support named parameters for "old" parser functions
+				$v = $stringify( $param->k ) . '=' . $v;
+				$srcOffsets = $srcOffsets->span()->expandTsrV();
+				$named = false;
+			}
+			// Assign positional parameters
+			$key = $named ? $stringify( $param->k ) : strval( $unnamedIdx++ );
+			$p = new ParamInfo( $key, $srcOffsets );
+			$p->valueWt = $v;
+			$p->named = $named;
+			return $p;
+		}, $params );
+		return $paramInfos;
+	}
+
+	/**
+	 * Split the first colon-delimited argument from `$params[0]`.
+	 * @param list<KV> $params
+	 * @param ?string &$hasColon
+	 * @return list<KV>
+	 */
+	public static function adjustParserFunctionArg0( array $params, ?string &$hasColon ): array {
+		// Make a 'mw:contents' style KV from the first parameter
+		$arg0 = PreprocTk::newContentsKV(
+			$params[0]->k, $params[0]->srcOffsets?->key
+		);
+		[ $name, $hasColonKV, $rest ] = array_pad( PreprocTk::splitContentsBy(
+			[ ':', '：' ], $arg0, 1
+		), 3, null );
+		if ( $hasColonKV === null ) {
+			// Nothing needs to be done: either there's no argument or
+			// this uses "modern" `|` separators for the first argument.
+			$hasColon = null;
+			return $params;
+		}
+		// Convert $colon back from 'mw:contents' style
+		$hasColon = $hasColonKV->v[0];
+		// Convert $name back from 'mw:contents' style
+		$name = new KV(
+			$name->v, '',
+			$name->srcOffsets?->value->expandTsrK()
+		);
+		// Split the new $arg0 on colon, maybe this is a named param.
+		[ $key, $eq, $value ] = array_pad( PreprocTk::splitContentsBy(
+			'=', $rest, 1
+		), -3, null );
+		if ( $key === null ) {
+			$rest->k = [ '' ];
+		} else {
+			$rest = new KV(
+				$key->v, $value->v,
+				$key->srcOffsets?->value->join( $value->srcOffsets->value )
+			);
+		}
+		array_splice( $params, 0, 1, [ $name, $rest ] );
+		return $params;
+	}
+
+	/**
+	 * Prepare TemplateInfo/ParamInfo information for a template
+	 * transclusion.
+	 *
+	 * @param Source $src
+	 * @param array<KV> $params
+	 * @return list<ParamInfo>
+	 */
+	private function prepareTplParamInfos( Source $src, array $params ): array {
 		$paramInfos = [];
 		$argIndex = 1;
 
 		// Use source offsets to extract arg-name and arg-value wikitext
-		// since the 'k' and 'v' values in params will be expanded tokens
+		// since the 'k' and 'v' values in params could be expanded tokens
 		//
 		// Ignore params[0] -- that is the template name
 		for ( $i = 1, $n = count( $params );  $i < $n;  $i++ ) {
 			$param = $params[$i];
 			$srcOffsets = $param->srcOffsets;
-			$kSrc = null;
-			$vSrc = null;
 			if ( $srcOffsets !== null ) {
 				$kSrc = $srcOffsets->key->substr( $src );
 				$vSrc = $srcOffsets->value->substr( $src );
@@ -137,7 +361,7 @@ class TemplateEncapsulator {
 			}
 
 			$kWt = trim( $kSrc );
-			$k = TokenUtils::tokensToString( $param->k, true, [ 'stripEmptyLineMeta' => true ] );
+			$k = TokenUtils::tokensToString( $param->k, true, [ 'stripEmptyLines' => true ] );
 			if ( is_array( $k ) ) {
 				// The PHP parser only removes comments and whitespace to construct
 				// the real parameter name, so if there were other tokens, use the
@@ -164,42 +388,38 @@ class TemplateEncapsulator {
 				$v = trim( $v );
 			}
 
-			if ( !isset( $paramInfos[$k] ) ) {
-				$paramInfo = new ParamInfo( $k, $srcOffsets );
+			$paramInfo = new ParamInfo( $k, $srcOffsets );
 
-				Assert::invariant(
-					preg_match( '/^(\s*)(?:.*\S)?(\s*)$/sD', $kSrc, $keySpaceMatch ),
-					'Template argument whitespace match failed.'
-				);
-				$valueSpaceMatch = null;
+			Assert::invariant(
+				preg_match( '/^(\s*)(?:.*\S)?(\s*)$/sD', $kSrc, $keySpaceMatch ),
+				'Template argument whitespace match failed.'
+			);
+			$valueSpaceMatch = null;
 
-				if ( $isPositional ) {
-					// PHP parser does not strip whitespace around
-					// positional params and neither will we.
-					$valueSpaceMatch = [ null, '', '' ];
-				} else {
-					$paramInfo->named = true;
-					if ( $v !== '' ) {
-						Assert::invariant(
-							preg_match( '/^(\s*)(?:.*\S)?(\s*)$/sD', $vSrc, $valueSpaceMatch ),
-							'Template argument whitespace match failed.'
-						);
-					} else {
-						$valueSpaceMatch = [ null, '', $vSrc ];
-					}
-				}
-
-				// Preserve key and value space prefix / postfix, if any.
-				// "=" is the default spacing used by the serializer,
-				if ( $keySpaceMatch[1] || $keySpaceMatch[2] || $valueSpaceMatch[1] || $valueSpaceMatch[2] ) {
-					// Remember non-standard spacing
-					$paramInfo->spc = [
-						$keySpaceMatch[1], $keySpaceMatch[2],
-						$valueSpaceMatch[1], $valueSpaceMatch[2]
-					];
-				}
+			if ( $isPositional ) {
+				// PHP parser does not strip whitespace around
+				// positional params and neither will we.
+				$valueSpaceMatch = [ null, '', '' ];
 			} else {
-				$paramInfo = $paramInfos[$k];
+				$paramInfo->named = true;
+				if ( $v !== '' ) {
+					Assert::invariant(
+						preg_match( '/^(\s*)(?:.*\S)?(\s*)$/sD', $vSrc, $valueSpaceMatch ),
+						'Template argument whitespace match failed.'
+					);
+				} else {
+					$valueSpaceMatch = [ null, '', $vSrc ];
+				}
+			}
+
+			// Preserve key and value space prefix / postfix, if any.
+			// "=" is the default spacing used by the serializer,
+			if ( $keySpaceMatch[1] || $keySpaceMatch[2] || $valueSpaceMatch[1] || $valueSpaceMatch[2] ) {
+				// Remember non-standard spacing
+				$paramInfo->spc = [
+					$keySpaceMatch[1], $keySpaceMatch[2],
+					$valueSpaceMatch[1], $valueSpaceMatch[2]
+				];
 			}
 
 			$paramInfo->valueWt = $v;
@@ -208,30 +428,15 @@ class TemplateEncapsulator {
 			if ( !$isPositional && $kWt !== $k ) {
 				$paramInfo->keyWt = $kWt;
 			}
-			$paramInfos[$k] = $paramInfo;
+			$paramInfos[] = $paramInfo;
 		}
 
-		$ret->paramInfos = $paramInfos;
-
-		$tgtSrcOffsets = $params[0]->srcOffsets;
-		if ( $tgtSrcOffsets ) {
-			$tplTgtWT = $tgtSrcOffsets->key->substr( $src );
-			$ret->targetWt = $tplTgtWT;
-		}
-
-		// Add in tpl-target/pf-name info
-		// Only one of these will be set.
-		if ( $this->variableName !== null ) {
-			$ret->func = $this->variableName;
-		} elseif ( $this->parserFunctionName !== null ) {
-			$ret->func = $this->parserFunctionName;
-		} elseif ( $this->resolvedTemplateTarget !== null ) {
-			$ret->href = $this->resolvedTemplateTarget;
-		}
-
-		return $ret;
+		return $paramInfos;
 	}
 
+	/**
+	 * @return array<string|Token>
+	 */
 	private function getEncapsulationInfo( ?array $chunk = null ): array {
 		// TODO
 		// * only add this information for top-level includes, but track parameter
@@ -241,11 +446,14 @@ class TemplateEncapsulator {
 
 		$attrs = [
 			new KV( 'typeof', $this->wrapperType ),
-			new KV( 'about', '#' . $this->wrappedObjectId )
+			new KV( 'about', $this->aboutId )
 		];
 		$dp = new DataParsoid;
 		$dp->tsr = clone $this->token->dataParsoid->tsr;
 		$dp->src = $this->token->dataParsoid->src;
+		if ( isset( $this->token->dataParsoid->colon ) ) {
+			$dp->colon = $this->token->dataParsoid->colon;
+		}
 
 		$meta = [ new SelfclosingTagTk( 'meta', $attrs, $dp ) ];
 		$chunk = $chunk ? array_merge( $meta, $chunk ) : $meta;
@@ -255,11 +463,11 @@ class TemplateEncapsulator {
 	private function getEncapsulationInfoEndTag(): Token {
 		$tsr = $this->token->dataParsoid->tsr ?? null;
 		$dp = new DataParsoid;
-		$dp->tsr = new SourceRange( null, $tsr ? $tsr->end : null );
+		$dp->tsr = new SourceRange( null, $tsr?->end, $tsr?->source );
 		return new SelfclosingTagTk( 'meta',
 			[
 				new KV( 'typeof', $this->wrapperType . '/End' ),
-				new KV( 'about', '#' . $this->wrappedObjectId )
+				new KV( 'about', $this->aboutId )
 			],
 			$dp
 		);
@@ -291,7 +499,7 @@ class TemplateEncapsulator {
 	private function getParamHTML( ParamInfo $paramInfo ): void {
 		$srcStart = $paramInfo->srcOffsets->value->start;
 		$srcEnd = $paramInfo->srcOffsets->value->end;
-		if ( !empty( $paramInfo->spc ) ) {
+		if ( $paramInfo->spc !== null ) {
 			$srcStart += strlen( $paramInfo->spc[2] );
 			$srcEnd -= strlen( $paramInfo->spc[3] );
 		}
@@ -302,12 +510,11 @@ class TemplateEncapsulator {
 			[
 				'pipelineType' => 'fullparse-wikitext-to-dom',
 				'pipelineOpts' => [
-					'isInclude' => false,
 					'expandTemplates' => true,
 					// No need to do paragraph-wrapping here
 					'inlineContext' => true
 				],
-				'srcOffsets' => new SourceRange( $srcStart, $srcEnd ),
+				'srcOffsets' => new SourceRange( $srcStart, $srcEnd, $paramInfo->srcOffsets->value->source ),
 				'sol' => true
 			]
 		);
@@ -323,7 +530,7 @@ class TemplateEncapsulator {
 			$dp->dsr = null;
 		} );
 		$paramInfo->html = ContentUtils::ppToXML(
-			$domFragment, [ 'innerXML' => true ]
+			$domFragment, [ 'innerXML' => true, 'fragment' => true, ]
 		);
 	}
 

@@ -5,6 +5,9 @@
  * @ingroup Actions
  */
 
+namespace MediaWiki\Actions;
+
+use MediaWiki\Exception\ErrorPageError;
 use MediaWiki\HTMLForm\HTMLForm;
 
 /**
@@ -18,10 +21,12 @@ use MediaWiki\HTMLForm\HTMLForm;
  */
 class McrRestoreAction extends McrUndoAction {
 
+	/** @inheritDoc */
 	public function getName() {
 		return 'mcrrestore';
 	}
 
+	/** @inheritDoc */
 	public function getDescription() {
 		return '';
 	}
@@ -54,3 +59,6 @@ class McrRestoreAction extends McrUndoAction {
 	}
 
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( McrRestoreAction::class, 'McrRestoreAction' );

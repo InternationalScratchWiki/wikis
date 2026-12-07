@@ -1,28 +1,15 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use MediaWiki\Cache\LinkBatchFactory;
+use MediaWiki\Deferred\LinksUpdate\LangLinksTable;
 use MediaWiki\HTMLForm\HTMLForm;
-use MediaWiki\Languages\LanguageConverterFactory;
+use MediaWiki\Language\LanguageConverterFactory;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\SpecialPage\PageQueryPage;
 use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
@@ -40,33 +27,26 @@ class SpecialWithoutInterwiki extends PageQueryPage {
 	/** @var string */
 	private $prefix = '';
 
-	private NamespaceInfo $namespaceInfo;
-
-	/**
-	 * @param NamespaceInfo $namespaceInfo
-	 * @param IConnectionProvider $dbProvider
-	 * @param LinkBatchFactory $linkBatchFactory
-	 * @param LanguageConverterFactory $languageConverterFactory
-	 */
 	public function __construct(
-		NamespaceInfo $namespaceInfo,
+		private readonly NamespaceInfo $namespaceInfo,
 		IConnectionProvider $dbProvider,
 		LinkBatchFactory $linkBatchFactory,
 		LanguageConverterFactory $languageConverterFactory
 	) {
 		parent::__construct( 'Withoutinterwiki' );
-		$this->namespaceInfo = $namespaceInfo;
 		$this->setDatabaseProvider( $dbProvider );
 		$this->setLinkBatchFactory( $linkBatchFactory );
 		$this->setLanguageConverter( $languageConverterFactory->getLanguageConverter( $this->getContentLanguage() ) );
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$prefix = $this->getRequest()->getVal( 'prefix', $par );
 		$this->prefix = $prefix !== null ? Title::capitalize( $prefix, NS_MAIN ) : '';
 		parent::execute( $par );
 	}
 
+	/** @inheritDoc */
 	protected function getPageHeader() {
 		# Do not show useless input form if special page is cached
 		if ( $this->isCached() ) {
@@ -93,22 +73,27 @@ class SpecialWithoutInterwiki extends PageQueryPage {
 		return '';
 	}
 
+	/** @inheritDoc */
 	protected function sortDescending() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function getOrderFields() {
 		return [ 'page_namespace', 'page_title' ];
 	}
 
+	/** @inheritDoc */
 	public function isExpensive() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isSyndicated() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function getQueryInfo() {
 		$query = [
 			'tables' => [ 'page', 'langlinks' ],
@@ -123,8 +108,9 @@ class SpecialWithoutInterwiki extends PageQueryPage {
 			],
 			'join_conds' => [ 'langlinks' => [ 'LEFT JOIN', 'll_from = page_id' ] ]
 		];
+
 		if ( $this->prefix ) {
-			$dbr = $this->getDatabaseProvider()->getReplicaDatabase();
+			$dbr = $this->getRecacheDB();
 			$query['conds'][] = $dbr->expr(
 				'page_title',
 				IExpression::LIKE,
@@ -135,13 +121,24 @@ class SpecialWithoutInterwiki extends PageQueryPage {
 		return $query;
 	}
 
+	/** @inheritDoc */
+	protected function getRecacheDB() {
+		return $this->getDatabaseProvider()->getReplicaDatabase(
+			LangLinksTable::VIRTUAL_DOMAIN,
+			'vslow'
+		);
+	}
+
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'maintenance';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialWithoutInterwiki::class, 'SpecialWithoutInterwiki' );
+// @codeCoverageIgnoreEnd

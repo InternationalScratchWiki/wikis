@@ -1,6 +1,6 @@
 <?php
 
-namespace Wikimedia\Rdbms;
+namespace Wikimedia\Rdbms\DBAL;
 
 use Doctrine\DBAL\Platforms\MySQLPlatform;
 
@@ -9,7 +9,7 @@ class MWMySQLPlatform extends MySQLPlatform {
 	/**
 	 * @inheritDoc
 	 */
-	public function getFloatDeclarationSQL( array $column ) {
+	public function getFloatDeclarationSQL( array $column ): string {
 		$double = $column['doublePrecision'] ?? false;
 		$unsigned = $column['unsigned'] ?? false;
 

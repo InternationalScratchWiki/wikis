@@ -2,21 +2,7 @@
 /**
  * Base class for all backends using particular storage medium.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup FileBackend
  */
@@ -24,13 +10,9 @@
 namespace Wikimedia\FileBackend;
 
 use InvalidArgumentException;
-use LockManager;
-use MapCacheLRU;
-use MediaWiki\Json\FormatJson;
 use Shellbox\Command\BoxedCommand;
 use StatusValue;
 use Traversable;
-use Wikimedia\AtEase\AtEase;
 use Wikimedia\FileBackend\FileIteration\FileBackendStoreShardDirIterator;
 use Wikimedia\FileBackend\FileIteration\FileBackendStoreShardFileIterator;
 use Wikimedia\FileBackend\FileOpHandle\FileBackendStoreOpHandle;
@@ -43,10 +25,12 @@ use Wikimedia\FileBackend\FileOps\MoveFileOp;
 use Wikimedia\FileBackend\FileOps\NullFileOp;
 use Wikimedia\FileBackend\FileOps\StoreFileOp;
 use Wikimedia\FileBackend\FSFile\FSFile;
+use Wikimedia\Http\HttpHeader;
+use Wikimedia\LockManager\LockManager;
 use Wikimedia\ObjectCache\BagOStuff;
 use Wikimedia\ObjectCache\EmptyBagOStuff;
+use Wikimedia\ObjectCache\MapCacheLRU;
 use Wikimedia\ObjectCache\WANObjectCache;
-use Wikimedia\Timestamp\ConvertibleTimestamp;
 
 /**
  * @brief Base class for all backends using particular storage medium.
@@ -63,14 +47,23 @@ use Wikimedia\Timestamp\ConvertibleTimestamp;
  * @since 1.19
  */
 abstract class FileBackendStore extends FileBackend {
-	/** @var WANObjectCache */
+	/** Persistent cache accessible to all relevant datacenters */
+	protected WANObjectCache $wanCache;
+	/** Persistent local server/host cache (e.g. APCu) */
+	protected BagOStuff $srvCache;
+	/** LRU map of file paths to small (RAM/disk) cache items */
+	protected MapCacheLRU $procFileStatCache;
+	/** @deprecated Since 1.47 */
+	protected MapCacheLRU $cheapCache;
+	/** LRU map of file paths to large (RAM/disk) cache items */
+	protected MapCacheLRU $procFileDataCache;
+	/** @deprecated Since 1.47 */
+	protected MapCacheLRU $expensiveCache;
+
+	/** Cache used for persistent file/container stat entries */
+	protected WANObjectCache $wanStatCache;
+	/** @deprecated Since 1.47 */
 	protected $memCache;
-	/** @var BagOStuff */
-	protected $srvCache;
-	/** @var MapCacheLRU Map of paths to small (RAM/disk) cache items */
-	protected $cheapCache;
-	/** @var MapCacheLRU Map of paths to large (RAM/disk) cache items */
-	protected $expensiveCache;
 
 	/** @var array<string,array> Map of container names to sharding config */
 	protected $shardViaHashLevels = [];
@@ -98,8 +91,8 @@ abstract class FileBackendStore extends FileBackend {
 	/**
 	 * @see FileBackend::__construct()
 	 * Additional $config params include:
-	 *   - srvCache     : BagOStuff cache to APC or the like.
-	 *   - wanCache     : WANObjectCache object to use for persistent caching.
+	 *   - srvCache     : BagOStuff object to use for server-local persistent caching.
+	 *   - wanCache     : WANObjectCache object to use for server-shared persistent caching.
 	 *   - mimeCallback : Callback that takes (storage path, content, file system path) and
 	 *                    returns the MIME type of the file or 'unknown/unknown'. The file
 	 *                    system path parameter should be used if the content one is null.
@@ -111,10 +104,14 @@ abstract class FileBackendStore extends FileBackend {
 	public function __construct( array $config ) {
 		parent::__construct( $config );
 		$this->mimeCallback = $config['mimeCallback'] ?? null;
-		$this->srvCache = new EmptyBagOStuff(); // disabled by default
-		$this->memCache = WANObjectCache::newEmpty(); // disabled by default
-		$this->cheapCache = new MapCacheLRU( self::CACHE_CHEAP_SIZE );
-		$this->expensiveCache = new MapCacheLRU( self::CACHE_EXPENSIVE_SIZE );
+		$this->srvCache = $config['srvCache'] ?? new EmptyBagOStuff();
+		$this->wanCache = $config['wanCache'] ?? WANObjectCache::newEmpty();
+		$this->wanStatCache = WANObjectCache::newEmpty(); // disabled by default
+		$this->memCache =& $this->wanStatCache; // compatibility alias
+		$this->procFileStatCache = new MapCacheLRU( self::CACHE_CHEAP_SIZE );
+		$this->cheapCache =& $this->procFileStatCache; // compatability alias
+		$this->procFileDataCache = new MapCacheLRU( self::CACHE_EXPENSIVE_SIZE );
+		$this->expensiveCache =& $this->procFileDataCache; // compatability alias
 	}
 
 	/**
@@ -131,9 +128,10 @@ abstract class FileBackendStore extends FileBackend {
 	/**
 	 * Check if a file can be created or changed at a given storage path in the backend
 	 *
-	 * FS backends should check that the parent directory exists, files can be written
-	 * under it, and that any file already there is both readable and writable.
-	 * Backends using key/value stores should check if the container exists.
+	 * This quickly checks to see if the path is already prepared for use to store files.
+	 * FS backends should check that the parent directory exists and that files can be written
+	 * to it for the current system user. Backends using key/value stores should check if the
+	 * container exists and that objects can be written to it for the configured account/user.
 	 *
 	 * @param string $storagePath
 	 * @return bool
@@ -159,9 +157,6 @@ abstract class FileBackendStore extends FileBackend {
 	 * @return StatusValue
 	 */
 	final public function createInternal( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		if ( strlen( $params['content'] ) > $this->maxFileSizeInternal() ) {
 			$status = $this->newStatus( 'backend-fail-maxsize',
 				$params['dst'], $this->maxFileSizeInternal() );
@@ -202,9 +197,6 @@ abstract class FileBackendStore extends FileBackend {
 	 * @return StatusValue
 	 */
 	final public function storeInternal( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		if ( filesize( $params['src'] ) > $this->maxFileSizeInternal() ) {
 			$status = $this->newStatus( 'backend-fail-maxsize',
 				$params['dst'], $this->maxFileSizeInternal() );
@@ -246,9 +238,6 @@ abstract class FileBackendStore extends FileBackend {
 	 * @return StatusValue
 	 */
 	final public function copyInternal( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$status = $this->doCopyInternal( $params );
 		$this->clearCache( [ $params['dst'] ] );
 		if ( $params['dstExists'] ?? true ) {
@@ -280,9 +269,6 @@ abstract class FileBackendStore extends FileBackend {
 	 * @return StatusValue
 	 */
 	final public function deleteInternal( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$status = $this->doDeleteInternal( $params );
 		$this->clearCache( [ $params['src'] ] );
 		$this->deleteFileCache( $params['src'] ); // persistent cache
@@ -316,9 +302,6 @@ abstract class FileBackendStore extends FileBackend {
 	 * @return StatusValue
 	 */
 	final public function moveInternal( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$status = $this->doMoveInternal( $params );
 		$this->clearCache( [ $params['src'], $params['dst'] ] );
 		$this->deleteFileCache( $params['src'] ); // persistent cache
@@ -351,9 +334,6 @@ abstract class FileBackendStore extends FileBackend {
 	 * @return StatusValue
 	 */
 	final public function describeInternal( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		if ( count( $params['headers'] ) ) {
 			$status = $this->doDescribeInternal( $params );
 			$this->clearCache( [ $params['src'] ] );
@@ -386,19 +366,17 @@ abstract class FileBackendStore extends FileBackend {
 		return $this->newStatus();
 	}
 
+	/** @inheritDoc */
 	final public function concatenate( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
 		$status = $this->newStatus();
-
 		// Try to lock the source files for the scope of this function
 		/** @noinspection PhpUnusedLocalVariableInspection */
 		$scopeLockS = $this->getScopedFileLocks( $params['srcs'], LockManager::LOCK_UW, $status );
 		if ( $status->isOK() ) {
 			// Actually do the file concatenation...
-			$start_time = microtime( true );
+			$hrStart = hrtime( true );
 			$status->merge( $this->doConcatenate( $params ) );
-			$sec = microtime( true ) - $start_time;
+			$sec = ( hrtime( true ) - $hrStart ) / 1e9;
 			if ( !$status->isOK() ) {
 				$this->logger->error( static::class . "-{$this->name}" .
 					" failed to concatenate " . count( $params['srcs'] ) . " file(s) [$sec sec]" );
@@ -420,9 +398,8 @@ abstract class FileBackendStore extends FileBackend {
 		unset( $params['latest'] );
 
 		// Check that the specified temp file is valid...
-		AtEase::suppressWarnings();
-		$ok = ( is_file( $tmpPath ) && filesize( $tmpPath ) == 0 );
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$ok = ( @is_file( $tmpPath ) && @filesize( $tmpPath ) == 0 );
 		if ( !$ok ) { // not present or not empty
 			$status->fatal( 'backend-fail-opentemp', $tmpPath );
 
@@ -489,8 +466,6 @@ abstract class FileBackendStore extends FileBackend {
 	 * @inheritDoc
 	 */
 	final protected function doPrepare( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
 		$status = $this->newStatus();
 
 		[ $fullCont, $dir, $shard ] = $this->resolveStoragePath( $params['dir'] );
@@ -516,18 +491,17 @@ abstract class FileBackendStore extends FileBackend {
 	/**
 	 * @see FileBackendStore::doPrepare()
 	 * @stable to override
-	 * @param string $container
-	 * @param string $dir
+	 * @param string $fullCont
+	 * @param string $dirRel
 	 * @param array $params
 	 * @return StatusValue Good status without value for success, fatal otherwise.
 	 */
-	protected function doPrepareInternal( $container, $dir, array $params ) {
+	protected function doPrepareInternal( $fullCont, $dirRel, array $params ) {
 		return $this->newStatus();
 	}
 
+	/** @inheritDoc */
 	final protected function doSecure( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
 		$status = $this->newStatus();
 
 		[ $fullCont, $dir, $shard ] = $this->resolveStoragePath( $params['dir'] );
@@ -553,18 +527,17 @@ abstract class FileBackendStore extends FileBackend {
 	/**
 	 * @see FileBackendStore::doSecure()
 	 * @stable to override
-	 * @param string $container
-	 * @param string $dir
+	 * @param string $fullCont
+	 * @param string $dirRel
 	 * @param array $params
 	 * @return StatusValue Good status without value for success, fatal otherwise.
 	 */
-	protected function doSecureInternal( $container, $dir, array $params ) {
+	protected function doSecureInternal( $fullCont, $dirRel, array $params ) {
 		return $this->newStatus();
 	}
 
+	/** @inheritDoc */
 	final protected function doPublish( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
 		$status = $this->newStatus();
 
 		[ $fullCont, $dir, $shard ] = $this->resolveStoragePath( $params['dir'] );
@@ -590,18 +563,17 @@ abstract class FileBackendStore extends FileBackend {
 	/**
 	 * @see FileBackendStore::doPublish()
 	 * @stable to override
-	 * @param string $container
-	 * @param string $dir
+	 * @param string $fullCont
+	 * @param string $dirRel
 	 * @param array $params
 	 * @return StatusValue
 	 */
-	protected function doPublishInternal( $container, $dir, array $params ) {
+	protected function doPublishInternal( $fullCont, $dirRel, array $params ) {
 		return $this->newStatus();
 	}
 
+	/** @inheritDoc */
 	final protected function doClean( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
 		$status = $this->newStatus();
 
 		// Recursive: first delete all empty subdirs recursively
@@ -649,19 +621,17 @@ abstract class FileBackendStore extends FileBackend {
 	/**
 	 * @see FileBackendStore::doClean()
 	 * @stable to override
-	 * @param string $container
-	 * @param string $dir
+	 * @param string $fullCont
+	 * @param string $dirRel
 	 * @param array $params
 	 * @return StatusValue
 	 */
-	protected function doCleanInternal( $container, $dir, array $params ) {
+	protected function doCleanInternal( $fullCont, $dirRel, array $params ) {
 		return $this->newStatus();
 	}
 
+	/** @inheritDoc */
 	final public function fileExists( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$stat = $this->getFileStat( $params );
 		if ( is_array( $stat ) ) {
 			return true;
@@ -670,10 +640,8 @@ abstract class FileBackendStore extends FileBackend {
 		return $stat === self::RES_ABSENT ? false : self::EXISTENCE_ERROR;
 	}
 
+	/** @inheritDoc */
 	final public function getFileTimestamp( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$stat = $this->getFileStat( $params );
 		if ( is_array( $stat ) ) {
 			return $stat['mtime'];
@@ -682,10 +650,8 @@ abstract class FileBackendStore extends FileBackend {
 		return self::TIMESTAMP_FAIL; // all failure cases
 	}
 
+	/** @inheritDoc */
 	final public function getFileSize( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$stat = $this->getFileStat( $params );
 		if ( is_array( $stat ) ) {
 			return $stat['size'];
@@ -694,10 +660,8 @@ abstract class FileBackendStore extends FileBackend {
 		return self::SIZE_FAIL; // all failure cases
 	}
 
+	/** @inheritDoc */
 	final public function getFileStat( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$path = self::normalizeStoragePath( $params['src'] );
 		if ( $path === null ) {
 			return self::STAT_ERROR; // invalid storage path
@@ -709,7 +673,7 @@ abstract class FileBackendStore extends FileBackend {
 		// Whether to ignore cache entries missing the SHA-1 field for existing files
 		$requireSHA1 = !empty( $params['requireSHA1'] );
 
-		$stat = $this->cheapCache->getField( $path, 'stat', self::CACHE_TTL );
+		$stat = $this->procFileStatCache->getField( $path, 'stat', self::CACHE_TTL );
 		// Load the persistent stat cache into process cache if needed
 		if ( !$latest ) {
 			if (
@@ -722,7 +686,7 @@ abstract class FileBackendStore extends FileBackend {
 			) {
 				$this->primeFileCache( [ $path ] );
 				// Get any newly process-cached entry
-				$stat = $this->cheapCache->getField( $path, 'stat', self::CACHE_TTL );
+				$stat = $this->procFileStatCache->getField( $path, 'stat', self::CACHE_TTL );
 			}
 		}
 
@@ -767,10 +731,10 @@ abstract class FileBackendStore extends FileBackend {
 				// Strongly consistent backends might automatically set this flag
 				$stat['latest'] ??= $latest;
 
-				$this->cheapCache->setField( $path, 'stat', $stat );
+				$this->procFileStatCache->setField( $path, 'stat', $stat );
 				if ( isset( $stat['sha1'] ) ) {
 					// Some backends store the SHA-1 hash as metadata
-					$this->cheapCache->setField(
+					$this->procFileStatCache->setField(
 						$path,
 						'sha1',
 						[ 'hash' => $stat['sha1'], 'latest' => $latest ]
@@ -779,7 +743,7 @@ abstract class FileBackendStore extends FileBackend {
 				if ( isset( $stat['xattr'] ) ) {
 					// Some backends store custom headers/metadata
 					$stat['xattr'] = self::normalizeXAttributes( $stat['xattr'] );
-					$this->cheapCache->setField(
+					$this->procFileStatCache->setField(
 						$path,
 						'xattr',
 						[ 'map' => $stat['xattr'], 'latest' => $latest ]
@@ -788,17 +752,17 @@ abstract class FileBackendStore extends FileBackend {
 				// Update persistent cache (@TODO: set all entries in one batch)
 				$this->setFileCache( $path, $stat );
 			} elseif ( $stat === self::RES_ABSENT ) {
-				$this->cheapCache->setField(
+				$this->procFileStatCache->setField(
 					$path,
 					'stat',
 					$latest ? self::ABSENT_LATEST : self::ABSENT_NORMAL
 				);
-				$this->cheapCache->setField(
+				$this->procFileStatCache->setField(
 					$path,
 					'xattr',
 					[ 'map' => self::XATTRS_FAIL, 'latest' => $latest ]
 				);
-				$this->cheapCache->setField(
+				$this->procFileStatCache->setField(
 					$path,
 					'sha1',
 					[ 'hash' => self::SHA1_FAIL, 'latest' => $latest ]
@@ -826,10 +790,8 @@ abstract class FileBackendStore extends FileBackend {
 	 */
 	abstract protected function doGetFileStat( array $params );
 
+	/** @inheritDoc */
 	public function getFileContentsMulti( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$params = $this->setConcurrencyFlags( $params );
 		$contents = $this->doGetFileContentsMulti( $params );
 		foreach ( $contents as $path => $content ) {
@@ -851,9 +813,8 @@ abstract class FileBackendStore extends FileBackend {
 		$contents = [];
 		foreach ( $this->doGetLocalReferenceMulti( $params ) as $path => $fsFile ) {
 			if ( $fsFile instanceof FSFile ) {
-				AtEase::suppressWarnings();
-				$content = file_get_contents( $fsFile->getPath() );
-				AtEase::restoreWarnings();
+				// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+				$content = @file_get_contents( $fsFile->getPath() );
 				$contents[$path] = is_string( $content ) ? $content : self::RES_ERROR;
 			} else {
 				// self::RES_ERROR or self::RES_ABSENT
@@ -864,17 +825,15 @@ abstract class FileBackendStore extends FileBackend {
 		return $contents;
 	}
 
+	/** @inheritDoc */
 	final public function getFileXAttributes( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$path = self::normalizeStoragePath( $params['src'] );
 		if ( $path === null ) {
 			return self::XATTRS_FAIL; // invalid storage path
 		}
 		$latest = !empty( $params['latest'] ); // use latest data?
-		if ( $this->cheapCache->hasField( $path, 'xattr', self::CACHE_TTL ) ) {
-			$stat = $this->cheapCache->getField( $path, 'xattr' );
+		if ( $this->procFileStatCache->hasField( $path, 'xattr', self::CACHE_TTL ) ) {
+			$stat = $this->procFileStatCache->getField( $path, 'xattr' );
 			// If we want the latest data, check that this cached
 			// value was in fact fetched with the latest available data.
 			if ( !$latest || $stat['latest'] ) {
@@ -884,13 +843,13 @@ abstract class FileBackendStore extends FileBackend {
 		$fields = $this->doGetFileXAttributes( $params );
 		if ( is_array( $fields ) ) {
 			$fields = self::normalizeXAttributes( $fields );
-			$this->cheapCache->setField(
+			$this->procFileStatCache->setField(
 				$path,
 				'xattr',
 				[ 'map' => $fields, 'latest' => $latest ]
 			);
 		} elseif ( $fields === self::RES_ABSENT ) {
-			$this->cheapCache->setField(
+			$this->procFileStatCache->setField(
 				$path,
 				'xattr',
 				[ 'map' => self::XATTRS_FAIL, 'latest' => $latest ]
@@ -912,17 +871,15 @@ abstract class FileBackendStore extends FileBackend {
 		return [ 'headers' => [], 'metadata' => [] ]; // not supported
 	}
 
+	/** @inheritDoc */
 	final public function getFileSha1Base36( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$path = self::normalizeStoragePath( $params['src'] );
 		if ( $path === null ) {
 			return self::SHA1_FAIL; // invalid storage path
 		}
 		$latest = !empty( $params['latest'] ); // use latest data?
-		if ( $this->cheapCache->hasField( $path, 'sha1', self::CACHE_TTL ) ) {
-			$stat = $this->cheapCache->getField( $path, 'sha1' );
+		if ( $this->procFileStatCache->hasField( $path, 'sha1', self::CACHE_TTL ) ) {
+			$stat = $this->procFileStatCache->getField( $path, 'sha1' );
 			// If we want the latest data, check that this cached
 			// value was in fact fetched with the latest available data.
 			if ( !$latest || $stat['latest'] ) {
@@ -931,13 +888,13 @@ abstract class FileBackendStore extends FileBackend {
 		}
 		$sha1 = $this->doGetFileSha1Base36( $params );
 		if ( is_string( $sha1 ) ) {
-			$this->cheapCache->setField(
+			$this->procFileStatCache->setField(
 				$path,
 				'sha1',
 				[ 'hash' => $sha1, 'latest' => $latest ]
 			);
 		} elseif ( $sha1 === self::RES_ABSENT ) {
-			$this->cheapCache->setField(
+			$this->procFileStatCache->setField(
 				$path,
 				'sha1',
 				[ 'hash' => self::SHA1_FAIL, 'latest' => $latest ]
@@ -966,19 +923,15 @@ abstract class FileBackendStore extends FileBackend {
 		return $fsFile === self::RES_ERROR ? self::RES_ERROR : self::RES_ABSENT;
 	}
 
+	/** @inheritDoc */
 	final public function getFileProps( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$fsFile = $this->getLocalReference( $params );
 
 		return $fsFile ? $fsFile->getProps() : FSFile::placeholderProps();
 	}
 
+	/** @inheritDoc */
 	final public function getLocalReferenceMulti( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$params = $this->setConcurrencyFlags( $params );
 
 		$fsFiles = []; // (path => FSFile)
@@ -988,8 +941,8 @@ abstract class FileBackendStore extends FileBackend {
 			$path = self::normalizeStoragePath( $src );
 			if ( $path === null ) {
 				$fsFiles[$src] = self::RES_ERROR; // invalid storage path
-			} elseif ( $this->expensiveCache->hasField( $path, 'localRef' ) ) {
-				$val = $this->expensiveCache->getField( $path, 'localRef' );
+			} elseif ( $this->procFileDataCache->hasField( $path, 'localRef' ) ) {
+				$val = $this->procFileDataCache->getField( $path, 'localRef' );
 				// If we want the latest data, check that this cached
 				// value was in fact fetched with the latest available data.
 				if ( !$latest || $val['latest'] ) {
@@ -1000,16 +953,13 @@ abstract class FileBackendStore extends FileBackend {
 		// Fetch local references of any remaining files...
 		$params['srcs'] = array_diff( $params['srcs'], array_keys( $fsFiles ) );
 		foreach ( $this->doGetLocalReferenceMulti( $params ) as $path => $fsFile ) {
+			$fsFiles[$path] = $fsFile;
 			if ( $fsFile instanceof FSFile ) {
-				$fsFiles[$path] = $fsFile;
-				$this->expensiveCache->setField(
+				$this->procFileDataCache->setField(
 					$path,
 					'localRef',
 					[ 'object' => $fsFile, 'latest' => $latest ]
 				);
-			} else {
-				// self::RES_ERROR or self::RES_ABSENT
-				$fsFiles[$path] = $fsFile;
 			}
 		}
 
@@ -1026,10 +976,8 @@ abstract class FileBackendStore extends FileBackend {
 		return $this->doGetLocalCopyMulti( $params );
 	}
 
+	/** @inheritDoc */
 	final public function getLocalCopyMulti( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$params = $this->setConcurrencyFlags( $params );
 
 		return $this->doGetLocalCopyMulti( $params );
@@ -1052,6 +1000,7 @@ abstract class FileBackendStore extends FileBackend {
 		return self::TEMPURL_ERROR; // not supported
 	}
 
+	/** @inheritDoc */
 	public function addShellboxInputFile( BoxedCommand $command, string $boxedName,
 		array $params
 	) {
@@ -1068,9 +1017,8 @@ abstract class FileBackendStore extends FileBackend {
 		}
 	}
 
+	/** @inheritDoc */
 	final public function streamFile( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
 		$status = $this->newStatus();
 
 		// Always set some fields for subclass convenience
@@ -1078,7 +1026,7 @@ abstract class FileBackendStore extends FileBackend {
 		$params['headers'] ??= [];
 
 		// Don't stream it out as text/html if there was a PHP error
-		if ( ( empty( $params['headless'] ) || $params['headers'] ) && headers_sent() ) {
+		if ( ( empty( $params['headless'] ) || $params['headers'] ) && HttpHeader::headersSent() ) {
 			print "Headers already sent, terminating.\n";
 			$status->fatal( 'backend-fail-stream', $params['src'] );
 			return $status;
@@ -1121,6 +1069,7 @@ abstract class FileBackendStore extends FileBackend {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	final public function directoryExists( array $params ) {
 		[ $fullCont, $dir, $shard ] = $this->resolveStoragePath( $params['dir'] );
 		if ( $dir === null ) {
@@ -1149,13 +1098,14 @@ abstract class FileBackendStore extends FileBackend {
 	/**
 	 * @see FileBackendStore::directoryExists()
 	 *
-	 * @param string $container Resolved container name
-	 * @param string $dir Resolved path relative to container
+	 * @param string $fullCont Resolved container name
+	 * @param string $dirRel Resolved path relative to container
 	 * @param array $params
 	 * @return bool|null
 	 */
-	abstract protected function doDirectoryExists( $container, $dir, array $params );
+	abstract protected function doDirectoryExists( $fullCont, $dirRel, array $params );
 
+	/** @inheritDoc */
 	final public function getDirectoryList( array $params ) {
 		[ $fullCont, $dir, $shard ] = $this->resolveStoragePath( $params['dir'] );
 		if ( $dir === null ) {
@@ -1179,13 +1129,14 @@ abstract class FileBackendStore extends FileBackend {
 	 *
 	 * @see FileBackendStore::getDirectoryList()
 	 *
-	 * @param string $container Resolved container name
-	 * @param string $dir Resolved path relative to container
+	 * @param string $fullCont Resolved container name
+	 * @param string $dirRel Resolved path relative to container
 	 * @param array $params
 	 * @return Traversable|array|null Iterable list or null (error)
 	 */
-	abstract public function getDirectoryListInternal( $container, $dir, array $params );
+	abstract public function getDirectoryListInternal( $fullCont, $dirRel, array $params );
 
+	/** @inheritDoc */
 	final public function getFileList( array $params ) {
 		[ $fullCont, $dir, $shard ] = $this->resolveStoragePath( $params['dir'] );
 		if ( $dir === null ) {
@@ -1209,12 +1160,12 @@ abstract class FileBackendStore extends FileBackend {
 	 *
 	 * @see FileBackendStore::getFileList()
 	 *
-	 * @param string $container Resolved container name
-	 * @param string $dir Resolved path relative to container
+	 * @param string $fullCont Resolved container name
+	 * @param string $dirRel Resolved path relative to container
 	 * @param array $params
 	 * @return Traversable|string[]|null Iterable list or null (error)
 	 */
-	abstract public function getFileListInternal( $container, $dir, array $params );
+	abstract public function getFileListInternal( $fullCont, $dirRel, array $params );
 
 	/**
 	 * Return a list of FileOp objects from a list of operations.
@@ -1284,19 +1235,19 @@ abstract class FileBackendStore extends FileBackend {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getScopedLocksForOps( array $ops, StatusValue $status ) {
 		$paths = $this->getPathsToLockForOpsInternal( $this->getOperationsInternal( $ops ) );
 
 		return $this->getScopedFileLocks( $paths, 'mixed', $status );
 	}
 
+	/** @inheritDoc */
 	final protected function doOperationsInternal( array $ops, array $opts ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
 		$status = $this->newStatus();
 
 		// Fix up custom header name/value pairs
-		$ops = array_map( [ $this, 'sanitizeOpHeaders' ], $ops );
+		$ops = array_map( $this->sanitizeOpHeaders( ... ), $ops );
 		// Build up a list of FileOps and involved paths
 		$fileOps = $this->getOperationsInternal( $ops );
 		$pathsUsed = [];
@@ -1320,7 +1271,9 @@ abstract class FileBackendStore extends FileBackend {
 		}
 
 		// Enlarge the cache to fit the stat entries of these files
-		$this->cheapCache->setMaxSize( max( 2 * count( $pathsUsed ), self::CACHE_CHEAP_SIZE ) );
+		$this->procFileStatCache->setMaxSize(
+			max( 2 * count( $pathsUsed ), self::CACHE_CHEAP_SIZE )
+		);
 
 		// Load from the persistent container caches
 		$this->primeContainerCache( $pathsUsed );
@@ -1338,8 +1291,9 @@ abstract class FileBackendStore extends FileBackend {
 				$subStatus->success[$i] = false;
 				++$subStatus->failCount;
 			}
-			$this->logger->error( static::class . "-{$this->name} " .
-				" stat failure; aborted operations: " . FormatJson::encode( $ops ) );
+			$this->logger->error( static::class . "-{$this->name} stat failure",
+				[ 'aborted_operations' => $ops ]
+			);
 		}
 
 		// Merge errors into StatusValue fields
@@ -1347,18 +1301,17 @@ abstract class FileBackendStore extends FileBackend {
 		$status->success = $subStatus->success; // not done in merge()
 
 		// Shrink the stat cache back to normal size
-		$this->cheapCache->setMaxSize( self::CACHE_CHEAP_SIZE );
+		$this->procFileStatCache->setMaxSize( self::CACHE_CHEAP_SIZE );
 
 		return $status;
 	}
 
+	/** @inheritDoc */
 	final protected function doQuickOperationsInternal( array $ops, array $opts ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
 		$status = $this->newStatus();
 
 		// Fix up custom header name/value pairs
-		$ops = array_map( [ $this, 'sanitizeOpHeaders' ], $ops );
+		$ops = array_map( $this->sanitizeOpHeaders( ... ), $ops );
 		// Build up a list of FileOps and involved paths
 		$fileOps = $this->getOperationsInternal( $ops );
 		$pathsUsed = [];
@@ -1422,9 +1375,6 @@ abstract class FileBackendStore extends FileBackend {
 	 * @throws FileBackendError
 	 */
 	final public function executeOpHandlesInternal( array $fileOpHandles ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		foreach ( $fileOpHandles as $fileOpHandle ) {
 			if ( !( $fileOpHandle instanceof FileBackendStoreOpHandle ) ) {
 				throw new InvalidArgumentException( "Expected FileBackendStoreOpHandle object." );
@@ -1505,16 +1455,16 @@ abstract class FileBackendStore extends FileBackend {
 
 	final public function clearCache( ?array $paths = null ) {
 		if ( is_array( $paths ) ) {
-			$paths = array_map( [ FileBackend::class, 'normalizeStoragePath' ], $paths );
+			$paths = array_map( FileBackend::normalizeStoragePath( ... ), $paths );
 			$paths = array_filter( $paths, 'strlen' ); // remove nulls
 		}
 		if ( $paths === null ) {
-			$this->cheapCache->clear();
-			$this->expensiveCache->clear();
+			$this->procFileStatCache->clear();
+			$this->procFileDataCache->clear();
 		} else {
 			foreach ( $paths as $path ) {
-				$this->cheapCache->clear( $path );
-				$this->expensiveCache->clear( $path );
+				$this->procFileStatCache->clear( $path );
+				$this->procFileDataCache->clear( $path );
 			}
 		}
 		$this->doClearCache( $paths );
@@ -1531,10 +1481,8 @@ abstract class FileBackendStore extends FileBackend {
 	protected function doClearCache( ?array $paths = null ) {
 	}
 
+	/** @inheritDoc */
 	final public function preloadFileStat( array $params ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$params['concurrency'] = ( $this->parallelize !== 'off' ) ? $this->concurrency : 1;
 		$stats = $this->doGetFileStatMulti( $params );
 		if ( $stats === null ) {
@@ -1565,7 +1513,8 @@ abstract class FileBackendStore extends FileBackend {
 	}
 
 	/**
-	 * Is this a key/value store where directories are just virtual?
+	 * Whether this a key/value store where directories are merely virtual
+	 *
 	 * Virtual directories exists in so much as files exists that are
 	 * prefixed with the directory path followed by a forward slash.
 	 *
@@ -1664,7 +1613,7 @@ abstract class FileBackendStore extends FileBackend {
 	 */
 	final protected function resolveStoragePathReal( $storagePath ) {
 		[ $container, $relPath, $cShard ] = $this->resolveStoragePath( $storagePath );
-		if ( $cShard !== null && substr( $relPath, -1 ) !== '/' ) {
+		if ( $cShard !== null && !str_ends_with( $relPath, '/' ) ) {
 			return [ $container, $relPath ];
 		}
 
@@ -1824,7 +1773,11 @@ abstract class FileBackendStore extends FileBackend {
 	 * @param array $val Information to cache
 	 */
 	final protected function setContainerCache( $container, array $val ) {
-		if ( !$this->memCache->set( $this->containerCacheKey( $container ), $val, 14 * 86400 ) ) {
+		if ( !$this->wanStatCache->set(
+			$this->containerCacheKey( $container ),
+			$val,
+			14 * 86400
+		) ) {
 			$this->logger->warning( "Unable to set stat cache for container {container}.",
 				[ 'filebackend' => $this->name, 'container' => $container ]
 			);
@@ -1838,7 +1791,7 @@ abstract class FileBackendStore extends FileBackend {
 	 * @param string $container Resolved container name
 	 */
 	final protected function deleteContainerCache( $container ) {
-		if ( !$this->memCache->delete( $this->containerCacheKey( $container ), 300 ) ) {
+		if ( !$this->wanStatCache->delete( $this->containerCacheKey( $container ), 300 ) ) {
 			$this->logger->warning( "Unable to delete stat cache for container {container}.",
 				[ 'filebackend' => $this->name, 'container' => $container ]
 			);
@@ -1849,13 +1802,8 @@ abstract class FileBackendStore extends FileBackend {
 	 * Do a batch lookup from cache for container stats for all containers
 	 * used in a list of container names or storage paths objects.
 	 * This loads the persistent cache values into the process cache.
-	 *
-	 * @param array $items
 	 */
 	final protected function primeContainerCache( array $items ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$paths = []; // list of storage paths
 		$contNames = []; // (cache key => resolved container name)
 		// Get all the paths/containers from the items...
@@ -1876,7 +1824,7 @@ abstract class FileBackendStore extends FileBackend {
 
 		$contInfo = []; // (resolved container name => cache value)
 		// Get all cache entries for these container cache keys...
-		$values = $this->memCache->getMulti( array_keys( $contNames ) );
+		$values = $this->wanStatCache->getMulti( array_keys( $contNames ) );
 		foreach ( $values as $cacheKey => $val ) {
 			$contInfo[$contNames[$cacheKey]] = $val;
 		}
@@ -1919,11 +1867,8 @@ abstract class FileBackendStore extends FileBackend {
 		if ( $path === null ) {
 			return; // invalid storage path
 		}
-		$mtime = (int)ConvertibleTimestamp::convert( TS_UNIX, $val['mtime'] );
-		$ttl = $this->memCache->adaptiveTTL( $mtime, 7 * 86400, 300, 0.1 );
-		$key = $this->fileCacheKey( $path );
 		// Set the cache unless it is currently salted.
-		if ( !$this->memCache->set( $key, $val, $ttl ) ) {
+		if ( !$this->wanStatCache->set( $this->fileCacheKey( $path ), $val, 7 * 86400 ) ) {
 			$this->logger->warning( "Unable to set stat cache for file {path}.",
 				[ 'filebackend' => $this->name, 'path' => $path ]
 			);
@@ -1943,7 +1888,7 @@ abstract class FileBackendStore extends FileBackend {
 		if ( $path === null ) {
 			return; // invalid storage path
 		}
-		if ( !$this->memCache->delete( $this->fileCacheKey( $path ), 300 ) ) {
+		if ( !$this->wanStatCache->delete( $this->fileCacheKey( $path ), 300 ) ) {
 			$this->logger->warning( "Unable to delete stat cache for file {path}.",
 				[ 'filebackend' => $this->name, 'path' => $path ]
 			);
@@ -1958,9 +1903,6 @@ abstract class FileBackendStore extends FileBackend {
 	 * @param array $items List of storage paths
 	 */
 	final protected function primeFileCache( array $items ) {
-		/** @noinspection PhpUnusedLocalVariableInspection */
-		$ps = $this->scopedProfileSection( __METHOD__ . "-{$this->name}" );
-
 		$paths = []; // list of storage paths
 		$pathNames = []; // (cache key => storage path)
 		// Get all the paths/containers from the items...
@@ -1981,7 +1923,7 @@ abstract class FileBackendStore extends FileBackend {
 		}
 		// Get all cache entries for these file cache keys.
 		// Note that negatives are not cached by getFileStat()/preloadFileStat().
-		$values = $this->memCache->getMulti( array_keys( $pathNames ) );
+		$values = $this->wanStatCache->getMulti( array_keys( $pathNames ) );
 		// Load all of the results into process cache...
 		foreach ( array_filter( $values, 'is_array' ) as $cacheKey => $stat ) {
 			$path = $pathNames[$cacheKey];
@@ -1989,10 +1931,10 @@ abstract class FileBackendStore extends FileBackend {
 			// from a high consistency backend query to the process cache
 			unset( $stat['latest'] );
 
-			$this->cheapCache->setField( $path, 'stat', $stat );
+			$this->procFileStatCache->setField( $path, 'stat', $stat );
 			if ( isset( $stat['sha1'] ) && strlen( $stat['sha1'] ) == 31 ) {
 				// Some backends store SHA-1 as metadata
-				$this->cheapCache->setField(
+				$this->procFileStatCache->setField(
 					$path,
 					'sha1',
 					[ 'hash' => $stat['sha1'], 'latest' => false ]
@@ -2001,7 +1943,7 @@ abstract class FileBackendStore extends FileBackend {
 			if ( isset( $stat['xattr'] ) && is_array( $stat['xattr'] ) ) {
 				// Some backends store custom headers/metadata
 				$stat['xattr'] = self::normalizeXAttributes( $stat['xattr'] );
-				$this->cheapCache->setField(
+				$this->procFileStatCache->setField(
 					$path,
 					'xattr',
 					[ 'map' => $stat['xattr'], 'latest' => false ]
@@ -2063,7 +2005,7 @@ abstract class FileBackendStore extends FileBackend {
 	 */
 	protected function getContentType( $storagePath, $content, $fsPath ) {
 		if ( $this->mimeCallback ) {
-			return call_user_func_array( $this->mimeCallback, func_get_args() );
+			return ( $this->mimeCallback )( $storagePath, $content, $fsPath );
 		}
 
 		$mime = ( $fsPath !== null ) ? mime_content_type( $fsPath ) : false;

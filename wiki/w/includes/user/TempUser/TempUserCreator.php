@@ -13,6 +13,7 @@ use MediaWiki\User\UserFactory;
 use MediaWiki\User\UserRigorOptions;
 use MediaWiki\Utils\MWTimestamp;
 use UnexpectedValueException;
+use Wikimedia\IPUtils;
 use Wikimedia\ObjectFactory\ObjectFactory;
 use Wikimedia\Rdbms\IExpression;
 use Wikimedia\Rdbms\IReadableDatabase;
@@ -28,15 +29,8 @@ use Wikimedia\Rdbms\IReadableDatabase;
  * @since 1.39
  */
 class TempUserCreator implements TempUserConfig {
-	private RealTempUserConfig $config;
-	private UserFactory $userFactory;
-	private AuthManager $authManager;
-	private CentralIdLookup $centralIdLookup;
-	private Throttler $tempAccountCreationThrottler;
-	private Throttler $tempAccountNameAcquisitionThrottler;
-	private array $serialProviderConfig;
-	private array $serialMappingConfig;
-	private ObjectFactory $objectFactory;
+	private readonly array $serialProviderConfig;
+	private readonly array $serialMappingConfig;
 	private ?SerialProvider $serialProvider;
 	private ?SerialMapping $serialMapping;
 
@@ -44,12 +38,15 @@ class TempUserCreator implements TempUserConfig {
 	private const SERIAL_PROVIDERS = [
 		'local' => [
 			'class' => LocalSerialProvider::class,
-			'services' => [ 'DBLoadBalancer' ],
+			'services' => [ 'DBLoadBalancerFactory' ],
 		]
 	];
 
 	/** ObjectFactory specs for the core serial maps */
 	private const SERIAL_MAPPINGS = [
+		'readable-numeric' => [
+			'class' => ReadableNumericSerialMapping::class,
+		],
 		'plain-numeric' => [
 			'class' => PlainNumericSerialMapping::class,
 		],
@@ -66,21 +63,14 @@ class TempUserCreator implements TempUserConfig {
 	];
 
 	public function __construct(
-		RealTempUserConfig $config,
-		ObjectFactory $objectFactory,
-		UserFactory $userFactory,
-		AuthManager $authManager,
-		CentralIdLookup $centralIdLookup,
-		Throttler $tempAccountCreationThrottler,
-		Throttler $tempAccountNameAcquisitionThrottler
+		private readonly RealTempUserConfig $config,
+		private readonly ObjectFactory $objectFactory,
+		private readonly UserFactory $userFactory,
+		private readonly AuthManager $authManager,
+		private readonly CentralIdLookup $centralIdLookup,
+		private readonly Throttler $tempAccountCreationThrottler,
+		private readonly Throttler $tempAccountNameAcquisitionThrottler,
 	) {
-		$this->config = $config;
-		$this->objectFactory = $objectFactory;
-		$this->userFactory = $userFactory;
-		$this->authManager = $authManager;
-		$this->centralIdLookup = $centralIdLookup;
-		$this->tempAccountCreationThrottler = $tempAccountCreationThrottler;
-		$this->tempAccountNameAcquisitionThrottler = $tempAccountNameAcquisitionThrottler;
 		$this->serialProviderConfig = $config->getSerialProviderConfig();
 		$this->serialMappingConfig = $config->getSerialMappingConfig();
 	}
@@ -90,9 +80,10 @@ class TempUserCreator implements TempUserConfig {
 	 *
 	 * @param string|null $name Previously acquired name
 	 * @param WebRequest $request Request details, used for throttling
+	 * @param string[] $tags Change tags to apply to the autocreation log.
 	 * @return CreateStatus
 	 */
-	public function create( ?string $name, WebRequest $request ): CreateStatus {
+	public function create( ?string $name, WebRequest $request, array $tags = [] ): CreateStatus {
 		$status = new CreateStatus;
 
 		// Check name acquisition rate limits first.
@@ -109,19 +100,23 @@ class TempUserCreator implements TempUserConfig {
 		}
 
 		// Check temp account creation rate limits.
-		// TODO: This is duplicated from ThrottlePreAuthenticationProvider
-		// and should be factored out, see T261744
+		// For IPv6 IPs, the throttle should apply to the /64 range
+		$ipToThrottle = $request->getIP();
+		if ( IPUtils::isIPv6( $ipToThrottle ) ) {
+			// Normalize to the beginning of the range
+			[ $ipHex ] = IPUtils::parseRange( $ipToThrottle . '/64' );
+			$ipToThrottle = IPUtils::formatHex( $ipHex ) . '/64';
+		}
 		$result = $this->tempAccountCreationThrottler->increase(
-			null, $request->getIP(), 'TempUserCreator' );
+			null, $ipToThrottle, 'TempUserCreator' );
 		if ( $result ) {
-			// TODO: Use a custom message here (T357777, T357802)
-			$message = wfMessage( 'acct_creation_throttle_hit' )->params( $result['count'] )
+			$message = wfMessage( 'acct_creation_throttle_hit-temp' )->params( $result['count'] )
 				->durationParams( $result['wait'] );
 			$status->fatal( $message );
 			return $status;
 		}
 
-		$createStatus = $this->attemptAutoCreate( $name );
+		$createStatus = $this->attemptAutoCreate( $name, false, $tags );
 
 		if ( $createStatus->isOK() ) {
 			// The temporary account name didn't already exist, so now attempt to login
@@ -131,26 +126,32 @@ class TempUserCreator implements TempUserConfig {
 		return $createStatus;
 	}
 
+	/** @inheritDoc */
 	public function isEnabled() {
 		return $this->config->isEnabled();
 	}
 
+	/** @inheritDoc */
 	public function isKnown() {
 		return $this->config->isKnown();
 	}
 
+	/** @inheritDoc */
 	public function isAutoCreateAction( string $action ) {
 		return $this->config->isAutoCreateAction( $action );
 	}
 
+	/** @inheritDoc */
 	public function shouldAutoCreate( Authority $authority, string $action ) {
 		return $this->config->shouldAutoCreate( $authority, $action );
 	}
 
+	/** @inheritDoc */
 	public function isTempName( string $name ) {
 		return $this->config->isTempName( $name );
 	}
 
+	/** @inheritDoc */
 	public function isReservedName( string $name ) {
 		return $this->config->isReservedName( $name );
 	}
@@ -186,9 +187,10 @@ class TempUserCreator implements TempUserConfig {
 	 *
 	 * @param string $name
 	 * @param bool $login Whether to also log the user in to this temporary account.
+	 * @param string[] $tags Change tags to apply to the autocreation log.
 	 * @return CreateStatus
 	 */
-	private function attemptAutoCreate( string $name, bool $login = false ): CreateStatus {
+	private function attemptAutoCreate( string $name, bool $login = false, array $tags = [] ): CreateStatus {
 		$createStatus = new CreateStatus;
 		// Verify the $name is usable.
 		$user = $this->userFactory->newFromName( $name, UserRigorOptions::RIGOR_USABLE );
@@ -197,7 +199,9 @@ class TempUserCreator implements TempUserConfig {
 				'Unable to create user with automatically generated name' );
 			return $createStatus;
 		}
-		$status = $this->authManager->autoCreateUser( $user, AuthManager::AUTOCREATE_SOURCE_TEMP, $login );
+		$status = $this->authManager->autoCreateUser(
+			$user, AuthManager::AUTOCREATE_SOURCE_TEMP, $login, true, null, $tags
+		);
 		$createStatus->merge( $status );
 		// If a userexists warning is a part of the status, then
 		// add the fatal error temp-user-unable-to-acquire.
@@ -249,10 +253,6 @@ class TempUserCreator implements TempUserConfig {
 		return null;
 	}
 
-	/**
-	 * Get the serial provider
-	 * @return SerialProvider
-	 */
 	private function getSerialProvider(): SerialProvider {
 		if ( !isset( $this->serialProvider ) ) {
 			$this->serialProvider = $this->createSerialProvider();
@@ -260,10 +260,6 @@ class TempUserCreator implements TempUserConfig {
 		return $this->serialProvider;
 	}
 
-	/**
-	 * Create the serial provider
-	 * @return SerialProvider
-	 */
 	private function createSerialProvider(): SerialProvider {
 		$type = $this->serialProviderConfig['type'];
 		if ( isset( self::SERIAL_PROVIDERS[$type] ) ) {
@@ -279,7 +275,6 @@ class TempUserCreator implements TempUserConfig {
 		}
 
 		/** @noinspection PhpIncompatibleReturnTypeInspection */
-		// @phan-suppress-next-line PhanTypeInvalidCallableArrayKey
 		return $this->objectFactory->createObject(
 			$spec,
 			[
@@ -289,10 +284,6 @@ class TempUserCreator implements TempUserConfig {
 		);
 	}
 
-	/**
-	 * Get the serial mapping
-	 * @return SerialMapping
-	 */
 	private function getSerialMapping(): SerialMapping {
 		if ( !isset( $this->serialMapping ) ) {
 			$this->serialMapping = $this->createSerialMapping();
@@ -300,10 +291,6 @@ class TempUserCreator implements TempUserConfig {
 		return $this->serialMapping;
 	}
 
-	/**
-	 * Create the serial map
-	 * @return SerialMapping
-	 */
 	private function createSerialMapping(): SerialMapping {
 		$type = $this->serialMappingConfig['type'];
 		if ( isset( self::SERIAL_MAPPINGS[$type] ) ) {
@@ -318,7 +305,6 @@ class TempUserCreator implements TempUserConfig {
 			}
 		}
 		/** @noinspection PhpIncompatibleReturnTypeInspection */
-		// @phan-suppress-next-line PhanTypeInvalidCallableArrayKey
 		return $this->objectFactory->createObject(
 			$spec,
 			[

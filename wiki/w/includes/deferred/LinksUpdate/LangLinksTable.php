@@ -3,6 +3,7 @@
 namespace MediaWiki\Deferred\LinksUpdate;
 
 use MediaWiki\Parser\ParserOutput;
+use MediaWiki\Parser\ParserOutputLinkTypes;
 
 /**
  * langlinks
@@ -21,30 +22,38 @@ class LangLinksTable extends LinksTable {
 
 	public function setParserOutput( ParserOutput $parserOutput ) {
 		// Convert the format of the interlanguage links
-		// I didn't want to change it in the ParserOutput, because that array is passed all
-		// the way back to the skin, so either a skin API break would be required, or an
-		// inefficient back-conversion.
-		$ill = $parserOutput->getLanguageLinks();
 		$this->newLinks = [];
-		foreach ( $ill as $link ) {
-			[ $key, $title ] = explode( ':', $link, 2 );
-			// Ensure that the "first" link has precedence: T26502
+		foreach (
+			$parserOutput->getLinkList( ParserOutputLinkTypes::LANGUAGE )
+			as [ 'link' => $link ]
+		) {
+			$key = $link->getInterwiki();
+			$title = $link->getText();
+			if ( $link->hasFragment() ) {
+				$title .= '#' . $link->getFragment();
+			}
+			// Ensure that the "first" link has precedence (T26502) although
+			// ParserOutput::addLanguageLink() should ensure we don't see dups
 			$this->newLinks[$key] ??= $title;
 		}
 	}
 
+	/** @inheritDoc */
 	protected function getTableName() {
 		return 'langlinks';
 	}
 
+	/** @inheritDoc */
 	protected function getFromField() {
 		return 'll_from';
 	}
 
+	/** @inheritDoc */
 	protected function getExistingFields() {
 		return [ 'll_lang', 'll_title' ];
 	}
 
+	/** @inheritDoc */
 	protected function getNewLinkIDs() {
 		foreach ( $this->newLinks as $key => $title ) {
 			yield [ (string)$key, $title ];
@@ -67,12 +76,14 @@ class LangLinksTable extends LinksTable {
 		return $this->existingLinks;
 	}
 
+	/** @inheritDoc */
 	protected function getExistingLinkIDs() {
 		foreach ( $this->getExistingLinks() as $lang => $title ) {
 			yield [ (string)$lang, $title ];
 		}
 	}
 
+	/** @inheritDoc */
 	protected function isExisting( $linkId ) {
 		$links = $this->getExistingLinks();
 		[ $lang, $title ] = $linkId;
@@ -80,12 +91,14 @@ class LangLinksTable extends LinksTable {
 			&& $links[$lang] === $title;
 	}
 
+	/** @inheritDoc */
 	protected function isInNewSet( $linkId ) {
 		[ $lang, $title ] = $linkId;
 		return \array_key_exists( $lang, $this->newLinks )
 			&& $this->newLinks[$lang] === $title;
 	}
 
+	/** @inheritDoc */
 	protected function insertLink( $linkId ) {
 		[ $lang, $title ] = $linkId;
 		$this->insertRow( [
@@ -94,9 +107,15 @@ class LangLinksTable extends LinksTable {
 		] );
 	}
 
+	/** @inheritDoc */
 	protected function deleteLink( $linkId ) {
 		$this->deleteRow( [
 			'll_lang' => $linkId[0]
 		] );
+	}
+
+	/** @inheritDoc */
+	protected function virtualDomain(): string {
+		return self::VIRTUAL_DOMAIN;
 	}
 }

@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Media\Hook;
 
-use File;
+use MediaWiki\FileRepo\File\File;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -25,3 +25,6 @@ interface ValidateExtendedMetadataCacheHook {
 	 */
 	public function onValidateExtendedMetadataCache( $timestamp, $file );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ValidateExtendedMetadataCacheHook::class, 'MediaWiki\\Hook\\ValidateExtendedMetadataCacheHook' );

@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -22,6 +8,7 @@ namespace MediaWiki\Specials\Redirects;
 
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Search\SearchEngineFactory;
 use MediaWiki\SpecialPage\FormSpecialPage;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\MalformedTitleException;
@@ -35,13 +22,14 @@ use MediaWiki\Title\TitleParser;
  */
 class SpecialTalkPage extends FormSpecialPage {
 
-	private TitleParser $titleParser;
-
-	public function __construct( TitleParser $titleParser ) {
+	public function __construct(
+		private readonly TitleParser $titleParser,
+		private readonly SearchEngineFactory $searchEngineFactory,
+	) {
 		parent::__construct( 'TalkPage' );
-		$this->titleParser = $titleParser;
 	}
 
+	/** @inheritDoc */
 	protected function getFormFields() {
 		return [
 			'target' => [
@@ -60,6 +48,7 @@ class SpecialTalkPage extends FormSpecialPage {
 		$form->setSubmitTextMsg( 'special-talkpage-submit' );
 	}
 
+	/** @inheritDoc */
 	public function onSubmit( array $formData ) {
 		$target = $formData['target'];
 		try {
@@ -82,26 +71,40 @@ class SpecialTalkPage extends FormSpecialPage {
 		return true;
 	}
 
+	/** @inheritDoc */
+	public function prefixSearchSubpages( $search, $limit, $offset ) {
+		return $this->prefixSearchString( $search, $limit, $offset, $this->searchEngineFactory );
+	}
+
+	/** @inheritDoc */
 	protected function getDisplayFormat() {
 		return 'ooui';
 	}
 
+	/** @inheritDoc */
 	public function requiresWrite() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function requiresUnblock() {
 		return false;
 	}
 
+	/**
+	 * @codeCoverageIgnore Merely declarative
+	 * @inheritDoc
+	 */
 	public function isListed() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function getMessagePrefix() {
 		return 'special-talkpage';
 	}
 
+	/** @inheritDoc */
 	public function getDescription() {
 		// "talkpage" is already taken by CologneBlue
 		return $this->msg( 'special-talkpage' );

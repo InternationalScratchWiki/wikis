@@ -2,21 +2,7 @@
 /**
  * Special page which uses an HTMLForm to handle processing.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup SpecialPage
  */
@@ -24,12 +10,12 @@
 namespace MediaWiki\SpecialPage;
 
 use MediaWiki\Context\DerivativeContext;
-use MediaWiki\Debug\MWDebug;
+use MediaWiki\Exception\UserBlockedError;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\Request\DerivativeRequest;
 use MediaWiki\Status\Status;
 use MediaWiki\User\User;
-use UserBlockedError;
+use StatusValue;
 
 /**
  * Special page which uses an HTMLForm to handle processing.  This is mostly a
@@ -76,28 +62,7 @@ abstract class FormSpecialPage extends SpecialPage {
 	}
 
 	/**
-	 * Add pre-text to the form
-	 * @return string HTML which will be sent to $form->addPreHtml()
-	 * @deprecated since 1.38, use preHtml() instead, hard-deprecated since 1.43
-	 */
-	protected function preText() {
-		wfDeprecated( __METHOD__, '1.38' );
-		return $this->preHtml();
-	}
-
-	/**
-	 * Add post-text to the form
-	 * @return string HTML which will be sent to $form->addPostHtml()
-	 * @deprecated since 1.38, use postHtml() instead, hard-deprecated since 1.43
-	 */
-	protected function postText() {
-		wfDeprecated( __METHOD__, '1.38' );
-		return $this->postHtml();
-	}
-
-	/**
 	 * Play with the HTMLForm if you need to more substantially
-	 * @param HTMLForm $form
 	 */
 	protected function alterForm( HTMLForm $form ) {
 	}
@@ -128,7 +93,7 @@ abstract class FormSpecialPage extends SpecialPage {
 	 */
 	protected function getForm() {
 		$context = $this->getContext();
-		$onSubmit = [ $this, 'onSubmit' ];
+		$onSubmit = $this->onSubmit( ... );
 
 		if ( $this->reauthPostData ) {
 			// Restore POST data
@@ -140,9 +105,7 @@ abstract class FormSpecialPage extends SpecialPage {
 
 			// But don't treat it as a "real" submission just in case of some
 			// crazy kind of CSRF.
-			$onSubmit = static function () {
-				return false;
-			};
+			$onSubmit = static fn () => false;
 		}
 
 		$form = HTMLForm::factory(
@@ -166,16 +129,8 @@ abstract class FormSpecialPage extends SpecialPage {
 			$form->addHeaderHtml( $headerMsg->parseAsBlock() );
 		}
 
-		// preText / postText are deprecated, but we need to keep calling them until the end of
-		// the deprecation process so a subclass overriding *Text and *Html both work
-		$form->addPreHtml( MWDebug::detectDeprecatedOverride( $this, __CLASS__, 'preText', '1.38' )
-			? $this->preText()
-			: $this->preHtml()
-		);
-		$form->addPostHtml( MWDebug::detectDeprecatedOverride( $this, __CLASS__, 'postText', '1.38' )
-			? $this->postText()
-			: $this->postHtml()
-		);
+		$form->addPreHtml( $this->preHtml() );
+		$form->addPostHtml( $this->postHtml() );
 
 		// Give precedence to subpage syntax
 		$field = $this->getSubpageField();
@@ -237,7 +192,7 @@ abstract class FormSpecialPage extends SpecialPage {
 		} else {
 			$result = $form->prepareForm()->tryAuthorizedSubmit();
 		}
-		if ( $result === true || ( $result instanceof Status && $result->isGood() ) ) {
+		if ( $result === true || ( $result instanceof StatusValue && $result->isGood() ) ) {
 			$this->onSuccess();
 		}
 	}
@@ -330,5 +285,7 @@ abstract class FormSpecialPage extends SpecialPage {
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( FormSpecialPage::class, 'FormSpecialPage' );
+// @codeCoverageIgnoreEnd

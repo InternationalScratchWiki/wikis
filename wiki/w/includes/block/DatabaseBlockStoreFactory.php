@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -23,10 +9,13 @@ namespace MediaWiki\Block;
 use MediaWiki\CommentStore\CommentStore;
 use MediaWiki\Config\ServiceOptions;
 use MediaWiki\HookContainer\HookContainer;
+use MediaWiki\Session\SessionManagerInterface;
 use MediaWiki\User\ActorStoreFactory;
 use MediaWiki\User\TempUser\TempUserConfig;
 use MediaWiki\User\UserFactory;
+use MediaWiki\WikiMap\WikiMap;
 use Psr\Log\LoggerInterface;
+use Wikimedia\LockManager\ILockManager;
 use Wikimedia\Rdbms\LBFactory;
 use Wikimedia\Rdbms\ReadOnlyMode;
 
@@ -51,11 +40,13 @@ class DatabaseBlockStoreFactory {
 	private ReadOnlyMode $readOnlyMode;
 	private UserFactory $userFactory;
 	private TempUserConfig $tempUserConfig;
-	private BlockUtilsFactory $blockUtilsFactory;
+	private CrossWikiBlockTargetFactory $crossWikiBlockTargetFactory;
 	private AutoblockExemptionList $autoblockExemptionList;
+	private SessionManagerInterface $sessionManager;
 
 	/** @var DatabaseBlockStore[] */
 	private array $storeCache = [];
+	private ILockManager $lockManager;
 
 	public function __construct(
 		ServiceOptions $options,
@@ -68,8 +59,10 @@ class DatabaseBlockStoreFactory {
 		ReadOnlyMode $readOnlyMode,
 		UserFactory $userFactory,
 		TempUserConfig $tempUserConfig,
-		BlockUtilsFactory $blockUtilsFactory,
-		AutoblockExemptionList $autoblockExemptionList
+		CrossWikiBlockTargetFactory $crossWikiBlockTargetFactory,
+		AutoblockExemptionList $autoblockExemptionList,
+		SessionManagerInterface $sessionManager,
+		ILockManager $lockManager
 	) {
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
 
@@ -83,16 +76,20 @@ class DatabaseBlockStoreFactory {
 		$this->readOnlyMode = $readOnlyMode;
 		$this->userFactory = $userFactory;
 		$this->tempUserConfig = $tempUserConfig;
-		$this->blockUtilsFactory = $blockUtilsFactory;
+		$this->crossWikiBlockTargetFactory = $crossWikiBlockTargetFactory;
 		$this->autoblockExemptionList = $autoblockExemptionList;
+		$this->sessionManager = $sessionManager;
+		$this->lockManager = $lockManager;
 	}
 
-	/**
-	 * @param string|false $wikiId
-	 * @return DatabaseBlockStore
-	 */
-	public function getDatabaseBlockStore( $wikiId = DatabaseBlock::LOCAL ): DatabaseBlockStore {
-		if ( is_string( $wikiId ) && $this->loadBalancerFactory->getLocalDomainID() === $wikiId ) {
+	public function getDatabaseBlockStore( string|false $wikiId = DatabaseBlock::LOCAL ): DatabaseBlockStore {
+		if (
+			is_string( $wikiId ) &&
+			(
+				$this->loadBalancerFactory->getLocalDomainID() === $wikiId ||
+				WikiMap::getWikiIdFromDbDomain( $this->loadBalancerFactory->getLocalDomainID() ) === $wikiId
+			)
+		) {
 			$wikiId = DatabaseBlock::LOCAL;
 		}
 
@@ -109,8 +106,10 @@ class DatabaseBlockStoreFactory {
 				$this->readOnlyMode,
 				$this->userFactory,
 				$this->tempUserConfig,
-				$this->blockUtilsFactory->getBlockUtils( $wikiId ),
+				$this->crossWikiBlockTargetFactory->getFactory( $wikiId ),
 				$this->autoblockExemptionList,
+				$this->sessionManager,
+				$this->lockManager,
 				$wikiId
 			);
 		}

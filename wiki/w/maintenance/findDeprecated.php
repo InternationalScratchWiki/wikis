@@ -3,25 +3,13 @@
  * Maintenance script that recursively scans MediaWiki's PHP source tree
  * for deprecated functions and methods and pretty-prints the results.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Maintenance
  * @phan-file-suppress PhanUndeclaredProperty Lots of custom properties
  */
+
+use MediaWiki\Maintenance\Maintenance;
 
 // @codeCoverageIgnoreStart
 require_once __DIR__ . '/Maintenance.php';
@@ -35,17 +23,21 @@ class FileAwareNodeVisitor extends PhpParser\NodeVisitorAbstract {
 	/** @var string|null */
 	private $currentFile = null;
 
+	/** @inheritDoc */
 	public function enterNode( PhpParser\Node $node ) {
 		$retVal = parent::enterNode( $node );
-		$node->filename = $this->currentFile;
+		// TODO: Make this work without dynamic property (T423054).
+		// "Warning: Creation of dynamic property PhpParser\Node\Stmt\Namespace_::$filename is deprecated"
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		@( $node->filename = $this->currentFile );
 		return $retVal;
 	}
 
-	public function setCurrentFile( $filename ) {
+	public function setCurrentFile( ?string $filename ) {
 		$this->currentFile = $filename;
 	}
 
-	public function getCurrentFile() {
+	public function getCurrentFile(): ?string {
 		return $this->currentFile;
 	}
 }
@@ -61,7 +53,7 @@ class DeprecatedInterfaceFinder extends FileAwareNodeVisitor {
 	/** @var array[] */
 	private $foundNodes = [];
 
-	public function getFoundNodes() {
+	public function getFoundNodes(): array {
 		// Sort results by version, then by filename, then by name.
 		foreach ( $this->foundNodes as &$nodes ) {
 			uasort( $nodes, static function ( $a, $b ) {
@@ -97,6 +89,7 @@ class DeprecatedInterfaceFinder extends FileAwareNodeVisitor {
 		}
 	}
 
+	/** @inheritDoc */
 	public function enterNode( PhpParser\Node $node ) {
 		$retVal = parent::enterNode( $node );
 
@@ -160,8 +153,6 @@ class FindDeprecated extends Maintenance {
 	}
 
 	public function execute() {
-		global $IP;
-
 		$files = $this->getFiles();
 		$chunkSize = (int)ceil( count( $files ) / 72 );
 
@@ -182,7 +173,8 @@ class FindDeprecated extends Maintenance {
 				continue;
 			}
 
-			$finder->setCurrentFile( substr( $file->getPathname(), strlen( $IP ) + 1 ) );
+			$installPath = $this->getMwInstallPath();
+			$finder->setCurrentFile( substr( $file->getPathname(), strlen( $installPath ) + 1 ) );
 			$nodes = $parser->parse( $code );
 			$traverser->traverse( $nodes );
 
@@ -198,20 +190,11 @@ class FindDeprecated extends Maintenance {
 			fprintf( STDERR, "\r[%'#-72s] 100%%\n", '' );
 		}
 
-		// Colorize output if STDOUT is an interactive terminal.
-		if ( posix_isatty( STDOUT ) ) {
-			$versionFmt = "\n* Deprecated since \033[37;1m%s\033[0m:\n";
-			$entryFmt = "  %s \033[33;1m%s\033[0m (%s:%d)\n";
-		} else {
-			$versionFmt = "\n* Deprecated since %s:\n";
-			$entryFmt = "  %s %s (%s:%d)\n";
-		}
-
 		foreach ( $finder->getFoundNodes() as $version => $nodes ) {
-			printf( $versionFmt, $version );
+			echo "\n* Deprecated since $version:\n";
 			foreach ( $nodes as $node ) {
 				printf(
-					$entryFmt,
+					"  %s %s (%s:%d)\n",
 					$node['hard'] ? '+' : '-',
 					$node['name'],
 					$node['filename'],

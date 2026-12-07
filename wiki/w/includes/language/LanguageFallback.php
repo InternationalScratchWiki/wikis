@@ -1,27 +1,10 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-namespace MediaWiki\Languages;
-
-use InvalidArgumentException;
-use LocalisationCache;
+namespace MediaWiki\Language;
 
 /**
  * @since 1.35
@@ -31,23 +14,16 @@ class LanguageFallback {
 	/**
 	 * Return a fallback chain for messages in getAll
 	 * @since 1.35
+	 * @deprecated since 1.46; use LanguageFallbackMode::MESSAGES
 	 */
-	public const MESSAGES = 0;
+	public const MESSAGES = LanguageFallbackMode::MESSAGES;
 
 	/**
 	 * Return a strict fallback chain in getAll
 	 * @since 1.35
+	 * @deprecated since 1.46; use LanguageFallbackMode::STRICT
 	 */
-	public const STRICT = 1;
-
-	/** @var string */
-	private $siteLangCode;
-
-	/** @var LocalisationCache */
-	private $localisationCache;
-
-	/** @var LanguageNameUtils */
-	private $langNameUtils;
+	public const STRICT = LanguageFallbackMode::STRICT;
 
 	/** @var array */
 	private $fallbackCache = [];
@@ -61,13 +37,10 @@ class LanguageFallback {
 	 * @param LanguageNameUtils $langNameUtils
 	 */
 	public function __construct(
-		$siteLangCode,
-		LocalisationCache $localisationCache,
-		LanguageNameUtils $langNameUtils
+		private readonly string $siteLangCode,
+		private readonly LocalisationCache $localisationCache,
+		private readonly LanguageNameUtils $langNameUtils,
 	) {
-		$this->siteLangCode = $siteLangCode;
-		$this->localisationCache = $localisationCache;
-		$this->langNameUtils = $langNameUtils;
 	}
 
 	/**
@@ -86,36 +59,33 @@ class LanguageFallback {
 	 *
 	 * @since 1.35
 	 * @param string $code Language code
-	 * @param int $mode Fallback mode, either MESSAGES (which always falls back to 'en'), or STRICT
+	 * @param int|LanguageFallbackMode $mode Fallback mode, either MESSAGES (which always falls back to 'en'), or STRICT
 	 *   (which only falls back to 'en' when explicitly defined)
 	 * @return string[] List of language codes
+	 * @note Using an `int` for $mode was deprecated in MW 1.46
 	 */
-	public function getAll( $code, $mode = self::MESSAGES ) {
+	public function getAll( $code, $mode = LanguageFallbackMode::MESSAGES ) {
 		// XXX The LanguageNameUtils dependency is just because of this line, is it needed?
 		// Especially because isValidBuiltInCode() is just a one-line regex anyway, maybe it should
 		// actually be static?
 		if ( $code === 'en' || !$this->langNameUtils->isValidBuiltInCode( $code ) ) {
 			return [];
 		}
-		switch ( $mode ) {
-			case self::MESSAGES:
+		if ( is_int( $mode ) ) {
+			$mode = LanguageFallbackMode::from( $mode );
+		}
+		return match ( $mode ) {
+			LanguageFallbackMode::MESSAGES =>
 				// For unknown languages, fallbackSequence returns an empty array. Hardcode fallback
 				// to 'en' in that case, as English messages are always defined.
-				$ret = $this->localisationCache->getItem( $code, 'fallbackSequence' ) ?: [ 'en' ];
-				break;
+				$this->localisationCache->getItem( $code, 'fallbackSequence' ) ?: [ 'en' ],
 
-			case self::STRICT:
+			LanguageFallbackMode::STRICT =>
 				// Use this mode when you don't want to fall back to English unless explicitly
 				// defined, for example, when you have language-variant icons and an international
 				// language-independent fallback.
-				$ret = $this->localisationCache->getItem( $code, 'originalFallbackSequence' );
-				break;
-
-			default:
-				throw new InvalidArgumentException( "Invalid fallback mode \"$mode\"" );
-		}
-
-		return $ret;
+				$this->localisationCache->getItem( $code, 'originalFallbackSequence' ),
+		};
 	}
 
 	/**
@@ -150,3 +120,6 @@ class LanguageFallback {
 		return $this->fallbackCache[$cacheKey];
 	}
 }
+
+/** @deprecated class alias since 1.45 */
+class_alias( LanguageFallback::class, 'MediaWiki\\Languages\\LanguageFallback' );

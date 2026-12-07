@@ -1,4 +1,5 @@
 <?php
+declare( strict_types = 1 );
 
 // PORT-FIXME: Incomplete. Doesn't support CLI flags of the JS version
 
@@ -17,7 +18,7 @@ $mockState = (object)[
 	"selserMode" => true
 ];
 
-$doc = ContentUtils::createAndLoadDocument( $html, [ "markNew" => true ] );
+$doc = ContentUtils::createAndLoadDocument( $html );
 $body = DOMCompat::getBody( $doc );
 
 $norm = new DOMNormalizer( $mockState );

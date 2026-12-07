@@ -2,26 +2,14 @@
 /**
  * Class for some IPTC functions.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
 
-use Wikimedia\AtEase\AtEase;
+namespace MediaWiki\Media;
+
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Class for some IPTC functions.
@@ -262,7 +250,7 @@ class IPTC {
 				case '2#000': /* iim version */
 					// unlike other tags, this is a 2-byte binary number.
 					// technically this is required if there is iptc data
-					// but in practise it isn't always there.
+					// but in practice it isn't always there.
 					if ( strlen( $val[0] ) === 2 ) {
 						// if is just to be paranoid.
 						$versionValue = ord( substr( $val[0], 0, 1 ) ) * 256;
@@ -375,9 +363,9 @@ class IPTC {
 			return null;
 		}
 
-		$unixTS = wfTimestamp( TS_UNIX, $date . substr( $time, 0, 6 ) );
+		$unixTS = wfTimestamp( TS::UNIX, $date . substr( $time, 0, 6 ) );
 		if ( $unixTS === false ) {
-			wfDebugLog( 'iptc', "IPTC: can't convert date to TS_UNIX: $date $time." );
+			wfDebugLog( 'iptc', "IPTC: can't convert date to TS::UNIX: $date $time." );
 
 			return null;
 		}
@@ -389,7 +377,7 @@ class IPTC {
 			$tz = -$tz;
 		}
 
-		$finalTimestamp = wfTimestamp( TS_EXIF, (int)$unixTS + $tz );
+		$finalTimestamp = wfTimestamp( TS::EXIF, (int)$unixTS + $tz );
 		if ( $finalTimestamp === false ) {
 			wfDebugLog( 'iptc', "IPTC: can't make final timestamp. Date: " . ( (int)$unixTS + $tz ) );
 
@@ -430,9 +418,8 @@ class IPTC {
 	 */
 	private static function convIPTCHelper( $data, $charset ) {
 		if ( $charset ) {
-			AtEase::suppressWarnings();
-			$data = iconv( $charset, "UTF-8//IGNORE", $data );
-			AtEase::restoreWarnings();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			$data = @iconv( $charset, "UTF-8//IGNORE", $data );
 			if ( $data === false ) {
 				$data = "";
 				wfDebugLog( 'iptc', __METHOD__ . " Error converting iptc data charset $charset to utf-8" );
@@ -441,7 +428,7 @@ class IPTC {
 			// treat as utf-8 if is valid utf-8. otherwise pretend its windows-1252
 			// most of the time if there is no 1:90 tag, it is either ascii, latin1, or utf-8
 			$oldData = $data;
-			UtfNormal\Validator::quickIsNFCVerify( $data ); // make $data valid utf-8
+			\UtfNormal\Validator::quickIsNFCVerify( $data ); // make $data valid utf-8
 			if ( $data === $oldData ) {
 				return $data; // if validation didn't change $data
 			}
@@ -516,7 +503,7 @@ class IPTC {
 			case "\x1b(K":
 				$c = "ISO646-DE";
 				break;
-			case "\x1b(N": // crylic
+			case "\x1b(N": // Cyrillic
 				$c = "ISO_5427";
 				break;
 			case "\x1b(`": // iso646-NO
@@ -583,3 +570,6 @@ class IPTC {
 		return $c;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( IPTC::class, 'IPTC' );

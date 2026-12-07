@@ -1,26 +1,17 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup RevisionDelete
  */
 
+namespace MediaWiki\RevisionDelete;
+
+use MediaWiki\ChangeTags\ChangeTagsFormatter;
 use MediaWiki\CommentStore\CommentStore;
 use MediaWiki\Context\IContextSource;
+use MediaWiki\Logging\LogFormatterFactory;
+use MediaWiki\Logging\LogPage;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\SpecialPage\SpecialPage;
@@ -35,48 +26,42 @@ class RevDelLogList extends RevDelList {
 
 	protected const SUPPRESS_BIT = LogPage::DELETED_RESTRICTED;
 
-	/** @var CommentStore */
-	private $commentStore;
-	private LogFormatterFactory $logFormatterFactory;
-
 	/**
 	 * @internal Use RevisionDeleter
-	 * @param IContextSource $context
-	 * @param PageIdentity $page
-	 * @param array $ids
-	 * @param LBFactory $lbFactory
-	 * @param CommentStore $commentStore
-	 * @param LogFormatterFactory $logFormatterFactory
 	 */
 	public function __construct(
 		IContextSource $context,
 		PageIdentity $page,
 		array $ids,
 		LBFactory $lbFactory,
-		CommentStore $commentStore,
-		LogFormatterFactory $logFormatterFactory
+		private readonly CommentStore $commentStore,
+		private readonly LogFormatterFactory $logFormatterFactory,
+		private readonly ChangeTagsFormatter $changeTagsFormatter,
 	) {
 		parent::__construct( $context, $page, $ids, $lbFactory );
-		$this->commentStore = $commentStore;
-		$this->logFormatterFactory = $logFormatterFactory;
 	}
 
+	/** @inheritDoc */
 	public function getType() {
 		return 'logging';
 	}
 
+	/** @inheritDoc */
 	public static function getRelationType() {
 		return 'log_id';
 	}
 
+	/** @inheritDoc */
 	public static function getRestriction() {
 		return 'deletelogentry';
 	}
 
+	/** @inheritDoc */
 	public static function getRevdelConstant() {
 		return LogPage::DELETED_ACTION;
 	}
 
+	/** @inheritDoc */
 	public static function suggestTarget( $target, array $ids ) {
 		$dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
 		$result = $dbr->newSelectQueryBuilder()
@@ -123,25 +108,30 @@ class RevDelLogList extends RevDelList {
 			->where( [ 'log_id' => $ids ] )
 			->orderBy( [ 'log_timestamp', 'log_id' ], SelectQueryBuilder::SORT_DESC );
 
-		MediaWikiServices::getInstance()->getChangeTagsStore()->modifyDisplayQueryBuilder( $queryBuilder, 'logging' );
+		MediaWikiServices::getInstance()->getChangeTagsStore()
+			->addTagsToDisplayQuery( $queryBuilder, 'logging', $this->getAuthority() );
 
 		return $queryBuilder->caller( __METHOD__ )->fetchResultSet();
 	}
 
+	/** @inheritDoc */
 	public function newItem( $row ) {
 		return new RevDelLogItem(
 			$this,
 			$row,
 			$this->commentStore,
 			MediaWikiServices::getInstance()->getConnectionProvider(),
-			$this->logFormatterFactory
+			$this->logFormatterFactory,
+			$this->changeTagsFormatter
 		);
 	}
 
+	/** @inheritDoc */
 	public function getLogAction() {
 		return 'event';
 	}
 
+	/** @inheritDoc */
 	public function getLogParams( $params ) {
 		return [
 			'4::ids' => $params['ids'],
@@ -150,3 +140,6 @@ class RevDelLogList extends RevDelList {
 		];
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( RevDelLogList::class, 'RevDelLogList' );

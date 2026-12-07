@@ -1,62 +1,52 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Page;
 
-use ChangeTags;
-use File;
-use LogFormatterFactory;
-use ManualLogEntry;
+use MediaWiki\ChangeTags\ChangeTags;
 use MediaWiki\Collation\CollationFactory;
-use MediaWiki\CommentStore\CommentStoreComment;
 use MediaWiki\Config\ServiceOptions;
 use MediaWiki\Content\ContentHandler;
 use MediaWiki\Content\IContentHandlerFactory;
 use MediaWiki\Content\WikitextContent;
 use MediaWiki\Context\RequestContext;
+use MediaWiki\DB\WriteDuplicator;
 use MediaWiki\Deferred\AtomicSectionUpdate;
 use MediaWiki\Deferred\DeferredUpdates;
+use MediaWiki\DomainEvent\DomainEventDispatcher;
 use MediaWiki\EditPage\SpamChecker;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
+use MediaWiki\Logging\LogFormatterFactory;
+use MediaWiki\Logging\ManualLogEntry;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Page\Event\PageLatestRevisionChangedEvent;
+use MediaWiki\Page\Event\PageMovedEvent;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Permissions\PermissionStatus;
 use MediaWiki\Permissions\RestrictionStore;
+use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\RevisionStore;
 use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Status\Status;
 use MediaWiki\Storage\PageUpdaterFactory;
 use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
+use MediaWiki\Upload\UploadBase;
 use MediaWiki\User\UserEditTracker;
 use MediaWiki\User\UserFactory;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\Watchlist\WatchedItemStoreInterface;
-use RepoGroup;
-use StringUtils;
-use Wikimedia\NormalizedException\NormalizedException;
+use Wikimedia\ObjectCache\BagOStuff;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\Rdbms\IDBAccessObject;
-use WikiPage;
+use Wikimedia\StringUtils\StringUtils;
 
 /**
  * Handles the backend logic of moving a page from one title
@@ -74,9 +64,11 @@ class MovePage {
 	protected WatchedItemStoreInterface $watchedItems;
 	protected RepoGroup $repoGroup;
 	private IContentHandlerFactory $contentHandlerFactory;
+	private BagOStuff $recentMovesCache;
 	private RevisionStore $revisionStore;
 	private SpamChecker $spamChecker;
 	private HookRunner $hookRunner;
+	private DomainEventDispatcher $eventDispatcher;
 	private WikiPageFactory $wikiPageFactory;
 	private UserFactory $userFactory;
 	private UserEditTracker $userEditTracker;
@@ -86,6 +78,7 @@ class MovePage {
 	private RestrictionStore $restrictionStore;
 	private DeletePageFactory $deletePageFactory;
 	private LogFormatterFactory $logFormatterFactory;
+	private WriteDuplicator $linkWriteDuplicator;
 
 	/** @var int */
 	private $maximumMovedPages;
@@ -102,17 +95,19 @@ class MovePage {
 	 * @see MovePageFactory
 	 */
 	public function __construct(
-		Title $oldTitle,
-		Title $newTitle,
+		PageIdentity $oldTitle,
+		PageIdentity $newTitle,
 		ServiceOptions $options,
 		IConnectionProvider $dbProvider,
 		NamespaceInfo $nsInfo,
 		WatchedItemStoreInterface $watchedItems,
 		RepoGroup $repoGroup,
 		IContentHandlerFactory $contentHandlerFactory,
+		BagOStuff $recentMovesCache,
 		RevisionStore $revisionStore,
 		SpamChecker $spamChecker,
 		HookContainer $hookContainer,
+		DomainEventDispatcher $eventDispatcher,
 		WikiPageFactory $wikiPageFactory,
 		UserFactory $userFactory,
 		UserEditTracker $userEditTracker,
@@ -121,12 +116,14 @@ class MovePage {
 		PageUpdaterFactory $pageUpdaterFactory,
 		RestrictionStore $restrictionStore,
 		DeletePageFactory $deletePageFactory,
-		LogFormatterFactory $logFormatterFactory
+		LogFormatterFactory $logFormatterFactory,
+		WriteDuplicator $linkWriteDuplicator
 	) {
-		$this->oldTitle = $oldTitle;
-		$this->newTitle = $newTitle;
+		$this->oldTitle = Title::newFromPageIdentity( $oldTitle );
+		$this->newTitle = Title::newFromPageIdentity( $newTitle );
 
 		$this->options = $options;
+		$this->recentMovesCache = $recentMovesCache;
 		$this->dbProvider = $dbProvider;
 		$this->nsInfo = $nsInfo;
 		$this->watchedItems = $watchedItems;
@@ -135,6 +132,7 @@ class MovePage {
 		$this->revisionStore = $revisionStore;
 		$this->spamChecker = $spamChecker;
 		$this->hookRunner = new HookRunner( $hookContainer );
+		$this->eventDispatcher = $eventDispatcher;
 		$this->wikiPageFactory = $wikiPageFactory;
 		$this->userFactory = $userFactory;
 		$this->userEditTracker = $userEditTracker;
@@ -144,6 +142,7 @@ class MovePage {
 		$this->restrictionStore = $restrictionStore;
 		$this->deletePageFactory = $deletePageFactory;
 		$this->logFormatterFactory = $logFormatterFactory;
+		$this->linkWriteDuplicator = $linkWriteDuplicator;
 
 		$this->maximumMovedPages = $this->options->get( MainConfigNames::MaximumMovedPages );
 	}
@@ -180,8 +179,8 @@ class MovePage {
 			$status->fatal( 'spamprotectiontext' );
 		}
 
-		$tp = $this->restrictionStore->getCreateProtection( $this->newTitle ) ?: false;
-		if ( $tp !== false && !$performer->isAllowed( $tp['permission'] ) ) {
+		$tp = $this->restrictionStore->getCreateProtection( $this->newTitle );
+		if ( $tp && !$performer->isAllowed( $tp['permission'] ) ) {
 			$status->fatal( 'cantmove-titleprotected' );
 		}
 
@@ -247,7 +246,7 @@ class MovePage {
 	 * @param string|null $reason To check against summary spam regex. Set to null to skip the check,
 	 *   for instance to display errors preemptively before the user has filled in a summary.
 	 * @deprecated since 1.36, use ::authorizeMove or ::probablyCanMove instead.
-	 * @return Status
+	 * @return Status<never>
 	 */
 	public function checkPermissions( Authority $performer, $reason ) {
 		$permissionStatus = $this->authorizeInternal(
@@ -265,7 +264,7 @@ class MovePage {
 	 * valid. Only things based on the two titles
 	 * should be checked here.
 	 *
-	 * @return Status
+	 * @return Status<never>
 	 */
 	public function isValidMove() {
 		$status = new Status();
@@ -346,7 +345,7 @@ class MovePage {
 	 * Checks for when a file is being moved
 	 *
 	 * @see UploadBase::getTitle
-	 * @return Status
+	 * @return Status<never>
 	 */
 	protected function isValidFileMove() {
 		$status = new Status();
@@ -412,7 +411,7 @@ class MovePage {
 			0,
 			IDBAccessObject::READ_LATEST
 		);
-		if ( !is_object( $rev ) ) {
+		if ( !$rev ) {
 			return false;
 		}
 		$content = $rev->getContent( SlotRecord::MAIN );
@@ -445,7 +444,9 @@ class MovePage {
 	 * @param string|null $reason
 	 * @param bool|null $createRedirect
 	 * @param string[] $changeTags Change tags to apply to the entry in the move log
-	 * @return Status
+	 * @phpcs:ignore Generic.Files.LineLength.TooLong
+	 * @return Status<array{nullRevision: RevisionRecord, redirectRevision: ?RevisionRecord, redirectPage: ?ExistingPageRecord}>
+	 *  See {@link moveToInternal()}
 	 */
 	public function move(
 		UserIdentity $user, $reason = null, $createRedirect = true, array $changeTags = []
@@ -465,7 +466,9 @@ class MovePage {
 	 * @param string|null $reason
 	 * @param bool $createRedirect Ignored if user doesn't have suppressredirect permission
 	 * @param string[] $changeTags Change tags to apply to the entry in the move log
-	 * @return Status
+	 * @phpcs:ignore Generic.Files.LineLength.TooLong
+	 * @return Status<array{nullRevision: RevisionRecord, redirectRevision: ?RevisionRecord, redirectPage: ?ExistingPageRecord}>
+	 *  See {@link moveToInternal()}
 	 */
 	public function moveIfAllowed(
 		Authority $performer, $reason = null, $createRedirect = true, array $changeTags = []
@@ -502,9 +505,7 @@ class MovePage {
 	 * @param bool|null $createRedirect Whether to create redirects from the old subpages to
 	 *  the new ones
 	 * @param string[] $changeTags Applied to entries in the move log and redirect page revision
-	 * @return Status Good if no errors occurred. Ok if at least one page succeeded. The "value"
-	 *  of the top-level status is an array containing the per-title status for each page. For any
-	 *  move that succeeded, the "value" of the per-title status is the new page title.
+	 * @return Status<array<string,Status<string>>> See {@link moveSubpagesInternal()}
 	 */
 	public function moveSubpages(
 		UserIdentity $user, $reason = null, $createRedirect = true, array $changeTags = []
@@ -527,15 +528,16 @@ class MovePage {
 	 * @param bool|null $createRedirect Whether to create redirects from the old subpages to
 	 *  the new ones. Ignored if the user doesn't have the 'suppressredirect' right.
 	 * @param string[] $changeTags Applied to entries in the move log and redirect page revision
-	 * @return Status Good if no errors occurred. Ok if at least one page succeeded. The "value"
-	 *  of the top-level status is an array containing the per-title status for each page. For any
-	 *  move that succeeded, the "value" of the per-title status is the new page title.
+	 * @return Status<array<string,Status<string>>> See {@link moveSubpagesInternal()}
 	 */
 	public function moveSubpagesIfAllowed(
 		Authority $performer, $reason = null, $createRedirect = true, array $changeTags = []
 	) {
 		if ( !$performer->authorizeWrite( 'move-subpages', $this->oldTitle ) ) {
-			return Status::newFatal( 'cant-move-subpages' );
+			$status = Status::newFatal( 'cant-move-subpages' );
+			// No pages were moved, so the array of per-page statuses is empty
+			$status->value = [];
+			return $status;
 		}
 		return $this->moveSubpagesInternal(
 			function ( Title $oldSubpage, Title $newSubpage )
@@ -546,19 +548,32 @@ class MovePage {
 		);
 	}
 
+	/** @return Status<array<string,Status<string>>> */
+	private function constructNoSubpagesStatus( int $ns ): Status {
+		$status = Status::newFatal( 'namespace-nosubpages',
+			$this->nsInfo->getCanonicalName( $ns ) );
+		// No pages were moved, so the array of per-page statuses is empty
+		$status->value = [];
+		return $status;
+	}
+
 	/**
 	 * @param callable $subpageMoveCallback
-	 * @return Status
+	 * @return Status<array<string,Status<string>>>
+	 *  Good status if no errors occurred. OK status if at least one page succeeded.
+	 *  The "value" of the top-level status is always set, even when errors occurred.
+	 *  It is an array containing the per-title status for each page:
+	 *  For any move that succeeded, the "value" of the per-title status is the new page title.
+	 *  For any move that failed, the "value" of the per-title status is the title it tried to move
+	 *  to, which may not be valid, e.g. if the new title would exceed the maximum title length.
 	 */
 	private function moveSubpagesInternal( callable $subpageMoveCallback ) {
 		// Do the source and target namespaces support subpages?
 		if ( !$this->nsInfo->hasSubpages( $this->oldTitle->getNamespace() ) ) {
-			return Status::newFatal( 'namespace-nosubpages',
-				$this->nsInfo->getCanonicalName( $this->oldTitle->getNamespace() ) );
+			return $this->constructNoSubpagesStatus( $this->oldTitle->getNamespace() );
 		}
 		if ( !$this->nsInfo->hasSubpages( $this->newTitle->getNamespace() ) ) {
-			return Status::newFatal( 'namespace-nosubpages',
-				$this->nsInfo->getCanonicalName( $this->newTitle->getNamespace() ) );
+			return $this->constructNoSubpagesStatus( $this->newTitle->getNamespace() );
 		}
 
 		// Return a status for the overall result. Its value will be an array with per-title
@@ -599,9 +614,12 @@ class MovePage {
 			// T16385: we need makeTitleSafe because the new page names may be longer than 255
 			// characters.
 			$newSubpage = Title::makeTitleSafe( $newNs, $newPageName );
-			$status = $subpageMoveCallback( $oldSubpage, $newSubpage );
-			if ( $status->isOK() ) {
-				$status->setResult( true, $newSubpage->getPrefixedText() );
+			if ( !$newSubpage ) {
+				$status = Status::newFatal( 'title-invalid', $newPageName );
+				$status->value = Title::makeName( $newNs, $newPageName );
+			} else {
+				$status = $subpageMoveCallback( $oldSubpage, $newSubpage );
+				$status->value = $newSubpage->getPrefixedText();
 			}
 			$perTitleStatus[$oldSubpage->getPrefixedText()] = $status;
 			$topStatus->merge( $status );
@@ -619,7 +637,9 @@ class MovePage {
 	 * @param string $reason
 	 * @param bool $createRedirect
 	 * @param string[] $changeTags Change tags to apply to the entry in the move log
-	 * @return Status
+	 * @phpcs:ignore Generic.Files.LineLength.TooLong
+	 * @return Status<array{nullRevision: RevisionRecord, redirectRevision: ?RevisionRecord, redirectPage: ?ExistingPageRecord}>
+	 *  See {@link moveToInternal()}
 	 */
 	private function moveUnsafe( UserIdentity $user, $reason, $createRedirect, array $changeTags ) {
 		$status = Status::newGood();
@@ -637,7 +657,8 @@ class MovePage {
 
 		$this->hookRunner->onTitleMoveStarting( $this->oldTitle, $this->newTitle, $userObj );
 
-		$pageid = $this->oldTitle->getArticleID( IDBAccessObject::READ_LATEST );
+		$pageStateBeforeMove = $this->oldTitle->toPageRecord( IDBAccessObject::READ_LATEST );
+		$pageid = $pageStateBeforeMove->getId();
 		$protected = $this->restrictionStore->isProtected( $this->oldTitle );
 
 		// Attempt the actual move
@@ -649,8 +670,8 @@ class MovePage {
 			$dbw->cancelAtomic( __METHOD__ );
 			return $moveAttemptResult;
 		} else {
-			$nullRevision = $moveAttemptResult->getValue()['nullRevision'];
-			'@phan-var \MediaWiki\Revision\RevisionRecord $nullRevision';
+			$dummyRevision = $moveAttemptResult->getValue()['nullRevision'];
+			'@phan-var RevisionRecord $dummyRevision';
 		}
 
 		$redirid = $this->oldTitle->getArticleID();
@@ -674,11 +695,13 @@ class MovePage {
 					'pr_expiry' => $row->pr_expiry
 				];
 			}
-			$dbw->newInsertQueryBuilder()
-				->insertInto( 'page_restrictions' )
-				->ignore()
-				->rows( $rowsInsert )
-				->caller( __METHOD__ )->execute();
+			if ( $rowsInsert ) {
+				$dbw->newInsertQueryBuilder()
+					->insertInto( 'page_restrictions' )
+					->ignore()
+					->rows( $rowsInsert )
+					->caller( __METHOD__ )->execute();
+			}
 
 			// Build comment for log
 			$comment = wfMessage(
@@ -732,8 +755,17 @@ class MovePage {
 
 		$this->hookRunner->onPageMoveCompleting(
 			$this->oldTitle, $this->newTitle,
-			$user, $pageid, $redirid, $reason, $nullRevision
+			$user, $pageid, $redirid, $reason, $dummyRevision
 		);
+
+		// Emit an event describing the move
+		$this->eventDispatcher->dispatch( new PageMovedEvent(
+			$pageStateBeforeMove,
+			$this->newTitle->toPageRecord( IDBAccessObject::READ_LATEST ),
+			$user,
+			$reason,
+			$moveAttemptResult->getValue()['redirectPage']
+		), $this->dbProvider );
 
 		$dbw->endAtomic( __METHOD__ );
 
@@ -742,7 +774,7 @@ class MovePage {
 			new AtomicSectionUpdate(
 				$dbw,
 				__METHOD__,
-				function () use ( $user, $pageid, $redirid, $reason, $nullRevision ) {
+				function () use ( $user, $pageid, $redirid, $reason, $dummyRevision ) {
 					$this->hookRunner->onPageMoveComplete(
 						$this->oldTitle,
 						$this->newTitle,
@@ -750,7 +782,7 @@ class MovePage {
 						$pageid,
 						$redirid,
 						$reason,
-						$nullRevision
+						$dummyRevision
 					);
 				}
 			)
@@ -766,7 +798,7 @@ class MovePage {
 	 * @internal
 	 * @param Title $oldTitle Old location to move the file from.
 	 * @param Title $newTitle New location to move the file to.
-	 * @return Status
+	 * @return Status<mixed>
 	 */
 	private function moveFile( $oldTitle, $newTitle ) {
 		$file = $this->repoGroup->getLocalRepo()->newFile( $oldTitle );
@@ -787,19 +819,20 @@ class MovePage {
 	 * Move page to a title which is either a redirect to the
 	 * source page or nonexistent
 	 *
-	 * @todo This was basically directly moved from Title, it should be split into
-	 *   smaller functions
+	 * @todo This was basically directly moved from Title, it should be split into smaller functions
+	 *
 	 * @param UserIdentity $user doing the move
 	 * @param Title &$nt The page to move to, which should be a redirect or non-existent
 	 * @param string $reason The reason for the move
 	 * @param bool $createRedirect Whether to leave a redirect at the old title. Does not check
-	 *   if the user has the suppressredirect right
+	 *  if the user has the suppressredirect right
 	 * @param string[] $changeTags Change tags to apply to the entry in the move log
-	 * @return Status Status object with the following value on success:
-	 *   [
-	 *     'nullRevision' => The ("null") revision created by the move (RevisionRecord)
-	 *     'redirectRevision' => The initial revision of the redirect if it was created (RevisionRecord|null)
-	 *   ]
+	 * @phpcs:ignore Generic.Files.LineLength.TooLong
+	 * @return Status<array{nullRevision: RevisionRecord, redirectRevision: ?RevisionRecord, redirectPage: ?ExistingPageRecord}>
+	 *  Status object. On success, the value is an array with the following keys:
+	 *  - nullRevision: The dummy revision created by the move (`RevisionRecord`)
+	 *  - redirectRevision: The initial revision of the redirect if it was created (`RevisionRecord|null`)
+	 *  - redirectPage: The redirect page if it was created (`ExistingPageRecord|null`)
 	 */
 	private function moveToInternal(
 		UserIdentity $user,
@@ -854,7 +887,7 @@ class MovePage {
 					->getContentHandler( $this->oldTitle->getContentModel() )
 					->makeRedirectContent(
 						$nt,
-						wfMessage( 'move-redirect-text' )->inContentLanguage()->plain()
+						wfMessage( 'move-redirect-text', $nt->getPrefixedText() )->inContentLanguage()->plain()
 					);
 			}
 
@@ -891,53 +924,26 @@ class MovePage {
 		$newpage = $this->wikiPageFactory->newFromTitle( $nt );
 
 		# Change the name of the target page:
-		$dbw->newUpdateQueryBuilder()
+		$update = $dbw->newUpdateQueryBuilder()
 			->update( 'page' )
 			->set( [
 				'page_namespace' => $nt->getNamespace(),
 				'page_title' => $nt->getDBkey(),
 			] )
 			->where( [ 'page_id' => $oldid ] )
-			->caller( __METHOD__ )->execute();
+			->caller( __METHOD__ );
+		$update->execute();
+		$this->linkWriteDuplicator->duplicate( $update );
 
-		// Reset $nt before using it to create the null revision (T248789).
+		// Reset $nt before using it to create the dummy revision (T248789).
 		// But not $this->oldTitle yet, see below (T47348).
 		$nt->resetArticleID( $oldid );
 
-		$commentObj = CommentStoreComment::newUnsavedComment( $comment );
-		# Save a null revision in the page's history notifying of the move
-		$nullRevision = $this->revisionStore->newNullRevision(
-			$dbw,
-			$nt,
-			$commentObj,
-			true,
-			$user
-		);
-		if ( $nullRevision === null ) {
-			$id = $nt->getArticleID( IDBAccessObject::READ_EXCLUSIVE );
-			// XXX This should be handled more gracefully
-			throw new NormalizedException( 'Failed to create null revision while ' .
-				'moving page ID {oldId} to {prefixedDBkey} (page ID {id})',
-				[
-					'oldId' => $oldid,
-					'prefixedDBkey' => $nt->getPrefixedDBkey(),
-					'id' => $id,
-				]
-			);
-		}
-
-		$nullRevision = $this->revisionStore->insertRevisionOn( $nullRevision, $dbw );
-		$logEntry->setAssociatedRevId( $nullRevision->getId() );
-
-		/**
-		 * T163966
-		 * Increment user_editcount during page moves
-		 * Moved from SpecialMovePage.php per T195550
-		 */
+		// NOTE: Page moves should contribute to user edit count (T163966).
+		//       The dummy revision created below will otherwise not be counted.
 		$this->userEditTracker->incrementUserEditCount( $user );
 
 		// Get the old redirect state before clean up
-		$isRedirect = $this->oldTitle->isRedirect();
 		if ( !$redirectContent ) {
 			// Clean up the old title *before* reset article id - T47348
 			WikiPage::onArticleDelete( $this->oldTitle );
@@ -946,29 +952,25 @@ class MovePage {
 		$this->oldTitle->resetArticleID( 0 ); // 0 == non existing
 		$newpage->loadPageData( IDBAccessObject::READ_LOCKING ); // T48397
 
-		$newpage->updateRevisionOn( $dbw, $nullRevision, null, $isRedirect );
+		// Generate updates for the new dummy revision under the new title.
+		// NOTE: The dummy revision will not be counted as a user contribution.
+		// NOTE: Use FLAG_SILENT to avoid redundant RecentChanges entry.
+		//       The move log already generates one.
+		$dummyRevision = $newpage->newPageUpdater( $user )
+			->setCause( PageLatestRevisionChangedEvent::CAUSE_MOVE )
+			->setHints( [
+				'oldtitle' => $this->oldTitle,
+				'oldcountable' => $oldcountable,
+			] )
+			->saveDummyRevision( $comment, EDIT_SILENT | EDIT_MINOR );
 
-		$fakeTags = [];
-		$this->hookRunner->onRevisionFromEditComplete(
-			$newpage, $nullRevision, $nullRevision->getParentId(), $user, $fakeTags );
-
-		$options = [
-			'changed' => false,
-			'moved' => true,
-			'oldtitle' => $this->oldTitle,
-			'oldcountable' => $oldcountable,
-			'causeAction' => 'MovePage',
-			'causeAgent' => $user->getName(),
-		];
-
-		$updater = $this->pageUpdaterFactory->newDerivedPageDataUpdater( $newpage );
-		$updater->prepareUpdate( $nullRevision, $options );
-		$updater->doUpdates();
+		$logEntry->setAssociatedRevId( $dummyRevision->getId() );
 
 		WikiPage::onArticleCreate( $nt );
 
-		# Recreate the redirect, this time in the other direction.
+		// Recreate the redirect, this time in the other direction.
 		$redirectRevision = null;
+		$redirectArticle = null;
 		if ( $redirectContent ) {
 			$redirectArticle = $this->wikiPageFactory->newFromTitle( $this->oldTitle );
 			$redirectArticle->loadFromRow( false, IDBAccessObject::READ_LOCKING ); // T48397
@@ -977,22 +979,27 @@ class MovePage {
 				->addTags( $changeTags )
 				->addSoftwareTag( 'mw-new-redirect' )
 				->setUsePageCreationLog( false )
-				->setFlags( EDIT_SUPPRESS_RC )
-				->saveRevision( $commentObj );
+				->setFlags( EDIT_SILENT | EDIT_INTERNAL | EDIT_IMPLICIT )
+				->saveRevision( $comment );
+		} else {
+			// Show log excerpt on 404 pages rather than just a link
+			$key = $this->recentMovesCache->makeKey(
+				'page-recent-delete',
+				md5( $logTitle->getPrefixedText() )
+			);
+			$this->recentMovesCache->set( $key, 1, BagOStuff::TTL_DAY );
 		}
 
-		# Log the move
+		// Log the move
 		$logid = $logEntry->insert();
 
 		$logEntry->addTags( $changeTags );
 		$logEntry->publish( $logid );
 
 		return Status::newGood( [
-			'nullRevision' => $nullRevision,
+			'nullRevision' => $dummyRevision,
 			'redirectRevision' => $redirectRevision,
+			'redirectPage' => $redirectArticle?->toPageRecord()
 		] );
 	}
 }
-
-/** @deprecated class alias since 1.40 */
-class_alias( MovePage::class, 'MovePage' );

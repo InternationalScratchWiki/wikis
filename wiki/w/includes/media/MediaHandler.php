@@ -1,28 +1,22 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Media;
+
+use InvalidArgumentException;
 use MediaWiki\Context\IContextSource;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\File\LocalFile;
 use MediaWiki\HookContainer\HookRunner;
+use MediaWiki\Language\Language;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Parser\Parser;
 use MediaWiki\Status\Status;
+use ReflectionClass;
+use ReflectionMethod;
 use Wikimedia\FileBackend\FSFile\FSFile;
 
 /**
@@ -48,21 +42,43 @@ abstract class MediaHandler {
 	 */
 	private const MAX_ERR_LOG_SIZE = 65535;
 
+	private ?Language $lang = null;
+
 	/**
 	 * Get a MediaHandler for a given MIME type from the instance cache
 	 *
-	 * @param string $type
+	 * @param string|null $mimeType Null is allowed for convenience and always returns false
+	 * @param Language|null $lang
 	 * @return MediaHandler|false
 	 */
-	public static function getHandler( $type ) {
-		return MediaWikiServices::getInstance()
-			->getMediaHandlerFactory()->getHandler( $type );
+	public static function getHandler( ?string $mimeType, ?Language $lang = null ) {
+		$factory = MediaWikiServices::getInstance()->getMediaHandlerFactory();
+		return $mimeType ? $factory->getHandler( $mimeType, $lang ) ?? false : false;
+	}
+
+	/**
+	 * Get the language to be used by this media handler for text formatting.
+	 */
+	public function getLanguage(): Language {
+		if ( !$this->lang ) {
+			throw new \RuntimeException( "Need to set language before accessing." );
+		}
+		return $this->lang;
+	}
+
+	 /**
+	  * Set the language to be used by this media handler for text formatting.
+	  * Must be executed before getLanguage is called, getHandler automatically takes
+	  * care of that if a language is passed.
+	  */
+	public function setLanguage( Language $lang ): void {
+		$this->lang = $lang;
 	}
 
 	/**
 	 * Get an associative array mapping magic word IDs to parameter names.
 	 * Will be used by the parser to identify parameters.
-	 * @return string[]
+	 * @return array<string,string>
 	 */
 	abstract public function getParamMap();
 
@@ -81,7 +97,7 @@ abstract class MediaHandler {
 	 * Merge a parameter array into a string appropriate for inclusion in filenames
 	 *
 	 * @param array $params Array of parameters that have been through normaliseParams.
-	 * @return string
+	 * @return string|false
 	 */
 	abstract public function makeParamString( $params );
 
@@ -149,10 +165,10 @@ abstract class MediaHandler {
 	 * @param string $path The filename
 	 * @return array|null Null to fall back to getImageSize(), or an array with
 	 *   the following keys. All keys are optional.
-	 *     - width: The width. If multipage, return the first page width. (optional)
-	 *     - height: The height. If multipage, return the first page height. (optional)
-	 *     - bits: The number of bits for each color (optional)
-	 *     - metadata: A JSON-serializable array of metadata (optional)
+	 *   - width: The width. If multipage, return the first page width. (optional)
+	 *   - height: The height. If multipage, return the first page height. (optional)
+	 *   - bits: The number of bits for each color (optional)
+	 *   - metadata: A JSON-serializable array of metadata (optional)
 	 */
 	public function getSizeAndMetadata( $state, $path ) {
 		return null;
@@ -196,6 +212,30 @@ abstract class MediaHandler {
 		$rc = new ReflectionClass( $this );
 		$rm = new ReflectionMethod( $this, $name );
 		return $rm->getDeclaringClass()->getName() === $rc->getName();
+	}
+
+	/**
+	 * Emit warnings for overriding a deprecated method.
+	 *
+	 * Use getSizeAndMetadata().
+	 *
+	 * @internal
+	 */
+	public function emitSubclassDeprecations() {
+		if ( $this->hasMostDerivedMethod( 'getMetadata' ) ) {
+			wfDeprecatedMsg(
+				static::class . ' overrides MediaHandler::getMetadata, ' .
+				'this was deprecated in MediaWiki 1.37',
+				'1.37'
+			);
+		}
+		if ( $this->hasMostDerivedMethod( 'getImageSize' ) ) {
+			wfDeprecatedMsg(
+				static::class . ' overrides MediaHandler::getImageSize, ' .
+				'this was deprecated in MediaWiki 1.37',
+				'1.37'
+			);
+		}
 	}
 
 	/**
@@ -263,7 +303,7 @@ abstract class MediaHandler {
 		}
 		if ( $blob !== false ) {
 			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
-			$metadata = @unserialize( $blob );
+			$metadata = @unserialize( $blob, [ 'allowed_classes' => false ] );
 			if ( $metadata === false ) {
 				// Unserialize error
 				$metadata = [ '_error' => $blob ];
@@ -607,7 +647,7 @@ abstract class MediaHandler {
 	 *
 	 * @param File $image
 	 * @param int $page What page to get dimensions of
-	 * @return array|false
+	 * @return array{width: int, height: int}|false
 	 */
 	public function getPageDimensions( File $image, $page ) {
 		return false;
@@ -679,7 +719,7 @@ abstract class MediaHandler {
 	 *
 	 * @param File $image
 	 * @param IContextSource|false $context
-	 * @return array|false
+	 * @return array<string,array[]>|false
 	 */
 	public function formatMetadata( $image, $context = false ) {
 		return false;
@@ -695,7 +735,7 @@ abstract class MediaHandler {
 	 *
 	 * @param array $metadataArray
 	 * @param IContextSource|false $context
-	 * @return array[] Array for use displaying metadata.
+	 * @return array<string,array[]> Array for use displaying metadata.
 	 */
 	protected function formatMetadataHelper( $metadataArray, $context = false ) {
 		$result = [
@@ -791,7 +831,7 @@ abstract class MediaHandler {
 	 * Note, everything here is passed through the parser later on (!)
 	 */
 	protected static function addMeta( &$array, $visibility, $type, $id, $value, $param = false ) {
-		$msg = wfMessage( "$type-$id", $param );
+		$msg = wfMessage( "$type-$id", (string)$param );
 		if ( $msg->exists() ) {
 			$name = $msg->text();
 		} else {
@@ -813,48 +853,63 @@ abstract class MediaHandler {
 	/**
 	 * Short description. Shown on Special:Search results.
 	 *
+	 * Until MediaWiki 1.45, the return value was poorly documented, and some subclasses returned HTML
+	 * while others returned plain text. When overriding this method, you should return safe HTML,
+	 * e.g. using `Message::escaped()`. When calling this method, you should treat it as returning
+	 * unsafe HTML, and call `Sanitizer::removeSomeTags()` on the result.
+	 *
 	 * @stable to override
 	 *
 	 * @param File $file
-	 * @return string
+	 * @return string HTML (possibly unsafe, call `Sanitizer::removeSomeTags()` on the result)
+	 * @return-taint tainted
 	 */
 	public function getShortDesc( $file ) {
-		return self::getGeneralShortDesc( $file );
+		return self::getGeneralShortDesc( $file, $this->getLanguage() );
 	}
 
 	/**
 	 * Long description. Shown under image on image description page surrounded by ().
 	 *
+	 * Until MediaWiki 1.45, the return value was poorly documented, and some subclasses returned HTML
+	 * while others returned plain text. When overriding this method, you should return safe HTML,
+	 * e.g. using `Message::escaped()`. When calling this method, you should treat it as returning
+	 * unsafe HTML, and call `Sanitizer::removeSomeTags()` on the result.
+	 *
 	 * @stable to override
 	 *
 	 * @param File $file
-	 * @return string
+	 * @return string HTML (possibly unsafe, call `Sanitizer::removeSomeTags()` on the result)
+	 * @return-taint tainted
 	 */
 	public function getLongDesc( $file ) {
-		return self::getGeneralLongDesc( $file );
+		return self::getGeneralLongDesc( $file, $this->getLanguage() );
 	}
 
 	/**
 	 * Used instead of getShortDesc if there is no handler registered for file.
 	 *
 	 * @param File $file
-	 * @return string
+	 * @param Language $lang
+	 * @return string HTML
 	 */
-	public static function getGeneralShortDesc( $file ) {
-		global $wgLang;
-
-		return htmlspecialchars( $wgLang->formatSize( $file->getSize() ) );
+	public static function getGeneralShortDesc( $file, Language $lang ) {
+		return htmlspecialchars( $lang->formatSize( $file->getSize() ), ENT_QUOTES );
 	}
 
 	/**
 	 * Used instead of getLongDesc if there is no handler registered for file.
 	 *
 	 * @param File $file
-	 * @return string
+	 * @param Language $lang
+	 * @return string HTML
 	 */
-	public static function getGeneralLongDesc( $file ) {
-		return wfMessage( 'file-info' )->sizeParams( $file->getSize() )
-			->params( '<span class="mime-type">' . $file->getMimeType() . '</span>' )->parse();
+	public static function getGeneralLongDesc( $file, Language $lang ) {
+		return wfMessage( 'file-info' )
+			->sizeParams( $file->getSize() )
+			->params( '<span class="mime-type">' . $file->getMimeType() . '</span>' )
+			->inLanguage( $lang )
+			->parse();
 	}
 
 	/**
@@ -871,7 +926,7 @@ abstract class MediaHandler {
 		if ( round( $roundedUp * $boxHeight / $boxWidth ) > $maxHeight ) {
 			return (int)floor( $idealWidth );
 		}
-		return $roundedUp;
+		return (int)$roundedUp;
 	}
 
 	/**
@@ -880,7 +935,7 @@ abstract class MediaHandler {
 	 * @stable to override
 	 *
 	 * @param File $file
-	 * @return string Dimensions
+	 * @return string Dimensions (plain text)
 	 */
 	public function getDimensionsString( $file ) {
 		return '';
@@ -997,6 +1052,25 @@ abstract class MediaHandler {
 	 */
 	public function getRotation( $file ) {
 		return 0;
+	}
+
+	/**
+	 * On supporting image formats, determine if the image is mirrored
+	 *
+	 * This information is only useful when manipulating the original file;
+	 * the width and height we normally work with is logical, and will match
+	 * any produced output views.
+	 *
+	 * For files we don't know, we return ''.
+	 *
+	 * @stable to override
+	 *
+	 * @param File $file
+	 * @return string 'vertical' or 'horizontal' or ''
+	 * @since 1.46
+	 */
+	public function getMirrored( $file ): string {
+		return '';
 	}
 
 	/**
@@ -1217,3 +1291,6 @@ abstract class MediaHandler {
 		return false;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( MediaHandler::class, 'MediaHandler' );

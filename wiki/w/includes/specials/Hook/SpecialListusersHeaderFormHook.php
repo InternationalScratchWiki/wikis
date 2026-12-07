@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Specials\Hook;
 
-use MediaWiki\Pager\UsersPager;
+use MediaWiki\Specials\Pager\UsersPager;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -23,3 +23,6 @@ interface SpecialListusersHeaderFormHook {
 	 */
 	public function onSpecialListusersHeaderForm( $pager, &$out );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( SpecialListusersHeaderFormHook::class, 'MediaWiki\\Hook\\SpecialListusersHeaderFormHook' );

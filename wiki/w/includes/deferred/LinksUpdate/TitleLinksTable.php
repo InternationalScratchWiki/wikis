@@ -4,6 +4,7 @@ namespace MediaWiki\Deferred\LinksUpdate;
 
 use MediaWiki\Page\PageReferenceValue;
 use MediaWiki\Title\Title;
+use Wikimedia\Rdbms\IResultWrapper;
 
 /**
  * An abstract base class for tables that link to local titles.
@@ -19,6 +20,13 @@ abstract class TitleLinksTable extends LinksTable {
 	 * @return PageReferenceValue
 	 */
 	abstract protected function makePageReferenceValue( $linkId ): PageReferenceValue;
+
+	/**
+	 * Get the link target id (DB key) field name
+	 *
+	 * @return string
+	 */
+	abstract protected function getTargetIdField();
 
 	/**
 	 * Convert a link ID to a Title
@@ -57,23 +65,6 @@ abstract class TitleLinksTable extends LinksTable {
 	}
 
 	/**
-	 * Get a link set as an array of Title objects. This is memory-inefficient.
-	 *
-	 * @deprecated since 1.38, hard-deprecated since 1.43
-	 * @param int $setType
-	 * @return Title[]
-	 */
-	public function getTitleArray( $setType ) {
-		wfDeprecated( __METHOD__, '1.43' );
-		$linkIds = $this->getDeduplicatedLinkIds( $setType );
-		$titles = [];
-		foreach ( $linkIds as $linkId ) {
-			$titles[] = $this->makeTitle( $linkId );
-		}
-		return $titles;
-	}
-
-	/**
 	 * Get a link set as an iterator over PageReferenceValue objects.
 	 *
 	 * @param int $setType
@@ -85,5 +76,16 @@ abstract class TitleLinksTable extends LinksTable {
 		foreach ( $linkIds as $linkId ) {
 			yield $this->makePageReferenceValue( $linkId );
 		}
+	}
+
+	/** @inheritDoc */
+	protected function fetchExistingRows(): IResultWrapper {
+		return $this->getReplicaDB()->newSelectQueryBuilder()
+			->select( $this->getExistingFields() )
+			->from( $this->getTableName() )
+			->join( 'linktarget', null, [ $this->getTargetIdField() . '=lt_id' ] )
+			->where( $this->getFromConds() )
+			->caller( __METHOD__ )
+			->fetchResultSet();
 	}
 }

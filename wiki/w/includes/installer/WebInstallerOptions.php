@@ -1,27 +1,14 @@
 <?php
 
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Installer
  */
 
 namespace MediaWiki\Installer;
 
+use MediaWiki\Context\RequestContext;
 use MediaWiki\Html\Html;
 use MediaWiki\Specials\SpecialVersion;
 use Wikimedia\IPUtils;
@@ -103,7 +90,6 @@ class WebInstallerOptions extends WebInstallerPage {
 
 	/**
 	 * Wiki mode - user rights and copyright model.
-	 * @return void
 	 */
 	private function addModeOptions(): void {
 		$this->addHTML(
@@ -138,7 +124,6 @@ class WebInstallerOptions extends WebInstallerPage {
 
 	/**
 	 * User email options.
-	 * @return void
 	 */
 	private function addEmailOptions(): void {
 		$emailwrapperStyle = $this->getVar( 'wgEnableEmail' ) ? '' : 'display: none';
@@ -183,7 +168,6 @@ class WebInstallerOptions extends WebInstallerPage {
 
 	/**
 	 * Opt-in for bundled skins.
-	 * @return void
 	 */
 	private function addSkinOptions(): void {
 		$skins = $this->parent->findExtensions( 'skins' )->value;
@@ -230,10 +214,9 @@ class WebInstallerOptions extends WebInstallerPage {
 
 	/**
 	 * Opt-in for bundled extensions.
-	 * @return void
 	 */
 	private function addExtensionOptions(): void {
-		global $wgLang;
+		$lang = RequestContext::getMain()->getLanguage();
 
 		$extensions = $this->parent->findExtensions()->value;
 		'@phan-var array[] $extensions';
@@ -298,11 +281,11 @@ class WebInstallerOptions extends WebInstallerPage {
 							}
 						}
 
-						$text = wfMessage( 'config-extensions-requires' )
-							->rawParams( $ext, $wgLang->commaList( $links ) )
+						$text = wfMessage( 'config-extensions-requires', $ext )
+							->rawParams( $lang->commaList( $links ) )
 							->escaped();
 					} else {
-						$text = $ext;
+						$text = htmlspecialchars( $ext );
 					}
 					$extHtml .= $this->parent->getCheckBox( [
 						'var' => "ext-$ext",
@@ -317,7 +300,7 @@ class WebInstallerOptions extends WebInstallerPage {
 				$this->getFieldsetEnd();
 			$this->addHTML( $extHtml );
 			// Push the dependency map to the client side
-			$this->addHTML( Html::inlineScript(
+			$this->addHTML( $this->inlineScript(
 				'var extDependencyMap = ' . Html::encodeJsVar( $dependencyMap )
 			) );
 		}
@@ -325,7 +308,6 @@ class WebInstallerOptions extends WebInstallerPage {
 
 	/**
 	 * Image and file upload options.
-	 * @return void
 	 */
 	private function addFileOptions(): void {
 		// Having / in paths in Windows looks funny :)
@@ -367,7 +349,6 @@ class WebInstallerOptions extends WebInstallerPage {
 
 	/**
 	 * System administration related options.
-	 * @return void
 	 */
 	private function addAdvancedOptions(): void {
 		$caches = [ 'none' ];
@@ -421,7 +402,7 @@ class WebInstallerOptions extends WebInstallerPage {
 	 * @return string HTML
 	 */
 	private function makeScreenshotsLink( $name, $screenshots ) {
-		global $wgLang;
+		$lang = RequestContext::getMain()->getLanguage();
 		if ( count( $screenshots ) > 1 ) {
 			$links = [];
 			$counter = 1;
@@ -430,11 +411,11 @@ class WebInstallerOptions extends WebInstallerPage {
 				$links[] = Html::element(
 					'a',
 					[ 'href' => $shot, 'target' => '_blank' ],
-					$wgLang->formatNum( $counter++ )
+					$lang->formatNum( $counter++ )
 				);
 			}
-			return wfMessage( 'config-skins-screenshots' )
-				->rawParams( $name, $wgLang->commaList( $links ) )
+			return wfMessage( 'config-skins-screenshots', $name )
+				->rawParams( $lang->commaList( $links ) )
 				->escaped();
 		} else {
 			$link = Html::element(

@@ -1,26 +1,15 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-use MediaWiki\Cache\CacheKeyHelper;
+namespace MediaWiki\JobQueue\Jobs;
+
+use MediaWiki\JobQueue\Job;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\CacheKeyHelper;
 use MediaWiki\Page\PageReference;
 use MediaWiki\Page\WikiPageFactory;
 use MediaWiki\Parser\MagicWordFactory;
@@ -209,11 +198,6 @@ class DoubleRedirectJob extends Job {
 			return false;
 		}
 
-		// Save it
-		// phpcs:ignore MediaWiki.Usage.DeprecatedGlobalVariables.Deprecated$wgUser
-		global $wgUser;
-		$oldUser = $wgUser;
-		$wgUser = $user;
 		$article = $this->wikiPageFactory->newFromTitle( $this->title );
 
 		// Messages: double-redirect-fixed-move, double-redirect-fixed-maintenance
@@ -223,7 +207,6 @@ class DoubleRedirectJob extends Job {
 		// Avoid RC flood, and use minor to avoid email notifs
 		$flags = EDIT_UPDATE | EDIT_SUPPRESS_RC | EDIT_INTERNAL | EDIT_MINOR;
 		$article->doUserEditContent( $newContent, $user, $reason, $flags );
-		$wgUser = $oldUser;
 
 		return true;
 	}
@@ -302,3 +285,6 @@ class DoubleRedirectJob extends Job {
 		return self::$user;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( DoubleRedirectJob::class, 'DoubleRedirectJob' );

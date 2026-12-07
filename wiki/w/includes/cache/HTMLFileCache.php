@@ -2,32 +2,21 @@
 /**
  * Page view caching in the file system.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Cache
  */
 
-use MediaWiki\Cache\CacheKeyHelper;
-use MediaWiki\Cache\FileCacheBase;
+namespace MediaWiki\Cache;
+
+use InvalidArgumentException;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\CacheKeyHelper;
 use MediaWiki\Page\PageIdentity;
+use Wikimedia\Http\HttpHeader;
 
 /**
  * Page view caching in the file system.
@@ -153,12 +142,12 @@ class HTMLFileCache extends FileCacheBase {
 		}
 
 		$context->getOutput()->sendCacheControl();
-		header( "Content-Type: {$this->options->get( MainConfigNames::MimeType )}; charset=UTF-8" );
-		header( 'Content-Language: ' .
+		HttpHeader::send( "Content-Type: {$this->options->get( MainConfigNames::MimeType )}; charset=UTF-8" );
+		HttpHeader::send( 'Content-Language: ' .
 			MediaWikiServices::getInstance()->getContentLanguage()->getHtmlCode() );
 		if ( $this->useGzip() ) {
 			if ( wfClientAcceptsGzip() ) {
-				header( 'Content-Encoding: gzip' );
+				HttpHeader::send( 'Content-Encoding: gzip' );
 				readfile( $filename );
 			} else {
 				/* Send uncompressed */
@@ -210,7 +199,7 @@ class HTMLFileCache extends FileCacheBase {
 		// gzip output to buffer as needed and set headers...
 		// @todo Ugly wfClientAcceptsGzip() function - use context!
 		if ( $this->useGzip() && wfClientAcceptsGzip() ) {
-			header( 'Content-Encoding: gzip' );
+			HttpHeader::send( 'Content-Encoding: gzip' );
 
 			return $compressed;
 		}
@@ -238,3 +227,6 @@ class HTMLFileCache extends FileCacheBase {
 		return true;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( HTMLFileCache::class, 'HTMLFileCache' );

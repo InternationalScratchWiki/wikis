@@ -3,24 +3,24 @@
 namespace MediaWiki\Watchlist;
 
 use DateInterval;
-use JobQueueGroup;
+use InvalidArgumentException;
 use LogicException;
-use MapCacheLRU;
-use MediaWiki\Cache\LinkBatchFactory;
 use MediaWiki\Config\ServiceOptions;
 use MediaWiki\Deferred\DeferredUpdates;
-use MediaWiki\Linker\LinkTarget;
+use MediaWiki\JobQueue\JobQueueGroup;
+use MediaWiki\JobQueue\JobSpecification;
 use MediaWiki\MainConfigNames;
-use MediaWiki\Page\PageIdentity;
+use MediaWiki\Page\LinkBatchFactory;
+use MediaWiki\Page\PageReference;
+use MediaWiki\Page\PageReferenceValue;
 use MediaWiki\Revision\RevisionLookup;
 use MediaWiki\Title\NamespaceInfo;
-use MediaWiki\Title\TitleValue;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\Utils\MWTimestamp;
 use stdClass;
-use Wikimedia\Assert\Assert;
 use Wikimedia\ObjectCache\BagOStuff;
 use Wikimedia\ObjectCache\HashBagOStuff;
+use Wikimedia\ObjectCache\MapCacheLRU;
 use Wikimedia\ParamValidator\TypeDef\ExpiryDef;
 use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\Rdbms\ILBFactory;
@@ -29,7 +29,8 @@ use Wikimedia\Rdbms\IResultWrapper;
 use Wikimedia\Rdbms\ReadOnlyMode;
 use Wikimedia\Rdbms\SelectQueryBuilder;
 use Wikimedia\ScopedCallback;
-use Wikimedia\Stats\StatsFactory;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Storage layer class for WatchedItems.
@@ -49,6 +50,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 		MainConfigNames::WatchlistExpiry,
 		MainConfigNames::WatchlistExpiryMaxDuration,
 		MainConfigNames::WatchlistPurgeRate,
+		MainConfigNames::EnableWatchlistLabels,
 	];
 
 	/**
@@ -115,13 +117,15 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	 */
 	private $expiryEnabled;
 
+	private bool $labelsEnabled;
+
 	/**
 	 * @var LinkBatchFactory
 	 */
 	private $linkBatchFactory;
 
-	/** @var StatsFactory */
-	private $statsFactory;
+	/** @var WatchlistLabelStore */
+	private $labelStore;
 
 	/**
 	 * @var string|null Maximum configured relative expiry.
@@ -131,18 +135,6 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	/** @var float corresponds to $wgWatchlistPurgeRate value */
 	private $watchlistPurgeRate;
 
-	/**
-	 * @param ServiceOptions $options
-	 * @param ILBFactory $lbFactory
-	 * @param JobQueueGroup $queueGroup
-	 * @param BagOStuff $stash
-	 * @param HashBagOStuff $cache
-	 * @param ReadOnlyMode $readOnlyMode
-	 * @param NamespaceInfo $nsInfo
-	 * @param RevisionLookup $revisionLookup
-	 * @param LinkBatchFactory $linkBatchFactory
-	 * @param StatsFactory $statsFactory
-	 */
 	public function __construct(
 		ServiceOptions $options,
 		ILBFactory $lbFactory,
@@ -153,13 +145,15 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 		NamespaceInfo $nsInfo,
 		RevisionLookup $revisionLookup,
 		LinkBatchFactory $linkBatchFactory,
-		StatsFactory $statsFactory
+		WatchlistLabelStore $labelStore,
 	) {
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
 		$this->updateRowsPerQuery = $options->get( MainConfigNames::UpdateRowsPerQuery );
 		$this->expiryEnabled = $options->get( MainConfigNames::WatchlistExpiry );
 		$this->maxExpiryDuration = $options->get( MainConfigNames::WatchlistExpiryMaxDuration );
 		$this->watchlistPurgeRate = $options->get( MainConfigNames::WatchlistPurgeRate );
+		$this->labelsEnabled = $options->get( MainConfigNames::EnableWatchlistLabels );
+		$this->labelStore = $labelStore;
 
 		$this->lbFactory = $lbFactory;
 		$this->queueGroup = $queueGroup;
@@ -167,11 +161,10 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 		$this->cache = $cache;
 		$this->readOnlyMode = $readOnlyMode;
 		$this->deferredUpdatesAddCallableUpdateCallback =
-			[ DeferredUpdates::class, 'addCallableUpdate' ];
+			DeferredUpdates::addCallableUpdate( ... );
 		$this->nsInfo = $nsInfo;
 		$this->revisionLookup = $revisionLookup;
 		$this->linkBatchFactory = $linkBatchFactory;
-		$this->statsFactory = $statsFactory;
 
 		$this->latestUpdateCache = new HashBagOStuff( [ 'maxKeys' => 3 ] );
 	}
@@ -182,11 +175,10 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	 *
 	 * @param callable $callback
 	 *
-	 * @see DeferredUpdates::addCallableUpdate for callback signiture
-	 *
-	 * @return ScopedCallback to reset the overridden value
+	 * @see DeferredUpdates::addCallableUpdate for callback signature
 	 */
-	public function overrideDeferredUpdatesAddCallableUpdateCallback( callable $callback ) {
+	#[\NoDiscard]
+	public function overrideDeferredUpdatesAddCallableUpdateCallback( callable $callback ): ScopedCallback {
 		if ( !defined( 'MW_PHPUNIT_TEST' ) ) {
 			throw new LogicException(
 				'Cannot override DeferredUpdates::addCallableUpdate callback in operation.'
@@ -201,10 +193,10 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 	/**
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target
+	 * @param PageReference $target
 	 * @return string
 	 */
-	private function getCacheKey( UserIdentity $user, $target ): string {
+	private function getCacheKey( UserIdentity $user, PageReference $target ): string {
 		return $this->cache->makeKey(
 			(string)$target->getNamespace(),
 			$target->getDBkey(),
@@ -212,67 +204,31 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 		);
 	}
 
-	/**
-	 * @param WatchedItem $item
-	 */
-	private function cache( WatchedItem $item ) {
-		$user = $item->getUserIdentity();
-		$target = $item->getTarget();
+	private function cache( UserIdentity $user, PageReference $target, ?WatchedItem $item ) {
 		$key = $this->getCacheKey( $user, $target );
 		$this->cache->set( $key, $item );
 		$this->cacheIndex[$target->getNamespace()][$target->getDBkey()][$user->getId()] = $key;
-		$this->statsFactory->getCounter( 'WatchedItemStore_cache_total' )
-			->copyToStatsdAt( 'WatchedItemStore.cache' )
-			->increment();
 	}
 
-	/**
-	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target
-	 */
-	private function uncache( UserIdentity $user, $target ) {
+	private function uncache( UserIdentity $user, PageReference $target ) {
 		$this->cache->delete( $this->getCacheKey( $user, $target ) );
 		unset( $this->cacheIndex[$target->getNamespace()][$target->getDBkey()][$user->getId()] );
-		$this->statsFactory->getCounter( 'WatchedItemStore_uncache_total' )
-			->copyToStatsdAt( 'WatchedItemStore.uncache' )
-			->increment();
 	}
 
-	/**
-	 * @param LinkTarget|PageIdentity $target
-	 */
-	private function uncacheLinkTarget( $target ) {
-		$this->statsFactory->getCounter( 'WatchedItemStore_uncacheLinkTarget_total' )
-			->copyToStatsdAt( 'WatchedItemStore.uncacheLinkTarget' )
-			->increment();
+	private function uncacheTitle( PageReference $target ) {
 		if ( !isset( $this->cacheIndex[$target->getNamespace()][$target->getDBkey()] ) ) {
 			return;
 		}
 
-		$uncacheLinkTargetItemsTotal = $this->statsFactory
-			->getCounter( 'WatchedItemStore_uncacheLinkTarget_items_total' )
-			->copyToStatsdAt( 'WatchedItemStore.uncacheLinkTarget.items' );
-
 		foreach ( $this->cacheIndex[$target->getNamespace()][$target->getDBkey()] as $key ) {
-			$uncacheLinkTargetItemsTotal->increment();
 			$this->cache->delete( $key );
 		}
 	}
 
-	/**
-	 * @param UserIdentity $user
-	 */
 	private function uncacheUser( UserIdentity $user ) {
-		$this->statsFactory->getCounter( 'WatchedItemStore_uncacheUser_total' )
-			->copyToStatsdAt( 'WatchedItemStore.uncacheUser' )
-			->increment();
-		$uncacheUserItemsTotal = $this->statsFactory->getCounter( 'WatchedItemStore_uncacheUser_items_total' )
-			->copyToStatsdAt( 'WatchedItemStore.uncacheUser.items' );
-
 		foreach ( $this->cacheIndex as $dbKeyArray ) {
 			foreach ( $dbKeyArray as $userArray ) {
 				if ( isset( $userArray[$user->getId()] ) ) {
-					$uncacheUserItemsTotal->increment();
 					$this->cache->delete( $userArray[$user->getId()] );
 				}
 			}
@@ -285,11 +241,11 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 	/**
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target
+	 * @param PageReference $target
 	 *
-	 * @return WatchedItem|false
+	 * @return WatchedItem|null|false
 	 */
-	private function getCached( UserIdentity $user, $target ) {
+	private function getCached( UserIdentity $user, PageReference $target ) {
 		return $this->cache->get( $this->getCacheKey( $user, $target ) );
 	}
 
@@ -311,6 +267,25 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	}
 
 	/**
+	 * Add wlm_label_summary to a watchlist table query, giving a list of label IDs
+	 *
+	 * @param SelectQueryBuilder $queryBuilder
+	 * @param IReadableDatabase $db
+	 */
+	private function addLabelSummaryField(
+		SelectQueryBuilder $queryBuilder,
+		IReadableDatabase $db
+	) {
+		$subquery = $db->newSelectQueryBuilder()
+			->select( 'wlm_label' )
+			->distinct()
+			->from( 'watchlist_label_member' )
+			->where( [ 'wlm_item=wl_id' ] )
+			->buildGroupConcatField( ',' );
+		$queryBuilder->fields( [ 'wlm_label_summary' => $subquery ] );
+	}
+
+	/**
 	 * Deletes ALL watched items for the given user when under
 	 * $updateRowsPerQuery entries exist.
 	 *
@@ -327,51 +302,44 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 		$dbw = $this->lbFactory->getPrimaryDatabase();
 
-		if ( $this->expiryEnabled ) {
-			$ticket = $this->lbFactory->getEmptyTransactionTicket( __METHOD__ );
-			// First fetch the wl_ids.
-			$wlIds = $dbw->newSelectQueryBuilder()
-				->select( 'wl_id' )
-				->from( 'watchlist' )
-				->where( [ 'wl_user' => $user->getId() ] )
-				->caller( __METHOD__ )
-				->fetchFieldValues();
-			if ( $wlIds ) {
-				// Delete rows from both the watchlist and watchlist_expiry tables.
-				$dbw->newDeleteQueryBuilder()
-					->deleteFrom( 'watchlist' )
-					->where( [ 'wl_id' => $wlIds ] )
-					->caller( __METHOD__ )->execute();
+		$ticket = $this->lbFactory->getEmptyTransactionTicket( __METHOD__ );
+		// First fetch the wl_ids.
+		$wlIds = $dbw->newSelectQueryBuilder()
+			->select( 'wl_id' )
+			->from( 'watchlist' )
+			->where( [ 'wl_user' => $user->getId() ] )
+			->caller( __METHOD__ )
+			->fetchFieldValues();
+		if ( $wlIds ) {
+			// Delete rows from both the watchlist and watchlist_expiry tables.
+			$dbw->newDeleteQueryBuilder()
+				->deleteFrom( 'watchlist' )
+				->where( [ 'wl_id' => $wlIds ] )
+				->caller( __METHOD__ )->execute();
 
+			if ( $this->expiryEnabled ) {
 				$dbw->newDeleteQueryBuilder()
 					->deleteFrom( 'watchlist_expiry' )
 					->where( [ 'we_item' => $wlIds ] )
 					->caller( __METHOD__ )->execute();
 			}
-			$this->lbFactory->commitAndWaitForReplication( __METHOD__, $ticket );
-		} else {
-			$dbw->newDeleteQueryBuilder()
-				->deleteFrom( 'watchlist' )
-				->where( [ 'wl_user' => $user->getId() ] )
-				->caller( __METHOD__ )->execute();
+			if ( $this->labelsEnabled ) {
+				$dbw->newDeleteQueryBuilder()
+					->deleteFrom( 'watchlist_label_member' )
+					->where( [ 'wlm_item' => $wlIds ] )
+					->caller( __METHOD__ )->execute();
+			}
 		}
-
+		$this->lbFactory->commitAndWaitForReplication( __METHOD__, $ticket );
 		$this->uncacheAllItemsForUser( $user );
 
 		return true;
 	}
 
-	/**
-	 * @param UserIdentity $user
-	 * @return bool
-	 */
 	public function mustClearWatchedItemsUsingJobQueue( UserIdentity $user ): bool {
 		return $this->countWatchedItems( $user ) > $this->updateRowsPerQuery;
 	}
 
-	/**
-	 * @param UserIdentity $user
-	 */
 	private function uncacheAllItemsForUser( UserIdentity $user ) {
 		$userId = $user->getId();
 		foreach ( $this->cacheIndex as $ns => $dbKeyIndex ) {
@@ -420,7 +388,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 		$max = mt_getrandmax();
 		if ( mt_rand( 0, $max ) < $max * $this->watchlistPurgeRate ) {
 			// The higher the watchlist purge rate, the more likely we are to enqueue a job.
-			$this->queueGroup->lazyPush( new WatchlistExpiryJob() );
+			$this->queueGroup->lazyPush( new JobSpecification( 'watchlistExpiry', [] ) );
 		}
 	}
 
@@ -456,10 +424,10 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 	/**
 	 * @since 1.27
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 * @return int
 	 */
-	public function countWatchers( $target ): int {
+	public function countWatchers( PageReference $target ): int {
 		$dbr = $this->lbFactory->getReplicaDatabase();
 		$queryBuilder = $dbr->newSelectQueryBuilder()
 			->select( 'COUNT(*)' )
@@ -477,11 +445,11 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 	/**
 	 * @since 1.27
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 * @param string|int $threshold
 	 * @return int
 	 */
-	public function countVisitingWatchers( $target, $threshold ): int {
+	public function countVisitingWatchers( PageReference $target, $threshold ): int {
 		$dbr = $this->lbFactory->getReplicaDatabase();
 		$queryBuilder = $dbr->newSelectQueryBuilder()
 			->select( 'COUNT(*)' )
@@ -501,7 +469,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 	/**
 	 * @param UserIdentity $user
-	 * @param LinkTarget[]|PageIdentity[] $titles deprecated passing LinkTarget[] since 1.36
+	 * @param PageReference[] $titles
 	 * @return bool
 	 */
 	public function removeWatchBatchForUser( UserIdentity $user, array $titles ): bool {
@@ -512,7 +480,6 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 			return true;
 		}
 
-		$rows = $this->getTitleDbKeysGroupedByNamespace( $titles );
 		$this->uncacheTitlesForUser( $user, $titles );
 
 		$dbw = $this->lbFactory->getPrimaryDatabase();
@@ -520,44 +487,30 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 			$this->lbFactory->getEmptyTransactionTicket( __METHOD__ ) : null;
 		$affectedRows = 0;
 
-		// Batch delete items per namespace.
-		foreach ( $rows as $namespace => $namespaceTitles ) {
-			$rowBatches = array_chunk( $namespaceTitles, $this->updateRowsPerQuery );
-			foreach ( $rowBatches as $toDelete ) {
-				// First fetch the wl_ids.
-				$wlIds = $dbw->newSelectQueryBuilder()
-					->select( 'wl_id' )
-					->from( 'watchlist' )
-					->where(
-						[
-							'wl_user' => $user->getId(),
-							'wl_namespace' => $namespace,
-							'wl_title' => $toDelete
-						]
-					)
-					->caller( __METHOD__ )
-					->fetchFieldValues();
+		$wlIds = $this->loadIdsForTargets( $dbw, $user, $titles );
+		foreach ( $this->batch( $wlIds ) as $ids ) {
+			// Delete rows from the watchlist and associated tables.
+			$dbw->newDeleteQueryBuilder()
+				->deleteFrom( 'watchlist' )
+				->where( [ 'wl_id' => $ids ] )
+				->caller( __METHOD__ )->execute();
+			$affectedRows += $dbw->affectedRows();
 
-				if ( $wlIds ) {
-					// Delete rows from both the watchlist and watchlist_expiry tables.
-					$dbw->newDeleteQueryBuilder()
-						->deleteFrom( 'watchlist' )
-						->where( [ 'wl_id' => $wlIds ] )
-						->caller( __METHOD__ )->execute();
-					$affectedRows += $dbw->affectedRows();
+			if ( $this->expiryEnabled ) {
+				$dbw->newDeleteQueryBuilder()
+					->deleteFrom( 'watchlist_expiry' )
+					->where( [ 'we_item' => $ids ] )
+					->caller( __METHOD__ )->execute();
+			}
+			if ( $this->labelsEnabled ) {
+				$dbw->newDeleteQueryBuilder()
+					->deleteFrom( 'watchlist_label_member' )
+					->where( [ 'wlm_item' => $ids ] )
+					->caller( __METHOD__ )->execute();
+			}
 
-					if ( $this->expiryEnabled ) {
-						$dbw->newDeleteQueryBuilder()
-							->deleteFrom( 'watchlist_expiry' )
-							->where( [ 'we_item' => $wlIds ] )
-							->caller( __METHOD__ )->execute();
-						$affectedRows += $dbw->affectedRows();
-					}
-				}
-
-				if ( $ticket ) {
-					$this->lbFactory->commitAndWaitForReplication( __METHOD__, $ticket );
-				}
+			if ( $ticket ) {
+				$this->lbFactory->commitAndWaitForReplication( __METHOD__, $ticket );
 			}
 		}
 
@@ -566,19 +519,13 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 	/**
 	 * @since 1.27
-	 * @param LinkTarget[]|PageIdentity[] $targets deprecated passing LinkTarget[] since 1.36
+	 * @param PageReference[] $targets
 	 * @param array $options Supported options are:
 	 *  - 'minimumWatchers': filter for pages that have at least a minimum number of watchers
 	 * @return array
 	 */
 	public function countWatchersMultiple( array $targets, array $options = [] ): array {
-		$linkTargets = array_map( static function ( $target ) {
-			if ( !$target instanceof LinkTarget ) {
-				return new TitleValue( $target->getNamespace(), $target->getDBkey() );
-			}
-			return $target;
-		}, $targets );
-		$lb = $this->linkBatchFactory->newLinkBatch( $linkTargets );
+		$lb = $this->linkBatchFactory->newLinkBatch( $targets );
 		$dbr = $this->lbFactory->getReplicaDatabase();
 		$queryBuilder = $dbr->newSelectQueryBuilder();
 		$queryBuilder
@@ -610,8 +557,8 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 	/**
 	 * @since 1.27
-	 * @param array $targetsWithVisitThresholds array of LinkTarget[]|PageIdentity[] (not type
-	 *        hinted since it annoys phan) - deprecated passing LinkTarget[] since 1.36
+	 * @param array $targetsWithVisitThresholds array of pairs (PageReference,
+	 *               last visit threshold)
 	 * @param int|null $minimumWatchers
 	 * @return int[][] two dimensional array, first is namespace, second is database key,
 	 *                 value is the number of watchers
@@ -641,7 +588,6 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 		$watcherCounts = [];
 		foreach ( $targetsWithVisitThresholds as [ $target ] ) {
-			/** @var LinkTarget|PageIdentity $target */
 			$watcherCounts[$target->getNamespace()][$target->getDBkey()] = 0;
 		}
 
@@ -656,8 +602,8 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	 * Generates condition for the query used in a batch count visiting watchers.
 	 *
 	 * @param IReadableDatabase $db
-	 * @param array $targetsWithVisitThresholds array of pairs (LinkTarget|PageIdentity,
-	 *              last visit threshold) - deprecated passing LinkTarget since 1.36
+	 * @param array $targetsWithVisitThresholds array of pairs (PageReference,
+	 *              last visit threshold)
 	 * @return string
 	 */
 	private function getVisitingWatchersCondition(
@@ -671,7 +617,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 				$missingTargets[] = $target;
 				continue;
 			}
-			/** @var LinkTarget|PageIdentity $target */
+			/** @var PageReference $target */
 			$namespaceConds[$target->getNamespace()][] = $db->expr( 'wl_title', '=', $target->getDBkey() )
 				->andExpr(
 					$db->expr( 'wl_notificationtimestamp', '>=', $db->timestamp( $threshold ) )
@@ -698,36 +644,28 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	/**
 	 * @since 1.27
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 * @return WatchedItem|false
 	 */
-	public function getWatchedItem( UserIdentity $user, $target ) {
+	public function getWatchedItem( UserIdentity $user, PageReference $target ) {
 		if ( !$user->isRegistered() ) {
 			return false;
 		}
 
 		$cached = $this->getCached( $user, $target );
-		if ( $cached && !$cached->isExpired() ) {
-			$this->statsFactory->getCounter( 'WatchedItemStore_getWatchedItem_accesses_total' )
-				->setLabel( 'status', 'hit' )
-				->copyToStatsdAt( 'WatchedItemStore.getWatchedItem.cached' )
-				->increment();
-			return $cached;
+		if ( $cached !== false ) {
+			return $cached && !$cached->isExpired() ? $cached : false;
 		}
-		$this->statsFactory->getCounter( 'WatchedItemStore_getWatchedItem_accesses_total' )
-			->setLabel( 'status', 'miss' )
-			->copyToStatsdAt( 'WatchedItemStore.getWatchedItem.load' )
-			->increment();
 		return $this->loadWatchedItem( $user, $target );
 	}
 
 	/**
 	 * @since 1.27
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 * @return WatchedItem|false
 	 */
-	public function loadWatchedItem( UserIdentity $user, $target ) {
+	public function loadWatchedItem( UserIdentity $user, PageReference $target ) {
 		$item = $this->loadWatchedItemsBatch( $user, [ $target ] );
 		return $item ? $item[0] : false;
 	}
@@ -735,36 +673,41 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	/**
 	 * @since 1.36
 	 * @param UserIdentity $user
-	 * @param LinkTarget[]|PageIdentity[] $targets deprecated passing LinkTarget[] since 1.36
-	 * @return WatchedItem[]|false
+	 * @param PageReference[] $targets
+	 * @return WatchedItem[]
 	 */
 	public function loadWatchedItemsBatch( UserIdentity $user, array $targets ) {
 		// Only registered user can have a watchlist
 		if ( !$user->isRegistered() ) {
-			return false;
+			return [];
 		}
 
 		$dbr = $this->lbFactory->getReplicaDatabase();
 
-		$rows = $this->fetchWatchedItems(
+		$rows = $this->fetchWatchedItemRows(
 			$dbr,
 			$user,
-			[ 'wl_namespace', 'wl_title', 'wl_notificationtimestamp' ],
+			$targets,
 			[],
-			$targets
 		);
 
-		if ( !$rows ) {
-			return false;
+		if ( $this->labelsEnabled && $rows->numRows() ) {
+			$labels = $this->labelStore->loadAllForUser( $user );
+		} else {
+			$labels = [];
 		}
 
 		$items = [];
+		$targetMap = [];
 		foreach ( $rows as $row ) {
-			// TODO: convert to PageIdentity
-			$target = new TitleValue( (int)$row->wl_namespace, $row->wl_title );
-			$item = $this->getWatchedItemFromRow( $user, $target, $row );
-			$this->cache( $item );
+			$item = $this->getWatchedItemFromRow( $user, $row, $labels );
 			$items[] = $item;
+			$target = $item->getTarget();
+			$targetMap[$target->getNamespace()][$target->getDBkey()] = $item;
+		}
+
+		foreach ( $targets as $target ) {
+			$this->cache( $user, $target, $targetMap[$target->getNamespace()][$target->getDBkey()] ?? null );
 		}
 
 		return $items;
@@ -774,79 +717,100 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	 * @since 1.27
 	 * @param UserIdentity $user
 	 * @param array $options Supported options are:
-	 *  - 'forWrite': whether to use the primary database instead of a replica
-	 *  - 'sort': how to sort the titles, either SORT_ASC or SORT_DESC
-	 *  - 'sortByExpiry': whether to also sort results by expiration, with temporarily watched titles
-	 *                    above titles watched indefinitely and titles expiring soonest at the top
+	 *  - 'forWrite': bool optional whether to use the primary database instead of a replica (defaults to false)
+	 *  - 'sort': string optional self::SORT_ASC or self:SORT_DESC (defaults to self::SORT_ASC)
+	 *  - 'offsetConds': optional array SQL conditions that the watched items must match
+	 *  - 'namespaces': array
+	 *  - 'limit': int max number of watched items to return
 	 * @return WatchedItem[]
 	 */
 	public function getWatchedItemsForUser( UserIdentity $user, array $options = [] ): array {
-		$options += [ 'forWrite' => false ];
-		$vars = [ 'wl_namespace', 'wl_title', 'wl_notificationtimestamp' ];
-		$orderBy = [];
+		$options += [ 'forWrite' => false, 'sort' => self::SORT_ASC ];
 		if ( $options['forWrite'] ) {
 			$db = $this->lbFactory->getPrimaryDatabase();
 		} else {
 			$db = $this->lbFactory->getReplicaDatabase();
 		}
-		if ( array_key_exists( 'sort', $options ) ) {
-			Assert::parameter(
-				( in_array( $options['sort'], [ self::SORT_ASC, self::SORT_DESC ] ) ),
-				'$options[\'sort\']',
-				'must be SORT_ASC or SORT_DESC'
-			);
-			$orderBy[] = "wl_namespace {$options['sort']}";
-			if ( $this->expiryEnabled
-				&& array_key_exists( 'sortByExpiry', $options )
-				&& $options['sortByExpiry']
-			) {
-				// Add `wl_has_expiry` column to allow sorting by watched titles that have an expiration date first.
-				$vars['wl_has_expiry'] = $db->conditional( 'we_expiry IS NULL', '0', '1' );
-				// Display temporarily watched titles first.
-				// Order by expiration date, with the titles that will expire soonest at the top.
-				$orderBy[] = "wl_has_expiry DESC";
-				$orderBy[] = "we_expiry ASC";
-			}
 
-			$orderBy[] = "wl_title {$options['sort']}";
+		if ( $options['sort'] == self::SORT_ASC ) {
+			$orderBy = [ 'wl_namespace', 'wl_title' ];
+		} else {
+			$orderBy = [ 'wl_namespace DESC', 'wl_title DESC' ];
 		}
+		return $this->fetchWatchedItems( $db, $user, $options, $orderBy );
+	}
 
-		$res = $this->fetchWatchedItems(
-			$db,
-			$user,
-			$vars,
-			$orderBy
-		);
+	/**
+	 * @param IDatabase $db
+	 * @param UserIdentity $user
+	 * @param array $options Supported options are:
+	 *  - 'offsetConds': array SQL conditions that the watched items must match
+	 *  - 'limit': int max number of watched items to return
+	 *  - 'namespaces': array
+	 * @param array $orderBy SQL order by
+	 * @param array $extraConditions SQL conditions
+	 * @return WatchedItem[]
+	 */
+	private function fetchWatchedItems(
+		IDatabase $db, UserIdentity $user, array $options, array $orderBy, array $extraConditions = []
+	): array {
+		$fetchOptions = [];
+		$fetchOptions['orderBy'] = $orderBy;
+		if ( isset( $options['limit'] ) ) {
+			$fetchOptions['limit'] = $options['limit'];
+		}
+		if ( isset( $options['offsetConds'] ) ) {
+			$offsetConds = is_array( $options['offsetConds'] )
+				? $options['offsetConds'] :
+				[ $options['offsetConds'] ];
+			$extraConditions = array_merge( $extraConditions, $offsetConds );
+		}
+		if ( isset( $options['namespaces'] ) ) {
+			$extraConditions['wl_namespace'] = $options['namespaces'];
+		}
+		$fetchOptions['extraConds'] = $extraConditions;
+		$res = $this->fetchWatchedItemRows( $db, $user, null, $fetchOptions );
+
+		// Load label names
+		if ( $this->labelsEnabled && $res->numRows() ) {
+			$labels = $this->labelStore->loadAllForUser( $user );
+		} else {
+			$labels = [];
+		}
 
 		$watchedItems = [];
 		foreach ( $res as $row ) {
-			// TODO: convert to PageIdentity
-			$target = new TitleValue( (int)$row->wl_namespace, $row->wl_title );
-			// @todo: Should we add these to the process cache?
-			$watchedItems[] = $this->getWatchedItemFromRow( $user, $target, $row );
+			$watchedItems[] = $this->getWatchedItemFromRow( $user, $row, $labels );
 		}
-
 		return $watchedItems;
 	}
 
 	/**
 	 * Construct a new WatchedItem given a row from watchlist/watchlist_expiry.
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
 	 * @param \stdClass $row
+	 * @param WatchlistLabel[] $labelsForUser Labels for this user indexed by ID
 	 * @return WatchedItem
 	 */
 	private function getWatchedItemFromRow(
 		UserIdentity $user,
-		$target,
-		stdClass $row
+		stdClass $row,
+		array $labelsForUser
 	): WatchedItem {
+		$target = PageReferenceValue::localReference( (int)$row->wl_namespace, $row->wl_title );
+		if ( ( $row->wlm_label_summary ?? '' ) !== '' ) {
+			$labelIds = explode( ',', $row->wlm_label_summary );
+			$labels = array_intersect_key( $labelsForUser, array_fill_keys( $labelIds, true ) );
+		} else {
+			$labels = [];
+		}
 		return new WatchedItem(
 			$user,
 			$target,
 			$this->getLatestNotificationTimestamp(
 				$row->wl_notificationtimestamp, $user, $target ),
-			wfTimestampOrNull( TS_ISO_8601, $row->we_expiry ?? null )
+			wfTimestampOrNull( TS::ISO_8601, $row->we_expiry ?? null ),
+			array_values( $labels )
 		);
 	}
 
@@ -857,68 +821,56 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	 *
 	 * @param IReadableDatabase $db
 	 * @param UserIdentity $user
-	 * @param array $vars we_expiry is added when $wgWatchlistExpiry is enabled.
-	 * @param array $orderBy array of columns
-	 * @param LinkTarget|LinkTarget[]|PageIdentity|PageIdentity[]|null $target null if selecting all
-	 *        watched items - deprecated passing LinkTarget or LinkTarget[] since 1.36
-	 * @return IResultWrapper|\stdClass|false
+	 * @param PageReference[]|null $target null if selecting all watched items
+	 * @param array $options Supported options are:
+	 *  - 'orderBy': an array of SQL `order by` strings
+	 *  - 'extraConds': an array of SQL condition strings
+	 *  - 'limit': integer value for use in an SQL `limit`
+	 * @return IResultWrapper
 	 */
-	private function fetchWatchedItems(
+	private function fetchWatchedItemRows(
 		IReadableDatabase $db,
 		UserIdentity $user,
-		array $vars,
-		array $orderBy = [],
-		$target = null
+		$target = null,
+		array $options = [],
 	) {
-		$dbMethod = 'select';
+		$fieldNames = [ 'wl_namespace', 'wl_title', 'wl_notificationtimestamp' ];
+		if ( $this->expiryEnabled ) {
+			$fieldNames[] = 'we_expiry';
+		}
 		$queryBuilder = $db->newSelectQueryBuilder()
-			->select( $vars )
+			->select( $fieldNames )
 			->from( 'watchlist' )
 			->where( [ 'wl_user' => $user->getId() ] )
 			->caller( __METHOD__ );
 		if ( $target ) {
-			if ( $target instanceof LinkTarget || $target instanceof PageIdentity ) {
-				$queryBuilder->where( [
-					'wl_namespace' => $target->getNamespace(),
-					'wl_title' => $target->getDBkey(),
-				] );
-				$dbMethod = 'selectRow';
-			} else {
-				$titleConds = [];
-				foreach ( $target as $linkTarget ) {
-					$titleConds[] = $db->makeList(
-						[
-							'wl_namespace' => $linkTarget->getNamespace(),
-							'wl_title' => $linkTarget->getDBkey(),
-						],
-						$db::LIST_AND
-					);
-				}
-				$queryBuilder->where( $db->makeList( $titleConds, $db::LIST_OR ) );
-			}
+			$queryBuilder->where( $this->getTargetsCond( $target ) );
 		}
-
 		$this->modifyQueryBuilderForExpiry( $queryBuilder, $db );
-		if ( $this->expiryEnabled ) {
-			$queryBuilder->field( 'we_expiry' );
-		}
-		if ( $orderBy ) {
-			$queryBuilder->orderBy( $orderBy );
+		if ( $this->labelsEnabled ) {
+			$this->addLabelSummaryField( $queryBuilder, $db );
 		}
 
-		if ( $dbMethod == 'selectRow' ) {
-			return $queryBuilder->fetchRow();
+		if ( array_key_exists( 'orderBy', $options ) && is_array( $options['orderBy'] ) ) {
+			$queryBuilder->orderBy( $options['orderBy'] );
 		}
+		if ( array_key_exists( 'extraConds', $options ) && is_array( $options['extraConds'] ) ) {
+			$queryBuilder->where( $options['extraConds'] );
+		}
+		if ( array_key_exists( 'limit', $options ) && ( intval( $options['limit'] ) > 0 ) ) {
+			$queryBuilder->limit( $options['limit'] );
+		}
+
 		return $queryBuilder->fetchResultSet();
 	}
 
 	/**
 	 * @since 1.27
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 * @return bool
 	 */
-	public function isWatched( UserIdentity $user, $target ): bool {
+	public function isWatched( UserIdentity $user, PageReference $target ): bool {
 		return (bool)$this->getWatchedItem( $user, $target );
 	}
 
@@ -926,10 +878,10 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	 * Check if the user is temporarily watching the page.
 	 * @since 1.35
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 * @return bool
 	 */
-	public function isTempWatched( UserIdentity $user, $target ): bool {
+	public function isTempWatched( UserIdentity $user, PageReference $target ): bool {
 		$item = $this->getWatchedItem( $user, $target );
 		return $item && $item->getExpiry();
 	}
@@ -937,7 +889,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	/**
 	 * @since 1.27
 	 * @param UserIdentity $user
-	 * @param LinkTarget[] $targets
+	 * @param PageReference[] $targets
 	 * @return (string|null|false)[][] two dimensional array, first is namespace, second is database key,
 	 *                 value is the notification timestamp or null, or false if not available
 	 */
@@ -968,20 +920,18 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 		$dbr = $this->lbFactory->getReplicaDatabase();
 
-		$lb = $this->linkBatchFactory->newLinkBatch( $targetsToLoad );
 		$res = $dbr->newSelectQueryBuilder()
 			->select( [ 'wl_namespace', 'wl_title', 'wl_notificationtimestamp' ] )
 			->from( 'watchlist' )
 			->where( [
-				$lb->constructSet( 'wl', $dbr ),
+				$this->getTargetsCond( $targetsToLoad ),
 				'wl_user' => $user->getId(),
 			] )
 			->caller( __METHOD__ )
 			->fetchResultSet();
 
 		foreach ( $res as $row ) {
-			// TODO: convert to PageIdentity
-			$target = new TitleValue( (int)$row->wl_namespace, $row->wl_title );
+			$target = PageReferenceValue::localReference( (int)$row->wl_namespace, $row->wl_title );
 			$timestamps[$row->wl_namespace][$row->wl_title] =
 				$this->getLatestNotificationTimestamp(
 					$row->wl_notificationtimestamp, $user, $target );
@@ -994,31 +944,36 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	 * @since 1.27 Method added.
 	 * @since 1.35 Accepts $expiry parameter.
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 * @param string|null $expiry Optional expiry in any format acceptable to wfTimestamp().
 	 *   null will not create an expiry, or leave it unchanged should one already exist.
 	 */
-	public function addWatch( UserIdentity $user, $target, ?string $expiry = null ) {
+	public function addWatch( UserIdentity $user, PageReference $target, ?string $expiry = null ) {
 		$this->addWatchBatchForUser( $user, [ $target ], $expiry );
 
-		if ( $this->expiryEnabled && !$expiry ) {
+		if ( $this->expiryEnabled ) {
 			// When re-watching a page with a null $expiry, any existing expiry is left unchanged.
 			// However we must re-fetch the preexisting expiry or else the cached WatchedItem will
 			// incorrectly have a null expiry. Note that loadWatchedItem() does the caching.
 			// See T259379
-			$this->loadWatchedItem( $user, $target );
+			if ( !$expiry ) {
+				$this->loadWatchedItem( $user, $target );
+				return;
+			}
+
+			$expiry = ExpiryDef::normalizeUsingMaxExpiry( $expiry, $this->maxExpiryDuration, TS::ISO_8601 );
 		} else {
-			// Create a new WatchedItem and add it to the process cache.
-			// In this case we don't need to re-fetch the expiry.
-			$expiry = ExpiryDef::normalizeUsingMaxExpiry( $expiry, $this->maxExpiryDuration, TS_ISO_8601 );
-			$item = new WatchedItem(
-				$user,
-				$target,
-				null,
-				$expiry
-			);
-			$this->cache( $item );
+			$expiry = null;
 		}
+
+		// Create a new WatchedItem and add it to the process cache.
+		$item = new WatchedItem(
+			$user,
+			$target,
+			null,
+			$expiry
+		);
+		$this->cache( $user, $target, $item );
 	}
 
 	/**
@@ -1029,7 +984,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	 * @since 1.27 Method added.
 	 * @since 1.35 Accepts $expiry parameter.
 	 * @param UserIdentity $user
-	 * @param LinkTarget[] $targets
+	 * @param PageReference[] $targets
 	 * @param string|null $expiry Optional expiry in a format acceptable to wfTimestamp(),
 	 *   null will not create expiries, or leave them unchanged should they already exist.
 	 * @return bool Whether database transactions were performed.
@@ -1047,7 +1002,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 		if ( !$targets ) {
 			return true;
 		}
-		$expiry = ExpiryDef::normalizeUsingMaxExpiry( $expiry, $this->maxExpiryDuration, TS_ISO_8601 );
+		$expiry = ExpiryDef::normalizeUsingMaxExpiry( $expiry, $this->maxExpiryDuration, TS::ISO_8601 );
 		$rows = [];
 		foreach ( $targets as $target ) {
 			$rows[] = [
@@ -1183,10 +1138,10 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	/**
 	 * @since 1.27
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 * @return bool
 	 */
-	public function removeWatch( UserIdentity $user, $target ): bool {
+	public function removeWatch( UserIdentity $user, PageReference $target ): bool {
 		return $this->removeWatchBatchForUser( $user, [ $target ] );
 	}
 
@@ -1204,7 +1159,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	 * @since 1.27
 	 * @param UserIdentity $user
 	 * @param string|int $timestamp Value to set the "last viewed" timestamp to (null to clear)
-	 * @param LinkTarget[] $targets Titles to set the timestamp for; [] means the entire watchlist
+	 * @param PageReference[] $targets Titles to set the timestamp for; [] means the entire watchlist
 	 * @return bool
 	 */
 	public function setNotificationTimestampsForUser(
@@ -1223,8 +1178,6 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 			return true;
 		}
 
-		$rows = $this->getTitleDbKeysGroupedByNamespace( $targets );
-
 		$dbw = $this->lbFactory->getPrimaryDatabase();
 		if ( $timestamp !== null ) {
 			$timestamp = $dbw->timestamp( $timestamp );
@@ -1232,36 +1185,19 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 		$ticket = $this->lbFactory->getEmptyTransactionTicket( __METHOD__ );
 		$affectedSinceWait = 0;
 
-		// Batch update items per namespace
-		foreach ( $rows as $namespace => $namespaceTitles ) {
-			$rowBatches = array_chunk( $namespaceTitles, $this->updateRowsPerQuery );
-			foreach ( $rowBatches as $toUpdate ) {
-				// First fetch the wl_ids.
-				$wlIds = $dbw->newSelectQueryBuilder()
-					->select( 'wl_id' )
-					->from( 'watchlist' )
-					->where( [
-						'wl_user' => $user->getId(),
-						'wl_namespace' => $namespace,
-						'wl_title' => $toUpdate
-					] )
-					->caller( __METHOD__ )
-					->fetchFieldValues();
-				if ( $wlIds ) {
-					$wlIds = array_map( 'intval', $wlIds );
-					$dbw->newUpdateQueryBuilder()
-						->update( 'watchlist' )
-						->set( [ 'wl_notificationtimestamp' => $timestamp ] )
-						->where( [ 'wl_id' => $wlIds ] )
-						->caller( __METHOD__ )->execute();
+		$wlIds = $this->loadIdsForTargets( $dbw, $user, $targets );
+		foreach ( $this->batch( $wlIds ) as $ids ) {
+			$dbw->newUpdateQueryBuilder()
+				->update( 'watchlist' )
+				->set( [ 'wl_notificationtimestamp' => $timestamp ] )
+				->where( [ 'wl_id' => $ids ] )
+				->caller( __METHOD__ )->execute();
 
-					$affectedSinceWait += $dbw->affectedRows();
-					// Wait for replication every time we've touched updateRowsPerQuery rows
-					if ( $affectedSinceWait >= $this->updateRowsPerQuery ) {
-						$this->lbFactory->commitAndWaitForReplication( __METHOD__, $ticket );
-						$affectedSinceWait = 0;
-					}
-				}
+			$affectedSinceWait += $dbw->affectedRows();
+			// Wait for replication every time we've touched updateRowsPerQuery rows
+			if ( $affectedSinceWait >= $this->updateRowsPerQuery ) {
+				$this->lbFactory->commitAndWaitForReplication( __METHOD__, $ticket );
+				$affectedSinceWait = 0;
 			}
 		}
 
@@ -1273,15 +1209,15 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	/**
 	 * @param string|null $timestamp
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 * @return bool|string|null
 	 */
 	public function getLatestNotificationTimestamp(
 		$timestamp,
 		UserIdentity $user,
-		$target
+		PageReference $target
 	) {
-		$timestamp = wfTimestampOrNull( TS_MW, $timestamp );
+		$timestamp = wfTimestampOrNull( TS::MW, $timestamp );
 		if ( $timestamp === null ) {
 			return null; // no notification
 		}
@@ -1317,8 +1253,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 		// Try to run this post-send
 		// Calls DeferredUpdates::addCallableUpdate in normal operation
-		call_user_func(
-			$this->deferredUpdatesAddCallableUpdateCallback,
+		( $this->deferredUpdatesAddCallableUpdateCallback )(
 			static function () use ( $job ) {
 				$job->run();
 			}
@@ -1329,13 +1264,13 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	 * Update wl_notificationtimestamp for all watching users except the editor
 	 * @since 1.27
 	 * @param UserIdentity $editor
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 * @param string|int $timestamp
 	 * @return int[]
 	 */
 	public function updateNotificationTimestamp(
 		UserIdentity $editor,
-		$target,
+		PageReference $target,
 		$timestamp
 	): array {
 		$dbw = $this->lbFactory->getPrimaryDatabase();
@@ -1366,8 +1301,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 			$fname = __METHOD__;
 			// Try to run this post-send
 			// Calls DeferredUpdates::addCallableUpdate in normal operation
-			call_user_func(
-				$this->deferredUpdatesAddCallableUpdateCallback,
+			( $this->deferredUpdatesAddCallableUpdateCallback )(
 				function () use ( $timestamp, $wlIds, $target, $fname ) {
 					$dbw = $this->lbFactory->getPrimaryDatabase();
 					$ticket = $this->lbFactory->getEmptyTransactionTicket( $fname );
@@ -1384,7 +1318,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 							$this->lbFactory->commitAndWaitForReplication( $fname, $ticket );
 						}
 					}
-					$this->uncacheLinkTarget( $target );
+					$this->uncacheTitle( $target );
 				},
 				DeferredUpdates::POSTSEND,
 				$dbw
@@ -1397,14 +1331,14 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	/**
 	 * @since 1.27
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $title deprecated passing LinkTarget since 1.36
+	 * @param PageReference $title
 	 * @param string $force
 	 * @param int $oldid
 	 * @return bool
 	 */
 	public function resetNotificationTimestamp(
 		UserIdentity $user,
-		$title,
+		PageReference $title,
 		$force = '',
 		$oldid = 0
 	): bool {
@@ -1423,7 +1357,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 			}
 		}
 
-		// Get the timestamp (TS_MW) of this revision to track the latest one seen
+		// Get the timestamp (TS::MW) of this revision to track the latest one seen
 		$id = $oldid;
 		$seenTime = null;
 		if ( !$id ) {
@@ -1460,7 +1394,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 					$this->latestUpdateCache->set( $key, $value->toArray(), BagOStuff::TTL_PROC_LONG );
 				} elseif ( $seenTime === false ) {
 					// Revision does not exist
-					$value->set( $subKey, wfTimestamp( TS_MW ) );
+					$value->set( $subKey, ConvertibleTimestamp::now( TS::MW ) );
 					$this->latestUpdateCache->set( $key,
 						$value->toArray(),
 						BagOStuff::TTL_PROC_LONG );
@@ -1494,7 +1428,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 	/**
 	 * @param UserIdentity $user
-	 * @return array|null The map contains prefixed title keys and TS_MW values
+	 * @return array|null The map contains prefixed title keys and TS::MW values
 	 */
 	private function getPageSeenTimestamps( UserIdentity $user ) {
 		$key = $this->getPageSeenTimestampsKey( $user );
@@ -1513,10 +1447,6 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 		return $cache;
 	}
 
-	/**
-	 * @param UserIdentity $user
-	 * @return string
-	 */
 	private function getPageSeenTimestampsKey( UserIdentity $user ): string {
 		return $this->stash->makeGlobalKey(
 			'watchlist-recent-updates',
@@ -1526,7 +1456,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	}
 
 	/**
-	 * @param LinkTarget|PageIdentity $target
+	 * @param PageReference $target
 	 * @return string
 	 */
 	private function getPageSeenKey( $target ): string {
@@ -1535,7 +1465,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 	/**
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $title deprecated passing LinkTarget since 1.36
+	 * @param PageReference $title
 	 * @param WatchedItem|null $item
 	 * @param string $force
 	 * @param int|false $oldid The ID of the last revision that the user viewed
@@ -1543,7 +1473,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	 */
 	private function getNotificationTimestamp(
 		UserIdentity $user,
-		$title,
+		PageReference $title,
 		$item,
 		$force,
 		$oldid
@@ -1581,7 +1511,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 		// throughout the codebase
 		$ts = new MWTimestamp( $notificationTimestamp );
 		$ts->timestamp->add( new DateInterval( 'PT1S' ) );
-		$notificationTimestamp = $ts->getTimestamp( TS_MW );
+		$notificationTimestamp = $ts->getTimestamp( TS::MW );
 
 		if ( $notificationTimestamp < $item->getNotificationTimestamp() ) {
 			if ( $force != 'force' ) {
@@ -1630,28 +1560,42 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 	/**
 	 * @since 1.27
-	 * @param LinkTarget|PageIdentity $oldTarget deprecated passing LinkTarget since 1.36
-	 * @param LinkTarget|PageIdentity $newTarget deprecated passing LinkTarget since 1.36
+	 * @param PageReference $oldTarget
+	 * @param PageReference $newTarget
 	 */
-	public function duplicateAllAssociatedEntries( $oldTarget, $newTarget ) {
+	public function duplicateAllAssociatedEntries(
+		PageReference $oldTarget,
+		PageReference $newTarget
+	) {
 		// Duplicate first the subject page, then the talk page
-		// TODO: convert to PageIdentity
 		$this->duplicateEntry(
-			new TitleValue( $this->nsInfo->getSubject( $oldTarget->getNamespace() ), $oldTarget->getDBkey() ),
-			new TitleValue( $this->nsInfo->getSubject( $newTarget->getNamespace() ), $newTarget->getDBkey() )
+			PageReferenceValue::localReference(
+				$this->nsInfo->getSubject( $oldTarget->getNamespace() ),
+				$oldTarget->getDBkey(),
+			),
+			PageReferenceValue::localReference(
+				$this->nsInfo->getSubject( $newTarget->getNamespace() ),
+				$newTarget->getDBkey()
+			)
 		);
 		$this->duplicateEntry(
-			new TitleValue( $this->nsInfo->getTalk( $oldTarget->getNamespace() ), $oldTarget->getDBkey() ),
-			new TitleValue( $this->nsInfo->getTalk( $newTarget->getNamespace() ), $newTarget->getDBkey() )
+			PageReferenceValue::localReference(
+				$this->nsInfo->getTalk( $oldTarget->getNamespace() ),
+				$oldTarget->getDBkey()
+			),
+			PageReferenceValue::localReference(
+				$this->nsInfo->getTalk( $newTarget->getNamespace() ),
+				$newTarget->getDBkey()
+			)
 		);
 	}
 
 	/**
 	 * @since 1.27
-	 * @param LinkTarget|PageIdentity $oldTarget deprecated passing LinkTarget since 1.36
-	 * @param LinkTarget|PageIdentity $newTarget deprecated passing LinkTarget since 1.36
+	 * @param PageReference $oldTarget
+	 * @param PageReference $newTarget
 	 */
-	public function duplicateEntry( $oldTarget, $newTarget ) {
+	public function duplicateEntry( PageReference $oldTarget, PageReference $newTarget ) {
 		$dbw = $this->lbFactory->getPrimaryDatabase();
 		$result = $this->fetchWatchedItemsForPage( $dbw, $oldTarget );
 		$newNamespace = $newTarget->getNamespace();
@@ -1660,6 +1604,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 		# Construct array to replace into the watchlist
 		$values = [];
 		$expiries = [];
+		$labels = [];
 		foreach ( $result as $row ) {
 			$values[] = [
 				'wl_user' => $row->wl_user,
@@ -1670,6 +1615,9 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 			if ( $this->expiryEnabled && $row->we_expiry ) {
 				$expiries[$row->wl_user] = $row->we_expiry;
+			}
+			if ( $this->labelsEnabled && $row->wlm_label_summary !== '' ) {
+				$labels[$row->wl_user] = $row->wlm_label_summary;
 			}
 		}
 
@@ -1686,19 +1634,19 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 			->rows( $values )
 			->caller( __METHOD__ )->execute();
 
-		if ( $this->expiryEnabled ) {
-			$this->updateExpiriesAfterMove( $dbw, $expiries, $newNamespace, $newDBkey );
+		if ( $expiries || $labels ) {
+			$this->updateAssociationsAfterMove( $dbw, $expiries, $labels, $newNamespace, $newDBkey );
 		}
 	}
 
 	/**
 	 * @param IReadableDatabase $dbr
-	 * @param LinkTarget|PageIdentity $target
+	 * @param PageReference $target
 	 * @return IResultWrapper
 	 */
 	private function fetchWatchedItemsForPage(
 		IReadableDatabase $dbr,
-		$target
+		PageReference $target
 	): IResultWrapper {
 		$queryBuilder = $dbr->newSelectQueryBuilder()
 			->select( [ 'wl_user', 'wl_notificationtimestamp' ] )
@@ -1714,24 +1662,29 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 			$queryBuilder->leftJoin( 'watchlist_expiry', null, [ 'wl_id = we_item' ] )
 				->field( 'we_expiry' );
 		}
+		if ( $this->labelsEnabled ) {
+			$this->addLabelSummaryField( $queryBuilder, $dbr );
+		}
 
 		return $queryBuilder->fetchResultSet();
 	}
 
 	/**
 	 * @param IDatabase $dbw
-	 * @param array $expiries
+	 * @param string[] $expiries Expiry times by user_id
+	 * @param string[] $labels Label summary strings by user_id
 	 * @param int $namespace
 	 * @param string $dbKey
 	 */
-	private function updateExpiriesAfterMove(
+	private function updateAssociationsAfterMove(
 		IDatabase $dbw,
 		array $expiries,
+		array $labels,
 		int $namespace,
 		string $dbKey
 	): void {
 		DeferredUpdates::addCallableUpdate(
-			function ( $fname ) use ( $dbw, $expiries, $namespace, $dbKey ) {
+			function ( $fname ) use ( $dbw, $expiries, $labels, $namespace, $dbKey ) {
 				// First fetch new wl_ids.
 				$res = $dbw->newSelectQueryBuilder()
 					->select( [ 'wl_user', 'wl_id' ] )
@@ -1745,6 +1698,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 				// Build new array to INSERT into multiple rows at once.
 				$expiryData = [];
+				$labelData = [];
 				foreach ( $res as $row ) {
 					if ( !empty( $expiries[$row->wl_user] ) ) {
 						$expiryData[] = [
@@ -1752,14 +1706,28 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 							'we_expiry' => $expiries[$row->wl_user],
 						];
 					}
+					if ( isset( $labels[$row->wl_user] ) ) {
+						foreach ( explode( ',', $labels[$row->wl_user] ) as $labelId ) {
+							$labelData[] = [
+								'wlm_item' => $row->wl_id,
+								'wlm_label' => (int)$labelId,
+							];
+						}
+					}
 				}
 
-				// Batch the insertions.
-				$batches = array_chunk( $expiryData, $this->updateRowsPerQuery );
-				foreach ( $batches as $toInsert ) {
+				foreach ( $this->batch( $expiryData ) as $toInsert ) {
 					$dbw->newReplaceQueryBuilder()
 						->replaceInto( 'watchlist_expiry' )
 						->uniqueIndexFields( [ 'we_item' ] )
+						->rows( $toInsert )
+						->caller( $fname )
+						->execute();
+				}
+				foreach ( $this->batch( $labelData ) as $toInsert ) {
+					$dbw->newReplaceQueryBuilder()
+						->replaceInto( 'watchlist_label_member' )
+						->uniqueIndexFields( [ 'wlm_label', 'wlm_item' ] )
 						->rows( $toInsert )
 						->caller( $fname )
 						->execute();
@@ -1771,21 +1739,18 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 	}
 
 	/**
-	 * @param LinkTarget[]|PageIdentity[] $titles
+	 * Split an array of rows to insert into batches of an appropriate size
+	 *
+	 * @param array $data
 	 * @return array
 	 */
-	private function getTitleDbKeysGroupedByNamespace( array $titles ) {
-		$rows = [];
-		foreach ( $titles as $title ) {
-			// Group titles by namespace.
-			$rows[ $title->getNamespace() ][] = $title->getDBkey();
-		}
-		return $rows;
+	private function batch( array $data ) {
+		return array_chunk( $data, $this->updateRowsPerQuery );
 	}
 
 	/**
 	 * @param UserIdentity $user
-	 * @param LinkTarget[]|PageIdentity[] $titles
+	 * @param PageReference[] $titles
 	 */
 	private function uncacheTitlesForUser( UserIdentity $user, array $titles ) {
 		foreach ( $titles as $title ) {
@@ -1824,7 +1789,7 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 			->fetchFieldValues();
 
 		if ( count( $toDelete ) > 0 ) {
-			// Delete them from the watchlist and watchlist_expiry table.
+			// Delete them from the watchlist and associated tables
 			$dbw->newDeleteQueryBuilder()
 				->deleteFrom( 'watchlist' )
 				->where( [ 'wl_id' => $toDelete ] )
@@ -1833,6 +1798,12 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 				->deleteFrom( 'watchlist_expiry' )
 				->where( [ 'we_item' => $toDelete ] )
 				->caller( __METHOD__ )->execute();
+			if ( $this->labelsEnabled ) {
+				$dbw->newDeleteQueryBuilder()
+					->deleteFrom( 'watchlist_label_member' )
+					->where( [ 'wlm_item' => $toDelete ] )
+					->caller( __METHOD__ )->execute();
+			}
 		}
 
 		// Also delete any orphaned or null-expiry watchlist_expiry rows
@@ -1858,6 +1829,120 @@ class WatchedItemStore implements WatchedItemStoreInterface {
 
 		$this->lbFactory->commitAndWaitForReplication( __METHOD__, $ticket );
 	}
+
+	/** @inheritDoc */
+	public function addLabels( UserIdentity $user, array $targets, array $labels ): void {
+		if ( !$labels ) {
+			return;
+		}
+		if ( !$this->labelsEnabled ) {
+			throw new LogicException( 'addLabels was called when ' .
+				'$wgEnableWatchlistLabels was false -- caller should check' );
+		}
+		$labelIds = $this->getLabelIds( $labels );
+		$dbw = $this->lbFactory->getPrimaryDatabase();
+		$wlIds = $this->loadIdsForTargets( $dbw, $user, $targets );
+
+		foreach ( $this->batch( $wlIds ) as $wlIdsBatch ) {
+			$rows = [];
+			foreach ( $wlIdsBatch as $wlId ) {
+				foreach ( $labelIds as $labelId ) {
+					$rows[] = [
+						'wlm_label' => $labelId,
+						'wlm_item' => $wlId,
+					];
+				}
+			}
+
+			$dbw->newInsertQueryBuilder()
+				->insertInto( 'watchlist_label_member' )
+				->ignore()
+				->rows( $rows )
+				->caller( __METHOD__ )
+				->execute();
+		}
+		// Clear the cache for affected items
+		$this->uncacheTitlesForUser( $user, $targets );
+	}
+
+	/** @inheritDoc */
+	public function removeLabels( UserIdentity $user, array $targets, array $labels ): void {
+		if ( !$labels ) {
+			return;
+		}
+		if ( !$this->labelsEnabled ) {
+			throw new LogicException( 'removeLabels was called when ' .
+				'$wgEnableWatchlistLabels was false -- caller should check' );
+		}
+		$labelIds = $this->getLabelIds( $labels );
+		$dbw = $this->lbFactory->getPrimaryDatabase();
+		$wlIds = $this->loadIdsForTargets( $dbw, $user, $targets );
+		foreach ( $this->batch( $wlIds ) as $wlIdsBatch ) {
+			$dbw->newDeleteQueryBuilder()
+				->deleteFrom( 'watchlist_label_member' )
+				->where( [
+					'wlm_item' => $wlIdsBatch,
+					'wlm_label' => $labelIds
+				] )
+			->execute();
+		}
+		// Clear the cache for affected items
+		$this->uncacheTitlesForUser( $user, $targets );
+	}
+
+	/**
+	 * @param (int|WatchlistLabel)[] $labels
+	 * @return int[]
+	 */
+	private function getLabelIds( array $labels ) {
+		$labelIds = [];
+		foreach ( $labels as $label ) {
+			if ( $label instanceof WatchlistLabel ) {
+				$labelId = $label->getId();
+				if ( !$labelId ) {
+					throw new InvalidArgumentException( 'WatchlistLabel has no label ID -- ' .
+						'it must be loaded before adding it to an item' );
+				}
+				$labelIds[] = $labelId;
+			} else {
+				$labelIds[] = (int)$label;
+			}
+		}
+		return $labelIds;
+	}
+
+	/**
+	 * Load wl_id values for watched items for a given user and a list of page titles
+	 *
+	 * @param IReadableDatabase $db
+	 * @param UserIdentity $user
+	 * @param PageReference[] $targets
+	 * @return int[]
+	 */
+	private function loadIdsForTargets( IReadableDatabase $db, UserIdentity $user, array $targets ) {
+		$idStrings = $db->newSelectQueryBuilder()
+			->select( 'wl_id' )
+			->from( 'watchlist' )
+			->where( [
+				$this->getTargetsCond( $targets ),
+				'wl_user' => $user->getId(),
+			] )
+			->caller( __METHOD__ )
+			->fetchFieldValues();
+		return array_map( 'intval', $idStrings );
+	}
+
+	/**
+	 * Construct an SQL expression string matching any of a list of titles
+	 *
+	 * @param PageReference[] $targets
+	 * @return string SQL
+	 */
+	private function getTargetsCond( array $targets ) {
+		return $this->linkBatchFactory->newLinkBatch( $targets )
+			->constructSet( 'wl', $this->lbFactory->getReplicaDatabase() );
+	}
+
 }
 /** @deprecated class alias since 1.43 */
 class_alias( WatchedItemStore::class, 'WatchedItemStore' );

@@ -1,22 +1,6 @@
 <?php
 /**
- * Class to parse and build external user names
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -34,8 +18,7 @@ use Wikimedia\Rdbms\IDBAccessObject;
  */
 class ExternalUserNames {
 
-	private string $usernamePrefix;
-	private bool $assignKnownUsers;
+	private readonly string $usernamePrefix;
 
 	/**
 	 * @var bool[]
@@ -46,9 +29,11 @@ class ExternalUserNames {
 	 * @param string $usernamePrefix Prefix to apply to unknown (and possibly also known) usernames
 	 * @param bool $assignKnownUsers Whether to apply the prefix to usernames that exist locally
 	 */
-	public function __construct( $usernamePrefix, $assignKnownUsers ) {
-		$this->usernamePrefix = rtrim( (string)$usernamePrefix, ':>' );
-		$this->assignKnownUsers = (bool)$assignKnownUsers;
+	public function __construct(
+		string $usernamePrefix,
+		private readonly bool $assignKnownUsers,
+	) {
+		$this->usernamePrefix = rtrim( $usernamePrefix, ':>' );
 	}
 
 	/**
@@ -164,6 +149,21 @@ class ExternalUserNames {
 		}
 
 		return substr( $username, strpos( $username, '>' ) + 1 );
+	}
+
+	/**
+	 * Get the prefix of an external username.
+	 *
+	 * @since 1.47
+	 * @param string $username Username to extract prefix from
+	 * @return string|false The prefix, or false if the username is not external
+	 */
+	public static function getPrefix( $username ) {
+		if ( !self::isExternal( $username ) ) {
+			return false;
+		}
+
+		return substr( $username, 0, strpos( $username, '>' ) );
 	}
 
 }

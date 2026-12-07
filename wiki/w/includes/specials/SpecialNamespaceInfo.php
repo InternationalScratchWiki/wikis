@@ -1,21 +1,7 @@
 <?php
 
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup SpecialPage
  */
@@ -23,6 +9,8 @@
 namespace MediaWiki\Specials;
 
 use MediaWiki\Html\Html;
+use MediaWiki\Language\Language;
+use MediaWiki\MainConfigNames;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\NamespaceInfo;
 
@@ -35,12 +23,11 @@ use MediaWiki\Title\NamespaceInfo;
  */
 class SpecialNamespaceInfo extends SpecialPage {
 
-	private NamespaceInfo $namespaceInfo;
-
-	public function __construct( NamespaceInfo $namespaceInfo ) {
+	public function __construct(
+		private readonly NamespaceInfo $namespaceInfo,
+		private readonly Language $contentLanguage
+	) {
 		parent::__construct( 'NamespaceInfo' );
-
-		$this->namespaceInfo = $namespaceInfo;
 	}
 
 	/**
@@ -67,6 +54,11 @@ class SpecialNamespaceInfo extends SpecialPage {
 			[],
 			$this->msg( 'namespaceinfo-heading-local' )->text()
 		);
+		$aliasHeading = Html::element(
+			'th',
+			[],
+			$this->msg( 'namespaceinfo-heading-aliases' )->text()
+		);
 		$infoHeading = Html::element(
 			'th',
 			[],
@@ -75,12 +67,20 @@ class SpecialNamespaceInfo extends SpecialPage {
 		$tableHeadingRow = Html::rawElement(
 			'tr',
 			[],
-			$idHeading . $canonicalHeading . $localHeading . $infoHeading
+			$idHeading . $canonicalHeading . $localHeading . $aliasHeading . $infoHeading
 		);
+
+		$allAliases = $this->contentLanguage->getNamespaceAliases();
+
+		$aliases = [];
+		foreach ( $allAliases as $alias => $ns ) {
+			$aliases[$ns][] = $alias;
+		}
 
 		$tableBodyRows = '';
 		foreach ( $this->getContentLanguage()->getFormattedNamespaces() as $ns => $localName ) {
-			$tableBodyRows .= $this->makeNamespaceRow( $ns, $localName );
+			$namespaceAliases = $aliases[$ns] ?? [];
+			$tableBodyRows .= $this->makeNamespaceRow( $ns, $localName, $namespaceAliases );
 		}
 
 		$table = Html::rawElement(
@@ -99,7 +99,7 @@ class SpecialNamespaceInfo extends SpecialPage {
 	 * @param string $localName
 	 * @return string
 	 */
-	private function makeNamespaceRow( int $ns, string $localName ): string {
+	private function makeNamespaceRow( int $ns, string $localName, array $aliases = [] ): string {
 		$canonicalName = $this->namespaceInfo->getCanonicalName( $ns );
 		if ( $canonicalName ) {
 			$canonicalName = strtr( $canonicalName, '_', ' ' );
@@ -124,14 +124,12 @@ class SpecialNamespaceInfo extends SpecialPage {
 					'_',
 					' '
 				);
-				$description = $this->msg( 'namespaceinfo-description-custom-talk' )
-					->params(
-						$subjectName,
-						$subjectNs
-					);
+				$description = $this->msg( 'namespaceinfo-description-custom-talk',
+					$subjectName,
+					$subjectNs
+				);
 			} else {
-				$description = $this->msg( 'namespaceinfo-description-custom' )
-					->params( $localName );
+				$description = $this->msg( 'namespaceinfo-description-custom', $localName );
 			}
 		}
 		$descriptionText = $description->parse();
@@ -139,15 +137,14 @@ class SpecialNamespaceInfo extends SpecialPage {
 		$properties = [];
 		if ( $ns >= NS_MAIN ) {
 			// Don't talk about immovable namespaces for virtual NS_SPECIAL or NS_MEDIA
-			$namespaceProtection = $this->getConfig()->get( 'NamespaceProtection' );
+			$namespaceProtection = $this->getConfig()->get( MainConfigNames::NamespaceProtection );
 			if ( isset( $namespaceProtection[$ns] ) ) {
 				$rightsNeeded = $namespaceProtection[$ns];
 				if ( !is_array( $rightsNeeded ) ) {
 					$rightsNeeded = [ $rightsNeeded ];
 				}
 				foreach ( $rightsNeeded as $right ) {
-					$properties[] = $this->msg( 'namespaceinfo-namespace-protection-right' )
-						->params( $right )
+					$properties[] = $this->msg( 'namespaceinfo-namespace-protection-right', $right )
 						->parse();
 				}
 			}
@@ -164,9 +161,10 @@ class SpecialNamespaceInfo extends SpecialPage {
 			if ( $this->namespaceInfo->isNonincludable( $ns ) ) {
 				$properties[] = $this->msg( 'namespaceinfo-namespace-nonincludable' )->parse();
 			}
-			if ( $this->namespaceInfo->getNamespaceContentModel( $ns ) !== null ) {
+			$contentModel = $this->namespaceInfo->getNamespaceContentModel( $ns );
+			if ( $contentModel !== null ) {
 				$properties[] = $this->msg( 'namespaceinfo-namespace-default-contentmodel' )
-					->params( $this->namespaceInfo->getNamespaceContentModel( $ns ) )
+					->params( $contentModel )
 					->parse();
 			}
 		}
@@ -185,15 +183,36 @@ class SpecialNamespaceInfo extends SpecialPage {
 			$namespaceProperties .= Html::closeElement( 'ul' );
 		}
 
+		$namespaceAliases = '';
+		if ( $aliases !== [] ) {
+			if ( count( $aliases ) === 1 ) {
+				$namespaceAliases = htmlspecialchars( str_replace( '_', ' ', $aliases[0] ) );
+			} else {
+				$namespaceAliases = Html::openElement( 'ul' );
+				foreach ( $aliases as $alias ) {
+					// cleanup _ for display, since _ is only used internally and not for display
+					$alias = str_replace( "_", " ", $alias );
+					$namespaceAliases .= Html::element(
+						'li',
+						[],
+						$alias
+					);
+				}
+				$namespaceAliases .= Html::closeElement( 'ul' );
+			}
+
+		}
+
 		$idField = Html::rawElement( 'td', [], (string)$ns );
 		$canonicalField = Html::rawElement( 'td', [], $canonicalName );
 		$localField = Html::rawElement( 'td', [], $localName );
+		$aliasesField = Html::rawElement( 'td', [], $namespaceAliases );
 		$infoField = Html::rawElement( 'td', [], $descriptionText . $namespaceProperties );
 
 		return Html::rawElement(
 			'tr',
 			[],
-			$idField . $canonicalField . $localField . $infoField
+			$idField . $canonicalField . $localField . $aliasesField . $infoField
 		);
 	}
 

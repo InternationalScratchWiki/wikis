@@ -1,33 +1,16 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
 use MediaWiki\Html\Html;
-use MediaWiki\Language\RawMessage;
-use MediaWiki\Parser\Parser;
-use MediaWiki\Parser\ParserOutput;
-use MediaWiki\Parser\ParserOutputFlags;
+use MediaWiki\Html\TocGeneratorTrait;
 use MediaWiki\SpecialPage\UnlistedSpecialPage;
-use Wikimedia\Parsoid\Core\SectionMetadata;
-use Wikimedia\Parsoid\Core\TOCData;
+use OOUI\FieldLayout;
+use OOUI\SearchInputWidget;
 
 /**
  * A special page that lists special pages
@@ -35,11 +18,13 @@ use Wikimedia\Parsoid\Core\TOCData;
  * @ingroup SpecialPage
  */
 class SpecialSpecialPages extends UnlistedSpecialPage {
+	use TocGeneratorTrait;
 
 	public function __construct() {
 		parent::__construct( 'Specialpages' );
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$out = $this->getOutput();
 		$this->setHeaders();
@@ -57,8 +42,9 @@ class SpecialSpecialPages extends UnlistedSpecialPage {
 		$this->outputPageList( $groups );
 	}
 
+	/** @return array[][]|false */
 	private function getPageGroups() {
-		$pages = $this->getSpecialPageFactory()->getUsablePages( $this->getUser() );
+		$pages = $this->getSpecialPageFactory()->getUsablePages( $this->getUser(), $this->getContext() );
 
 		if ( $pages === [] ) {
 			// Yeah, that was pointless. Thanks for coming.
@@ -70,11 +56,6 @@ class SpecialSpecialPages extends UnlistedSpecialPage {
 		foreach ( $pages as $page ) {
 			$group = $page->getFinalGroupName();
 			$desc = $page->getDescription();
-			// T343849
-			if ( is_string( $desc ) ) {
-				wfDeprecated( "string return from {$page->getName()}::getDescription()", '1.41' );
-				$desc = ( new RawMessage( '$1' ) )->rawParams( $desc );
-			}
 			// (T360723) Only show an entry if the message isn't blanked, to allow on-wiki unlisting
 			if ( !$desc->isDisabled() ) {
 				$groups[$group][$desc->text()] = [
@@ -100,8 +81,10 @@ class SpecialSpecialPages extends UnlistedSpecialPage {
 		return $groups;
 	}
 
-	private function outputPageList( $groups ) {
+	private function outputPageList( array $groups ) {
 		$out = $this->getOutput();
+		$out->addModules( 'mediawiki.special.specialpages' );
+		$out->enableOOUI();
 
 		// Legend
 		$includesRestrictedPages = false;
@@ -119,9 +102,9 @@ class SpecialSpecialPages extends UnlistedSpecialPage {
 
 		$notes = [];
 		if ( $includesRestrictedPages ) {
-			$restricedMsg = $this->msg( 'specialpages-note-restricted' );
-			if ( !$restricedMsg->isDisabled() ) {
-				$notes[] = $restricedMsg->parse();
+			$restrictedMsg = $this->msg( 'specialpages-note-restricted' );
+			if ( !$restrictedMsg->isDisabled() ) {
+				$notes[] = $restrictedMsg->parse();
 			}
 		}
 		if ( $includesCachedPages ) {
@@ -135,7 +118,7 @@ class SpecialSpecialPages extends UnlistedSpecialPage {
 
 			$legend = Html::rawElement(
 				'div',
-				[ 'class' => 'mw-changeslist-legend mw-specialpages-notes' ],
+				[ 'class' => [ 'mw-changeslist-legend', 'mw-specialpages-notes' ] ],
 				$legendHeading . implode( "\n", $notes )
 			);
 
@@ -143,33 +126,32 @@ class SpecialSpecialPages extends UnlistedSpecialPage {
 			$out->addModuleStyles( 'mediawiki.special.changeslist.legend' );
 		}
 
+		$out->addHTML( ( new FieldLayout(
+			new SearchInputWidget( [
+				'placeholder' => $this->msg( 'specialpages-header-search' )->text(),
+			] ),
+			[
+				'classes' => [ 'mw-special-pages-search' ],
+				'label' => $this->msg( 'specialpages-header-search' )->text(),
+				'invisibleLabel' => true,
+				'infusable' => true,
+			]
+		) )->toString() );
+
 		// Format table of contents
-		$tocData = new TOCData();
-		$tocLength = 0;
 		foreach ( $groups as $group => $sortedPages ) {
 			if ( !str_contains( $group, '/' ) ) {
-				++$tocLength;
-				$tocData->addSection( new SectionMetadata(
-					1,
-					2,
-					$this->msg( "specialpages-group-$group" )->escaped(),
-					$this->getLanguage()->formatNum( $tocLength ),
-					(string)$tocLength,
-					null,
-					null,
-					"mw-specialpagesgroup-$group",
-					"mw-specialpagesgroup-$group"
-				) );
+				$this->addTocSection(
+					id: "mw-specialpagesgroup-$group",
+					msg: "specialpages-group-$group"
+				);
 			}
 		}
-
-		$pout = new ParserOutput;
-		$pout->setTOCData( $tocData );
-		$pout->setOutputFlag( ParserOutputFlags::SHOW_TOC );
-		$pout->setRawText( Parser::TOC_PLACEHOLDER );
-		$out->addParserOutput( $pout );
+		$out->addTOCPlaceholder( $this->getTocData() );
 
 		// Format contents
+		$aliases = $this->getContentLanguage()->getSpecialPageAliases();
+		$language = $this->getLanguage();
 		foreach ( $groups as $group => $sortedPages ) {
 			if ( str_contains( $group, '/' ) ) {
 				[ $group, $subGroup ] = explode( '/', $group, 2 );
@@ -190,6 +172,15 @@ class SpecialSpecialPages extends UnlistedSpecialPage {
 				. '<ul>'
 			);
 			foreach ( $sortedPages as $desc => [ $title, $restricted, $cached ] ) {
+				[ $canonicalName ] = $this->getSpecialPageFactory()->resolveAlias( $title->getDBkey() );
+				$indexAttr = [];
+				if ( $canonicalName !== null ) {
+					$c = 0;
+					foreach ( $aliases[ $canonicalName ] ?? [] as $alias ) {
+						$indexAttr[ 'data-search-index-' . $c ] = str_replace( '_', ' ', $language->lc( $alias ) );
+						++$c;
+					}
+				}
 				$pageClasses = [];
 				if ( $cached ) {
 					$pageClasses[] = 'mw-specialpagecached';
@@ -201,7 +192,7 @@ class SpecialSpecialPages extends UnlistedSpecialPage {
 				$link = $this->getLinkRenderer()->makeKnownLink( $title, $desc );
 				$out->addHTML( Html::rawElement(
 						'li',
-						[ 'class' => $pageClasses ],
+						$indexAttr + [ 'class' => $pageClasses ],
 						$link
 					) . "\n" );
 			}
@@ -213,8 +204,10 @@ class SpecialSpecialPages extends UnlistedSpecialPage {
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialSpecialPages::class, 'SpecialSpecialpages' );
+// @codeCoverageIgnoreEnd

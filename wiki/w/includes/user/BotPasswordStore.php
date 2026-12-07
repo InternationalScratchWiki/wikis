@@ -1,22 +1,6 @@
 <?php
 /**
- * BotPassword interaction with databases
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -28,8 +12,8 @@ use MediaWiki\MainConfigNames;
 use MediaWiki\Password\Password;
 use MediaWiki\Password\PasswordFactory;
 use MediaWiki\User\CentralId\CentralIdLookup;
-use MWCryptRand;
-use MWRestrictions;
+use MediaWiki\Utils\MWCryptRand;
+use MediaWiki\Utils\MWRestrictions;
 use StatusValue;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDatabase;
@@ -37,6 +21,8 @@ use Wikimedia\Rdbms\IDBAccessObject;
 use Wikimedia\Rdbms\IReadableDatabase;
 
 /**
+ * BotPassword interaction with databases
+ *
  * @author DannyS712
  * @since 1.37
  */
@@ -49,29 +35,16 @@ class BotPasswordStore {
 		MainConfigNames::EnableBotPasswords,
 	];
 
-	private ServiceOptions $options;
-	private IConnectionProvider $dbProvider;
-	private CentralIdLookup $centralIdLookup;
-
-	/**
-	 * @param ServiceOptions $options
-	 * @param CentralIdLookup $centralIdLookup
-	 * @param IConnectionProvider $dbProvider
-	 */
 	public function __construct(
-		ServiceOptions $options,
-		CentralIdLookup $centralIdLookup,
-		IConnectionProvider $dbProvider
+		private readonly ServiceOptions $options,
+		private readonly CentralIdLookup $centralIdLookup,
+		private readonly IConnectionProvider $dbProvider,
 	) {
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
-		$this->options = $options;
-		$this->centralIdLookup = $centralIdLookup;
-		$this->dbProvider = $dbProvider;
 	}
 
 	/**
 	 * Get a database connection for the bot passwords database
-	 * @return IReadableDatabase
 	 * @internal
 	 */
 	public function getReplicaDatabase(): IReadableDatabase {
@@ -80,7 +53,6 @@ class BotPasswordStore {
 
 	/**
 	 * Get a database connection for the bot passwords database
-	 * @return IDatabase
 	 * @internal
 	 */
 	public function getPrimaryDatabase(): IDatabase {
@@ -127,7 +99,7 @@ class BotPasswordStore {
 			return null;
 		}
 
-		if ( ( $flags & IDBAccessObject::READ_LATEST ) == IDBAccessObject::READ_LATEST ) {
+		if ( ( $flags & IDBAccessObject::READ_LATEST ) === IDBAccessObject::READ_LATEST ) {
 			$db = $this->dbProvider->getPrimaryDatabase( 'virtual-botpasswords' );
 		} else {
 			$db = $this->dbProvider->getReplicaDatabase( 'virtual-botpasswords' );
@@ -303,9 +275,6 @@ class BotPasswordStore {
 	/**
 	 * Check if a BotPassword is valid to save in the database (either inserting a new
 	 * one or updating an existing one) based on the size of the restrictions and grants
-	 *
-	 * @param BotPassword $botPassword
-	 * @return StatusValue
 	 */
 	private function validateBotPassword( BotPassword $botPassword ): StatusValue {
 		$res = StatusValue::newGood();
@@ -325,9 +294,6 @@ class BotPasswordStore {
 
 	/**
 	 * Delete an existing BotPassword in the database
-	 *
-	 * @param BotPassword $botPassword
-	 * @return bool
 	 */
 	public function deleteBotPassword( BotPassword $botPassword ): bool {
 		$dbw = $this->getPrimaryDatabase();

@@ -1,12 +1,12 @@
 /*!
- * OOUI v0.51.2
+ * OOUI v0.54.2
  * https://www.mediawiki.org/wiki/OOUI
  *
- * Copyright 2011–2024 OOUI Team and other contributors.
+ * Copyright 2011–2026 OOUI Team and other contributors.
  * Released under the MIT license
  * http://oojs.mit-license.org
  *
- * Date: 2024-11-13T16:37:10Z
+ * Date: 2026-09-14T17:40:35Z
  */
 ( function ( OO ) {
 
@@ -69,7 +69,7 @@ OO.mixinClass( OO.ui.ActionWidget, OO.ui.mixin.PendingElement );
  * @return {boolean} The action is configured with the mode
  */
 OO.ui.ActionWidget.prototype.hasMode = function ( mode ) {
-	return this.modes.indexOf( mode ) !== -1;
+	return this.modes.includes( mode );
 };
 
 /**
@@ -1681,7 +1681,7 @@ OO.ui.WindowManager.prototype.clearWindows = function () {
 OO.ui.WindowManager.prototype.updateWindowSize = function ( win ) {
 	// Bypass for non-current, and thus invisible, windows
 	if ( win !== this.currentWindow ) {
-		return;
+		return this;
 	}
 
 	const size = win.getSize();
@@ -1702,6 +1702,13 @@ OO.ui.WindowManager.prototype.updateWindowSize = function ( win ) {
 	const isFullscreen = size === 'full';
 	this.$element.toggleClass( 'oo-ui-windowManager-fullscreen', isFullscreen );
 	this.$element.toggleClass( 'oo-ui-windowManager-floating', !isFullscreen );
+
+	const $body = $( this.getElementDocument().body );
+	const stack = $body.data( 'windowManagerGlobalEvents' ) || [];
+	$body.add( $body.parent() ).toggleClass(
+		'oo-ui-windowManager-modal-active-fullscreen',
+		stack.some( ( w ) => w.getSize() === 'full' )
+	);
 
 	win.setDimensions( win.getSizeProperties() );
 
@@ -1791,11 +1798,9 @@ OO.ui.WindowManager.prototype.toggleGlobalEvents = function ( on, win ) {
 		this.globalEvents = false;
 	}
 
-	if ( stack.length > 0 ) {
-		$bodyAndParent.addClass( 'oo-ui-windowManager-modal-active' );
-		$bodyAndParent.toggleClass( 'oo-ui-windowManager-modal-active-fullscreen', stack.some( ( w ) => w.getSize() === 'full' ) );
-	} else {
-		$bodyAndParent.removeClass( 'oo-ui-windowManager-modal-active oo-ui-windowManager-modal-active-fullscreen' );
+	$bodyAndParent.toggleClass( 'oo-ui-windowManager-modal-active', stack.length > 0 );
+	if ( stack.length === 0 ) {
+		$bodyAndParent.removeClass( 'oo-ui-windowManager-modal-active-fullscreen' );
 	}
 	$body.data( 'windowManagerGlobalEvents', stack );
 
@@ -1830,7 +1835,11 @@ OO.ui.WindowManager.prototype.toggleIsolation = function ( isolate ) {
 		// Walk up the tree
 		while ( !$el.is( 'body' ) && $el.length ) {
 			// Hide all siblings at each level, just leaving the path to the manager visible.
-			const $siblings = $el.siblings().not( 'script' );
+			// Exclude default overlay and teleport target in case they're used by dropdown menus etc.
+			// of widgets placed inside the current window (T409300).
+			const $siblings = $el.siblings().not( 'script' )
+				.not( OO.ui.getTeleportTarget() )
+				.not( OO.ui.getDefaultOverlay() );
 			// Ensure the path to this manager is visible, as it may have been hidden by
 			// another manager.
 			$el
@@ -1870,10 +1879,13 @@ OO.ui.WindowManager.prototype.toggleIsolation = function ( isolate ) {
 
 /**
  * Destroy the window manager.
+ *
+ * @return {jQuery.Promise} Promise resolved when all windows are closed and removed
  */
 OO.ui.WindowManager.prototype.destroy = function () {
-	this.clearWindows();
+	const promise = this.clearWindows();
 	this.$element.remove();
+	return promise;
 };
 
 /**
@@ -2701,16 +2713,6 @@ OO.ui.Dialog.static.title = '';
  */
 OO.ui.Dialog.static.actions = [];
 
-/**
- * Close the dialog when the Escape key is pressed.
- *
- * @deprecated Have #getEscapeAction return `null` instead
- * @static
- * @abstract
- * @property {boolean}
- */
-OO.ui.Dialog.static.escapable = true;
-
 /* Methods */
 
 /**
@@ -2732,7 +2734,7 @@ OO.ui.Dialog.prototype.getEscapeAction = function () {
  * @param {jQuery.Event} e Key down event
  */
 OO.ui.Dialog.prototype.onDialogKeyDown = function ( e ) {
-	if ( e.which === OO.ui.Keys.ESCAPE && this.constructor.static.escapable ) {
+	if ( e.which === OO.ui.Keys.ESCAPE ) {
 		const action = this.getEscapeAction();
 		if ( action !== null ) {
 			this.executeAction( action );
@@ -2939,7 +2941,9 @@ OO.ui.Dialog.prototype.executeAction = function ( action ) {
 	const actionWidgets = this.actions.get( { actions: [ action ], visible: true } );
 	// If the action is shown as an ActionWidget, but is disabled, then do nothing.
 	if ( actionWidgets.length && actionWidgets.every( ( widget ) => widget.isDisabled() ) ) {
-		return $.Deferred().reject().promise();
+		// Return a resolved promise to do nothing. A rejected promise would
+		// trigger an error message (T411186).
+		return $.Deferred().resolve().promise();
 	}
 	this.pushPending();
 	this.currentAction = action;
@@ -3121,7 +3125,7 @@ OO.ui.MessageDialog.prototype.getReadyProcess = function ( data ) {
 		.next( () => {
 			// Focus the primary action button
 			let actions = this.actions.get();
-			actions = actions.filter( ( action ) => action.getFlags().indexOf( 'primary' ) > -1 );
+			actions = actions.filter( ( action ) => action.getFlags().includes( 'primary' ) );
 			if ( actions.length > 0 ) {
 				actions[ 0 ].focus();
 			}
@@ -3388,7 +3392,7 @@ OO.ui.ProcessDialog.prototype.initialize = function () {
 	this.$primaryActions = $( '<div>' );
 	this.$otherActions = $( '<div>' );
 	this.dismissButton = new OO.ui.ButtonWidget( {
-		label: OO.ui.msg( 'ooui-dialog-process-dismiss' )
+		label: OO.ui.msg( 'ooui-dialog-process-back' )
 	} );
 	this.retryButton = new OO.ui.ButtonWidget();
 	this.$errors = $( '<div>' );
@@ -3444,7 +3448,7 @@ OO.ui.ProcessDialog.prototype.initialize = function () {
 OO.ui.ProcessDialog.prototype.getActionWidgetConfig = function ( config ) {
 	function checkFlag( flag ) {
 		return config.flags === flag ||
-			( Array.isArray( config.flags ) && config.flags.indexOf( flag ) !== -1 );
+			( Array.isArray( config.flags ) && config.flags.includes( flag ) );
 	}
 
 	config = Object.assign( { framed: true }, config );
@@ -3595,7 +3599,7 @@ OO.ui.ProcessDialog.prototype.showErrors = function ( errors ) {
 			warning = true;
 		}
 		items.push( new OO.ui.MessageWidget( {
-			type: 'error',
+			type: errors[ i ].isWarning() ? 'warning' : 'error',
 			label: errors[ i ].getMessage()
 		} ).$element[ 0 ] );
 	}

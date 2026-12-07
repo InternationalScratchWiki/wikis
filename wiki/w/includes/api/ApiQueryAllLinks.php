@@ -2,27 +2,16 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
 use MediaWiki\Cache\GenderCache;
+use MediaWiki\Deferred\LinksUpdate\ImageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\PageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\TemplateLinksTable;
 use MediaWiki\Linker\LinksMigration;
 use MediaWiki\ParamValidator\TypeDef\NamespaceDef;
 use MediaWiki\Title\NamespaceInfo;
@@ -42,35 +31,29 @@ class ApiQueryAllLinks extends ApiQueryGeneratorBase {
 	private string $table;
 	private string $tablePrefix;
 	private string $indexTag;
-	/** @var string */
-	private $fieldTitle = 'title';
 	/** @var int */
 	private $dfltNamespace = NS_MAIN;
 	/** @var bool */
 	private $hasNamespace = true;
-	/** @var string|null */
-	private $useIndex = null;
 	/** @var array */
 	private $props = [];
-
-	private NamespaceInfo $namespaceInfo;
-	private GenderCache $genderCache;
-	private LinksMigration $linksMigration;
+	/** @var string|bool */
+	private $virtualDomain = false;
 
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
-		NamespaceInfo $namespaceInfo,
-		GenderCache $genderCache,
-		LinksMigration $linksMigration
+		private readonly NamespaceInfo $namespaceInfo,
+		private readonly GenderCache $genderCache,
+		private readonly LinksMigration $linksMigration,
 	) {
 		switch ( $moduleName ) {
 			case 'alllinks':
 				$prefix = 'al';
 				$this->table = 'pagelinks';
 				$this->tablePrefix = 'pl_';
-				$this->useIndex = 'pl_namespace';
 				$this->indexTag = 'l';
+				$this->virtualDomain = PageLinksTable::VIRTUAL_DOMAIN;
 				break;
 			case 'alltransclusions':
 				$prefix = 'at';
@@ -78,15 +61,16 @@ class ApiQueryAllLinks extends ApiQueryGeneratorBase {
 				$this->tablePrefix = 'tl_';
 				$this->dfltNamespace = NS_TEMPLATE;
 				$this->indexTag = 't';
+				$this->virtualDomain = TemplateLinksTable::VIRTUAL_DOMAIN;
 				break;
 			case 'allfileusages':
 				$prefix = 'af';
 				$this->table = 'imagelinks';
 				$this->tablePrefix = 'il_';
-				$this->fieldTitle = 'to';
 				$this->dfltNamespace = NS_FILE;
 				$this->hasNamespace = false;
 				$this->indexTag = 'f';
+				$this->virtualDomain = ImageLinksTable::VIRTUAL_DOMAIN;
 				break;
 			case 'allredirects':
 				$prefix = 'ar';
@@ -103,19 +87,18 @@ class ApiQueryAllLinks extends ApiQueryGeneratorBase {
 		}
 
 		parent::__construct( $query, $moduleName, $prefix );
-		$this->namespaceInfo = $namespaceInfo;
-		$this->genderCache = $genderCache;
-		$this->linksMigration = $linksMigration;
 	}
 
 	public function execute() {
 		$this->run();
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		return 'public';
 	}
 
+	/** @inheritDoc */
 	public function executeGenerator( $resultPageSet ) {
 		$this->run( $resultPageSet );
 	}
@@ -125,29 +108,24 @@ class ApiQueryAllLinks extends ApiQueryGeneratorBase {
 	 * @return void
 	 */
 	private function run( $resultPageSet = null ) {
+		$this->setVirtualDomain( $this->virtualDomain );
 		$db = $this->getDB();
 		$params = $this->extractRequestParams();
 
 		$pfx = $this->tablePrefix;
 
-		$nsField = $pfx . 'namespace';
-		$titleField = $pfx . $this->fieldTitle;
-		$linktargetReadNew = false;
+		$usesLinktarget = isset( $this->linksMigration::$mapping[$this->table] );
 		$targetIdColumn = '';
-		if ( isset( $this->linksMigration::$mapping[$this->table] ) ) {
+		if ( $usesLinktarget ) {
 			[ $nsField, $titleField ] = $this->linksMigration->getTitleFields( $this->table );
 			$queryInfo = $this->linksMigration->getQueryInfo( $this->table, 'linktarget', 'STRAIGHT_JOIN' );
 			$this->addTables( $queryInfo['tables'] );
 			$this->addJoinConds( $queryInfo['joins'] );
-			if ( in_array( 'linktarget', $queryInfo['tables'] ) ) {
-				$linktargetReadNew = true;
-				$targetIdColumn = "{$pfx}target_id";
-				$this->addFields( [ $targetIdColumn ] );
-			}
+			$targetIdColumn = "{$pfx}target_id";
+			$this->addFields( [ $targetIdColumn ] );
 		} else {
-			if ( $this->useIndex ) {
-				$this->addOption( 'USE INDEX', $this->useIndex );
-			}
+			$nsField = "{$pfx}namespace";
+			$titleField = "{$pfx}title";
 			$this->addTables( $this->table );
 		}
 
@@ -186,7 +164,7 @@ class ApiQueryAllLinks extends ApiQueryGeneratorBase {
 			if ( $params['unique'] ) {
 				$cont = $this->parseContinueParamOrDie( $params['continue'], [ 'string' ] );
 				$this->addWhere( $db->expr( $titleField, $op, $cont[0] ) );
-			} elseif ( !$linktargetReadNew ) {
+			} elseif ( !$usesLinktarget ) {
 				$cont = $this->parseContinueParamOrDie( $params['continue'], [ 'string', 'int' ] );
 				$this->addWhere( $db->buildComparison( $op, [
 					$titleField => $cont[0],
@@ -229,7 +207,7 @@ class ApiQueryAllLinks extends ApiQueryGeneratorBase {
 
 		$sort = ( $params['dir'] == 'descending' ? ' DESC' : '' );
 		$orderBy = [];
-		if ( $linktargetReadNew ) {
+		if ( $usesLinktarget ) {
 			$orderBy[] = $targetIdColumn;
 		} else {
 			$orderBy[] = $titleField . $sort;
@@ -263,7 +241,7 @@ class ApiQueryAllLinks extends ApiQueryGeneratorBase {
 				// additional pages to be had. Stop here...
 				if ( $params['unique'] ) {
 					$this->setContinueEnumParameter( 'continue', $row->pl_title );
-				} elseif ( $linktargetReadNew ) {
+				} elseif ( $usesLinktarget ) {
 					$this->setContinueEnumParameter( 'continue', $row->{$targetIdColumn} . '|' . $row->pl_from );
 				} else {
 					$this->setContinueEnumParameter( 'continue', $row->pl_title . '|' . $row->pl_from );
@@ -272,9 +250,7 @@ class ApiQueryAllLinks extends ApiQueryGeneratorBase {
 			}
 
 			if ( $resultPageSet === null ) {
-				$vals = [
-					ApiResult::META_TYPE => 'assoc',
-				];
+				$vals = [];
 				if ( $fld_ids ) {
 					$vals['fromid'] = (int)$row->pl_from;
 				}
@@ -287,11 +263,12 @@ class ApiQueryAllLinks extends ApiQueryGeneratorBase {
 						$vals[$name] = $row->$field;
 					}
 				}
+				ApiResult::setArrayType( $vals, 'assoc' );
 				$fit = $result->addValue( [ 'query', $this->getModuleName() ], null, $vals );
 				if ( !$fit ) {
 					if ( $params['unique'] ) {
 						$this->setContinueEnumParameter( 'continue', $row->pl_title );
-					} elseif ( $linktargetReadNew ) {
+					} elseif ( $usesLinktarget ) {
 						$this->setContinueEnumParameter( 'continue', $row->{$targetIdColumn} . '|' . $row->pl_from );
 					} else {
 						$this->setContinueEnumParameter( 'continue', $row->pl_title . '|' . $row->pl_from );
@@ -314,6 +291,7 @@ class ApiQueryAllLinks extends ApiQueryGeneratorBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		$allowedParams = [
 			'continue' => [
@@ -326,9 +304,7 @@ class ApiQueryAllLinks extends ApiQueryGeneratorBase {
 			'prop' => [
 				ParamValidator::PARAM_ISMULTI => true,
 				ParamValidator::PARAM_DEFAULT => 'title',
-				ParamValidator::PARAM_TYPE => array_merge(
-					[ 'ids', 'title' ], array_keys( $this->props )
-				),
+				ParamValidator::PARAM_TYPE => [ 'ids', 'title', ...array_keys( $this->props ) ],
 				ApiBase::PARAM_HELP_MSG_PER_VALUE => [],
 			],
 			'namespace' => [
@@ -358,6 +334,7 @@ class ApiQueryAllLinks extends ApiQueryGeneratorBase {
 		return $allowedParams;
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		$p = $this->getModulePrefix();
 		$name = $this->getModuleName();
@@ -375,6 +352,7 @@ class ApiQueryAllLinks extends ApiQueryGeneratorBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		$name = ucfirst( $this->getModuleName() );
 

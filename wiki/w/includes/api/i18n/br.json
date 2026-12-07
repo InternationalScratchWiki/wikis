@@ -6,7 +6,7 @@
 			"Y-M D"
 		]
 	},
-	"apihelp-main-param-action": "Peseurt ober kas da benn.",
+	"apihelp-main-param-action": "Peseurt ober kas da benn. Rankout a ra an arventenn-mañ bezañ kaset evel ul lodenn eus URL ar goulenn (ha n'eo ket ar c'horf POST) evit aesaat an implij en difaziañ, en dielfennañ hag en enrollañ pe en ur silañ ar goulenn.",
 	"apihelp-main-param-format": "Furmad an ezvont.",
 	"apihelp-main-param-assertuser": "Gwiria eo mat an implijer red an hini anvet.",
 	"apihelp-main-param-requestid": "Kement talvoud merket amañ a vo lakaet er respont. Gallout a ra bezañ implijet evit diforc'hañ rekedoù.",
@@ -17,7 +17,7 @@
 	"apihelp-block-param-reason": "Abeg evit stankañ.",
 	"apihelp-block-param-nocreate": "Mirout a grouiñ kontoù.",
 	"apihelp-block-param-hidename": "Kuzhat a ra anv implijer e marilh ar stankadennoù. (Rekis eo kaout ar gwir <code>hideuser</code> right).",
-	"apihelp-block-param-reblock": "Mard eo stanket an implijer c'hoazh, frikañ ar stankadenn zo.",
+	"apihelp-block-param-reblock": "Mard eo stanket an implijer gant ur stankadenn hepken dija, frikañ ar stankadenn. Mard eo stanket an implijer muioc'h evit ur wech e c'hwitaio an dra-se — spisait ar stankadenn da frikañ gant an arventenn <var>id</var>. N'hall ket bezañ implijet asambles gant <var>id</var> pe <var>newblock</var>.",
 	"apihelp-block-param-watchuser": "Evezhiañ pajennoù implijer ha kaozeal an den pe e chomlec'h IP.",
 	"apihelp-block-param-tags": "Kemmañ an tikedennoù da lakaat e talvoud en enmont marilh ar stankadennoù.",
 	"apihelp-block-example-ip-simple": "Stankañ ar chomlec'h IP <kbd>192.0.2.5</kbd> tri devezh-pad gant un abeg.",
@@ -104,13 +104,20 @@
 	"apihelp-purge-param-forcelinkupdate": "Hizivaat taolennoù al liammoù hag ober hivizadurioù roadennoù eilrenk all.",
 	"apihelp-query+filearchive-paramvalue-prop-dimensions": "Alias evit ar vent.",
 	"apihelp-query+imageinfo-paramvalue-prop-dimensions": "Alias evit ar vent.",
+	"apihelp-query+info-paramvalue-prop-watchlistlabels": "Gwelet roll an tikedennoù roll evezhiañ evit pep pajenn.",
 	"apihelp-query+siteinfo-paramvalue-prop-namespacealiases": "Roll an aliasoù evit an esaouennoù anv enrollet.",
 	"apihelp-query+siteinfo-paramvalue-prop-magicwords": "Roll ar gerioù burzhudus hag o aliasoù.",
 	"apihelp-query+stashimageinfo-param-sessionkey": "Alias evit $1filekey, evit ar c'henglotañ war-gil.",
+	"apihelp-query+userinfo-paramvalue-prop-watchlistlabels": "Ouzhpennañ a ra tikedennoù roll evezhiañ bet termenet gant an implijer.",
+	"apihelp-query+watchlist-paramvalue-prop-labels": "Ouzhpennañ a ra tikedennoù roll evezhiañ liammet ouzh an enmont.",
 	"apihelp-rollback-param-tags": "Tikedennoù da lakaat e talvoud war an distroioù.",
 	"apihelp-watch-param-expiry": "Eurdeiziañ termen da vezañ lakaet ouzh an holl bajennoù pourchaset. Na ober gan an arventenn-mañ evit lezel an holl dermenoù evel m'emaint bremañ.",
 	"apihelp-watch-example-watch-expiry": "Evezhiañ ar pajennoù [[{{MediaWiki:Mainpage}}]], <kbd>Foo</kbd>, ha <kbd>Bar</kbd> e-pad miz.",
+	"api-help-param-deprecated-label": "dispredet",
+	"api-help-param-internal-label": "diabarzh",
 	"api-help-datatype-expiry": "Talvoudoù termen a c’hall bezañ relativel (da sk. <kbd>5 months</kbd> pe <kbd>2 weeks</kbd>) pe absolut (da sk. <kbd>2014-09-18T12:34:56Z</kbd>). Kuit da gaout termen ebet, ober gant <kbd>infinite</kbd>, <kbd>indefinite</kbd>, <kbd>infinity</kbd> pe <kbd>never</kbd>.",
 	"api-help-param-type-expiry": "Seurt : {{PLURAL:$1|1=aet d'e dermen|2=roll aet d'e dermen}} ([[Special:ApiHelp/main#main/datatype/expiry|munudoù]])",
-	"apierror-concurrency-limit": "Tizhet ez eus bet ur vevenn kensturiegezh. Gortozit ma vo distro pep reked a-raok kas an hini war-lerc'h."
+	"apierror-badtoken": "Jedouer CSRF direizh.",
+	"apierror-concurrency-limit": "Tizhet ez eus bet ur vevenn kensturiegezh. Gortozit ma vo distro pep reked a-raok kas an hini war-lerc'h.",
+	"apierror-unrecognizedvalue": "Talvoud dianavezet evit an arventenn <var>$1</var> : $2."
 }

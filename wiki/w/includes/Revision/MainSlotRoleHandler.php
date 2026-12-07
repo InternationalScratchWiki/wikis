@@ -2,33 +2,20 @@
 /**
  * This file is part of MediaWiki.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Revision;
 
 use MediaWiki\Content\IContentHandlerFactory;
+use MediaWiki\Content\UnknownContentModelException;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\Page\PageIdentity;
+use MediaWiki\Page\PageReference;
 use MediaWiki\Title\TitleFactory;
-use MWUnknownContentModelException;
 
 /**
  * A SlotRoleHandler for the main slot. While most slot roles serve a specific purpose and
@@ -78,6 +65,7 @@ class MainSlotRoleHandler extends SlotRoleHandler {
 		$this->titleFactory = $titleFactory;
 	}
 
+	/** @inheritDoc */
 	public function supportsArticleCount() {
 		return true;
 	}
@@ -87,7 +75,7 @@ class MainSlotRoleHandler extends SlotRoleHandler {
 	 * @param PageIdentity $page
 	 *
 	 * @return bool
-	 * @throws MWUnknownContentModelException
+	 * @throws UnknownContentModelException
 	 */
 	public function isAllowedModel( $model, PageIdentity $page ) {
 		$title = $this->titleFactory->newFromPageIdentity( $page );
@@ -97,7 +85,7 @@ class MainSlotRoleHandler extends SlotRoleHandler {
 	}
 
 	/**
-	 * @param LinkTarget|PageIdentity $page
+	 * @param LinkTarget|PageReference $page
 	 *
 	 * @return string
 	 */
@@ -105,13 +93,12 @@ class MainSlotRoleHandler extends SlotRoleHandler {
 		// NOTE: this method must not rely on $title->getContentModel() directly or indirectly,
 		//       because it is used to initialize the mContentModel member.
 
-		$ext = '';
 		$ns = $page->getNamespace();
 		$model = $this->namespaceContentModels[$ns] ?? null;
 
 		// Hook can determine default model
-		if ( $page instanceof PageIdentity ) {
-			$title = $this->titleFactory->newFromPageIdentity( $page );
+		if ( $page instanceof PageReference ) {
+			$title = $this->titleFactory->newFromPageReference( $page );
 		} else {
 			$title = $this->titleFactory->newFromLinkTarget( $page );
 		}
@@ -120,41 +107,24 @@ class MainSlotRoleHandler extends SlotRoleHandler {
 			return $model;
 		}
 
-		// Could this page contain code based on the title?
-		$isCodePage = $ns === NS_MEDIAWIKI && preg_match( '!\.(css|js|json)$!u', $title->getText(), $m );
-		if ( $isCodePage ) {
-			$ext = $m[1];
-		}
-
-		// Is this a user subpage containing code?
-		$isCodeSubpage = $ns === NS_USER
-			&& !$isCodePage
-			&& preg_match( "/\\/.*\\.(js|css|json)$/", $title->getText(), $m );
-
-		if ( $isCodeSubpage ) {
-			$ext = $m[1];
-		}
-
-		// Is this wikitext, according to $wgNamespaceContentModels or the DefaultModelFor hook?
-		$isWikitext = $model === null || $model == CONTENT_MODEL_WIKITEXT;
-		$isWikitext = $isWikitext && !$isCodePage && !$isCodeSubpage;
-
-		if ( !$isWikitext ) {
-			switch ( $ext ) {
-				case 'js':
-					return CONTENT_MODEL_JAVASCRIPT;
-				case 'css':
-					return CONTENT_MODEL_CSS;
-				case 'json':
-					return CONTENT_MODEL_JSON;
-				default:
-					return $model ?? CONTENT_MODEL_TEXT;
+		// Code can only exist in these namespaces
+		if ( $ns === NS_MEDIAWIKI ||
+			// Code in the user namespace can only exist on subpages
+			( $ns === NS_USER && str_contains( $title->getDBkey(), '/' ) )
+		) {
+			// Could this page contain code based on the title?
+			if ( preg_match( '/\.(css|js|json|vue)$/', $title->getDBkey(), $m ) ) {
+				return match ( $m[1] ) {
+					'css' => CONTENT_MODEL_CSS,
+					'js' => CONTENT_MODEL_JAVASCRIPT,
+					'json' => CONTENT_MODEL_JSON,
+					'vue' => CONTENT_MODEL_VUE,
+				};
 			}
 		}
 
-		// We established that it must be wikitext
-
-		return CONTENT_MODEL_WIKITEXT;
+		// Is this wikitext, according to $wgNamespaceContentModels or the DefaultModelFor hook?
+		return $model ?? CONTENT_MODEL_WIKITEXT;
 	}
 
 }

@@ -2,21 +2,7 @@
 /**
  * Copyright © 2007 Roan Kattouw <roan.kattouw@gmail.com>
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -24,11 +10,16 @@ namespace MediaWiki\Api;
 
 use MediaWiki\Auth\AuthManager;
 use MediaWiki\Cache\GenderCache;
+use MediaWiki\User\TempUser\TempUserConfig;
+use MediaWiki\User\TempUser\TempUserDetailsLookup;
 use MediaWiki\User\User;
 use MediaWiki\User\UserFactory;
 use MediaWiki\User\UserGroupManager;
+use MediaWiki\User\UserIdentityValue;
 use MediaWiki\User\UserNameUtils;
 use Wikimedia\ParamValidator\ParamValidator;
+use Wikimedia\Rdbms\IDBAccessObject;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Query module to get information about a list of users
@@ -40,12 +31,6 @@ class ApiQueryUsers extends ApiQueryBase {
 
 	/** @var array<string,true> */
 	private $prop;
-
-	private UserNameUtils $userNameUtils;
-	private UserFactory $userFactory;
-	private UserGroupManager $userGroupManager;
-	private GenderCache $genderCache;
-	private AuthManager $authManager;
 
 	/**
 	 * Properties whose contents does not depend on who is looking at them. If the usprops field
@@ -65,23 +50,21 @@ class ApiQueryUsers extends ApiQueryBase {
 		'gender',
 		'centralids',
 		'cancreate',
+		'tempexpired',
 	];
 
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
-		UserNameUtils $userNameUtils,
-		UserFactory $userFactory,
-		UserGroupManager $userGroupManager,
-		GenderCache $genderCache,
-		AuthManager $authManager
+		private readonly UserNameUtils $userNameUtils,
+		private readonly UserFactory $userFactory,
+		private readonly UserGroupManager $userGroupManager,
+		private readonly GenderCache $genderCache,
+		private readonly AuthManager $authManager,
+		private readonly TempUserConfig $tempUserConfig,
+		private readonly TempUserDetailsLookup $tempUserDetailsLookup,
 	) {
 		parent::__construct( $query, $moduleName, 'us' );
-		$this->userNameUtils = $userNameUtils;
-		$this->userFactory = $userFactory;
-		$this->userGroupManager = $userGroupManager;
-		$this->genderCache = $genderCache;
-		$this->authManager = $authManager;
 	}
 
 	public function execute() {
@@ -180,6 +163,16 @@ class ApiQueryUsers extends ApiQueryBase {
 				$blockInfos = null;
 			}
 
+			if ( isset( $this->prop['tempexpired'] ) ) {
+				$tempUsers = [];
+				foreach ( $res as $row ) {
+					if ( $this->tempUserConfig->isTempName( $row->user_name ) ) {
+						$tempUsers[] = UserIdentityValue::newRegistered( $row->user_id, $row->user_name );
+					}
+				}
+				$this->tempUserDetailsLookup->preloadExpirationStatus( $tempUsers );
+			}
+
 			foreach ( $res as $row ) {
 				// create user object and pass along $userGroups if set
 				// that reduces the number of database queries needed in User dramatically
@@ -208,11 +201,12 @@ class ApiQueryUsers extends ApiQueryBase {
 				}
 
 				if ( isset( $this->prop['registration'] ) ) {
-					$data[$key]['registration'] = wfTimestampOrNull( TS_ISO_8601, $user->getRegistration() );
+					$data[$key]['registration'] = wfTimestampOrNull( TS::ISO_8601, $user->getRegistration() );
 				}
 
 				if ( isset( $this->prop['groups'] ) ) {
-					$data[$key]['groups'] = $this->userGroupManager->getUserEffectiveGroups( $user );
+					$data[$key]['groups'] = $this->userGroupManager->getUserEffectiveGroups(
+						$user, IDBAccessObject::READ_NORMAL, false, false );
 				}
 
 				if ( isset( $this->prop['groupmemberships'] ) ) {
@@ -230,7 +224,7 @@ class ApiQueryUsers extends ApiQueryBase {
 
 				if ( isset( $this->prop['rights'] ) ) {
 					$data[$key]['rights'] = $this->getPermissionManager()
-						->getUserPermissions( $user );
+						->getUserPermissions( $user, false );
 				}
 				if ( $row->hu_deleted ) {
 					$data[$key]['hidden'] = true;
@@ -251,6 +245,14 @@ class ApiQueryUsers extends ApiQueryBase {
 					$data[$key] += ApiQueryUserInfo::getCentralUserInfo(
 						$this->getConfig(), $user, $params['attachedwiki']
 					);
+				}
+
+				if ( isset( $this->prop['tempexpired'] ) ) {
+					if ( $this->tempUserConfig->isTempName( $row->user_name ) ) {
+						$data[$key]['tempexpired'] = $this->tempUserDetailsLookup->isExpired( $user );
+					} else {
+						$data[$key]['tempexpired'] = null;
+					}
 				}
 			}
 		}
@@ -306,6 +308,7 @@ class ApiQueryUsers extends ApiQueryBase {
 		$result->addIndexedTagName( [ 'query', $this->getModuleName() ], 'user' );
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		if ( array_diff( (array)$params['prop'], static::$publicProps ) ) {
 			return 'anon-public-user-private';
@@ -314,6 +317,7 @@ class ApiQueryUsers extends ApiQueryBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'prop' => [
@@ -330,6 +334,7 @@ class ApiQueryUsers extends ApiQueryBase {
 					'gender',
 					'centralids',
 					'cancreate',
+					'tempexpired',
 					// When adding a prop, consider whether it should be added
 					// to self::$publicProps
 				],
@@ -346,6 +351,7 @@ class ApiQueryUsers extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&list=users&ususers=Example&usprop=groups|editcount|gender'
@@ -353,6 +359,7 @@ class ApiQueryUsers extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Users';
 	}

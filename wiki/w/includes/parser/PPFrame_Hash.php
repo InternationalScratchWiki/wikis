@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Parser
  */
@@ -23,9 +9,11 @@ namespace MediaWiki\Parser;
 
 use InvalidArgumentException;
 use MediaWiki\Message\Message;
+use MediaWiki\Parser\Parsoid\Config\DataAccess;
 use MediaWiki\Title\Title;
 use RuntimeException;
 use Stringable;
+use Wikimedia\Parsoid\Fragments\HeadingPFragment;
 
 /**
  * An expansion frame, used as a context to expand the result of preprocessToObj()
@@ -130,8 +118,8 @@ class PPFrame_Hash implements Stringable, PPFrame {
 					if ( isset( $namedArgs[$index] ) || isset( $numberedArgs[$index] ) ) {
 						$this->parser->getOutput()->addWarningMsg(
 							'duplicate-args-warning',
-							Message::plaintextParam( (string)$this->title ),
-							Message::plaintextParam( (string)$title ),
+							wfEscapeWikiText( (string)$this->title ),
+							wfEscapeWikiText( (string)$title ),
 							Message::numParam( $index )
 						);
 						$this->parser->addTrackingCategory( 'duplicate-args-category' );
@@ -144,9 +132,10 @@ class PPFrame_Hash implements Stringable, PPFrame {
 					if ( isset( $namedArgs[$name] ) || isset( $numberedArgs[$name] ) ) {
 						$this->parser->getOutput()->addWarningMsg(
 							'duplicate-args-warning',
-							Message::plaintextParam( (string)$this->title ),
-							Message::plaintextParam( (string)$title ),
-							Message::plaintextParam( $name )
+							wfEscapeWikiText( (string)$this->title ),
+							wfEscapeWikiText( (string)$title ),
+							// @phan-suppress-next-line SecurityCheck-DoubleEscaped
+							wfEscapeWikiText( $name )
 						);
 						$this->parser->addTrackingCategory( 'duplicate-args-category' );
 					}
@@ -342,14 +331,11 @@ class PPFrame_Hash implements Stringable, PPFrame {
 					[ 'attr' => null, 'inner' => null, 'close' => null ];
 				if ( $flags & PPFrame::NO_TAGS ) {
 					$s = '<' . $bits['name']->getFirstChild()->value;
-					// @phan-suppress-next-line PhanTypeArraySuspiciousNullable
 					if ( $bits['attr'] ) {
 						$s .= $bits['attr']->getFirstChild()->value;
 					}
-					// @phan-suppress-next-line PhanTypeArraySuspiciousNullable
 					if ( $bits['inner'] ) {
 						$s .= '>' . $bits['inner']->getFirstChild()->value;
-						// @phan-suppress-next-line PhanTypeArraySuspiciousNullable
 						if ( $bits['close'] ) {
 							$s .= $bits['close']->getFirstChild()->value;
 						}
@@ -358,8 +344,7 @@ class PPFrame_Hash implements Stringable, PPFrame {
 					}
 					$out .= $s;
 				} else {
-					$out .= $this->parser->extensionSubstitution( $bits, $this,
-						(bool)( $flags & PPFrame::PROCESS_NOWIKI ) );
+					$out .= $this->parser->extensionSubstitution( $bits, $this );
 				}
 			} elseif ( $contextName === 'h' ) {
 				# Heading
@@ -374,6 +359,22 @@ class PPFrame_Hash implements Stringable, PPFrame {
 					$s = substr( $s, 0, $bits['level'] ) . $marker . substr( $s, $bits['level'] );
 					$this->parser->getStripState()->addGeneral( $marker, '' );
 					$out .= $s;
+				} elseif (
+					$this->parser->useParsoidFragments() &&
+					$this->parser->getOutputType() === Parser::OT_PREPROCESS
+				) {
+					$s = $this->expand( $contextChildren, $flags );
+					$fragment = DataAccess::unstripForParsoid( $s, $this->parser );
+					$bits = PPNode_Hash_Tree::splitRawHeading( $contextChildren );
+					$pFragment = new HeadingPFragment( $fragment, $this->title, $bits['i'] );
+
+					// Just generate a unique marker
+					$this->parser->mHeadings[] = [];
+					$serial = count( $this->parser->mHeadings ) - 1;
+					$marker = Parser::MARKER_PREFIX . "-h-$serial-" . Parser::MARKER_SUFFIX;
+
+					$this->parser->getStripState()->addParsoidOpaque( $marker, $pFragment );
+					$out .= $marker;
 				} else {
 					# Expand in virtual stack
 					$newIterator = $contextChildren;
@@ -627,8 +628,10 @@ class PPFrame_Hash implements Stringable, PPFrame {
 
 	/**
 	 * @param int $ttl
+	 * @deprecated since 1.44, use ParserOutput::updateCacheExpiry()
 	 */
 	public function setTTL( $ttl ) {
+		wfDeprecated( __METHOD__, '1.44' );
 		if ( $ttl !== null && ( $this->ttl === null || $ttl < $this->ttl ) ) {
 			$this->ttl = $ttl;
 		}
@@ -636,8 +639,10 @@ class PPFrame_Hash implements Stringable, PPFrame {
 
 	/**
 	 * @return int|null
+	 * @deprecated since 1.46, use ParserOutput::getCacheExpiry()
 	 */
 	public function getTTL() {
+		wfDeprecated( __METHOD__, '1.46' );
 		return $this->ttl;
 	}
 }

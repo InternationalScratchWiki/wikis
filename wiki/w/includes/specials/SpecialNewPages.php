@@ -1,44 +1,34 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use HtmlArmor;
-use MediaWiki\Cache\LinkBatchFactory;
+use MediaWiki\ChangeTags\ChangeTagsFormatter;
 use MediaWiki\ChangeTags\ChangeTagsStore;
 use MediaWiki\CommentFormatter\RowCommentFormatter;
 use MediaWiki\Content\IContentHandlerFactory;
+use MediaWiki\Feed\ChannelFeed;
 use MediaWiki\Feed\FeedItem;
 use MediaWiki\Html\FormOptions;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\MainConfigNames;
-use MediaWiki\Pager\NewPagesPager;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\Permissions\GroupPermissionsLookup;
+use MediaWiki\RecentChanges\RecentChangeFactory;
 use MediaWiki\Revision\RevisionLookup;
 use MediaWiki\Revision\SlotRecord;
 use MediaWiki\SpecialPage\IncludableSpecialPage;
+use MediaWiki\Specials\Pager\NewPagesPager;
 use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
 use MediaWiki\User\Options\UserOptionsLookup;
 use MediaWiki\User\TempUser\TempUserConfig;
+use stdClass;
+use Wikimedia\HtmlArmor\HtmlArmor;
 
 /**
  * List of newly created pages
@@ -58,48 +48,20 @@ class SpecialNewPages extends IncludableSpecialPage {
 	/** @var bool */
 	protected $showNavigation = false;
 
-	private LinkBatchFactory $linkBatchFactory;
-	private IContentHandlerFactory $contentHandlerFactory;
-	private GroupPermissionsLookup $groupPermissionsLookup;
-	private RevisionLookup $revisionLookup;
-	private NamespaceInfo $namespaceInfo;
-	private UserOptionsLookup $userOptionsLookup;
-	private RowCommentFormatter $rowCommentFormatter;
-	private ChangeTagsStore $changeTagsStore;
-	private TempUserConfig $tempUserConfig;
-
-	/**
-	 * @param LinkBatchFactory $linkBatchFactory
-	 * @param IContentHandlerFactory $contentHandlerFactory
-	 * @param GroupPermissionsLookup $groupPermissionsLookup
-	 * @param RevisionLookup $revisionLookup
-	 * @param NamespaceInfo $namespaceInfo
-	 * @param UserOptionsLookup $userOptionsLookup
-	 * @param RowCommentFormatter $rowCommentFormatter
-	 * @param ChangeTagsStore $changeTagsStore
-	 * @param TempUserConfig $tempUserConfig
-	 */
 	public function __construct(
-		LinkBatchFactory $linkBatchFactory,
-		IContentHandlerFactory $contentHandlerFactory,
-		GroupPermissionsLookup $groupPermissionsLookup,
-		RevisionLookup $revisionLookup,
-		NamespaceInfo $namespaceInfo,
-		UserOptionsLookup $userOptionsLookup,
-		RowCommentFormatter $rowCommentFormatter,
-		ChangeTagsStore $changeTagsStore,
-		TempUserConfig $tempUserConfig
+		private readonly LinkBatchFactory $linkBatchFactory,
+		private readonly IContentHandlerFactory $contentHandlerFactory,
+		private readonly GroupPermissionsLookup $groupPermissionsLookup,
+		private readonly RevisionLookup $revisionLookup,
+		private readonly NamespaceInfo $namespaceInfo,
+		private readonly UserOptionsLookup $userOptionsLookup,
+		private readonly RowCommentFormatter $rowCommentFormatter,
+		private readonly ChangeTagsStore $changeTagsStore,
+		private readonly TempUserConfig $tempUserConfig,
+		private readonly RecentChangeFactory $rcFactory,
+		private readonly ChangeTagsFormatter $changeTagsFormatter,
 	) {
 		parent::__construct( 'Newpages' );
-		$this->linkBatchFactory = $linkBatchFactory;
-		$this->contentHandlerFactory = $contentHandlerFactory;
-		$this->groupPermissionsLookup = $groupPermissionsLookup;
-		$this->revisionLookup = $revisionLookup;
-		$this->namespaceInfo = $namespaceInfo;
-		$this->userOptionsLookup = $userOptionsLookup;
-		$this->rowCommentFormatter = $rowCommentFormatter;
-		$this->changeTagsStore = $changeTagsStore;
-		$this->tempUserConfig = $tempUserConfig;
 	}
 
 	/**
@@ -242,7 +204,7 @@ class SpecialNewPages extends IncludableSpecialPage {
 		}
 	}
 
-	protected function filterLinks() {
+	protected function filterLinks(): string {
 		// show/hide links
 		$showhide = [ $this->msg( 'show' )->escaped(), $this->msg( 'hide' )->escaped() ];
 
@@ -375,11 +337,7 @@ class SpecialNewPages extends IncludableSpecialPage {
 			->setFormIdentifier( 'newpagesform' )
 			// The form should be visible on each request (inclusive requests with submitted forms), so
 			// return always false here.
-			->setSubmitCallback(
-				static function () {
-					return false;
-				}
-			)
+			->setSubmitCallback( static fn () => false )
 			->setSubmitTextMsg( 'newpages-submit' )
 			->setWrapperLegendMsg( 'newpages' )
 			->addFooterHtml( Html::rawElement(
@@ -391,7 +349,7 @@ class SpecialNewPages extends IncludableSpecialPage {
 		$out->addModuleStyles( 'mediawiki.special' );
 	}
 
-	private function getNewPagesPager() {
+	private function getNewPagesPager(): NewPagesPager {
 		return new NewPagesPager(
 			$this->getContext(),
 			$this->getLinkRenderer(),
@@ -403,6 +361,8 @@ class SpecialNewPages extends IncludableSpecialPage {
 			$this->rowCommentFormatter,
 			$this->contentHandlerFactory,
 			$this->tempUserConfig,
+			$this->rcFactory,
+			$this->changeTagsFormatter,
 			$this->opts,
 		);
 	}
@@ -420,6 +380,7 @@ class SpecialNewPages extends IncludableSpecialPage {
 		}
 
 		$feedClasses = $this->getConfig()->get( MainConfigNames::FeedClasses );
+		'@phan-var array<string,class-string<ChannelFeed>> $feedClasses';
 		if ( !isset( $feedClasses[$type] ) ) {
 			$this->getOutput()->addWikiMsg( 'feed-invalid' );
 
@@ -431,21 +392,22 @@ class SpecialNewPages extends IncludableSpecialPage {
 			$this->msg( 'tagline' )->text(),
 			$this->getPageTitle()->getFullURL()
 		);
+		/** @var ChannelFeed $feed */
 
 		$pager = $this->getNewPagesPager();
 		$limit = $this->opts->getValue( 'limit' );
 		$pager->mLimit = min( $limit, $this->getConfig()->get( MainConfigNames::FeedLimit ) );
 
-		$feed->outHeader();
+		$feed->outputHeader( $this->getOutput() );
 		if ( $pager->getNumRows() > 0 ) {
 			foreach ( $pager->mResult as $row ) {
-				$feed->outItem( $this->feedItem( $row ) );
+				$feed->outputItem( $this->feedItem( $row ), $this->getOutput() );
 			}
 		}
-		$feed->outFooter();
+		$feed->outputFooter( $this->getOutput() );
 	}
 
-	protected function feedTitle() {
+	protected function feedTitle(): string {
 		$desc = $this->getDescription()->text();
 		$code = $this->getConfig()->get( MainConfigNames::LanguageCode );
 		$sitename = $this->getConfig()->get( MainConfigNames::Sitename );
@@ -453,30 +415,36 @@ class SpecialNewPages extends IncludableSpecialPage {
 		return "$sitename - $desc [$code]";
 	}
 
+	/**
+	 * @param stdClass $row
+	 * @return FeedItem
+	 */
 	protected function feedItem( $row ) {
 		$title = Title::makeTitle( intval( $row->rc_namespace ), $row->rc_title );
-		if ( $title ) {
-			$date = $row->rc_timestamp;
-			$comments = $title->getTalkPage()->getFullURL();
+		$date = $row->rc_timestamp;
+		$comments = $title->getTalkPage()->getFullURL();
 
-			return new FeedItem(
-				$title->getPrefixedText(),
-				$this->feedItemDesc( $row ),
-				$title->getFullURL(),
-				$date,
-				$this->feedItemAuthor( $row ),
-				$comments
-			);
-		} else {
-			return null;
-		}
+		return new FeedItem(
+			$title->getPrefixedText(),
+			$this->feedItemDesc( $row ),
+			$title->getFullURL(),
+			$date,
+			$this->feedItemAuthor( $row ),
+			$comments
+		);
 	}
 
-	protected function feedItemAuthor( $row ) {
+	/**
+	 * @param stdClass $row
+	 */
+	protected function feedItemAuthor( $row ): string {
 		return $row->rc_user_text ?? '';
 	}
 
-	protected function feedItemDesc( $row ) {
+	/**
+	 * @param stdClass $row
+	 */
+	protected function feedItemDesc( $row ): string {
 		$revisionRecord = $this->revisionLookup->getRevisionById( $row->rev_id );
 		if ( !$revisionRecord ) {
 			return '';
@@ -520,17 +488,21 @@ class SpecialNewPages extends IncludableSpecialPage {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'changes';
 	}
 
+	/** @inheritDoc */
 	protected function getCacheTTL() {
 		return 60 * 5;
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialNewPages::class, 'SpecialNewpages' );
+// @codeCoverageIgnoreEnd

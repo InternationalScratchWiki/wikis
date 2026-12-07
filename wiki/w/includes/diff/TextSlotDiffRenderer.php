@@ -2,31 +2,21 @@
 /**
  * Renders a slot diff by doing a text diff on the native representation.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup DifferenceEngine
  */
 
+namespace MediaWiki\Diff;
+
+use Exception;
 use MediaWiki\Content\Content;
 use MediaWiki\Content\TextContent;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\Diff\TextDiffer\ManifoldTextDiffer;
 use MediaWiki\Diff\TextDiffer\TextDiffer;
+use MediaWiki\Exception\FatalError;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Html\Html;
@@ -35,8 +25,8 @@ use MediaWiki\MediaWikiServices;
 use MediaWiki\PoolCounter\PoolCounterWorkViaCallback;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
+use OOUI\FieldLayout;
 use OOUI\ToggleSwitchWidget;
-use Wikimedia\Stats\IBufferingStatsdDataFactory;
 use Wikimedia\Stats\StatsFactory;
 
 /**
@@ -44,7 +34,7 @@ use Wikimedia\Stats\StatsFactory;
  *
  * If you want to use this without content objects (to call getTextDiff() on some
  * non-content-related texts), obtain an instance with
- *     ContentHandler::getForModelID( CONTENT_MODEL_TEXT )
+ *     ContentHandlerFactory::getContentHandler( CONTENT_MODEL_TEXT )
  *         ->getSlotDiffRenderer( RequestContext::getMain() )
  *
  * @ingroup DifferenceEngine
@@ -105,16 +95,6 @@ class TextSlotDiffRenderer extends SlotDiffRenderer {
 			->getSlotDiffRenderer( RequestContext::getMain(), $options );
 		'@phan-var TextSlotDiffRenderer $slotDiffRenderer';
 		return $slotDiffRenderer->getTextDiff( $oldText, $newText );
-	}
-
-	/**
-	 * This has no effect since MW 1.43.
-	 *
-	 * @internal Use ContentHandler::createTextSlotDiffRenderer instead
-	 * @param IBufferingStatsdDataFactory $statsdDataFactory
-	 */
-	public function setStatsdDataFactory( IBufferingStatsdDataFactory $statsdDataFactory ) {
-		wfDeprecated( __METHOD__, '1.43' );
 	}
 
 	/**
@@ -205,9 +185,6 @@ class TextSlotDiffRenderer extends SlotDiffRenderer {
 		$this->format = $format;
 	}
 
-	/**
-	 * @param TextDiffer $textDiffer
-	 */
 	public function setTextDiffer( TextDiffer $textDiffer ) {
 		$this->textDiffer = $textDiffer;
 	}
@@ -215,8 +192,6 @@ class TextSlotDiffRenderer extends SlotDiffRenderer {
 	/**
 	 * Get the current TextDiffer, or throw an exception if setTextDiffer() has
 	 * not been called.
-	 *
-	 * @return TextDiffer
 	 */
 	private function getTextDiffer(): TextDiffer {
 		return $this->textDiffer;
@@ -252,6 +227,7 @@ class TextSlotDiffRenderer extends SlotDiffRenderer {
 		return $this->getTextDiff( $oldText, $newText );
 	}
 
+	/** @inheritDoc */
 	public function localizeDiff( $diff, $options = [] ) {
 		return $this->textDiffer->localize( $this->format, $diff, $options );
 	}
@@ -265,13 +241,13 @@ class TextSlotDiffRenderer extends SlotDiffRenderer {
 		$showDiffToggleSwitch = $this->inlineToggleEnabled && $this->getTextDiffer()->hasFormat( 'inline' );
 		// If we support the inline type, add a toggle switch
 		if ( $showDiffToggleSwitch ) {
-			$values = $context->getRequest()->getValues();
+			$values = $context->getRequest()->getQueryValues();
 			$isInlineDiffType = $this->format === 'inline';
 			$values[ 'diff-type' ] = $isInlineDiffType ? 'table' : 'inline';
 			unset( $values[ 'title' ] );
 			$parts[self::INLINE_SWITCHER_KEY] = Html::rawElement( 'div',
 				[ 'class' => 'mw-diffPage-inlineToggle-container' ],
-				new OOUI\FieldLayout(
+				( new FieldLayout(
 					new ToggleSwitchWidget( [
 						'id' => 'mw-diffPage-inline-toggle-switch',
 						'href' => $newTitle->getLocalURL( $values ),
@@ -284,7 +260,7 @@ class TextSlotDiffRenderer extends SlotDiffRenderer {
 						'infusable' => true,
 						'title' => $context->msg( 'diff-inline-switch-desc' )->plain()
 					]
-				),
+				) )->toString(),
 			);
 		}
 		// Add an empty placeholder for the legend is added when it's not in
@@ -307,16 +283,13 @@ class TextSlotDiffRenderer extends SlotDiffRenderer {
 	 */
 	public function getTextDiff( string $oldText, string $newText ) {
 		$diff = function () use ( $oldText, $newText ) {
-			$time = microtime( true );
+			$timer = $this->statsFactory?->getTiming( 'diff_text_seconds' )
+				->start();
 
 			$result = $this->getTextDiffInternal( $oldText, $newText );
 
-			$time = intval( ( microtime( true ) - $time ) * 1000 );
-
-			if ( $this->statsFactory ) {
-				$this->statsFactory->getTiming( 'diff_text_seconds' )
-					->copyToStatsdAt( 'diff_time' )
-					->observe( $time );
+			if ( $timer ) {
+				$timer->stop();
 			}
 
 			return $result;
@@ -327,7 +300,7 @@ class TextSlotDiffRenderer extends SlotDiffRenderer {
 		 * @throws FatalError
 		 * @return never
 		 */
-		$error = static function ( $status ) {
+		$error = static function ( $status ): never {
 			throw new FatalError( $status->getWikiText() );
 		};
 
@@ -365,3 +338,6 @@ class TextSlotDiffRenderer extends SlotDiffRenderer {
 	}
 
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( TextSlotDiffRenderer::class, 'TextSlotDiffRenderer' );

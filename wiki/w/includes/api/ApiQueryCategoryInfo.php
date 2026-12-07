@@ -2,21 +2,7 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -80,13 +66,13 @@ class ApiQueryCategoryInfo extends ApiQueryBase {
 
 		$catids = array_flip( $cattitles );
 		foreach ( $res as $row ) {
-			$vals = [];
-			$vals['size'] = (int)$row->cat_pages;
-			$vals['pages'] = $row->cat_pages - $row->cat_subcats - $row->cat_files;
-			$vals['files'] = (int)$row->cat_files;
-			$vals['subcats'] = (int)$row->cat_subcats;
-			$vals['hidden'] = (bool)$row->cat_hidden;
-			$fit = $this->addPageSubItems( $catids[$row->cat_title], $vals );
+			$fit = $this->addPageSubItems( $catids[$row->cat_title], [
+				'size' => (int)$row->cat_pages,
+				'pages' => $row->cat_pages - $row->cat_subcats - $row->cat_files,
+				'files' => (int)$row->cat_files,
+				'subcats' => (int)$row->cat_subcats,
+				'hidden' => (bool)$row->cat_hidden,
+			] );
 			if ( !$fit ) {
 				$this->setContinueEnumParameter( 'continue', $row->cat_title );
 				break;
@@ -94,10 +80,12 @@ class ApiQueryCategoryInfo extends ApiQueryBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		return 'public';
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'continue' => [
@@ -106,6 +94,7 @@ class ApiQueryCategoryInfo extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&prop=categoryinfo&titles=Category:Foo|Category:Bar'
@@ -113,6 +102,7 @@ class ApiQueryCategoryInfo extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Categoryinfo';
 	}

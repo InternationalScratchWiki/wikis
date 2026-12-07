@@ -1,27 +1,12 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Sparql;
 
 use MediaWiki\Http\HttpRequestFactory;
-use Wikimedia\AtEase\AtEase;
 
 /**
  * Simple SPARQL client
@@ -90,21 +75,21 @@ class SparqlClient {
 
 	/**
 	 * Get current user agent.
-	 * @return string
 	 */
 	public function getUserAgent(): string {
 		return $this->userAgent;
 	}
 
 	/**
-	 * Mote it is not recommended to completely override user agent for
+	 * Note it is not recommended to completely override user agent for
 	 * most applications.
 	 * @see appendUserAgent() for recommended way of specifying user agent.
 	 *
-	 * @param string $agent
+	 * @return $this
 	 */
-	public function setUserAgent( string $agent ) {
+	public function setUserAgent( string $agent ): SparqlClient {
 		$this->userAgent = $agent;
+		return $this;
 	}
 
 	/**
@@ -114,10 +99,11 @@ class SparqlClient {
 	 * for specific applications of the SparqlClient inside MediaWiki
 	 * and extension code.
 	 *
-	 * @param string $agent
+	 * @return $this
 	 */
-	public function appendUserAgent( string $agent ) {
+	public function appendUserAgent( string $agent ): SparqlClient {
 		$this->userAgent .= ' ' . $agent;
+		return $this;
 	}
 
 	/**
@@ -163,9 +149,8 @@ class SparqlClient {
 			throw new SparqlException( 'HTTP error: ' . $status->getWikiText( false, false, 'en' ) );
 		}
 		$result = $request->getContent();
-		AtEase::suppressWarnings();
-		$data = json_decode( $result, true );
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$data = @json_decode( $result, true );
 		if ( $data === null || $data === false ) {
 			throw new SparqlException( "HTTP request failed, response:\n" .
 				substr( $result, 1024 ) );

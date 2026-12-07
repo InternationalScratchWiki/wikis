@@ -1,28 +1,14 @@
 <?php
 /**
- * Utility class for bot passwords
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
+ * @license GPL-2.0-or-later
+ * @file
  */
 
 namespace MediaWiki\User;
 
 use MediaWiki\Auth\AuthenticationResponse;
+use MediaWiki\Auth\AuthManager;
 use MediaWiki\Auth\Throttler;
-use MediaWiki\Config\Config;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Json\FormatJson;
 use MediaWiki\MainConfigNames;
@@ -33,9 +19,8 @@ use MediaWiki\Password\PasswordError;
 use MediaWiki\Password\PasswordFactory;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\Session\BotPasswordSessionProvider;
-use MediaWiki\Session\SessionManager;
 use MediaWiki\Status\Status;
-use MWRestrictions;
+use MediaWiki\Utils\MWRestrictions;
 use stdClass;
 use UnexpectedValueException;
 use Wikimedia\Rdbms\IDatabase;
@@ -67,26 +52,13 @@ class BotPassword {
 	 */
 	public const GRANTS_MAXLENGTH = 65535;
 
-	/** @var bool */
-	private $isSaved;
-
-	/** @var int */
-	private $centralId;
-
-	/** @var string */
-	private $appId;
-
-	/** @var string */
-	private $token;
-
-	/** @var MWRestrictions */
-	private $restrictions;
+	private int $centralId;
+	private readonly string $appId;
+	private string $token;
+	private readonly MWRestrictions $restrictions;
 
 	/** @var string[] */
-	private $grants;
-
-	/** @var int Defaults to {@see READ_NORMAL} */
-	private $flags;
+	private readonly array $grants;
 
 	/**
 	 * @internal only public for construction in BotPasswordStore
@@ -95,10 +67,11 @@ class BotPassword {
 	 * @param bool $isSaved Whether the bot password was read from the database
 	 * @param int $flags IDBAccessObject read flags
 	 */
-	public function __construct( $row, $isSaved, $flags = IDBAccessObject::READ_NORMAL ) {
-		$this->isSaved = $isSaved;
-		$this->flags = $flags;
-
+	public function __construct(
+		stdClass $row,
+		private bool $isSaved,
+		private readonly int $flags = IDBAccessObject::READ_NORMAL,
+	) {
 		$this->centralId = (int)$row->bp_user;
 		$this->appId = $row->bp_app_id;
 		$this->token = $row->bp_token;
@@ -164,38 +137,27 @@ class BotPassword {
 
 	/**
 	 * Indicate whether this is known to be saved
-	 * @return bool
 	 */
-	public function isSaved() {
+	public function isSaved(): bool {
 		return $this->isSaved;
 	}
 
 	/**
 	 * Get the central user ID
-	 * @return int
 	 */
-	public function getUserCentralId() {
+	public function getUserCentralId(): int {
 		return $this->centralId;
 	}
 
-	/**
-	 * @return string
-	 */
-	public function getAppId() {
+	public function getAppId(): string {
 		return $this->appId;
 	}
 
-	/**
-	 * @return string
-	 */
-	public function getToken() {
+	public function getToken(): string {
 		return $this->token;
 	}
 
-	/**
-	 * @return MWRestrictions
-	 */
-	public function getRestrictions() {
+	public function getRestrictions(): MWRestrictions {
 		return $this->restrictions;
 	}
 
@@ -208,19 +170,14 @@ class BotPassword {
 
 	/**
 	 * Get the separator for combined username + app ID
-	 * @return string
 	 */
-	public static function getSeparator() {
-		$userrightsInterwikiDelimiter = MediaWikiServices::getInstance()
+	public static function getSeparator(): string {
+		return MediaWikiServices::getInstance()
 			->getMainConfig()->get( MainConfigNames::UserrightsInterwikiDelimiter );
-		return $userrightsInterwikiDelimiter;
 	}
 
-	/**
-	 * @return Password
-	 */
-	private function getPassword() {
-		if ( ( $this->flags & IDBAccessObject::READ_LATEST ) == IDBAccessObject::READ_LATEST ) {
+	private function getPassword(): Password {
+		if ( ( $this->flags & IDBAccessObject::READ_LATEST ) === IDBAccessObject::READ_LATEST ) {
 			$db = self::getPrimaryDatabase();
 		} else {
 			$db = self::getReplicaDatabase();
@@ -239,7 +196,7 @@ class BotPassword {
 		$passwordFactory = MediaWikiServices::getInstance()->getPasswordFactory();
 		try {
 			return $passwordFactory->newFromCiphertext( $password );
-		} catch ( PasswordError $ex ) {
+		} catch ( PasswordError ) {
 			return PasswordFactory::newInvalidPassword();
 		}
 	}
@@ -247,9 +204,8 @@ class BotPassword {
 	/**
 	 * Whether the password is currently invalid
 	 * @since 1.32
-	 * @return bool
 	 */
-	public function isInvalid() {
+	public function isInvalid(): bool {
 		return $this->getPassword() instanceof InvalidPassword;
 	}
 
@@ -307,10 +263,10 @@ class BotPassword {
 	 * @param string $username
 	 * @return bool Whether any passwords were invalidated
 	 */
-	public static function invalidateAllPasswordsForUser( $username ) {
+	public static function invalidateAllPasswordsForUser( string $username ): bool {
 		return MediaWikiServices::getInstance()
 			->getBotPasswordStore()
-			->invalidateUserPasswords( (string)$username );
+			->invalidateUserPasswords( $username );
 	}
 
 	/**
@@ -318,18 +274,16 @@ class BotPassword {
 	 * @param string $username
 	 * @return bool Whether any passwords were removed
 	 */
-	public static function removeAllPasswordsForUser( $username ) {
+	public static function removeAllPasswordsForUser( string $username ): bool {
 		return MediaWikiServices::getInstance()
 			->getBotPasswordStore()
-			->removeUserPasswords( (string)$username );
+			->removeUserPasswords( $username );
 	}
 
 	/**
 	 * Returns a (raw, unhashed) random password string.
-	 * @param Config $config
-	 * @return string
 	 */
-	public static function generatePassword( $config ) {
+	public static function generatePassword(): string {
 		return PasswordFactory::generateRandomPasswordString( self::PASSWORD_MINLENGTH );
 	}
 
@@ -342,7 +296,7 @@ class BotPassword {
 	 * @param string $password
 	 * @return string[]|false
 	 */
-	public static function canonicalizeLoginData( $username, $password ) {
+	public static function canonicalizeLoginData( string $username, string $password ) {
 		$sep = self::getSeparator();
 		// the strlen check helps minimize the password information obtainable from timing
 		if ( strlen( $password ) >= self::PASSWORD_MINLENGTH && str_contains( $username, $sep ) ) {
@@ -363,21 +317,24 @@ class BotPassword {
 
 	/**
 	 * Try to log the user in
-	 * @param string $username Combined user name and app ID
+	 * @param string $username Combined username and app ID
 	 * @param string $password Supplied password
 	 * @param WebRequest $request
 	 * @return Status On success, the good status's value is the new Session object
 	 */
-	public static function login( $username, $password, WebRequest $request ) {
-		$enableBotPasswords = MediaWikiServices::getInstance()->getMainConfig()
-			->get( MainConfigNames::EnableBotPasswords );
-		$passwordAttemptThrottle = MediaWikiServices::getInstance()->getMainConfig()
-			->get( MainConfigNames::PasswordAttemptThrottle );
+	public static function login( string $username, string $password, WebRequest $request ) {
+		$services = MediaWikiServices::getInstance();
+		$config = $services->getMainConfig();
+		$enableBotPasswords = $config->get( MainConfigNames::EnableBotPasswords );
 		if ( !$enableBotPasswords ) {
 			return Status::newFatal( 'botpasswords-disabled' );
 		}
 
-		$provider = SessionManager::singleton()->getProvider( BotPasswordSessionProvider::class );
+		$sessionManager = $services->getSessionManager();
+
+		// @phan-suppress-next-line PhanUndeclaredMethod
+		$provider = $sessionManager->getProvider( BotPasswordSessionProvider::class );
+
 		if ( !$provider ) {
 			return Status::newFatal( 'botpasswords-no-provider' );
 		}
@@ -394,20 +351,27 @@ class BotPassword {
 
 		// Find the named user
 		$user = User::newFromName( $name );
-		if ( !$user || $user->isAnon() ) {
-			return self::loginHook( $user ?: $name, null, $performer, Status::newFatal( 'nosuchuser', $name ) );
+		if ( !$user ) {
+			return self::loginHook( $name, null, $performer, Status::newFatal( 'noname' ) );
 		}
 
+		$centralIdLookup = $services->getCentralIdLookup();
+		// Since bot passwords may be shared within a wiki farm, only allow them for globally owned accounts
+		[ $user->getName() => $centralId ] = $centralIdLookup->lookupOwnedUserNames(
+			[ $user->getName() => 0 ], $centralIdLookup::AUDIENCE_RAW );
+		if ( !$centralId ) {
+			return self::loginHook( $user, null, $performer, Status::newFatal( 'nosuchuser', $name ) );
+		}
 		if ( $user->isLocked() ) {
 			return Status::newFatal( 'botpasswords-locked' );
 		}
 
 		$throttle = null;
+		$passwordAttemptThrottle = $config->get( MainConfigNames::PasswordAttemptThrottle );
 		if ( $passwordAttemptThrottle ) {
 			$throttle = new Throttler( $passwordAttemptThrottle, [
 				'type' => 'botpassword',
-				'cache' => MediaWikiServices::getInstance()->getObjectCacheFactory()
-					->getLocalClusterInstance(),
+				'cache' => $services->getObjectCacheFactory()->getLocalClusterInstance(),
 			] );
 			$result = $throttle->increase( $user->getName(), $request->getIP(), __METHOD__ );
 			if ( $result ) {
@@ -417,7 +381,7 @@ class BotPassword {
 		}
 
 		// Get the bot password
-		$bp = self::newFromUser( $user, $appId );
+		$bp = self::newFromCentralId( $centralId, $appId );
 		if ( !$bp ) {
 			return self::loginHook( $user, $bp, $performer,
 				Status::newFatal( 'botpasswords-not-exist', $name, $appId ) );
@@ -441,11 +405,24 @@ class BotPassword {
 		}
 
 		// Ok! Create the session.
-		if ( $throttle ) {
-			$throttle->clear( $user->getName(), $request->getIP() );
+		$throttle?->clear( $user->getName(), $request->getIP() );
+
+		if ( !$user->isRegistered() ) {
+			// Clone $user before passing it to ::autoCreateUser, as that will
+			// modify the provided User object to an IP for some failures (but
+			// we want the login hook to get the username used and not an IP)
+			$userForFailure = clone $user;
+			$status = $services->getAuthManager()->autoCreateUser(
+				$user,
+				AuthManager::AUTOCREATE_SOURCE_SESSION,
+				false
+			);
+			if ( !$status->isOK() ) {
+				return self::loginHook( $userForFailure, $bp, $performer, $status );
+			}
 		}
+
 		return self::loginHook( $user, $bp, $performer,
-			// @phan-suppress-next-line PhanUndeclaredMethod
 			Status::newGood( $provider->newSessionForRequest( $user, $bp, $request ) ) );
 	}
 

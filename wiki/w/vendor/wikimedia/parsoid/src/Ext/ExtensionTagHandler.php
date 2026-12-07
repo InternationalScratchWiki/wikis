@@ -3,7 +3,6 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Ext;
 
-use Closure;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\DOM\Element;
 
@@ -21,19 +20,21 @@ use Wikimedia\Parsoid\DOM\Element;
 abstract class ExtensionTagHandler {
 
 	/**
-	 * Convert an extension tag's content to DOM
+	 * Convert an extension tag's content to "prepared and loaded" DOM.
+	 *
 	 * @param ParsoidExtensionAPI $extApi
-	 * @param string $src Extension tag content
-	 * @param array $extArgs Extension tag arguments
+	 * @param string $content Extension tag content
+	 * @param array $args Extension tag arguments
 	 *   The extension tag arguments should be treated as opaque objects
 	 *   and any necessary inspection should be handled through the API.
 	 * @return DocumentFragment|false|null
 	 *   `DocumentFragment` if returning some parsed content
 	 *   `false` to fallback to the default handler for the content
 	 *   `null` to drop the instance completely
+	 * @throws ExtensionError
 	 */
 	public function sourceToDom(
-		ParsoidExtensionAPI $extApi, string $src, array $extArgs
+		ParsoidExtensionAPI $extApi, string $content, array $args
 	) {
 		return false; /* Use default wrapper */
 	}
@@ -45,17 +46,19 @@ abstract class ExtensionTagHandler {
 	 * Core Parsoid will need a way to traverse such content. This method
 	 * is a way for extension tag handlers to provide this functionality.
 	 * Parsoid will only call this method if the tag's config sets the
-	 * options['wt2html']['embedsHTMLInAttributes'] property to true.
+	 * options['wt2html']['embedsDomInAttributes'] property to true.
 	 *
 	 * @param ParsoidExtensionAPI $extApi
 	 * @param Element $elt The node whose data attributes need to be examined
-	 * @param Closure $proc The processor that will process the embedded HTML
-	 *        Signature: (string) -> string
-	 *        This processor will be provided the HTML string as input
-	 *        and is expected to return a possibly modified string.
+	 * @param callable(DocumentFragment):bool $proc
+	 *        The processor that will process the embedded HTML.
+	 *        This processor will be provided a DocumentFragment
+	 *        and is expected to return true if that fragment was modified.
+	 * @deprecated since 0.24; register extension-specific rich attribute
+	 *   instead
 	 */
-	public function processAttributeEmbeddedHTML(
-		ParsoidExtensionAPI $extApi, Element $elt, Closure $proc
+	public function processAttributeEmbeddedDom(
+		ParsoidExtensionAPI $extApi, Element $elt, callable $proc
 	): void {
 		// Nothing to do by default
 	}
@@ -81,15 +84,16 @@ abstract class ExtensionTagHandler {
 	 */
 	public function lintHandler(
 		ParsoidExtensionAPI $extApi, Element $rootNode, callable $defaultHandler
-	) {
+	): bool {
 		/* Use default linter */
 		return false;
 	}
 
 	/**
 	 * Serialize a DOM node created by this extension to wikitext.
+	 *
 	 * @param ParsoidExtensionAPI $extApi
-	 * @param Element $node
+	 * @param Element $node A node in a "prepared and loaded" document.
 	 * @param bool $wrapperUnmodified
 	 * @return string|false Return false to use the default serialization.
 	 */
@@ -103,7 +107,7 @@ abstract class ExtensionTagHandler {
 	/**
 	 * XXX: Experimental
 	 *
-	 * Call $domDiff on corresponding substrees of $origNode and $editedNode
+	 * Call $domDiff on corresponding subtrees of $origNode and $editedNode
 	 *
 	 * @param ParsoidExtensionAPI $extApi
 	 * @param callable $domDiff

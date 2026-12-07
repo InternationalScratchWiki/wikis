@@ -1,9 +1,9 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Logging\Hook;
 
-use DatabaseLogEntry;
-use LogEventsList;
+use MediaWiki\Logging\DatabaseLogEntry;
+use MediaWiki\Logging\LogEventsList;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -31,3 +31,6 @@ interface LogEventsListLineEndingHook {
 		&$attribs
 	);
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( LogEventsListLineEndingHook::class, 'MediaWiki\\Hook\\LogEventsListLineEndingHook' );

@@ -1,37 +1,25 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
+use LogicException;
+use MediaWiki\Exception\PermissionsError;
+use MediaWiki\Exception\ReadOnlyError;
+use MediaWiki\Exception\UserNotLoggedIn;
+use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\Language\RawMessage;
 use MediaWiki\Parser\Sanitizer;
+use MediaWiki\Profiler\Profiler;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\SpecialPage\UnlistedSpecialPage;
 use MediaWiki\Status\Status;
 use MediaWiki\User\User;
 use MediaWiki\User\UserFactory;
-use PermissionsError;
-use Profiler;
-use ReadOnlyError;
-use UserNotLoggedIn;
 use Wikimedia\Rdbms\IDBAccessObject;
 use Wikimedia\ScopedCallback;
 
@@ -50,17 +38,18 @@ use Wikimedia\ScopedCallback;
  */
 class SpecialConfirmEmail extends UnlistedSpecialPage {
 
-	private UserFactory $userFactory;
-
-	/**
-	 * @param UserFactory $userFactory
-	 */
-	public function __construct( UserFactory $userFactory ) {
-		parent::__construct( 'Confirmemail', 'editmyprivateinfo' );
-
-		$this->userFactory = $userFactory;
+	public function __construct(
+		private readonly UserFactory $userFactory
+	) {
+		parent::__construct( 'Confirmemail' );
 	}
 
+	/** @inheritDoc */
+	public function getRestriction(): string {
+		return 'editmyprivateinfo';
+	}
+
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
@@ -108,6 +97,7 @@ class SpecialConfirmEmail extends UnlistedSpecialPage {
 	private function showRequestForm() {
 		$user = $this->getUser();
 		$out = $this->getOutput();
+		$out->addModuleStyles( 'mediawiki.codex.messagebox.styles' );
 
 		if ( !$user->isEmailConfirmed() ) {
 			$descriptor = [];
@@ -116,39 +106,43 @@ class SpecialConfirmEmail extends UnlistedSpecialPage {
 					'pending' => [
 						'type' => 'info',
 						'raw' => true,
-						'default' => "<div class=\"error mw-confirmemail-pending\">\n" .
-							$this->msg( 'confirmemail_pending' )->escaped() .
-							"\n</div>",
+						'default' => Html::warningBox(
+							$this->msg( 'confirmemail_pending' )->escaped(),
+							'mw-confirmemail-pending'
+						),
 					],
 				];
 			}
 
-			$out->addWikiMsg( 'confirmemail_text' );
 			$form = HTMLForm::factory( 'ooui', $descriptor, $this->getContext() );
 			$form
 				->setAction( $this->getPageTitle()->getLocalURL() )
+				->setHeaderHtml( $this->msg( 'confirmemail_text' )->parse() )
 				->setSubmitTextMsg( 'confirmemail_send' )
-				->setSubmitCallback( [ $this, 'submitSend' ] );
+				->setSubmitCallback( $this->submitSend( ... ) );
 
 			$retval = $form->show();
 
-			if ( $retval === true ) {
-				// should never happen, but if so, don't let the user without any message
+			if ( $retval === true || ( $retval instanceof Status && $retval->isGood() ) ) {
 				$out->addWikiMsg( 'confirmemail_sent' );
-			} elseif ( $retval instanceof Status && $retval->isGood() ) {
-				$out->addWikiTextAsInterface( $retval->getValue() );
 			}
 		} else {
-			// date and time are separate parameters to facilitate localisation.
-			// $time is kept for backward compat reasons.
-			// 'emailauthenticated' is also used in SpecialPreferences.php
-			$lang = $this->getLanguage();
-			$emailAuthenticated = $user->getEmailAuthenticationTimestamp();
-			$time = $lang->userTimeAndDate( $emailAuthenticated, $user );
-			$d = $lang->userDate( $emailAuthenticated, $user );
-			$t = $lang->userTime( $emailAuthenticated, $user );
-			$out->addWikiMsg( 'emailauthenticated', $time, $d, $t );
+			$this->showConfirmedMessage();
 		}
+	}
+
+	private function showConfirmedMessage(): void {
+		$user = $this->getUser();
+		$out = $this->getOutput();
+		// date and time are separate parameters to facilitate localisation.
+		// $time is kept for backward compat reasons.
+		// 'emailauthenticated' is also used in SpecialPreferences.php
+		$lang = $this->getLanguage();
+		$emailAuthenticated = $user->getEmailAuthenticationTimestamp();
+		$time = $lang->userTimeAndDate( $emailAuthenticated, $user );
+		$d = $lang->userDate( $emailAuthenticated, $user );
+		$t = $lang->userTime( $emailAuthenticated, $user );
+		$out->addWikiMsg( 'emailauthenticated', $time, $d, $t );
 	}
 
 	/**
@@ -156,10 +150,10 @@ class SpecialConfirmEmail extends UnlistedSpecialPage {
 	 *
 	 * @return Status Status object with the result
 	 */
-	public function submitSend() {
+	private function submitSend() {
 		$status = $this->getUser()->sendConfirmationMail();
 		if ( $status->isGood() ) {
-			return Status::newGood( $this->msg( 'confirmemail_sent' )->text() );
+			return Status::newGood();
 		} else {
 			return Status::newFatal( new RawMessage(
 				$status->getWikiText( 'confirmemail_sendfailed', false, $this->getLanguage() )
@@ -174,36 +168,59 @@ class SpecialConfirmEmail extends UnlistedSpecialPage {
 	 * @param string $code Confirmation code
 	 */
 	private function attemptConfirm( $code ) {
+		// Enforce permissions, user blocks, and rate limits
+		$this->authorizeAction( 'confirmemail' )->throwErrorPageError();
+
 		$user = $this->userFactory->newFromConfirmationCode(
 			$code,
 			IDBAccessObject::READ_LATEST
 		);
 
-		if ( !is_object( $user ) ) {
+		if ( !$user ) {
+			// Invalid confirmation code
 			if ( User::isWellFormedConfirmationToken( $code ) ) {
 				$this->getOutput()->addWikiMsg( 'confirmemail_invalid' );
 			} else {
 				$this->getOutput()->addWikiMsg( 'confirmemail_invalid_format' );
 			}
-
 			return;
 		}
 
-		// Enforce permissions, user blocks, and rate limits
-		$this->authorizeAction( 'confirmemail' )->throwErrorPageError();
+		$isCurrentUser = $this->getUser()->isNamed() && $this->getUser()->equals( $user );
 
-		$userLatest = $user->getInstanceForUpdate();
+		if ( $user->isEmailConfirmed() ) {
+			// Already confirmed using this code
+			if ( $isCurrentUser ) {
+				$this->getOutput()->addWikiMsg( 'confirmemail_alreadydone' );
+				$this->showConfirmedMessage();
+			} else {
+				$this->getOutput()->addWikiMsg( 'confirmemail_alreadydone_other',
+					wfEscapeWikiText( $user->getName() ) );
+			}
+			return;
+		}
+
+		// If we get here, this is a valid code, and we need to mark the email as confirmed
+		$userLatest = $user->getInstanceFromPrimary( IDBAccessObject::READ_EXCLUSIVE )
+			?? throw new LogicException( 'No user' );
 		$userLatest->confirmEmail();
 		$userLatest->saveSettings();
-		$message = $this->getUser()->isNamed() ? 'confirmemail_loggedin' : 'confirmemail_success';
-		$this->getOutput()->addWikiMsg( $message );
 
-		if ( !$this->getUser()->isNamed() ) {
-			$title = SpecialPage::getTitleFor( 'Userlogin' );
-			$this->getOutput()->returnToMain( true, $title );
+		if ( $isCurrentUser ) {
+			$this->getOutput()->addWikiMsg( 'confirmemail_loggedin' );
+		} else {
+			$this->getOutput()->addWikiMsg( 'confirmemail_other',
+				wfEscapeWikiText( $user->getName() ) );
+
+			if ( !$this->getUser()->isNamed() ) {
+				$title = SpecialPage::getTitleFor( 'Userlogin' );
+				$this->getOutput()->returnToMain( true, $title );
+			}
 		}
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialConfirmEmail::class, 'SpecialConfirmEmail' );
+// @codeCoverageIgnoreEnd

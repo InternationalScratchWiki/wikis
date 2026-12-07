@@ -2,36 +2,22 @@
 /**
  * Copyright © 2006 Rob Church
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use MediaWiki\Cache\LinkBatchFactory;
 use MediaWiki\Html\Html;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\Page\RedirectLookup;
 use MediaWiki\Page\WikiPageFactory;
+use MediaWiki\Skin\Skin;
 use MediaWiki\SpecialPage\QueryPage;
 use MediaWiki\Title\Title;
-use Skin;
 use stdClass;
 use Wikimedia\Rdbms\IConnectionProvider;
-use Wikimedia\Rdbms\IDatabase;
+use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\IResultWrapper;
 
 /**
@@ -42,41 +28,32 @@ use Wikimedia\Rdbms\IResultWrapper;
  */
 class SpecialListRedirects extends QueryPage {
 
-	private LinkBatchFactory $linkBatchFactory;
-	private WikiPageFactory $wikiPageFactory;
-	private RedirectLookup $redirectLookup;
-
-	/**
-	 * @param LinkBatchFactory $linkBatchFactory
-	 * @param IConnectionProvider $dbProvider
-	 * @param WikiPageFactory $wikiPageFactory
-	 * @param RedirectLookup $redirectLookup
-	 */
 	public function __construct(
-		LinkBatchFactory $linkBatchFactory,
+		private readonly LinkBatchFactory $linkBatchFactory,
 		IConnectionProvider $dbProvider,
-		WikiPageFactory $wikiPageFactory,
-		RedirectLookup $redirectLookup
+		private readonly WikiPageFactory $wikiPageFactory,
+		private readonly RedirectLookup $redirectLookup,
 	) {
 		parent::__construct( 'Listredirects' );
-		$this->linkBatchFactory = $linkBatchFactory;
 		$this->setDatabaseProvider( $dbProvider );
-		$this->wikiPageFactory = $wikiPageFactory;
-		$this->redirectLookup = $redirectLookup;
 	}
 
+	/** @inheritDoc */
 	public function isExpensive() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isSyndicated() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function sortDescending() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function getQueryInfo() {
 		return [
 			'tables' => [ 'page', 'redirect' ],
@@ -94,6 +71,7 @@ class SpecialListRedirects extends QueryPage {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getOrderFields() {
 		return [ 'page_namespace', 'page_title' ];
 	}
@@ -101,7 +79,7 @@ class SpecialListRedirects extends QueryPage {
 	/**
 	 * Cache page existence for performance
 	 *
-	 * @param IDatabase $db
+	 * @param IReadableDatabase $db
 	 * @param IResultWrapper $res
 	 */
 	public function preprocessResults( $db, $res ) {
@@ -109,7 +87,7 @@ class SpecialListRedirects extends QueryPage {
 			return;
 		}
 
-		$batch = $this->linkBatchFactory->newLinkBatch();
+		$batch = $this->linkBatchFactory->newLinkBatch()->setCaller( __METHOD__ );
 		foreach ( $res as $row ) {
 			$batch->add( $row->namespace, $row->title );
 			$redirTarget = $this->getRedirectTarget( $row );
@@ -123,11 +101,7 @@ class SpecialListRedirects extends QueryPage {
 		$res->seek( 0 );
 	}
 
-	/**
-	 * @param stdClass $row
-	 * @return Title|null
-	 */
-	protected function getRedirectTarget( $row ) {
+	protected function getRedirectTarget( stdClass $row ): ?Title {
 		if ( isset( $row->rd_title ) ) {
 			return Title::makeTitle(
 				$row->rd_namespace,
@@ -179,15 +153,19 @@ class SpecialListRedirects extends QueryPage {
 		}
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$this->addHelpLink( 'Help:Redirects' );
 		parent::execute( $par );
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'pages';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialListRedirects::class, 'SpecialListRedirects' );
+// @codeCoverageIgnoreEnd

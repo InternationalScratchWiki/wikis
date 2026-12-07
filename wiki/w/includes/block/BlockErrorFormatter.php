@@ -1,33 +1,22 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Block;
 
+use MediaWiki\Api\ApiBlockInfoHelper;
+use MediaWiki\Api\ApiMessage;
 use MediaWiki\CommentStore\CommentStoreComment;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Language\Language;
+use MediaWiki\Language\LanguageFactory;
 use MediaWiki\Language\LocalizationContext;
-use MediaWiki\Languages\LanguageFactory;
 use MediaWiki\Message\Message;
 use MediaWiki\Page\PageReferenceValue;
+use MediaWiki\Title\TitleFactory;
 use MediaWiki\Title\TitleFormatter;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityUtils;
@@ -41,6 +30,7 @@ use MediaWiki\User\UserIdentityUtils;
 class BlockErrorFormatter {
 
 	private TitleFormatter $titleFormatter;
+	private TitleFactory $titleFactory;
 	private HookRunner $hookRunner;
 	private UserIdentityUtils $userIdentityUtils;
 	private LocalizationContext $uiContext;
@@ -48,12 +38,14 @@ class BlockErrorFormatter {
 
 	public function __construct(
 		TitleFormatter $titleFormatter,
+		TitleFactory $titleFactory,
 		HookContainer $hookContainer,
 		UserIdentityUtils $userIdentityUtils,
 		LanguageFactory $languageFactory,
 		LocalizationContext $uiContext
 	) {
 		$this->titleFormatter = $titleFormatter;
+		$this->titleFactory = $titleFactory;
 		$this->hookRunner = new HookRunner( $hookContainer );
 		$this->userIdentityUtils = $userIdentityUtils;
 
@@ -61,9 +53,6 @@ class BlockErrorFormatter {
 		$this->uiContext = $uiContext;
 	}
 
-	/**
-	 * @return Language
-	 */
 	private function getLanguage(): Language {
 		return $this->languageFactory->getLanguage( $this->uiContext->getLanguageCode() );
 	}
@@ -71,7 +60,7 @@ class BlockErrorFormatter {
 	/**
 	 * Get a block error message. Different message keys are chosen depending on the
 	 * block features. Message parameters are formatted for the specified user and
-	 * language.
+	 * language. The message includes machine-readable data for API error responses.
 	 *
 	 * If passed a CompositeBlock, will get a generic message stating that there are
 	 * multiple blocks. To get all the block messages, use getMessages instead.
@@ -80,7 +69,7 @@ class BlockErrorFormatter {
 	 * @param UserIdentity $user
 	 * @param mixed $language Unused since 1.42
 	 * @param string $ip
-	 * @return Message
+	 * @return ApiMessage
 	 */
 	public function getMessage(
 		Block $block,
@@ -90,7 +79,14 @@ class BlockErrorFormatter {
 	): Message {
 		$key = $this->getBlockErrorMessageKey( $block, $user );
 		$params = $this->getBlockErrorMessageParams( $block, $user, $ip );
-		return $this->uiContext->msg( $key, $params );
+		$apiHelper = new ApiBlockInfoHelper;
+
+		// @phan-suppress-next-line PhanTypeMismatchReturnSuperType
+		return ApiMessage::create(
+			$this->uiContext->msg( $key, ...$params ),
+			$apiHelper->getBlockCode( $block ),
+			[ 'blockinfo' => $apiHelper->getBlockDetails( $block, $this->getLanguage(), $user ) ]
+		);
 	}
 
 	/**
@@ -119,16 +115,20 @@ class BlockErrorFormatter {
 	 * Get a standard set of block details for building a block error message.
 	 *
 	 * @param Block $block
-	 * @return mixed[]
+	 * @param UserIdentity $user
+	 * @return array<string,mixed>
 	 *  - identifier: Information for looking up the block
 	 *  - targetName: The target, as a string
 	 *  - blockerName: The blocker, as a string
 	 *  - reason: Reason for the block
 	 *  - expiry: Expiry time
 	 *  - timestamp: Time the block was created
+	 *  - talkPageDisabled: True if talk page access is prevented by the block
+	 *  - emailDisabled: True if email access is prevented by the block
 	 */
-	private function getBlockErrorInfo( Block $block ) {
+	private function getBlockErrorInfo( Block $block, UserIdentity $user ): array {
 		$blocker = $block->getBlocker();
+		$usertalk = $this->titleFactory->makeTitle( NS_USER_TALK, $user->getName() );
 		return [
 			'identifier' => $block->getIdentifier(),
 			'targetName' => $block->getTargetName(),
@@ -136,6 +136,8 @@ class BlockErrorFormatter {
 			'reason' => $block->getReasonComment(),
 			'expiry' => $block->getExpiry(),
 			'timestamp' => $block->getTimestamp(),
+			'talkPageDisabled' => $block->appliesToUsertalk( $usertalk ) ? '1' : '',
+			'emailDisabled' => $block->isEmailBlocked() ? '1' : '',
 		];
 	}
 
@@ -146,13 +148,13 @@ class BlockErrorFormatter {
 	 * @since 1.35
 	 * @param Block $block
 	 * @param UserIdentity $user
-	 * @return mixed[] See getBlockErrorInfo
+	 * @return array<string,mixed> See getBlockErrorInfo
 	 */
 	private function getFormattedBlockErrorInfo(
 		Block $block,
 		UserIdentity $user
 	) {
-		$info = $this->getBlockErrorInfo( $block );
+		$info = $this->getBlockErrorInfo( $block, $user );
 
 		$language = $this->getLanguage();
 
@@ -249,7 +251,7 @@ class BlockErrorFormatter {
 	 * @param Block $block
 	 * @param UserIdentity $user
 	 * @param string $ip
-	 * @return mixed[] Params used by standard block error messages, in order:
+	 * @return array<int,mixed> Params used by standard block error messages, in order:
 	 *  - blockerLink: Link to the blocker's user page, if any; otherwise same as blockerName
 	 *  - reason: Reason for the block
 	 *  - ip: IP address of the user attempting to perform an action
@@ -258,6 +260,8 @@ class BlockErrorFormatter {
 	 *  - expiry: Expiry time, in the specified language
 	 *  - targetName: The target, as a bidi-embedded string
 	 *  - timestamp: Time the block was created, in the specified language
+	 *  - talkPageDisabled: True if talk page access is prevented by the block
+	 *  - emailDisabled: True if email access is prevented by the block
 	 */
 	private function getBlockErrorMessageParams(
 		Block $block,
@@ -266,44 +270,33 @@ class BlockErrorFormatter {
 	) {
 		$info = $this->getFormattedBlockErrorInfo( $block, $user );
 
-		// Add params that are specific to the standard block errors
-		$info['ip'] = $ip;
-		$info['blockerLink'] = $this->formatBlockerLink( $block->getBlocker() );
-
 		// Display the CompositeBlock identifier as a message containing relevant block IDs
 		if ( $block instanceof CompositeBlock ) {
 			$ids = $this->getLanguage()->commaList( array_map(
-				static function ( $id ) {
-					return '#' . $id;
-				},
-				array_filter( $info['identifier'], 'is_int' )
+				static fn ( $id ) => '#' . $id,
+				array_filter( $info['identifier'], is_int( ... ) )
 			) );
 			if ( $ids === '' ) {
-				$idsMsg = $this->uiContext->msg( 'blockedtext-composite-no-ids', [] );
+				$idsMsg = $this->uiContext->msg( 'blockedtext-composite-no-ids' );
 			} else {
-				$idsMsg = $this->uiContext->msg( 'blockedtext-composite-ids', [ $ids ] );
+				$idsMsg = $this->uiContext->msg( 'blockedtext-composite-ids', $ids );
 			}
 			$info['identifier'] = $idsMsg->plain();
 		}
 
 		// Messages expect the params in this order
-		$order = [
-			'blockerLink',
-			'reason',
-			'ip',
-			'blockerName',
-			'identifier',
-			'expiry',
-			'targetName',
-			'timestamp',
+		return [
+			$this->formatBlockerLink( $block->getBlocker() ),
+			$info['reason'],
+			$ip,
+			$info['blockerName'],
+			$info['identifier'],
+			$info['expiry'],
+			$info['targetName'],
+			$info['timestamp'],
+			$info['talkPageDisabled'],
+			$info['emailDisabled'],
 		];
-
-		$params = [];
-		foreach ( $order as $item ) {
-			$params[] = $info[$item];
-		}
-
-		return $params;
 	}
 
 }

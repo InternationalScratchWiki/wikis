@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms;
@@ -24,6 +10,8 @@ use Psr\Log\NullLogger;
 use Throwable;
 use Wikimedia\ObjectCache\HashBagOStuff;
 use Wikimedia\RequestTimeout\CriticalSectionProvider;
+use Wikimedia\Telemetry\NoopTracer;
+use Wikimedia\Telemetry\TracerInterface;
 
 /**
  * Constructs Database objects
@@ -41,6 +29,8 @@ class DatabaseFactory {
 	 * meant to profile the actual query execution in {@see Database::doQuery}
 	 */
 	private $profiler;
+	/** @var TracerInterface */
+	private $tracer;
 	/** @var CriticalSectionProvider|null */
 	private $csProvider;
 	/** @var bool Whether this PHP instance is for a CLI script */
@@ -55,6 +45,7 @@ class DatabaseFactory {
 		};
 		$this->csProvider = $params['criticalSectionProvider'] ?? null;
 		$this->profiler = $params['profiler'] ?? null;
+		$this->tracer = $params['tracer'] ?? new NoopTracer();
 		$this->cliMode = $params['cliMode'] ?? ( PHP_SAPI === 'cli' || PHP_SAPI === 'phpdbg' );
 		$this->debugSql = $params['debugSql'] ?? false;
 	}
@@ -73,14 +64,14 @@ class DatabaseFactory {
 	 *      The database must exist or an error might be thrown. Setting this to the empty string
 	 *      will avoid any such errors and make the handle have no implicit database scope. This is
 	 *      useful for queries like SHOW STATUS, CREATE DATABASE, or DROP DATABASE. Note that a
-	 *      "database" in Postgres is rougly equivalent to an entire MySQL server. This the domain
+	 *      "database" in Postgres is roughly equivalent to an entire MySQL server. This the domain
 	 *      in which user names and such are defined, e.g. users are database-specific in Postgres.
 	 *   - schema : The database schema to use (if supported). A "schema" in Postgres is roughly
 	 *      equivalent to a "database" in MySQL. Note that MySQL and SQLite do not use schemas.
 	 *   - tablePrefix : Optional table prefix that is implicitly added on to all table names
 	 *      recognized in queries. This can be used in place of schemas for handle site farms.
 	 *   - flags : Optional bit field of DBO_* constants that define connection, protocol,
-	 *      buffering, and transaction behavior. It is STRONGLY adviced to leave the DBO_DEFAULT
+	 *      buffering, and transaction behavior. It is STRONGLY advised to leave the DBO_DEFAULT
 	 *      flag in place UNLESS this this database simply acts as a key/value store.
 	 *   - ssl : Whether to use TLS connections.
 	 *   - strictWarnings: Whether to check for warnings and throw an exception if an unacceptable
@@ -96,6 +87,7 @@ class DatabaseFactory {
 	 *   - connectTimeout: Optional timeout, in seconds, for connection attempts.
 	 *   - receiveTimeout: Optional timeout, in seconds, for receiving query results.
 	 *   - logger: Optional PSR-3 logger interface instance.
+	 *   - tracer: Optional TracerInterface instance.
 	 *   - profiler : Optional callback that takes a section name argument and returns
 	 *      a ScopedCallback instance that ends the profile section in its destructor.
 	 *      These will be called in query(), using a simplified version of the SQL that
@@ -149,6 +141,7 @@ class DatabaseFactory {
 				'profiler' => $this->profiler,
 				'deprecationLogger' => $this->deprecationLogger,
 				'criticalSectionProvider' => $this->csProvider,
+				'tracer' => $this->tracer,
 			];
 
 			/** @var Database $conn */
@@ -178,7 +171,7 @@ class DatabaseFactory {
 
 		$class = $this->getClass( $dbType, $driver );
 		if ( class_exists( $class ) ) {
-			return call_user_func( [ $class, 'getAttributes' ] ) + $defaults;
+			return $class::getAttributes() + $defaults;
 		} else {
 			throw new DBUnexpectedError( null, "$dbType is not a supported database type." );
 		}
@@ -187,7 +180,7 @@ class DatabaseFactory {
 	/**
 	 * @param string $dbType A possible DB type (sqlite, mysql, postgres,...)
 	 * @param string|null $driver Optional name of a specific DB client driver
-	 * @return string Database subclass name to use
+	 * @return class-string<Database> Database subclass name to use
 	 * @throws InvalidArgumentException
 	 */
 	protected function getClass( $dbType, $driver = null ) {

@@ -2,27 +2,14 @@
 /**
  * Block restriction interface.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Block;
 
 use MediaWiki\Block\Restriction\ActionRestriction;
+use MediaWiki\Block\Restriction\CreatePageNamespaceRestriction;
 use MediaWiki\Block\Restriction\NamespaceRestriction;
 use MediaWiki\Block\Restriction\PageRestriction;
 use MediaWiki\Block\Restriction\Restriction;
@@ -35,14 +22,11 @@ class BlockRestrictionStore {
 
 	private IConnectionProvider $dbProvider;
 
-	/**
-	 * @var string|false
-	 */
-	private $wikiId;
+	private string|false $wikiId;
 
 	public function __construct(
 		IConnectionProvider $dbProvider,
-		/* string|false */ $wikiId = WikiAwareEntity::LOCAL
+		string|false $wikiId = WikiAwareEntity::LOCAL
 	) {
 		$this->dbProvider = $dbProvider;
 		$this->wikiId = $wikiId;
@@ -264,9 +248,7 @@ class BlockRestrictionStore {
 			return true;
 		}
 
-		$hasher = static function ( Restriction $r ) {
-			return $r->getHash();
-		};
+		$hasher = static fn ( Restriction $r ) => $r->getHash();
 
 		$aHashes = array_map( $hasher, $a );
 		$bHashes = array_map( $hasher, $b );
@@ -371,6 +353,8 @@ class BlockRestrictionStore {
 				return NamespaceRestriction::newFromRow( $row );
 			case ActionRestriction::TYPE_ID:
 				return ActionRestriction::newFromRow( $row );
+			case CreatePageNamespaceRestriction::TYPE_ID:
+				return CreatePageNamespaceRestriction::newFromRow( $row );
 			default:
 				return null;
 		}

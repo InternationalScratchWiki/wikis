@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -51,18 +37,11 @@ class Argon2Password extends Password {
 	 * @return mixed[] Array of 2nd and third parameters to password_hash()
 	 */
 	private function prepareParams(): array {
-		switch ( $this->config['algo'] ) {
-			case 'argon2i':
-				$algo = PASSWORD_ARGON2I;
-				break;
-			case 'argon2id':
-			case 'auto':
-				$algo = PASSWORD_ARGON2ID;
-				break;
-			default:
-				throw new LogicException( "Unexpected algo: {$this->config['algo']}" );
-
-		}
+		$algo = match ( $this->config['algo'] ) {
+			'argon2i' => PASSWORD_ARGON2I,
+			'argon2id', 'auto' => PASSWORD_ARGON2ID,
+			default => throw new LogicException( "Unexpected algo: {$this->config['algo']}" )
+		};
 
 		$params = array_intersect_key( $this->config, self::KNOWN_OPTIONS );
 

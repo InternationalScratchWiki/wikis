@@ -1,21 +1,7 @@
 <?php
 
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Installer
  */
@@ -54,7 +40,7 @@ class WebInstallerName extends WebInstallerPage {
 		}
 
 		// Set wgMetaNamespace to something valid before we show the form.
-		// $wgMetaNamespace defaults to $wgSiteName which is 'MediaWiki'
+		// $wgMetaNamespace defaults to $wgSitename which is 'MediaWiki'
 		$metaNS = $this->getVar( 'wgMetaNamespace' );
 		$this->setVar(
 			'wgMetaNamespace',
@@ -69,6 +55,12 @@ class WebInstallerName extends WebInstallerPage {
 		$pingbackInfo = Pingback::getSystemInfo( $pingbackConf );
 
 		$this->addHTML(
+			// TODO: validate wgServer on the client side
+			$this->parent->getTextBox( [
+				'var' => 'wgServer',
+				'label' => 'config-server',
+				'help' => $this->parent->getHelpBox( 'config-server-help' )
+			] ) .
 			$this->parent->getTextBox( [
 				'var' => 'wgSitename',
 				'label' => 'config-site-name',
@@ -154,7 +146,7 @@ class WebInstallerName extends WebInstallerPage {
 		global $wgPasswordPolicy;
 
 		$retVal = true;
-		$this->parent->setVarsFromRequest( [ 'wgSitename', '_NamespaceType',
+		$this->parent->setVarsFromRequest( [ 'wgServer', 'wgSitename', '_NamespaceType',
 			'_AdminName', '_AdminPassword', '_AdminPasswordConfirm', '_AdminEmail',
 			'_Subscribe', '_SkipOptional', 'wgMetaNamespace', 'wgPingback' ] );
 
@@ -181,7 +173,7 @@ class WebInstallerName extends WebInstallerPage {
 		}
 
 		// Validate namespace
-		if ( strpos( $name, ':' ) !== false ) {
+		if ( str_contains( $name, ':' ) ) {
 			$good = false;
 		} else {
 			// Title-style validation
@@ -251,7 +243,7 @@ class WebInstallerName extends WebInstallerPage {
 			$msg = $valid;
 		}
 		if ( $msg !== false ) {
-			call_user_func( [ $this->parent, 'showError' ], $msg );
+			$this->parent->showError( $msg );
 			$this->setVar( '_AdminPassword', '' );
 			$this->setVar( '_AdminPasswordConfirm', '' );
 			$retVal = false;

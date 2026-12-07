@@ -1,22 +1,18 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\JobQueue;
+
+use AppendIterator;
+use Exception;
+use InvalidArgumentException;
+use MediaWiki\JobQueue\Exceptions\JobQueueError;
+use UnexpectedValueException;
+use Wikimedia\ArrayUtils\ArrayUtils;
+use Wikimedia\HashRing\HashRing;
 
 /**
  * Enqueue and run background jobs via a federated queue, for wiki farms.
@@ -97,15 +93,18 @@ class JobQueueFederated extends JobQueue {
 		$this->partitionRing = new HashRing( $partitionMap );
 	}
 
+	/** @inheritDoc */
 	protected function supportedOrders() {
 		// No FIFO due to partitioning, though "rough timestamp order" is supported
 		return [ 'undefined', 'random', 'timestamp' ];
 	}
 
+	/** @inheritDoc */
 	protected function optimalOrder() {
 		return 'undefined'; // defer to the partitions
 	}
 
+	/** @inheritDoc */
 	protected function supportsDelayedJobs() {
 		foreach ( $this->partitionQueues as $queue ) {
 			if ( !$queue->supportsDelayedJobs() ) {
@@ -116,6 +115,7 @@ class JobQueueFederated extends JobQueue {
 		return true;
 	}
 
+	/** @inheritDoc */
 	protected function doIsEmpty() {
 		$empty = true;
 		$failed = 0;
@@ -132,18 +132,22 @@ class JobQueueFederated extends JobQueue {
 		return $empty;
 	}
 
+	/** @inheritDoc */
 	protected function doGetSize() {
 		return $this->getCrossPartitionSum( 'size', 'doGetSize' );
 	}
 
+	/** @inheritDoc */
 	protected function doGetAcquiredCount() {
 		return $this->getCrossPartitionSum( 'acquiredcount', 'doGetAcquiredCount' );
 	}
 
+	/** @inheritDoc */
 	protected function doGetDelayedCount() {
 		return $this->getCrossPartitionSum( 'delayedcount', 'doGetDelayedCount' );
 	}
 
+	/** @inheritDoc */
 	protected function doGetAbandonedCount() {
 		return $this->getCrossPartitionSum( 'abandonedcount', 'doGetAbandonedCount' );
 	}
@@ -169,28 +173,29 @@ class JobQueueFederated extends JobQueue {
 		return $count;
 	}
 
+	/** @inheritDoc */
 	protected function doBatchPush( array $jobs, $flags ) {
 		// Local ring variable that may be changed to point to a new ring on failure
 		$partitionRing = $this->partitionRing;
 		// Try to insert the jobs and update $partitionsTry on any failures.
 		// Retry to insert any remaining jobs again, ignoring the bad partitions.
 		$jobsLeft = $jobs;
-		for ( $i = $this->maxPartitionsTry; $i > 0 && count( $jobsLeft ); --$i ) {
+		for ( $i = $this->maxPartitionsTry; $i-- && $jobsLeft; ) {
 			try {
 				$partitionRing->getLiveLocationWeights();
-			} catch ( UnexpectedValueException $e ) {
+			} catch ( UnexpectedValueException ) {
 				break; // all servers down; nothing to insert to
 			}
 			$jobsLeft = $this->tryJobInsertions( $jobsLeft, $partitionRing, $flags );
 		}
-		if ( count( $jobsLeft ) ) {
+		if ( $jobsLeft ) {
 			throw new JobQueueError(
 				"Could not insert job(s), {$this->maxPartitionsTry} partitions tried." );
 		}
 	}
 
 	/**
-	 * @param array $jobs
+	 * @param IJobSpecification[] $jobs
 	 * @param HashRing &$partitionRing
 	 * @param int $flags
 	 * @throws JobQueueError
@@ -203,7 +208,7 @@ class JobQueueFederated extends JobQueue {
 		// to use a consistent hash to avoid allowing duplicate jobs per partition.
 		// When inserting a batch of de-duplicated jobs, QOS_ATOMIC is disregarded.
 		$uJobsByPartition = []; // (partition name => job list)
-		/** @var Job $job */
+		/** @var IJobSpecification $job */
 		foreach ( $jobs as $key => $job ) {
 			if ( $job->ignoreDuplicates() ) {
 				$sha1 = sha1( serialize( $job->getDeduplicationInfo() ) );
@@ -262,6 +267,7 @@ class JobQueueFederated extends JobQueue {
 		return $jobsLeft;
 	}
 
+	/** @inheritDoc */
 	protected function doPop() {
 		$partitionsTry = $this->partitionRing->getLiveLocationWeights(); // (partition => weight)
 
@@ -294,6 +300,7 @@ class JobQueueFederated extends JobQueue {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function doAck( RunnableJob $job ) {
 		$partition = $job->getMetadata( 'QueuePartition' );
 		if ( $partition === null ) {
@@ -303,12 +310,13 @@ class JobQueueFederated extends JobQueue {
 		$this->partitionQueues[$partition]->ack( $job );
 	}
 
+	/** @inheritDoc */
 	protected function doIsRootJobOldDuplicate( IJobSpecification $job ) {
 		$signature = $job->getRootJobParams()['rootJobSignature'];
 		$partition = $this->partitionRing->getLiveLocation( $signature );
 		try {
 			return $this->partitionQueues[$partition]->doIsRootJobOldDuplicate( $job );
-		} catch ( JobQueueError $e ) {
+		} catch ( JobQueueError ) {
 			if ( $this->partitionRing->ejectFromLiveRing( $partition, 5 ) ) {
 				$partition = $this->partitionRing->getLiveLocation( $signature );
 				return $this->partitionQueues[$partition]->doIsRootJobOldDuplicate( $job );
@@ -318,12 +326,13 @@ class JobQueueFederated extends JobQueue {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function doDeduplicateRootJob( IJobSpecification $job ) {
 		$signature = $job->getRootJobParams()['rootJobSignature'];
 		$partition = $this->partitionRing->getLiveLocation( $signature );
 		try {
 			return $this->partitionQueues[$partition]->doDeduplicateRootJob( $job );
-		} catch ( JobQueueError $e ) {
+		} catch ( JobQueueError ) {
 			if ( $this->partitionRing->ejectFromLiveRing( $partition, 5 ) ) {
 				$partition = $this->partitionRing->getLiveLocation( $signature );
 				return $this->partitionQueues[$partition]->doDeduplicateRootJob( $job );
@@ -333,6 +342,7 @@ class JobQueueFederated extends JobQueue {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function doDelete() {
 		$failed = 0;
 		/** @var JobQueue $queue */
@@ -348,6 +358,7 @@ class JobQueueFederated extends JobQueue {
 		return true;
 	}
 
+	/** @inheritDoc */
 	protected function doWaitForBackups() {
 		$failed = 0;
 		/** @var JobQueue $queue */
@@ -362,6 +373,7 @@ class JobQueueFederated extends JobQueue {
 		$this->throwErrorIfAllPartitionsDown( $failed );
 	}
 
+	/** @inheritDoc */
 	protected function doFlushCaches() {
 		/** @var JobQueue $queue */
 		foreach ( $this->partitionQueues as $queue ) {
@@ -369,6 +381,7 @@ class JobQueueFederated extends JobQueue {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getAllQueuedJobs() {
 		$iterator = new AppendIterator();
 
@@ -380,6 +393,7 @@ class JobQueueFederated extends JobQueue {
 		return $iterator;
 	}
 
+	/** @inheritDoc */
 	public function getAllDelayedJobs() {
 		$iterator = new AppendIterator();
 
@@ -391,6 +405,7 @@ class JobQueueFederated extends JobQueue {
 		return $iterator;
 	}
 
+	/** @inheritDoc */
 	public function getAllAcquiredJobs() {
 		$iterator = new AppendIterator();
 
@@ -402,6 +417,7 @@ class JobQueueFederated extends JobQueue {
 		return $iterator;
 	}
 
+	/** @inheritDoc */
 	public function getAllAbandonedJobs() {
 		$iterator = new AppendIterator();
 
@@ -413,11 +429,13 @@ class JobQueueFederated extends JobQueue {
 		return $iterator;
 	}
 
+	/** @inheritDoc */
 	public function getCoalesceLocationInternal() {
 		return "JobQueueFederated:wiki:{$this->domain}" .
 			sha1( serialize( array_keys( $this->partitionQueues ) ) );
 	}
 
+	/** @inheritDoc */
 	protected function doGetSiblingQueuesWithJobs( array $types ) {
 		$result = [];
 
@@ -444,6 +462,7 @@ class JobQueueFederated extends JobQueue {
 		return array_values( $result );
 	}
 
+	/** @inheritDoc */
 	protected function doGetSiblingQueueSizes( array $types ) {
 		$result = [];
 		$failed = 0;
@@ -485,3 +504,6 @@ class JobQueueFederated extends JobQueue {
 		}
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( JobQueueFederated::class, 'JobQueueFederated' );

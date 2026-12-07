@@ -1,6 +1,7 @@
 {
 	"@metadata": {
 		"authors": [
+			"Aca",
 			"BadDog",
 			"CERminator",
 			"Demicx",
@@ -13,8 +14,7 @@
 			"Semina x",
 			"Semso98",
 			"Smooth O",
-			"Srđan",
-			"Aca"
+			"Srđan"
 		]
 	},
 	"preferences": "Postavke",
@@ -53,6 +53,7 @@
 	"prefs-user-downloaddata-info": "Podaci o mom računu na ovom projektu",
 	"prefs-user-restoreprefs-label": "Vrati postavke:",
 	"prefs-user-restoreprefs-info": "Vrati sve postavke na predodređene vrijednosti (u svim odjeljcima)",
+	"prefs-accountsecurity": "Sigurnost računa",
 	"prefs-i18n": "Internacionalizacija",
 	"yourlanguage": "Jezik:",
 	"yourgender": "Kako želite da se predstavite?",
@@ -133,6 +134,10 @@
 	"prefs-files": "Datoteke",
 	"imagemaxsize": "Ograničenje veličine slike na stranicama opisa datoteke:",
 	"thumbsize": "Veličina minijature:",
+	"thumbsize-small": "Mala",
+	"thumbsize-regular": "Standardna",
+	"thumbsize-large": "Velika",
+	"thumbsize-help": "Pojedini korisnici preferiraju nešto manje ili veće minijature. Standardna veličina je $1 piksela.",
 	"prefs-diffs": "Razlike",
 	"tog-diffonly": "Ne prikazuj sadržaj stranice ispod razlika",
 	"tog-norollbackdiff": "Ne prikazuj razliku nakon izvršenog vraćanja",
@@ -187,6 +192,8 @@
 	"prefs-description-watchlist": "Upravljajte i prilagodite spisak praćenih stranica.",
 	"prefs-editwatchlist": "Uređivanje spiska praćenja",
 	"prefs-editwatchlist-label": "Uređivanje spiska:",
+	"prefs-editwatchlistlabels-label": "Uredi oznake za spisak praćenja:",
+	"prefs-managewatchlistlabels": "Prikaži i upravljaj oznake za spisak praćenja",
 	"prefs-editwatchlist-edit": "Prikaži i ukloni naslove sa spiska praćenja",
 	"prefs-editwatchlist-raw": "Uredi sirovi spisak praćenja",
 	"prefs-editwatchlist-clear": "Očisti spisak praćenja",
@@ -201,6 +208,8 @@
 	"rcfilters-watchlist-preference-label": "Koristi interfejs bez JavaScripta",
 	"rcfilters-watchlist-preference-help": "Učitava spisak praćenja bez filterske pretrage i mogućnosti isticanja.",
 	"prefs-changeswatchlist": "Prikaz izmjena",
+	"tog-watchstar-expiry": "Predodređeno vrijeme praćenja ručno dodanih stranica:",
+	"tog-watch-expiry": "Predodređeno vrijeme:",
 	"tog-watchlisthideminor": "Sakrij manje izmjene sa spiska praćenih članaka",
 	"tog-watchlisthidebots": "Sakrij izmjene botova sa spiska praćenih članaka",
 	"tog-watchlisthideown": "Sakrij moje izmjene sa spiska praćenih članaka",
@@ -227,6 +236,7 @@
 	"search-thumbnail-extra-namespaces-label": "Prikaži minijature u pretrazi na računarnom prikazu",
 	"search-thumbnail-extra-namespaces-message": "Prikazuje minijature pored rezultata pretrage {{PLURAL:$2|imenskog|imenskih}} prostora $1 na stranici {{#special:search}}",
 	"prefs-advancedsearchoptions": "Napredne opcije",
+	"prefs-misc": "Razno",
 	"prefs-reset-intro": "Možete koristiti ovu stranicu da poništite Vaše postavke na ovom sajtu na pretpostavljene vrijednosti.\nOvo se ne može vratiti unazad.",
 	"prefs-reset-confirm": "Da, želim vratiti postavke na predodređene vrijednosti.",
 	"restoreprefs": "Vrati sve postavke na podrazumijevane"

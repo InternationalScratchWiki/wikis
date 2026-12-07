@@ -2,25 +2,14 @@
 /**
  * Revision/log/file deletion backend
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup RevisionDelete
  */
 
+namespace MediaWiki\RevisionDelete;
+
+use InvalidArgumentException;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageIdentity;
@@ -44,8 +33,10 @@ class RevisionDeleter {
 			'services' => [
 				'DBLoadBalancerFactory',
 				'HookContainer',
-				'HtmlCacheUpdater',
+				'HTMLCacheUpdater',
 				'RevisionStore',
+				'DomainEventDispatcher',
+				'ChangeTagsFormatter',
 			],
 		],
 		'archive' => [
@@ -53,15 +44,17 @@ class RevisionDeleter {
 			'services' => [
 				'DBLoadBalancerFactory',
 				'HookContainer',
-				'HtmlCacheUpdater',
+				'HTMLCacheUpdater',
 				'RevisionStore',
+				'DomainEventDispatcher',
+				'ChangeTagsFormatter',
 			],
 		],
 		'oldimage' => [
 			'class' => RevDelFileList::class,
 			'services' => [
 				'DBLoadBalancerFactory',
-				'HtmlCacheUpdater',
+				'HTMLCacheUpdater',
 				'RepoGroup',
 			],
 		],
@@ -69,7 +62,7 @@ class RevisionDeleter {
 			'class' => RevDelArchivedFileList::class,
 			'services' => [
 				'DBLoadBalancerFactory',
-				'HtmlCacheUpdater',
+				'HTMLCacheUpdater',
 				'RepoGroup',
 			],
 		],
@@ -79,6 +72,7 @@ class RevisionDeleter {
 				'DBLoadBalancerFactory',
 				'CommentStore',
 				'LogFormatterFactory',
+				'ChangeTagsFormatter',
 			],
 		],
 	];
@@ -134,8 +128,6 @@ class RevisionDeleter {
 		$spec = self::ALLOWED_TYPES[$typeName];
 		$objectFactory = MediaWikiServices::getInstance()->getObjectFactory();
 
-		// ObjectFactory::createObject accepts an array, not just a callable (phan bug)
-		// @phan-suppress-next-line PhanTypeInvalidCallableArrayKey
 		return $objectFactory->createObject(
 			$spec,
 			[
@@ -212,7 +204,8 @@ class RevisionDeleter {
 		if ( !$typeName ) {
 			return null;
 		}
-		return call_user_func( [ self::ALLOWED_TYPES[$typeName]['class'], 'getRelationType' ] );
+		$class = self::ALLOWED_TYPES[$typeName]['class'];
+		return $class::getRelationType();
 	}
 
 	/**
@@ -226,7 +219,8 @@ class RevisionDeleter {
 		if ( !$typeName ) {
 			return null;
 		}
-		return call_user_func( [ self::ALLOWED_TYPES[$typeName]['class'], 'getRestriction' ] );
+		$class = self::ALLOWED_TYPES[$typeName]['class'];
+		return $class::getRestriction();
 	}
 
 	/**
@@ -240,7 +234,8 @@ class RevisionDeleter {
 		if ( !$typeName ) {
 			return null;
 		}
-		return call_user_func( [ self::ALLOWED_TYPES[$typeName]['class'], 'getRevdelConstant' ] );
+		$class = self::ALLOWED_TYPES[$typeName]['class'];
+		return $class::getRevdelConstant();
 	}
 
 	/**
@@ -256,8 +251,8 @@ class RevisionDeleter {
 		if ( !$typeName ) {
 			return $target;
 		}
-		return call_user_func(
-			[ self::ALLOWED_TYPES[$typeName]['class'], 'suggestTarget' ],
+		$class = self::ALLOWED_TYPES[$typeName]['class'];
+		return $class::suggestTarget(
 			$target,
 			$ids
 		);
@@ -266,20 +261,29 @@ class RevisionDeleter {
 	/**
 	 * Put together a rev_deleted bitfield
 	 * @since 1.22
-	 * @param array $bitPars ExtractBitParams() params
+	 * @param array $bitPars associative array mapping bit masks to 0, 1 or -1.
+	 *        A value of 0 unsets the bits in the mask, 1 will set the bits in
+	 *        the mask, and any other value will retain the bits already present
+	 *        in $oldfield.
 	 * @param int $oldfield Current bitfield
-	 * @return int
+	 *
+	 * @internal
 	 */
-	public static function extractBitfield( array $bitPars, $oldfield ) {
+	public static function extractBitfield( array $bitPars, int $oldfield ): int {
 		// Build the actual new rev_deleted bitfield
-		$newBits = 0;
+		$newBits = $oldfield;
 		foreach ( $bitPars as $const => $val ) {
+			// $const is the XXX_DELETED const
+
 			if ( $val == 1 ) {
-				$newBits |= $const; // $const is the *_deleted const
-			} elseif ( $val == -1 ) {
-				$newBits |= ( $oldfield & $const ); // use existing
+				$newBits |= $const; // set the bit
+			} elseif ( $val == 0 ) {
+				$newBits &= ~$const; // unset the bit
 			}
 		}
 		return $newBits;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( RevisionDeleter::class, 'RevisionDeleter' );

@@ -1,25 +1,14 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\JobQueue;
+
+use ArrayIterator;
+use Wikimedia\Iterators\MappedIterator;
 use Wikimedia\ObjectCache\HashBagOStuff;
-use Wikimedia\ObjectCache\WANObjectCache;
 
 /**
  * PHP memory-backed job queue storage, for testing.
@@ -34,17 +23,12 @@ class JobQueueMemory extends JobQueue {
 	protected static $data = [];
 
 	public function __construct( array $params ) {
-		$params['wanCache'] = new WANObjectCache( [ 'cache' => new HashBagOStuff() ] );
+		$params['localClusterCache'] = new HashBagOStuff();
 
 		parent::__construct( $params );
 	}
 
-	/**
-	 * @see JobQueue::doBatchPush
-	 *
-	 * @param IJobSpecification[] $jobs
-	 * @param int $flags
-	 */
+	/** @inheritDoc */
 	protected function doBatchPush( array $jobs, $flags ) {
 		$unclaimed =& $this->getQueueData( 'unclaimed', [] );
 
@@ -60,60 +44,36 @@ class JobQueueMemory extends JobQueue {
 		}
 	}
 
-	/**
-	 * @see JobQueue::supportedOrders
-	 *
-	 * @return string[]
-	 */
+	/** @inheritDoc */
 	protected function supportedOrders() {
 		return [ 'random', 'timestamp', 'fifo' ];
 	}
 
-	/**
-	 * @see JobQueue::optimalOrder
-	 *
-	 * @return string
-	 */
+	/** @inheritDoc */
 	protected function optimalOrder() {
 		return 'fifo';
 	}
 
-	/**
-	 * @see JobQueue::doIsEmpty
-	 *
-	 * @return bool
-	 */
+	/** @inheritDoc */
 	protected function doIsEmpty() {
 		return ( $this->doGetSize() == 0 );
 	}
 
-	/**
-	 * @see JobQueue::doGetSize
-	 *
-	 * @return int
-	 */
+	/** @inheritDoc */
 	protected function doGetSize() {
 		$unclaimed = $this->getQueueData( 'unclaimed' );
 
 		return $unclaimed ? count( $unclaimed ) : 0;
 	}
 
-	/**
-	 * @see JobQueue::doGetAcquiredCount
-	 *
-	 * @return int
-	 */
+	/** @inheritDoc */
 	protected function doGetAcquiredCount() {
 		$claimed = $this->getQueueData( 'claimed' );
 
 		return $claimed ? count( $claimed ) : 0;
 	}
 
-	/**
-	 * @see JobQueue::doPop
-	 *
-	 * @return RunnableJob|false
-	 */
+	/** @inheritDoc */
 	protected function doPop() {
 		if ( $this->doGetSize() == 0 ) {
 			return false;
@@ -139,11 +99,7 @@ class JobQueueMemory extends JobQueue {
 		return $job;
 	}
 
-	/**
-	 * @see JobQueue::doAck
-	 *
-	 * @param RunnableJob $job
-	 */
+	/** @inheritDoc */
 	protected function doAck( RunnableJob $job ) {
 		if ( $this->getAcquiredCount() == 0 ) {
 			return;
@@ -153,9 +109,7 @@ class JobQueueMemory extends JobQueue {
 		unset( $claimed[$job->getMetadata( 'claimId' )] );
 	}
 
-	/**
-	 * @inheritDoc
-	 */
+	/** @inheritDoc */
 	protected function doDelete() {
 		if ( isset( self::$data[$this->type][$this->domain] ) ) {
 			unset( self::$data[$this->type][$this->domain] );
@@ -165,42 +119,20 @@ class JobQueueMemory extends JobQueue {
 		}
 	}
 
-	/**
-	 * @see JobQueue::getAllQueuedJobs
-	 *
-	 * @return Iterator<RunnableJob> of Job objects.
-	 */
+	/** @inheritDoc */
 	public function getAllQueuedJobs() {
 		$unclaimed = $this->getQueueData( 'unclaimed' );
-		if ( !$unclaimed ) {
-			return new ArrayIterator( [] );
-		}
-
-		return new MappedIterator(
-			$unclaimed,
-			function ( $value ) {
-				return $this->jobFromSpecInternal( $value );
-			}
-		);
+		return $unclaimed ?
+			new MappedIterator( $unclaimed, $this->jobFromSpecInternal( ... ) ) :
+			new ArrayIterator( [] );
 	}
 
-	/**
-	 * @see JobQueue::getAllAcquiredJobs
-	 *
-	 * @return Iterator<RunnableJob> of Job objects.
-	 */
+	/** @inheritDoc */
 	public function getAllAcquiredJobs() {
 		$claimed = $this->getQueueData( 'claimed' );
-		if ( !$claimed ) {
-			return new ArrayIterator( [] );
-		}
-
-		return new MappedIterator(
-			$claimed,
-			function ( $value ) {
-				return $this->jobFromSpecInternal( $value );
-			}
-		);
+		return $claimed ?
+			new MappedIterator( $claimed, $this->jobFromSpecInternal( ... ) ) :
+			new ArrayIterator( [] );
 	}
 
 	/**
@@ -229,3 +161,6 @@ class JobQueueMemory extends JobQueue {
 		return self::$data[$this->type][$this->domain][$field];
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( JobQueueMemory::class, 'JobQueueMemory' );

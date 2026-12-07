@@ -1,44 +1,37 @@
 <?php
 /**
- * MediaWiki session provider base class
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Session
  */
 
 namespace MediaWiki\Session;
 
-use ErrorPageError;
 use InvalidArgumentException;
+use MediaWiki\Api\ApiMain;
 use MediaWiki\Api\ApiUsageException;
 use MediaWiki\Config\Config;
 use MediaWiki\Context\RequestContext;
+use MediaWiki\Exception\ErrorPageError;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Language\Language;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Message\Message;
 use MediaWiki\Request\WebRequest;
+use MediaWiki\Rest\Handler;
+use MediaWiki\Rest\HttpException;
+use MediaWiki\Rest\LocalizedHttpException;
+use MediaWiki\Rest\Module\Module;
+use MediaWiki\Rest\RequestInterface;
 use MediaWiki\User\User;
 use MediaWiki\User\UserNameUtils;
-use MWRestrictions;
+use MediaWiki\Utils\MWRestrictions;
 use Psr\Log\LoggerInterface;
 use Stringable;
+use Wikimedia\Message\MessageParam;
+use Wikimedia\Message\MessageSpecifier;
+use Wikimedia\Message\MessageValue;
+use Wikimedia\MWCryptHash;
 
 /**
  * A SessionProvider provides SessionInfo and support for Session
@@ -81,30 +74,19 @@ use Stringable;
  * session cookie names should be used for different providers to avoid
  * collisions.
  *
- * @stable to extend
- * @ingroup Session
- * @since 1.27
  * @see https://www.mediawiki.org/wiki/Manual:SessionManager_and_AuthManager
+ * @stable to extend
+ * @since 1.27
+ * @ingroup Session
  */
 abstract class SessionProvider implements Stringable, SessionProviderInterface {
 
-	/** @var LoggerInterface */
-	protected $logger;
-
-	/** @var Config */
-	protected $config;
-
-	/** @var SessionManager */
-	protected $manager;
-
-	/** @var HookContainer */
-	private $hookContainer;
-
-	/** @var HookRunner */
-	private $hookRunner;
-
-	/** @var UserNameUtils */
-	protected $userNameUtils;
+	protected LoggerInterface $logger;
+	protected Config $config;
+	protected SessionManager $manager;
+	private HookContainer $hookContainer;
+	private HookRunner $hookRunner;
+	protected UserNameUtils $userNameUtils;
 
 	/** @var int Session priority. Used for the default newSessionInfo(), but
 	 * could be used by subclasses too.
@@ -124,12 +106,6 @@ abstract class SessionProvider implements Stringable, SessionProviderInterface {
 	 * @since 1.37
 	 * @internal In production code SessionManager will initialize the
 	 * SessionProvider, in tests SessionProviderTestTrait must be used.
-	 *
-	 * @param LoggerInterface $logger
-	 * @param Config $config
-	 * @param SessionManager $manager
-	 * @param HookContainer $hookContainer
-	 * @param UserNameUtils $userNameUtils
 	 */
 	public function init(
 		LoggerInterface $logger,
@@ -158,38 +134,6 @@ abstract class SessionProvider implements Stringable, SessionProviderInterface {
 	}
 
 	/**
-	 * Sets a logger instance on the object.
-	 *
-	 * @deprecated since 1.37. For extension-defined session providers
-	 * that were using this method to trigger other work, please override
-	 * SessionProvider::postInitSetup instead. If your extension
-	 * was using this to explicitly change the logger of an existing
-	 * SessionProvider object, please file a report on phabricator
-	 * - there is no non-deprecated way to do this anymore.
-	 * @param LoggerInterface $logger
-	 */
-	public function setLogger( LoggerInterface $logger ) {
-		wfDeprecated( __METHOD__, '1.37' );
-		$this->logger = $logger;
-	}
-
-	/**
-	 * Set configuration
-	 *
-	 * @deprecated since 1.37. For extension-defined session providers
-	 * that were using this method to trigger other work, please override
-	 * SessionProvider::postInitSetup instead. If your extension
-	 * was using this to explicitly change the Config of an existing
-	 * SessionProvider object, please file a report on phabricator
-	 * - there is no non-deprecated way to do this anymore.
-	 * @param Config $config
-	 */
-	public function setConfig( Config $config ) {
-		wfDeprecated( __METHOD__, '1.37' );
-		$this->config = $config;
-	}
-
-	/**
 	 * Get the config
 	 *
 	 * @since 1.37
@@ -200,22 +144,6 @@ abstract class SessionProvider implements Stringable, SessionProviderInterface {
 	}
 
 	/**
-	 * Set the session manager
-	 *
-	 * @deprecated since 1.37. For extension-defined session providers
-	 * that were using this method to trigger other work, please override
-	 * SessionProvider::postInitSetup instead. If your extension
-	 * was using this to explicitly change the SessionManager of an existing
-	 * SessionProvider object, please file a report on phabricator
-	 * - there is no non-deprecated way to do this anymore.
-	 * @param SessionManager $manager
-	 */
-	public function setManager( SessionManager $manager ) {
-		wfDeprecated( __METHOD__, '1.37' );
-		$this->manager = $manager;
-	}
-
-	/**
 	 * Get the session manager
 	 * @return SessionManager
 	 */
@@ -223,27 +151,6 @@ abstract class SessionProvider implements Stringable, SessionProviderInterface {
 		return $this->manager;
 	}
 
-	/**
-	 * @internal
-	 * @deprecated since 1.37. For extension-defined session providers
-	 * that were using this method to trigger other work, please override
-	 * SessionProvider::postInitSetup instead. If your extension
-	 * was using this to explicitly change the HookContainer of an existing
-	 * SessionProvider object, please file a report on phabricator
-	 * - there is no non-deprecated way to do this anymore.
-	 * @param HookContainer $hookContainer
-	 */
-	public function setHookContainer( $hookContainer ) {
-		wfDeprecated( __METHOD__, '1.37' );
-		$this->hookContainer = $hookContainer;
-		$this->hookRunner = new HookRunner( $hookContainer );
-	}
-
-	/**
-	 * Get the HookContainer
-	 *
-	 * @return HookContainer
-	 */
 	protected function getHookContainer(): HookContainer {
 		return $this->hookContainer;
 	}
@@ -272,7 +179,7 @@ abstract class SessionProvider implements Stringable, SessionProviderInterface {
 	 * unless only max-priority makes sense.
 	 *
 	 * @warning This will be called early in the MediaWiki setup process,
-	 *  before $wgUser, $wgLang, $wgOut, $wgTitle, the global parser, and
+	 *  before $wgLang, $wgOut, $wgTitle, the global parser, and
 	 *  corresponding pieces of the main RequestContext are set up! If you try
 	 *  to use these, things *will* break.
 	 * @note The SessionProvider must not attempt to auto-create users.
@@ -420,6 +327,29 @@ abstract class SessionProvider implements Stringable, SessionProviderInterface {
 	abstract public function canChangeUser();
 
 	/**
+	 * Whether security-sensitive operations that require reauthentication should be allowed when
+	 * canChangeUser() returns false (meaning reauthentication is not supported).
+	 *
+	 * - If canChangeUser() returns true, AuthManager::securitySensitiveOperationStatus() will not
+	 *   consult this method. It will return either SEC_REAUTH or SEC_OK depending on the user's
+	 *   reauthentication state.
+	 * - If canChangeUser() returns false, AuthManager concludes that reauthentication is not possible,
+	 *   and consults this method.
+	 *     - If this method returns true, AuthManager::securitySensitiveOperationStatus() will return SEC_OK.
+	 *     - If this method returns false, AuthManager::securitySensitiveOperationStatus() will return SEC_FAIL.
+	 *
+	 * @note For use by \MediaWiki\Session\SessionBackend only
+	 * @param SessionBackend $session
+	 * @param WebRequest $request The request for the given check
+	 * @return bool
+	 */
+	public function allowSecuritySensitiveOperationIfCannotReauthenticate(
+		SessionBackend $session, WebRequest $request
+	) {
+		return true;
+	}
+
+	/**
 	 * Returns the duration (in seconds) for which users will be remembered when
 	 * Session::setRememberUser() is set. Null means setting the remember flag will
 	 * have no effect (and endpoints should not offer that option).
@@ -442,6 +372,19 @@ abstract class SessionProvider implements Stringable, SessionProviderInterface {
 	 * @codeCoverageIgnore
 	 */
 	public function sessionIdWasReset( SessionBackend $session, $oldId ) {
+	}
+
+	/**
+	 * Notification that the session provider was selected to handle a given request.
+	 *
+	 * Called when the SessionInfo returned from this provider's provideSessionInfo() was selected
+	 * to be the one used for the given request, and all other checks (e.g. loading the metadata
+	 * from the session store) are finished. Not called for empty sessions.
+	 *
+	 * Might be used for cookie handling by providers which are primarily non-cookie-based, and
+	 * use non-persisted sessions.
+	 */
+	public function sessionWasAttachedToRequest( SessionInfo $sessionInfo, WebRequest $request ): void {
 	}
 
 	/**
@@ -511,7 +454,7 @@ abstract class SessionProvider implements Stringable, SessionProviderInterface {
 	public function preventSessionsForUser( $username ) {
 		if ( !$this->canChangeUser() ) {
 			throw new \BadMethodCallException(
-				__METHOD__ . ' must be implemented when canChangeUser() is false'
+				get_called_class() . '::' . __FUNCTION__ . ' must be implemented when canChangeUser() is false'
 			);
 		}
 	}
@@ -559,7 +502,38 @@ abstract class SessionProvider implements Stringable, SessionProviderInterface {
 	}
 
 	/**
+	 * Return OpenAPI security scheme definitions provided by this session provider.
+	 *
+	 * Returns an array mapping a scheme suffix to an OpenAPI Security Scheme Object (as an
+	 * associative array). In the aggregated output of
+	 * SessionManager::getAllOpenApiSecuritySchemes(), each final key is the provider's name
+	 * (its string representation, which defaults to the class name, with backslashes replaced
+	 * by hyphens) followed by a hyphen and the suffix.
+	 *
+	 * For example, a provider whose class is MediaWiki\Session\CookieSessionProvider returning
+	 * [ 'Session' => [...] ] will produce the key "MediaWiki-Session-CookieSessionProvider-Session"
+	 * in the aggregated output of SessionManager::getAllOpenApiSecuritySchemes().
+	 *
+	 * @stable to override
+	 * @since 1.47
+	 * @return array<string, array> Mapping of scheme suffix to OpenAPI Security Scheme Object
+	 */
+	public function getOpenApiSecuritySchemes(): array {
+		return [];
+	}
+
+	/**
 	 * Get a suggested username for the login form
+	 *
+	 * This is usually null, but may return the user name of a previous login session
+	 * from the same device. This is meant to reduce login friction by reminding
+	 * infrequent editors about their chosen username.
+	 *
+	 * The default CookieSessionProvider stores the last username in a dedicated cookie
+	 * that, unlike the "Token" session ID cookie, is not removed during logout
+	 * (via User::doLogout, SessionBackend::unpersist, SessionBackend::save,
+	 * and finally  CookieSessionProvider::unpersistSession).
+	 *
 	 * @stable to override
 	 * @note For use by \MediaWiki\Session\SessionBackend only
 	 * @param WebRequest $request
@@ -595,6 +569,8 @@ abstract class SessionProvider implements Stringable, SessionProviderInterface {
 	 *
 	 * @since 1.42
 	 * @stable to override
+	 *
+	 * @param array|null $providerMetadata
 	 * @return MWRestrictions|null
 	 */
 	public function getRestrictions( ?array $providerMetadata ): ?MWRestrictions {
@@ -624,7 +600,7 @@ abstract class SessionProvider implements Stringable, SessionProviderInterface {
 	 * @note If self::__toString() is overridden, this will likely need to be
 	 *  overridden as well.
 	 * @warning This will be called early during MediaWiki startup. Do not
-	 *  use $wgUser, $wgLang, $wgOut, the global Parser, or their equivalents via
+	 *  use $wgLang, $wgOut, the global Parser, or their equivalents via
 	 *  RequestContext from this method!
 	 * @return Message
 	 */
@@ -705,7 +681,7 @@ abstract class SessionProvider implements Stringable, SessionProviderInterface {
 			);
 		}
 
-		$hash = \MWCryptHash::hmac( "$this\n$data",
+		$hash = MWCryptHash::hmac( "$this\n$data",
 			$key ?: $this->getConfig()->get( MainConfigNames::SecretKey ), false );
 		if ( strlen( $hash ) < 32 ) {
 			// Should never happen, even md5 is 128 bits
@@ -728,41 +704,48 @@ abstract class SessionProvider implements Stringable, SessionProviderInterface {
 	 * (e.g. invalid credentials or a non-API request when the session provider only supports
 	 * API requests), and the returned SessionInfo should be returned by provideSessionInfo().
 	 *
-	 * @param string $key Key for the error message
-	 * @param mixed ...$params Parameters as strings.
+	 * @param string|MessageSpecifier $key Key for the error message
+	 * @param MessageParam|MessageSpecifier|string|int|float ...$params See Message::params()
 	 * @return SessionInfo An anonymous session info with maximum priority, to force an
 	 *   anonymous session in case throwing the exception doesn't happen.
 	 */
 	protected function makeException( $key, ...$params ): SessionInfo {
 		$msg = wfMessage( $key, $params );
 
-		if ( defined( 'MW_API' ) ) {
-			$this->hookContainer->register(
-				'ApiBeforeMain',
-				// @phan-suppress-next-line PhanPluginNeverReturnFunction Closures should not get doc
-				static function () use ( $msg ) {
-					throw ApiUsageException::newWithMessage( null, $msg );
-				}
-			);
-		} elseif ( defined( 'MW_REST_API' ) ) {
-			// There are no suitable hooks in the REST API (T252591)
-		} else {
-			$this->hookContainer->register(
-				'BeforeInitialize',
-				// @phan-suppress-next-line PhanPluginNeverReturnFunction Closures should not get doc
-				static function () use ( $msg ) {
-					RequestContext::getMain()->getOutput()->setStatusCode( 400 );
-					throw new ErrorPageError( 'errorpagetitle', $msg );
-				}
-			);
-			// Disable file cache, which would be looked up before the BeforeInitialize hook call.
-			$this->hookContainer->register(
-				'HTMLFileCache__useFileCache',
-				static function () {
-					return false;
-				}
-			);
-		}
+		// Action API
+		$this->hookContainer->register(
+			'ApiBeforeMain',
+			static function ( ApiMain &$main ) use ( $msg ): never {
+				$main->handleCORS();
+				throw ApiUsageException::newWithMessage( null, $msg );
+			}
+		);
+
+		// REST API
+		$this->hookContainer->register(
+			'RestCheckCanExecute',
+			static function ( Module $module, Handler $handler, string $path,
+				RequestInterface $request, ?HttpException &$error ) use ( $msg )
+			{
+				$msg = MessageValue::newFromSpecifier( $msg );
+				$error = new LocalizedHttpException( $msg, 403 );
+				return false;
+			}
+		);
+
+		// index.php entry point
+		$this->hookContainer->register(
+			'BeforeInitialize',
+			static function () use ( $msg ): never {
+				RequestContext::getMain()->getOutput()->setStatusCode( 400 );
+				throw new ErrorPageError( 'errorpagetitle', $msg );
+			}
+		);
+		// Disable file cache, which would be looked up before the BeforeInitialize hook call.
+		$this->hookContainer->register(
+			'HTMLFileCache__useFileCache',
+			static fn () => false
+		);
 
 		$id = $this->hashToSessionId( 'bogus' );
 		return new SessionInfo( SessionInfo::MAX_PRIORITY, [

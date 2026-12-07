@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -23,16 +9,16 @@ namespace Wikimedia\ObjectCache;
 use ArrayIterator;
 use Closure;
 use Exception;
-use MapCacheLRU;
 use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use RuntimeException;
 use UnexpectedValueException;
 use Wikimedia\LightweightObjectStore\ExpirationAwareness;
-use Wikimedia\LightweightObjectStore\StorageAwareness;
-use Wikimedia\Stats\IBufferingStatsdDataFactory;
 use Wikimedia\Stats\StatsFactory;
+use Wikimedia\Telemetry\NoopTracer;
+use Wikimedia\Telemetry\SpanInterface;
+use Wikimedia\Telemetry\TracerInterface;
 
 /**
  * Multi-datacenter aware caching interface
@@ -46,7 +32,8 @@ use Wikimedia\Stats\StatsFactory;
  * as equally up-to-date to data from a replica database, and is thus essentially subject to the
  * same replication lag.
  *
- * The primary way to interact with this class is via the getWithSetCallback() method.
+ * The primary way to interact with this class is via the getWithSetCallback() method,
+ * preferably through the fluent builder returned by buildGetWithSetCallback().
  *
  * Each data center has its own cache cluster, with web servers in a given datacenter
  * populating and reading from the local datacenter only. The exceptions are methods delete(),
@@ -154,8 +141,6 @@ use Wikimedia\Stats\StatsFactory;
  * - `t`: used to store "last purge" timestamps for "check" keys.
  * - `m`: used to store temporary mutex locks to avoid cache stampedes.
  * - `i`: used to store temporary interim values (metadata-wrapped) for tombstoned keys.
- * - `c`: used to store temporary "cool-off" indicators, which specify a period during which
- *        values cannot be stored, neither regularly nor using interim keys.
  *
  * @ingroup Cache
  * @newable
@@ -163,8 +148,8 @@ use Wikimedia\Stats\StatsFactory;
  */
 class WANObjectCache implements
 	ExpirationAwareness,
-	StorageAwareness,
 	IStoreKeyEncoder,
+	IWANCacheBuilder,
 	LoggerAwareInterface
 {
 	/** @var BagOStuff The local datacenter cache */
@@ -190,13 +175,11 @@ class WANObjectCache implements
 	protected $useInterimHoldOffCaching = true;
 	/** @var float Unix timestamp of the oldest possible valid values */
 	protected $epoch;
-	/** @var string Stable secret used for hashing long strings into key components */
-	protected $secret;
 	/** @var int Scheme to use for key coalescing (Hash Tags or Hash Stops) */
 	protected $coalesceScheme;
 
-	/** @var array<int,array> List of (key, UNIX timestamp) tuples for get() cache misses */
-	private $missLog;
+	/** @var TracerInterface */
+	private $tracer;
 
 	/** @var int Callback stack depth for getWithSetCallback() */
 	private $callbackDepth = 0;
@@ -217,8 +200,6 @@ class WANObjectCache implements
 
 	/** Consider regeneration if the key will expire within this many seconds */
 	private const LOW_TTL = 60;
-	/** Max TTL, in seconds, to store keys when a data source has high replication lag */
-	public const TTL_LAGGED = 30;
 
 	/** Expected time-till-refresh, in seconds, if the key is accessed once per second */
 	private const HOT_TTR = 900;
@@ -230,8 +211,6 @@ class WANObjectCache implements
 
 	/** Idiom for set()/getWithSetCallback() meaning "no post-expiration persistence" */
 	public const STALE_TTL_NONE = 0;
-	/** Idiom for set()/getWithSetCallback() meaning "no post-expiration grace period" */
-	public const GRACE_TTL_NONE = 0;
 	/** Idiom for delete()/touchCheckKey() meaning "no hold-off period" */
 	public const HOLDOFF_TTL_NONE = 0;
 
@@ -288,7 +267,7 @@ class WANObjectCache implements
 	public const KEY_TTL = 'ttl';
 	/** Remaining TTL attribute for a key; keep value for b/c (< 1.36) */
 	public const KEY_CUR_TTL = 'curTTL';
-	/** Tomstone timestamp attribute for a key; keep value for b/c (< 1.36) */
+	/** Tombstone timestamp attribute for a key; keep value for b/c (< 1.36) */
 	public const KEY_TOMB_AS_OF = 'tombAsOf';
 	/** Highest "check" key timestamp for a key; keep value for b/c (< 1.36) */
 	public const KEY_CHECK_AS_OF = 'lastCKPurge';
@@ -301,7 +280,7 @@ class WANObjectCache implements
 	private const RES_AS_OF = 2;
 	/** Logical TTL attribute for a key */
 	private const RES_TTL = 3;
-	/** Tomstone timestamp attribute for a key */
+	/** Tombstone timestamp attribute for a key */
 	private const RES_TOMB_AS_OF = 4;
 	/** Highest "check" key timestamp for a key */
 	private const RES_CHECK_AS_OF = 5;
@@ -335,14 +314,17 @@ class WANObjectCache implements
 
 	/** Value prefix of purge values */
 	private const PURGE_VAL_PREFIX = 'PURGED';
+	/**
+	 * @var callable|null
+	 */
+	private $pendingCallback;
 
 	/**
 	 * @stable to call
 	 * @param array $params
 	 *   - cache    : BagOStuff object for a persistent cache
 	 *   - logger   : LoggerInterface object
-	 *   - stats    : StatsFactory object. Since 1.43, constructing a WANObjectCache object
-	 *       with an IBufferingStatsdDataFactory stats collector will emit a warning.
+	 *   - stats    : StatsFactory object
 	 *   - asyncHandler : A function that takes a callback and runs it later. If supplied,
 	 *       whenever a preemptive refresh would be triggered in getWithSetCallback(), the
 	 *       current cache value is still used instead. However, the async-handler function
@@ -357,17 +339,20 @@ class WANObjectCache implements
 	 *       See also <https://github.com/facebook/mcrouter/wiki/Multi-cluster-broadcast-setup>.
 	 *       This is required when using mcrouter as a multi-region backing store proxy. [optional]
 	 *   - epoch: lowest UNIX timestamp a value/tombstone must have to be valid. [optional]
-	 *   - secret: stable secret used for hashing long strings into key components. [optional]
 	 *   - coalesceScheme: which key scheme to use in order to encourage the backend to place any
 	 *       "helper" keys for a "value" key within the same cache server. This reduces network
 	 *       overhead and reduces the chance the single downed cache server causes disruption.
 	 *       Use "hash_stop" with mcrouter and "hash_tag" with dynomite. [default: "hash_stop"]
+	 *   - tracer: TracerInterface instance where per-operation spans will be recorded
+	 *   - pendingCallback: a callback which takes no arguments and returns a boolean indicated
+	 *       whether a DB transaction is pending. When supplied and returns true, caching will be
+	 *       disabled to avoid caching data from DB rows that might get rolled back later in the
+	 *       request.
 	 */
 	public function __construct( array $params ) {
 		$this->cache = $params['cache'];
 		$this->broadcastRoute = $params['broadcastRoutingPrefix'] ?? null;
 		$this->epoch = $params['epoch'] ?? 0;
-		$this->secret = $params['secret'] ?? (string)$this->epoch;
 		if ( ( $params['coalesceScheme'] ?? '' ) === 'hash_tag' ) {
 			// https://redis.io/topics/cluster-spec
 			// https://github.com/twitter/twemproxy/blob/v0.4.1/notes/recommendation.md#hash-tags
@@ -379,33 +364,25 @@ class WANObjectCache implements
 		}
 
 		$this->setLogger( $params['logger'] ?? new NullLogger() );
-
-		if ( isset( $params['stats'] ) && $params['stats'] instanceof IBufferingStatsdDataFactory ) {
-			wfDeprecated(
-				__METHOD__,
-				'Use of StatsdDataFactory is deprecated in 1.43. Use StatsFactory instead.'
-			);
-			$params['stats'] = null;
-		}
+		$this->tracer = $params['tracer'] ?? new NoopTracer();
 		$this->stats = $params['stats'] ?? StatsFactory::newNull();
 
 		$this->asyncHandler = $params['asyncHandler'] ?? null;
-		$this->missLog = array_fill( 0, 10, [ '', 0.0 ] );
+		$this->pendingCallback = $params['pendingCallback'] ?? null;
 	}
 
-	/**
-	 * @param LoggerInterface $logger
-	 */
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
+	}
+
+	public function setPendingCallback( ?callable $callback ): void {
+		$this->pendingCallback = $callback;
 	}
 
 	/**
 	 * Get an instance that wraps EmptyBagOStuff
-	 *
-	 * @return WANObjectCache
 	 */
-	public static function newEmpty() {
+	public static function newEmpty(): static {
 		return new static( [ 'cache' => new EmptyBagOStuff() ] );
 	}
 
@@ -448,12 +425,12 @@ class WANObjectCache implements
 	 *
 	 * When using the $info parameter, it should be passed in as WANObjectCache::PASS_BY_REF.
 	 * In that case, it becomes a key metadata map. Otherwise, for backwards compatibility,
-	 * $info becomes the value generation timestamp (null if the key is nonexistant/tombstoned).
+	 * $info becomes the value generation timestamp (null if the key is non-existent/tombstoned).
 	 * Key metadata map fields include:
-	 *   - WANObjectCache::KEY_VERSION: value version number; null if key is nonexistant
-	 *   - WANObjectCache::KEY_AS_OF: value generation timestamp (UNIX); null if key is nonexistant
-	 *   - WANObjectCache::KEY_TTL: assigned TTL (seconds); null if key is nonexistant/tombstoned
-	 *   - WANObjectCache::KEY_CUR_TTL: remaining TTL (seconds); null if key is nonexistant
+	 *   - WANObjectCache::KEY_VERSION: value version number; null if key is non-existent
+	 *   - WANObjectCache::KEY_AS_OF: value generation timestamp (UNIX); null if key is non-existent
+	 *   - WANObjectCache::KEY_TTL: assigned TTL (seconds); null if key is non-existent/tombstoned
+	 *   - WANObjectCache::KEY_CUR_TTL: remaining TTL (seconds); null if key is non-existent
 	 *   - WANObjectCache::KEY_TOMB_AS_OF: tombstone timestamp (UNIX); null if key is not tombstoned
 	 *   - WANObjectCache::KEY_CHECK_AS_OF: highest "check" key timestamp (UNIX); null if none
 	 *
@@ -463,34 +440,59 @@ class WANObjectCache implements
 	 *  "check" keys must also be made with makeKey()/makeGlobalKey()
 	 * @param array &$info Metadata map [returned]
 	 * @return mixed Value of cache key; false on failure
+	 * @see WANObjectCache::getWithInfo() for the same thing without by-reference parameters
 	 */
 	final public function get( $key, &$curTTL = null, array $checkKeys = [], &$info = [] ) {
 		// Note that an undeclared variable passed as $info starts as null (not the default).
 		// Also, if no $info parameter is provided, then it doesn't matter how it changes here.
 		$legacyInfo = ( $info !== self::PASS_BY_REF );
 
+		$cachedValue = $this->getWithInfo( $key, $checkKeys );
+
+		$curTTL = $cachedValue->getRemainingLifetime();
+		$info = $legacyInfo
+			? $cachedValue->getAsOf()
+			: [
+				self::KEY_VERSION => $cachedValue->getVersion(),
+				self::KEY_AS_OF => $cachedValue->getAsOf(),
+				self::KEY_TTL => $cachedValue->getLifetime(),
+				self::KEY_CUR_TTL => $cachedValue->getRemainingLifetime(),
+				self::KEY_TOMB_AS_OF => $cachedValue->getTombstoneAsOf(),
+				self::KEY_CHECK_AS_OF => $cachedValue->getCheckKeyAsOf()
+			];
+
+		return $cachedValue->getValue();
+	}
+
+	/**
+	 * Fetch the value of a key from cache, along with what is known about the key
+	 *
+	 * This is the same as get(), except that the value and the key metadata are returned
+	 * together as a CachedValue, instead of via by-reference parameters.
+	 *
+	 * @since 1.47
+	 * @see WANObjectCache::get()
+	 * @param string $key Cache key made with makeKey()/makeGlobalKey()
+	 * @param string[] $checkKeys Map of (integer or cache key => "check" key(s));
+	 *  "check" keys must also be made with makeKey()/makeGlobalKey()
+	 * @return CachedValue
+	 */
+	final public function getWithInfo( string $key, array $checkKeys = [] ): CachedValue {
+		/** @noinspection PhpUnusedLocalVariableInspection */
+		$span = $this->startOperationSpan( 'get', $key, $checkKeys );
+
 		$now = $this->getCurrentTime();
 		$res = $this->fetchKeys( [ $key ], $checkKeys, $now )[$key];
 
-		$curTTL = $res[self::RES_CUR_TTL];
-		$info = $legacyInfo
-			? $res[self::RES_AS_OF]
-			: [
-				self::KEY_VERSION => $res[self::RES_VERSION],
-				self::KEY_AS_OF => $res[self::RES_AS_OF],
-				self::KEY_TTL => $res[self::RES_TTL],
-				self::KEY_CUR_TTL => $res[self::RES_CUR_TTL],
-				self::KEY_TOMB_AS_OF => $res[self::RES_TOMB_AS_OF],
-				self::KEY_CHECK_AS_OF => $res[self::RES_CHECK_AS_OF]
-			];
-
-		if ( $curTTL === null || $curTTL <= 0 ) {
-			// Log the timestamp in case a corresponding set() call does not provide "walltime"
-			unset( $this->missLog[array_key_first( $this->missLog )] );
-			$this->missLog[] = [ $key, $this->getCurrentTime() ];
-		}
-
-		return $res[self::RES_VALUE];
+		return new CachedValue(
+			$res[self::RES_VALUE],
+			$res[self::RES_VERSION],
+			$res[self::RES_AS_OF],
+			$res[self::RES_TTL],
+			$res[self::RES_CUR_TTL],
+			$res[self::RES_TOMB_AS_OF],
+			$res[self::RES_CHECK_AS_OF]
+		);
 	}
 
 	/**
@@ -527,6 +529,9 @@ class WANObjectCache implements
 		// Also, if no $info parameter is provided, then it doesn't matter how it changes here.
 		$legacyInfo = ( $info !== self::PASS_BY_REF );
 
+		/** @noinspection PhpUnusedLocalVariableInspection */
+		$span = $this->startOperationSpan( __FUNCTION__, $keys, $checkKeys );
+
 		$curTTLs = [];
 		$info = [];
 		$valuesByKey = [];
@@ -536,6 +541,9 @@ class WANObjectCache implements
 		foreach ( $resByKey as $key => $res ) {
 			if ( $res[self::RES_VALUE] !== false ) {
 				$valuesByKey[$key] = $res[self::RES_VALUE];
+				$this->logger->debug( "getMulti($key): hit" );
+			} else {
+				$this->logger->debug( "getMulti($key): miss" );
 			}
 
 			if ( $res[self::RES_CUR_TTL] !== null ) {
@@ -567,11 +575,13 @@ class WANObjectCache implements
 	 * @param string[]|string[][] $checkKeys Map of (integer or cache key => "check" key(s));
 	 *  "check" keys must also be made with makeKey()/makeGlobalKey()
 	 * @param float $now The current UNIX timestamp
-	 * @param callable|null $touchedCb Callback yielding a UNIX timestamp from a value, or null
+	 * @param array|null $opts Forwarded from getWithSetCallback, concerning:
+	 *   - touchedCallback
+	 *   - version
 	 * @return array<string,array> Map of (key => WANObjectCache::RESULT_* map) in order of $keys
 	 * @note Callable type hints are not used to avoid class-autoloading
 	 */
-	protected function fetchKeys( array $keys, array $checkKeys, float $now, $touchedCb = null ) {
+	protected function fetchKeys( array $keys, array $checkKeys, float $now, ?array $opts = null ) {
 		$resByKey = [];
 
 		// List of all sister keys that need to be fetched from cache
@@ -636,12 +646,10 @@ class WANObjectCache implements
 		}
 
 		// Unwrap and validate any value found for each base key (under the value sister key)
-		reset( $keys );
-		foreach ( $valueSisterKeys as $valueSisterKey ) {
-			// Get the corresponding base key for this value sister key
-			$key = current( $keys );
-			next( $keys );
-
+		foreach (
+			array_map( null, $valueSisterKeys, $keys )
+				as [ $valueSisterKey, $key ]
+		) {
 			if ( array_key_exists( $valueSisterKey, $wrappedBySisterKey ) ) {
 				// Key exists as either a live value or tombstone value
 				$wrapped = $wrappedBySisterKey[$valueSisterKey];
@@ -669,7 +677,12 @@ class WANObjectCache implements
 				}
 			}
 
-			if ( $touchedCb !== null && $value !== false ) {
+			$touchedCb = $opts['touchedCallback'] ?? null;
+			$version = $opts['version'] ?? null;
+			// Validate the version first because we must not expose user callbacks to data
+			// from a mismatching runtime version. It would also be a wasteful operation
+			// because getWithSetCallback will reject the value anyway.
+			if ( $touchedCb !== null && $res[self::RES_VERSION] === $version && $value !== false ) {
 				$touched = $touchedCb( $value );
 				if ( $touched !== null && $touched >= $res[self::RES_AS_OF] ) {
 					$res[self::RES_CUR_TTL] = min(
@@ -732,16 +745,6 @@ class WANObjectCache implements
 	 * the changes do not replicate to the other WAN sites. In that case, delete()
 	 * should be used instead. This method is intended for use on cache misses.
 	 *
-	 * If data was read using "view snapshots" (e.g. innodb REPEATABLE-READ),
-	 * use 'since' to avoid the following race condition:
-	 *   - a) T1 starts
-	 *   - b) T2 updates a row, calls delete(), and commits
-	 *   - c) The HOLDOFF_TTL passes, expiring the delete() tombstone
-	 *   - d) T1 reads the row and calls set() due to a cache miss
-	 *   - e) Stale value is stuck in cache
-	 *
-	 * Setting 'lag' and 'since' help avoids keys getting stuck in stale states.
-	 *
 	 * Be aware that this does not update the process cache for getWithSetCallback()
 	 * callers. Keys accessed via that method are not generally meant to also be set
 	 * using this primitive method.
@@ -754,7 +757,6 @@ class WANObjectCache implements
 	 * Example usage:
 	 * @code
 	 *     $dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
-	 *     $setOpts = Database::getCacheSetOptions( $dbr );
 	 *     // Fetch the row from the DB
 	 *     $row = $dbr->selectRow( ... );
 	 *     $key = $cache->makeKey( 'building', $buildingId );
@@ -767,26 +769,6 @@ class WANObjectCache implements
 	 *   - WANObjectCache::TTL_INDEFINITE: Cache forever (default)
 	 *   - WANObjectCache::TTL_UNCACHEABLE: Do not cache (if the key exists, it is not deleted)
 	 * @param array $opts Options map:
-	 *   - lag: Highest seconds of replication lag potentially affecting reads used to generate
-	 *      the value. This should not be affected by the duration of transaction "view snapshots"
-	 *      (e.g. innodb REPEATABLE-READ) nor the time elapsed since the first read (though both
-	 *      increase staleness). For reads using view snapshots, only the replication lag during
-	 *      snapshot initialization matters. Use false if replication is stopped/broken on a
-	 *      replica server involved in the reads.
-	 *      Default: 0 seconds
-	 *   - since: UNIX timestamp indicative of the highest possible staleness caused by the
-	 *      duration of transaction "view snapshots" (e.g. innodb REPEATABLE-READ) and the time
-	 *      elapsed since the first read. This should not be affected by replication lag.
-	 *      Default: 0 seconds
-	 *   - pending: Whether this data is possibly from an uncommitted write transaction.
-	 *      Generally, other threads should not see values from the future and
-	 *      they certainly should not see ones that ended up getting rolled back.
-	 *      Default: false
-	 *   - lockTSE: If excessive replication/snapshot lag is detected, then store the value
-	 *      with this TTL and flag it as stale. This is only useful if the reads for this key
-	 *      use getWithSetCallback() with "lockTSE" set. Note that if "staleTTL" is set
-	 *      then it will still add on to this TTL in the excessive lag scenario.
-	 *      Default: WANObjectCache::TSE_NONE
 	 *   - staleTTL: Seconds to keep the key around if it is stale. The get()/getMulti()
 	 *      methods return such stale values with a $curTTL of 0, and getWithSetCallback()
 	 *      will call the generation callback in such cases, passing in the old value
@@ -799,28 +781,25 @@ class WANObjectCache implements
 	 *      Default: false
 	 *   - version: Integer version number signifying the format of the value.
 	 *      Default: null
-	 *   - walltime: How long the value took to generate in seconds. Default: null
 	 * @phpcs:ignore Generic.Files.LineLength
-	 * @phan-param array{lag?:float|int,since?:float|int,pending?:bool,lockTSE?:int,staleTTL?:int,creating?:bool,version?:int,walltime?:int|float,segmentable?:bool} $opts
+	 * @phan-param array{staleTTL?:int,creating?:bool,version?:int,segmentable?:bool} $opts
 	 * @note Options added in 1.28: staleTTL
 	 * @note Options added in 1.33: creating
-	 * @note Options added in 1.34: version, walltime
 	 * @note Options added in 1.40: segmentable
 	 * @return bool Success
 	 */
 	final public function set( $key, $value, $ttl = self::TTL_INDEFINITE, array $opts = [] ) {
+		/** @noinspection PhpUnusedLocalVariableInspection */
+		$span = $this->startOperationSpan( __FUNCTION__, $key );
+
 		$keygroup = $this->determineKeyGroupForStats( $key );
 
+		$this->logger->debug( "set($key): store new value" );
 		$ok = $this->setMainValue(
 			$key,
 			$value,
 			$ttl,
 			$opts['version'] ?? null,
-			$opts['walltime'] ?? null,
-			$opts['lag'] ?? 0,
-			$opts['since'] ?? null,
-			$opts['pending'] ?? false,
-			$opts['lockTSE'] ?? self::TSE_NONE,
 			$opts['staleTTL'] ?? self::STALE_TTL_NONE,
 			$opts['segmentable'] ?? false,
 			$opts['creating'] ?? false
@@ -829,7 +808,6 @@ class WANObjectCache implements
 		$this->stats->getCounter( 'wanobjectcache_set_total' )
 			->setLabel( 'keygroup', $keygroup )
 			->setLabel( 'result', ( $ok ? 'ok' : 'error' ) )
-			->copyToStatsdAt( "wanobjectcache.$keygroup.set." . ( $ok ? 'ok' : 'error' ) )
 			->increment();
 
 		return $ok;
@@ -840,11 +818,6 @@ class WANObjectCache implements
 	 * @param mixed $value
 	 * @param int|float $ttl
 	 * @param int|null $version
-	 * @param float|null $walltime
-	 * @param float|int|bool $dataReplicaLag
-	 * @param float|int|null $dataReadSince
-	 * @param bool $dataPendingCommit
-	 * @param int $lockTSE
 	 * @param int $staleTTL
 	 * @param bool $segmentable
 	 * @param bool $creating
@@ -855,11 +828,6 @@ class WANObjectCache implements
 		$value,
 		$ttl,
 		?int $version,
-		?float $walltime,
-		$dataReplicaLag,
-		$dataReadSince,
-		bool $dataPendingCommit,
-		int $lockTSE,
 		int $staleTTL,
 		bool $segmentable,
 		bool $creating
@@ -877,68 +845,17 @@ class WANObjectCache implements
 		} else {
 			$ttl = self::TTL_INDEFINITE;
 		}
-		$walltime ??= $this->timeSinceLoggedMiss( $key, $now );
-		$dataSnapshotLag = ( $dataReadSince !== null ) ? max( 0, $now - $dataReadSince ) : 0;
-		$dataCombinedLag = $dataReplicaLag + $dataSnapshotLag;
 
 		// Forbid caching data that only exists within an uncommitted transaction. Also, lower
 		// the TTL when the data has a "since" time so far in the past that a delete() tombstone,
 		// made after that time, could have already expired (the key is no longer write-holed).
 		// The mitigation TTL depends on whether this data lag is assumed to systemically effect
 		// regeneration attempts in the near future. The TTL also reflects regeneration wall time.
-		if ( $dataPendingCommit ) {
-			// Case A: data comes from an uncommitted write transaction
-			$mitigated = 'pending writes';
-			// Data might never be committed; rely on a less problematic regeneration attempt
-			$mitigationTTL = self::TTL_UNCACHEABLE;
-		} elseif ( $dataSnapshotLag > self::MAX_READ_LAG ) {
-			// Case B: high snapshot lag
-			$pregenSnapshotLag = ( $walltime !== null ) ? ( $dataSnapshotLag - $walltime ) : 0;
-			if ( ( $pregenSnapshotLag + self::GENERATION_HIGH_SEC ) > self::MAX_READ_LAG ) {
-				// Case B1: generation started when transaction duration was already long
-				$mitigated = 'snapshot lag (late generation)';
-				// Probably non-systemic; rely on a less problematic regeneration attempt
-				$mitigationTTL = self::TTL_UNCACHEABLE;
-			} else {
-				// Case B2: slow generation made transaction duration long
-				$mitigated = 'snapshot lag (high generation time)';
-				// Probably systemic; use a low TTL to avoid stampedes/uncacheability
-				$mitigationTTL = self::TTL_LAGGED;
-			}
-		} elseif ( $dataReplicaLag === false || $dataReplicaLag > self::MAX_READ_LAG ) {
-			// Case C: low/medium snapshot lag with high replication lag
-			$mitigated = 'replication lag';
-			// Probably systemic; use a low TTL to avoid stampedes/uncacheability
-			$mitigationTTL = self::TTL_LAGGED;
-		} elseif ( $dataCombinedLag > self::MAX_READ_LAG ) {
-			$pregenCombinedLag = ( $walltime !== null ) ? ( $dataCombinedLag - $walltime ) : 0;
-			// Case D: medium snapshot lag with medium replication lag
-			if ( ( $pregenCombinedLag + self::GENERATION_HIGH_SEC ) > self::MAX_READ_LAG ) {
-				// Case D1: generation started when read lag was too high
-				$mitigated = 'read lag (late generation)';
-				// Probably non-systemic; rely on a less problematic regeneration attempt
-				$mitigationTTL = self::TTL_UNCACHEABLE;
-			} else {
-				// Case D2: slow generation made read lag too high
-				$mitigated = 'read lag (high generation time)';
-				// Probably systemic; use a low TTL to avoid stampedes/uncacheability
-				$mitigationTTL = self::TTL_LAGGED;
-			}
-		} else {
-			// Case E: new value generated with recent data
-			$mitigated = null;
-			// Nothing to mitigate
-			$mitigationTTL = null;
-		}
-
-		if ( $mitigationTTL === self::TTL_UNCACHEABLE ) {
+		if ( $this->pendingCallback && ( $this->pendingCallback )() ) {
 			$this->logger->warning(
-				"Rejected set() for {cachekey} due to $mitigated.",
+				"Rejected set() for {cachekey} due to pending writes.",
 				[
 					'cachekey' => $key,
-					'lag' => $dataReplicaLag,
-					'age' => $dataSnapshotLag,
-					'walltime' => $walltime
 				]
 			);
 
@@ -946,33 +863,10 @@ class WANObjectCache implements
 			return true;
 		}
 
-		// TTL to use in staleness checks (does not effect persistence layer TTL)
-		$logicalTTL = null;
-
-		if ( $mitigationTTL !== null ) {
-			// New value was generated from data that is old enough to be risky
-			if ( $lockTSE >= 0 ) {
-				// Persist the value as long as normal, but make it count as stale sooner
-				$logicalTTL = min( $ttl ?: INF, $mitigationTTL );
-			} else {
-				// Persist the value for a shorter duration
-				$ttl = min( $ttl ?: INF, $mitigationTTL );
-			}
-
-			$this->logger->warning(
-				"Lowered set() TTL for {cachekey} due to $mitigated.",
-				[
-					'cachekey' => $key,
-					'lag' => $dataReplicaLag,
-					'age' => $dataSnapshotLag,
-					'walltime' => $walltime
-				]
-			);
-		}
-
 		// Wrap that value with time/TTL/version metadata
-		$wrapped = $this->wrap( $value, $logicalTTL ?: $ttl, $version, $now );
-		$storeTTL = $ttl + $staleTTL;
+		$wrapped = $this->wrap( $value, $ttl, $version, $now );
+		// Don't add staleTTL to TTL_INDEFINITE (0), which would shorten and break it
+		$storeTTL = $ttl === self::TTL_INDEFINITE ? $ttl : ( $ttl + $staleTTL );
 
 		$flags = $this->cache::WRITE_BACKGROUND;
 		if ( $segmentable ) {
@@ -1020,8 +914,6 @@ class WANObjectCache implements
 	 *   - a) Replication lag is bounded to being less than HOLDOFF_TTL; or
 	 *   - b) If lag is higher, the DB will have gone into read-only mode already
 	 *
-	 * Note that set() can also be lag-aware and lower the TTL if it's high.
-	 *
 	 * Be aware that this does not clear the process cache. Even if it did, callbacks
 	 * used by getWithSetCallback() might still return stale data in the case of either
 	 * uncommitted or not-yet-replicated changes (callback generally use replica DBs).
@@ -1065,6 +957,9 @@ class WANObjectCache implements
 	 * @return bool True if the item was purged or not found, false on failure
 	 */
 	final public function delete( $key, $ttl = self::HOLDOFF_TTL ) {
+		/** @noinspection PhpUnusedLocalVariableInspection */
+		$span = $this->startOperationSpan( __FUNCTION__, $key );
+
 		// Purge values must be stored under the value key so that WANObjectCache::set()
 		// can atomically merge values without accidentally undoing a recent purge and thus
 		// violating the holdoff TTL restriction.
@@ -1074,7 +969,7 @@ class WANObjectCache implements
 			// A client or cache cleanup script is requesting a cache purge, so there is no
 			// volatility period due to replica DB lag. Any recent change to an entity cached
 			// in this key should have triggered an appropriate purge event.
-			$ok = $this->relayNonVolatilePurge( $valueSisterKey );
+			$ok = $this->cache->delete( $this->getRouteKey( $valueSisterKey ), $this->cache::WRITE_BACKGROUND );
 		} else {
 			// A cacheable entity recently changed, so there might be a volatility period due
 			// to replica DB lag. Clients usually expect their actions to be reflected in any
@@ -1084,8 +979,13 @@ class WANObjectCache implements
 			// mitigation systems.
 			$now = $this->getCurrentTime();
 			// Set the key to the purge value in all datacenters
-			$purge = $this->makeTombstonePurgeValue( $now );
-			$ok = $this->relayVolatilePurge( $valueSisterKey, $purge, $ttl );
+			$purge = self::PURGE_VAL_PREFIX . ':' . (int)$now;
+			$ok = $this->cache->set(
+				$this->getRouteKey( $valueSisterKey ),
+				$purge,
+				$ttl,
+				$this->cache::WRITE_BACKGROUND
+			);
 		}
 
 		$keygroup = $this->determineKeyGroupForStats( $key );
@@ -1093,7 +993,6 @@ class WANObjectCache implements
 		$this->stats->getCounter( 'wanobjectcache_delete_total' )
 			->setLabel( 'keygroup', $keygroup )
 			->setLabel( 'result', ( $ok ? 'ok' : 'error' ) )
-			->copyToStatsdAt( "wanobjectcache.$keygroup.delete." . ( $ok ? 'ok' : 'error' ) )
 			->increment();
 
 		return $ok;
@@ -1119,6 +1018,9 @@ class WANObjectCache implements
 	 * @return float UNIX timestamp
 	 */
 	final public function getCheckKeyTime( $key ) {
+		/** @noinspection PhpUnusedLocalVariableInspection */
+		$span = $this->startOperationSpan( __FUNCTION__, $key );
+
 		return $this->getMultiCheckKeyTime( [ $key ] )[$key];
 	}
 
@@ -1136,9 +1038,9 @@ class WANObjectCache implements
 	 * However, it is expensive for the former entities to verify against all of the relevant
 	 * "check" keys during each getWithSetCallback() call. A less expensive approach is to do
 	 * these verifications only after a "time-till-verify" (TTV) has passed. This is a middle
-	 * ground between using blind TTLs and using constant verification. The adaptiveTTL() method
-	 * can be used to dynamically adjust the TTV. Also, the initial TTV can make use of the
-	 * last-modified times of the dependent entities (either from the DB or the "check" keys).
+	 * ground between using blind TTLs and using constant verification. Also, the initial TTV
+	 * can make use of the last-modified times of the dependent entities (either from the DB
+	 * or the "check" keys).
 	 *
 	 * Example usage:
 	 * @code
@@ -1146,7 +1048,7 @@ class WANObjectCache implements
 	 *         $cache->makeGlobalKey( 'wikibase-item', $id ),
 	 *         self::INITIAL_TTV, // initial time-till-verify
 	 *         function ( $oldValue, &$ttv, &$setOpts, $oldAsOf ) use ( $checkKeys, $cache ) {
-	 *             $now = microtime( true );
+	 *             $now = time();
 	 *             // Use $oldValue if it passes max ultimate age and "check" key comparisons
 	 *             if ( $oldValue &&
 	 *                 $oldAsOf > max( $cache->getMultiCheckKeyTime( $checkKeys ) ) &&
@@ -1184,6 +1086,9 @@ class WANObjectCache implements
 	 * @since 1.31
 	 */
 	final public function getMultiCheckKeyTime( array $keys ) {
+		/** @noinspection PhpUnusedLocalVariableInspection */
+		$span = $this->startOperationSpan( __FUNCTION__, $keys );
+
 		$checkSisterKeysByKey = [];
 		foreach ( $keys as $key ) {
 			$checkSisterKeysByKey[$key] = $this->makeSisterKey( $key, self::TYPE_TIMESTAMP );
@@ -1245,19 +1150,26 @@ class WANObjectCache implements
 	 * @param int $holdoff HOLDOFF_TTL or HOLDOFF_TTL_NONE constant
 	 * @return bool True if the item was purged or not found, false on failure
 	 */
-	final public function touchCheckKey( $key, $holdoff = self::HOLDOFF_TTL ) {
+	public function touchCheckKey( $key, $holdoff = self::HOLDOFF_TTL ) {
+		/** @noinspection PhpUnusedLocalVariableInspection */
+		$span = $this->startOperationSpan( __FUNCTION__, $key );
+
 		$checkSisterKey = $this->makeSisterKey( $key, self::TYPE_TIMESTAMP );
 
 		$now = $this->getCurrentTime();
 		$purge = $this->makeCheckPurgeValue( $now, $holdoff );
-		$ok = $this->relayVolatilePurge( $checkSisterKey, $purge, self::CHECK_KEY_TTL );
+		$ok = $this->cache->set(
+			$this->getRouteKey( $checkSisterKey ),
+			$purge,
+			self::CHECK_KEY_TTL,
+			$this->cache::WRITE_BACKGROUND
+		);
 
 		$keygroup = $this->determineKeyGroupForStats( $key );
 
 		$this->stats->getCounter( 'wanobjectcache_check_total' )
 			->setLabel( 'keygroup', $keygroup )
 			->setLabel( 'result', ( $ok ? 'ok' : 'error' ) )
-			->copyToStatsdAt( "wanobjectcache.$keygroup.ck_touch." . ( $ok ? 'ok' : 'error' ) )
 			->increment();
 
 		return $ok;
@@ -1290,19 +1202,28 @@ class WANObjectCache implements
 	 * @param string $key Cache key made with makeKey()/makeGlobalKey()
 	 * @return bool True if the item was purged or not found, false on failure
 	 */
-	final public function resetCheckKey( $key ) {
+	public function resetCheckKey( $key ) {
+		/** @noinspection PhpUnusedLocalVariableInspection */
+		$span = $this->startOperationSpan( __FUNCTION__, $key );
+
 		$checkSisterKey = $this->makeSisterKey( $key, self::TYPE_TIMESTAMP );
-		$ok = $this->relayNonVolatilePurge( $checkSisterKey );
+		$ok = $this->cache->delete( $this->getRouteKey( $checkSisterKey ), $this->cache::WRITE_BACKGROUND );
 
 		$keygroup = $this->determineKeyGroupForStats( $key );
 
 		$this->stats->getCounter( 'wanobjectcache_reset_total' )
 			->setLabel( 'keygroup', $keygroup )
 			->setLabel( 'result', ( $ok ? 'ok' : 'error' ) )
-			->copyToStatsdAt( "wanobjectcache.$keygroup.ck_reset." . ( $ok ? 'ok' : 'error' ) )
 			->increment();
 
 		return $ok;
+	}
+
+	/**
+	 * @inheritDoc
+	 */
+	public function buildGetWithSetCallback(): WANGetWithSetCallbackBuilder {
+		return new WANGetWithSetCallbackBuilder( $this );
 	}
 
 	/**
@@ -1316,12 +1237,6 @@ class WANObjectCache implements
 	 *   - &$setOpts: alterable reference to the set() options to be used with the new value
 	 *   - $oldAsOf: generation UNIX timestamp of $oldValue or null if not present (since 1.28)
 	 *   - $params: custom field/value map as defined by $cbParams (since 1.35)
-	 *
-	 * It is strongly recommended to set the 'lag' and 'since' fields to avoid race conditions
-	 * that can cause stale values to get stuck at keys. Usually, callbacks ignore the current
-	 * value, but it can be used to maintain "most recent X" values that come from time or
-	 * sequence based source data, provided that the "as of" id/time is tracked. Note that
-	 * preemptive regeneration and $checkKeys can result in a non-false current value.
 	 *
 	 * Usage of $checkKeys is similar to get() and getMulti(). However, rather than the caller
 	 * having to inspect a "current time left" variable (e.g. $curTTL, $curTTLs), a cache
@@ -1348,9 +1263,6 @@ class WANObjectCache implements
 	 *         // Function that derives the new key value
 	 *         function ( $oldValue, &$ttl, array &$setOpts ) {
 	 *             $dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
-	 *             // Account for any snapshot/replica DB lag
-	 *             $setOpts += Database::getCacheSetOptions( $dbr );
-	 *
 	 *             return $dbr->selectRow( ... );
 	 *        }
 	 *     );
@@ -1366,9 +1278,6 @@ class WANObjectCache implements
 	 *         // Function that derives the new key value
 	 *         function ( $oldValue, &$ttl, array &$setOpts ) {
 	 *             $dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
-	 *             // Account for any snapshot/replica DB lag
-	 *             $setOpts += Database::getCacheSetOptions( $dbr );
-	 *
 	 *             return CatConfig::newFromRow( $dbr->selectRow( ... ) );
 	 *         },
 	 *         [
@@ -1393,9 +1302,6 @@ class WANObjectCache implements
 	 *         function ( $oldValue, &$ttl, array &$setOpts ) {
 	 *             // Determine new value from the DB
 	 *             $dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
-	 *             // Account for any snapshot/replica DB lag
-	 *             $setOpts += Database::getCacheSetOptions( $dbr );
-	 *
 	 *             return CatState::newFromResults( $dbr->select( ... ) );
 	 *         },
 	 *         [
@@ -1421,9 +1327,6 @@ class WANObjectCache implements
 	 *         function ( $oldValue, &$ttl, array &$setOpts ) {
 	 *             // Determine new value from the DB
 	 *             $dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
-	 *             // Account for any snapshot/replica DB lag
-	 *             $setOpts += Database::getCacheSetOptions( $dbr );
-	 *
 	 *             return CatToys::newFromResults( $dbr->select( ... ) );
 	 *         },
 	 *         [
@@ -1432,7 +1335,7 @@ class WANObjectCache implements
 	 *                 $dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
 	 *                 $ts = $dbr->selectField( 'cat_toys', 'MAX(ct_touched)', ... );
 	 *
-	 *                 return wfTimestampOrNull( TS_UNIX, $ts );
+	 *                 return wfTimestampOrNull( TS::UNIX, $ts );
 	 *             },
 	 *             // Avoid DB queries for repeated access
 	 *             'pcTTL' => $cache::TTL_PROC_SHORT
@@ -1450,8 +1353,6 @@ class WANObjectCache implements
 	 *         // Function that derives the new key value
 	 *         function ( $oldValue, &$ttl, array &$setOpts ) {
 	 *             $dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
-	 *             // Account for any snapshot/replica DB lag
-	 *             $setOpts += Database::getCacheSetOptions( $dbr );
 	 *
 	 *             // Start off with the last cached list
 	 *             $list = $oldValue ?: [];
@@ -1504,6 +1405,7 @@ class WANObjectCache implements
 	 *         : $this->checkScenarioTolerability( $constraintId, $situation );
 	 * @endcode
 	 *
+	 * @see WANObjectCache::buildGetWithSetCallback()
 	 * @see WANObjectCache::get()
 	 * @see WANObjectCache::set()
 	 *
@@ -1518,21 +1420,12 @@ class WANObjectCache implements
 	 *      is useful if thousands or millions of keys depend on the same entity. The entity can
 	 *      simply have its "check" key updated whenever the entity is modified.
 	 *      Default: [].
-	 *   - graceTTL: If the key is stale due to a purge (by "checkKeys" or "touchedCallback")
-	 *      less than this many seconds ago, consider reusing the stale value. The odds of a
-	 *      refresh become more likely over time, becoming certain once the grace period is
-	 *      reached. This can reduce traffic spikes when millions of keys are compared to the
-	 *      same  "check" key and touchCheckKey() or resetCheckKey() is called on that "check" key.
-	 *      This option is not useful for avoiding traffic spikes in the case of the key simply
-	 *      expiring on account of its TTL (use "lowTTL" instead).
-	 *      Default: WANObjectCache::GRACE_TTL_NONE.
-	 *   - lockTSE: If the value is stale and the "time since expiry" (TSE) is less than the given
-	 *      number of seconds ago, then reuse the stale value if another such thread is already
-	 *      regenerating the value. The TSE of the key is influenced by purges (e.g. via delete(),
-	 *      "checkKeys", "touchedCallback"), and various other options (e.g. "staleTTL"). A low
-	 *      enough TSE is assumed to indicate a high enough key access rate to justify stampede
-	 *      avoidance. Note that no cache value exists after deletion, expiration, or eviction
-	 *      at the storage-layer; to prevent stampedes during these cases, use "busyValue".
+	 *   - lockTSE: Allow reuse of a recently expired value while another thread regenerates it.
+	 *      This enables use of a regeneration lock if the value expired less than the given
+	 *      number of seconds ago, and returns the stale value if another thread holds the
+	 *      regeneration lock already.
+	 *      This automatically sets "staleTTL" to the same number of seconds, unless you have set
+	 *      it to a higher value.
 	 *      Default: WANObjectCache::TSE_NONE.
 	 *   - busyValue: Specify a placeholder value to use when no value exists and another thread
 	 *      is currently regenerating it. This assures that cache stampedes cannot happen if the
@@ -1559,8 +1452,8 @@ class WANObjectCache implements
 	 *      incompatibly versioned value at the provided key, a "variant key" will be used for
 	 *      reading from and saving to cache. The variant key is specific to the key and version
 	 *      number provided to this method. If the variant key value is older than that of the
-	 *      provided key, or the provided key is non-existant, then the variant key will be seen
-	 *      as non-existant. Therefore, delete() calls purge the provided key's variant keys.
+	 *      provided key, or the provided key is non-existent, then the variant key will be seen
+	 *      as non-existent. Therefore, delete() calls purge the provided key's variant keys.
 	 *      The "checkKeys" and "touchedCallback" options still apply to variant keys as usual.
 	 *      Avoid storing class objects, as this reduces compatibility (due to serialization).
 	 *      Default: null.
@@ -1568,25 +1461,33 @@ class WANObjectCache implements
 	 *      This is useful if the source of a key is suspected of having possibly changed
 	 *      recently, and the caller wants any such changes to be reflected.
 	 *      Default: WANObjectCache::MIN_TIMESTAMP_NONE.
-	 *   - hotTTR: Expected time-till-refresh (TTR) in seconds for keys that average ~1 hit per
-	 *      second (e.g. 1Hz). Keys with a hit rate higher than 1Hz will refresh sooner than this
-	 *      TTR and vise versa. Such refreshes won't happen until keys are "ageNew" seconds old.
-	 *      This uses randomization to avoid triggering cache stampedes. The TTR is useful at
-	 *      reducing the impact of missed cache purges, since the effect of a heavily referenced
-	 *      key being stale is worse than that of a rarely referenced key. Unlike simply lowering
-	 *      $ttl, seldomly used keys are largely unaffected by this option, which makes it
-	 *      possible to have a high hit rate for the "long-tail" of less-used keys.
-	 *      Default: WANObjectCache::HOT_TTR.
-	 *   - lowTTL: Consider pre-emptive updates when the current TTL (seconds) of the key is less
-	 *      than this. It becomes more likely over time, becoming certain once the key is expired.
-	 *      This helps avoid cache stampedes that might be triggered due to the key expiring.
+	 *   - lowTTL: Consider pre-emptive updates once the current TTL (seconds) of the key is less
+	 *      than this. It becomes more likely over time, and is more likely when a key is popular,
+	 *      becoming certain as the key approaches expiry. This can avoid cache stampedes by
+	 *      regenerating your value on a random request before the key expires, instead of letting
+	 *      it expire and all requests having to regen together.
+	 *      This feature is enabled by default (LOW_TTL=60s) but should have little to no impact
+	 *      on most keys, while automatically avoiding stampedes on hot keys. Set to 0 to disable.
+	 *      See also: WANObjectCache::worthRefreshExpiring.
 	 *      Default: WANObjectCache::LOW_TTL.
-	 *   - ageNew: Consider popularity refreshes only once a key reaches this age in seconds.
+	 *   - hotTTR: Schedule pre-emptive updates on popular keys once every $hotTTR seconds.
+	 *      If one of your keys becomes popular (more than 1 req/s), we schedule an async refresh on
+	 *      a random request roughly once every $hotTTR seconds. For keys with an even higher rate,
+	 *      this will happen sooner. During the first few seconds after a value is generated,
+	 *      this option is ignored as controlled by the "ageNew" option. This feature is enabled by
+	 *      default to avoid stale data on heavily referenced keys (e.g. due to lost purges),
+	 *      and should only impact keys that are hot. Set to 0 to disable this feature.
+	 *      See also: WANObjectCache::worthRefreshPopular.
+	 *      Default: WANObjectCache::HOT_TTR.
+	 *   - ageNew: Start pre-emptive "hotTTR" updates after a key reaches this age in seconds.
+	 *      Set `hotTTR: 0` to disable this feature. Setting ageNew to zero does not disable
+	 *      the hotTTR feature.
 	 *      Default: WANObjectCache::AGE_NEW.
-	 *   - staleTTL: Seconds to keep the key around if it is stale. This means that on cache
-	 *      miss the callback may get $oldValue/$oldAsOf values for keys that have already been
-	 *      expired for this specified time. This is useful if adaptiveTTL() is used on the old
-	 *      value's as-of time when it is verified as still being correct.
+	 *   - staleTTL: Keep an expired value around for this many seconds.
+	 *      On a miss, the callback can access the expired value via the $oldValue parameter, to
+	 *      allow for cheap verification or renewal without full regeneration.
+	 *      If you set "lockTSE", then setting "staleTTL" is redundant unless you set it to
+	 *      something higher.
 	 *      Default: WANObjectCache::STALE_TTL_NONE
 	 *   - touchedCallback: A callback that takes the current value and returns a UNIX timestamp
 	 *      indicating the last time a dynamic dependency changed. Null can be returned if there
@@ -1597,18 +1498,22 @@ class WANObjectCache implements
 	 *      most sense for values that are moderately to highly expensive to regenerate and easy
 	 *      to query for dependency timestamps. The use of "pcTTL" reduces timestamp queries.
 	 *      Default: null.
+	 *   - segmentable: Allow partitioning of the value if it is a large string. Default: false.
+	 *
 	 * @param array $cbParams Custom field/value map to pass to the callback (since 1.35)
 	 * @phpcs:ignore Generic.Files.LineLength
-	 * @phan-param array{checkKeys?:string[],graceTTL?:int,lockTSE?:int,busyValue?:mixed,pcTTL?:int,pcGroup?:string,version?:int,minAsOf?:float|int,hotTTR?:int,lowTTL?:int,ageNew?:int,staleTTL?:int,touchedCallback?:callable} $opts
+	 * @phan-param array{checkKeys?:string[],lockTSE?:int,busyValue?:mixed,pcTTL?:int,pcGroup?:string,version?:int,minAsOf?:float|int,hotTTR?:int,lowTTL?:int,ageNew?:int,staleTTL?:int,touchedCallback?:callable,segmentable?:bool} $opts
 	 * @return mixed Value found or written to the key
 	 * @note Options added in 1.28: version, busyValue, hotTTR, ageNew, pcGroup, minAsOf
-	 * @note Options added in 1.31: staleTTL, graceTTL
 	 * @note Options added in 1.33: touchedCallback
 	 * @note Callable type hints are not used to avoid class-autoloading
 	 */
 	final public function getWithSetCallback(
 		$key, $ttl, $callback, array $opts = [], array $cbParams = []
 	) {
+		/** @noinspection PhpUnusedLocalVariableInspection */
+		$span = $this->startOperationSpan( __FUNCTION__, $key );
+
 		$version = $opts['version'] ?? null;
 		$pcTTL = $opts['pcTTL'] ?? self::TTL_UNCACHEABLE;
 		$pCache = ( $pcTTL >= 0 )
@@ -1667,40 +1572,37 @@ class WANObjectCache implements
 	 */
 	private function fetchOrRegenerate( $key, $ttl, $callback, array $opts, array $cbParams ) {
 		$checkKeys = $opts['checkKeys'] ?? [];
-		$graceTTL = $opts['graceTTL'] ?? self::GRACE_TTL_NONE;
 		$minAsOf = $opts['minAsOf'] ?? self::MIN_TIMESTAMP_NONE;
 		$hotTTR = $opts['hotTTR'] ?? self::HOT_TTR;
 		$lowTTL = $opts['lowTTL'] ?? min( self::LOW_TTL, $ttl );
 		$ageNew = $opts['ageNew'] ?? self::AGE_NEW;
 		$touchedCb = $opts['touchedCallback'] ?? null;
 		$startTime = $this->getCurrentTime();
+		// Measure the call with a timer, not a clock: $startTime is a wall-clock
+		// timestamp used below for cache freshness, and cannot serve both roles.
+		$timer = $this->stats->getTiming( 'wanobjectcache_getwithset_seconds' )->start();
 
 		$keygroup = $this->determineKeyGroupForStats( $key );
+		$timer->setLabel( 'keygroup', $keygroup );
 
 		// Get the current key value and its metadata
-		$curState = $this->fetchKeys( [ $key ], $checkKeys, $startTime, $touchedCb )[$key];
+		$curState = $this->fetchKeys( [ $key ], $checkKeys, $startTime, $opts )[$key];
 		$curValue = $curState[self::RES_VALUE];
 
 		// Use the cached value if it exists and is not due for synchronous regeneration
-		if ( $this->isAcceptablyFreshValue( $curState, $graceTTL, $minAsOf ) ) {
+		if ( $this->isAcceptablyFreshValue( $curState, $minAsOf ) ) {
 			if ( !$this->isLotteryRefreshDue( $curState, $lowTTL, $ageNew, $hotTTR, $startTime ) ) {
-				$this->stats->getTiming( 'wanobjectcache_getwithset_seconds' )
-					->setLabel( 'keygroup', $keygroup )
-					->setLabel( 'result', 'hit' )
+				$timer->setLabel( 'result', 'hit' )
 					->setLabel( 'reason', 'good' )
-					->copyToStatsdAt( "wanobjectcache.$keygroup.hit.good" )
-					->observe( 1e3 * ( $this->getCurrentTime() - $startTime ) );
+					->stop();
 
 				return [ $curValue, $curState[self::RES_VERSION], $curState[self::RES_AS_OF] ];
 			} elseif ( $this->scheduleAsyncRefresh( $key, $ttl, $callback, $opts, $cbParams ) ) {
 				$this->logger->debug( "fetchOrRegenerate($key): hit with async refresh" );
 
-				$this->stats->getTiming( 'wanobjectcache_getwithset_seconds' )
-					->setLabel( 'keygroup', $keygroup )
-					->setLabel( 'result', 'hit' )
+				$timer->setLabel( 'result', 'hit' )
 					->setLabel( 'reason', 'refresh' )
-					->copyToStatsdAt( "wanobjectcache.$keygroup.hit.refresh" )
-					->observe( 1e3 * ( $this->getCurrentTime() - $startTime ) );
+					->stop();
 
 				return [ $curValue, $curState[self::RES_VERSION], $curState[self::RES_AS_OF] ];
 			} else {
@@ -1712,6 +1614,7 @@ class WANObjectCache implements
 		// Use the interim key as a temporary alternative if the key is tombstoned
 		if ( $isKeyTombstoned ) {
 			$volState = $this->getInterimValue( $key, $minAsOf, $startTime, $touchedCb );
+			$this->logger->debug( "fetchOrRegenerate($key): fetch interim key" );
 			$volValue = $volState[self::RES_VALUE];
 		} else {
 			$volState = $curState;
@@ -1730,22 +1633,26 @@ class WANObjectCache implements
 			$curState[self::RES_CHECK_AS_OF]
 		);
 		$safeMinAsOf = max( $minAsOf, $lastPurgeTime + self::TINY_POSITIVE );
-		if ( $this->isExtremelyNewValue( $volState, $safeMinAsOf, $startTime ) ) {
+
+		if ( $volState[self::RES_VALUE] === false || $volState[self::RES_AS_OF] < $safeMinAsOf ) {
+			$isExtremelyNewValue = false;
+		} else {
+			$age = $startTime - $volState[self::RES_AS_OF];
+			$isExtremelyNewValue = ( $age < mt_rand( self::RECENT_SET_LOW_MS, self::RECENT_SET_HIGH_MS ) / 1e3 );
+		}
+		if ( $isExtremelyNewValue ) {
 			$this->logger->debug( "fetchOrRegenerate($key): volatile hit" );
 
-			$this->stats->getTiming( 'wanobjectcache_getwithset_seconds' )
-				->setLabel( 'keygroup', $keygroup )
-				->setLabel( 'result', 'hit' )
+			$timer->setLabel( 'result', 'hit' )
 				->setLabel( 'reason', 'volatile' )
-				->copyToStatsdAt( "wanobjectcache.$keygroup.hit.volatile" )
-				->observe( 1e3 * ( $this->getCurrentTime() - $startTime ) );
+				->stop();
 
 			return [ $volValue, $volState[self::RES_VERSION], $curState[self::RES_AS_OF] ];
 		}
 
 		$lockTSE = $opts['lockTSE'] ?? self::TSE_NONE;
 		$busyValue = $opts['busyValue'] ?? null;
-		$staleTTL = $opts['staleTTL'] ?? self::STALE_TTL_NONE;
+		$staleTTL = max( $lockTSE, $opts['staleTTL'] ?? self::STALE_TTL_NONE );
 		$segmentable = $opts['segmentable'] ?? false;
 		$version = $opts['version'] ?? null;
 
@@ -1772,33 +1679,29 @@ class WANObjectCache implements
 		// If a regeneration lock is required, threads that do not get the lock will try to use
 		// the stale value, the interim value, or the $busyValue placeholder, in that order. If
 		// none of those are set then all threads will bypass the lock and regenerate the value.
-		$hasLock = $useRegenerationLock && $this->claimStampedeLock( $key );
+		$mutexKey = $this->makeSisterKey( $key, self::TYPE_MUTEX );
+		// Note that locking is not bypassed due to I/O errors; this avoids stampedes
+		$hasLock = $useRegenerationLock && $this->cache->add( $mutexKey, 1, self::LOCK_TTL );
 		if ( $useRegenerationLock && !$hasLock ) {
 			// Determine if there is stale or volatile cached value that is still usable
 			// @phan-suppress-next-line PhanTypeMismatchArgumentNullable False positive
 			if ( $this->isValid( $volValue, $volState[self::RES_AS_OF], $minAsOf ) ) {
 				$this->logger->debug( "fetchOrRegenerate($key): returning stale value" );
 
-				$this->stats->getTiming( 'wanobjectcache_getwithset_seconds' )
-					->setLabel( 'keygroup', $keygroup )
-					->setLabel( 'result', 'hit' )
+				$timer->setLabel( 'result', 'hit' )
 					->setLabel( 'reason', 'stale' )
-					->copyToStatsdAt( "wanobjectcache.$keygroup.hit.stale" )
-					->observe( 1e3 * ( $this->getCurrentTime() - $startTime ) );
+					->stop();
 
 				return [ $volValue, $volState[self::RES_VERSION], $curState[self::RES_AS_OF] ];
 			} elseif ( $busyValue !== null ) {
 				$miss = is_infinite( $minAsOf ) ? 'renew' : 'miss';
 				$this->logger->debug( "fetchOrRegenerate($key): busy $miss" );
 
-				$this->stats->getTiming( 'wanobjectcache_getwithset_seconds' )
-					->setLabel( 'keygroup', $keygroup )
-					->setLabel( 'result', $miss )
+				$timer->setLabel( 'result', $miss )
 					->setLabel( 'reason', 'busy' )
-					->copyToStatsdAt( "wanobjectcache.$keygroup.$miss.busy" )
-					->observe( 1e3 * ( $this->getCurrentTime() - $startTime ) );
+					->stop();
 
-				$placeholderValue = $this->resolveBusyValue( $busyValue );
+				$placeholderValue = ( $busyValue instanceof Closure ) ? $busyValue() : $busyValue;
 
 				return [ $placeholderValue, $version, $curState[self::RES_AS_OF] ];
 			}
@@ -1806,9 +1709,12 @@ class WANObjectCache implements
 
 		// Generate the new value given any prior value with a matching version
 		$setOpts = [];
-		$preCallbackTime = $this->getCurrentTime();
+		$regenTimer = $this->stats->getTiming( 'wanobjectcache_regen_seconds' )
+			->setLabel( 'keygroup', $keygroup )
+			->start();
 		++$this->callbackDepth;
 		// https://github.com/phan/phan/issues/4419
+		/** @noinspection PhpUnusedLocalVariableInspection */
 		$value = null;
 		try {
 			$value = $callback(
@@ -1821,15 +1727,7 @@ class WANObjectCache implements
 		} finally {
 			--$this->callbackDepth;
 		}
-		$postCallbackTime = $this->getCurrentTime();
-
-		// How long it took to generate the value
-		$walltime = max( $postCallbackTime - $preCallbackTime, 0.0 );
-
-		$this->stats->getTiming( 'wanobjectcache_regen_seconds' )
-			->setLabel( 'keygroup', $keygroup )
-			->copyToStatsdAt( "wanobjectcache.$keygroup.regen_walltime" )
-			->observe( 1e3 * $walltime );
+		$regenTimer->stop();
 
 		// Attempt to save the newly generated value if applicable
 		if (
@@ -1840,6 +1738,7 @@ class WANObjectCache implements
 		) {
 			// If the key is write-holed then use the (volatile) interim key as an alternative
 			if ( $isKeyTombstoned ) {
+				$this->logger->debug( "fetchOrRegenerate($key): set interim key" );
 				$this->setInterimValue(
 					$key,
 					$value,
@@ -1853,14 +1752,6 @@ class WANObjectCache implements
 					$value,
 					$ttl,
 					$version,
-					$walltime,
-					// @phan-suppress-next-line PhanCoalescingAlwaysNull
-					$setOpts['lag'] ?? 0,
-					// @phan-suppress-next-line PhanCoalescingAlwaysNull
-					$setOpts['since'] ?? $preCallbackTime,
-					// @phan-suppress-next-line PhanCoalescingAlwaysNull
-					$setOpts['pending'] ?? false,
-					$lockTSE,
 					$staleTTL,
 					$segmentable,
 					( $curValue === false )
@@ -1868,59 +1759,18 @@ class WANObjectCache implements
 			}
 		}
 
-		$this->yieldStampedeLock( $key, $hasLock );
+		if ( $hasLock ) {
+			$this->cache->delete( $mutexKey, $this->cache::WRITE_BACKGROUND );
+		}
 
 		$miss = is_infinite( $minAsOf ) ? 'renew' : 'miss';
 		$this->logger->debug( "fetchOrRegenerate($key): $miss, new value computed" );
 
-		$this->stats->getTiming( 'wanobjectcache_getwithset_seconds' )
-			->setLabel( 'keygroup', $keygroup )
-			->setLabel( 'result', $miss )
+		$timer->setLabel( 'result', $miss )
 			->setLabel( 'reason', 'compute' )
-			->copyToStatsdAt( "wanobjectcache.$keygroup.$miss.compute" )
-			->observe( 1e3 * ( $this->getCurrentTime() - $startTime ) );
+			->stop();
 
 		return [ $value, $version, $curState[self::RES_AS_OF] ];
-	}
-
-	/**
-	 * @param string $key Cache key made with makeKey()/makeGlobalKey()
-	 * @return bool Success
-	 */
-	private function claimStampedeLock( $key ) {
-		$checkSisterKey = $this->makeSisterKey( $key, self::TYPE_MUTEX );
-		// Note that locking is not bypassed due to I/O errors; this avoids stampedes
-		return $this->cache->add( $checkSisterKey, 1, self::LOCK_TTL );
-	}
-
-	/**
-	 * @param string $key Cache key made with makeKey()/makeGlobalKey()
-	 * @param bool $hasLock
-	 */
-	private function yieldStampedeLock( $key, $hasLock ) {
-		if ( $hasLock ) {
-			$checkSisterKey = $this->makeSisterKey( $key, self::TYPE_MUTEX );
-			$this->cache->delete( $checkSisterKey, $this->cache::WRITE_BACKGROUND );
-		}
-	}
-
-	/**
-	 * Get sister keys that should be collocated with their corresponding base cache keys
-	 *
-	 * The key will bear the WANCache prefix and use the configured coalescing scheme
-	 *
-	 * @param string[] $baseKeys Cache keys made with makeKey()/makeGlobalKey()
-	 * @param string $type Consistent hashing agnostic suffix character matching [a-zA-Z]
-	 * @param string|null $route Routing prefix (optional)
-	 * @return string[] Order-corresponding list of sister keys
-	 */
-	private function makeSisterKeys( array $baseKeys, string $type, ?string $route = null ) {
-		$sisterKeys = [];
-		foreach ( $baseKeys as $baseKey ) {
-			$sisterKeys[] = $this->makeSisterKey( $baseKey, $type, $route );
-		}
-
-		return $sisterKeys;
 	}
 
 	/**
@@ -1930,10 +1780,9 @@ class WANObjectCache implements
 	 *
 	 * @param string $baseKey Cache key made with makeKey()/makeGlobalKey()
 	 * @param string $typeChar Consistent hashing agnostic suffix character matching [a-zA-Z]
-	 * @param string|null $route Routing prefix (optional)
 	 * @return string Sister key
 	 */
-	private function makeSisterKey( string $baseKey, string $typeChar, ?string $route = null ) {
+	private function makeSisterKey( string $baseKey, string $typeChar ) {
 		if ( $this->coalesceScheme === self::SCHEME_HASH_STOP ) {
 			// Key style: "WANCache:<base key>|#|<character>"
 			$sisterKey = 'WANCache:' . $baseKey . '|#|' . $typeChar;
@@ -1941,34 +1790,7 @@ class WANObjectCache implements
 			// Key style: "WANCache:{<base key>}:<character>"
 			$sisterKey = 'WANCache:{' . $baseKey . '}:' . $typeChar;
 		}
-
-		if ( $route !== null ) {
-			$sisterKey = $this->prependRoute( $sisterKey, $route );
-		}
-
 		return $sisterKey;
-	}
-
-	/**
-	 * Check if a key value is non-false, new enough, and has an "as of" time almost equal to now
-	 *
-	 * If the value was just written to cache, and it did not take an unusually long time to
-	 * generate, then it is probably not worth regenerating yet. For example, replica databases
-	 * might still return lagged pre-purge values anyway.
-	 *
-	 * @param array $res Current value WANObjectCache::RES_* data map
-	 * @param float $minAsOf Minimum acceptable value "as of" UNIX timestamp
-	 * @param float $now Current UNIX timestamp
-	 * @return bool Whether the age of a volatile value is negligible
-	 */
-	private function isExtremelyNewValue( $res, $minAsOf, $now ) {
-		if ( $res[self::RES_VALUE] === false || $res[self::RES_AS_OF] < $minAsOf ) {
-			return false;
-		}
-
-		$age = $now - $res[self::RES_AS_OF];
-
-		return ( $age < mt_rand( self::RECENT_SET_LOW_MS, self::RECENT_SET_HIGH_MS ) / 1e3 );
 	}
 
 	/**
@@ -1986,6 +1808,8 @@ class WANObjectCache implements
 			$wrapped = $this->cache->get( $interimSisterKey );
 			$res = $this->unwrap( $wrapped, $now );
 			if ( $res[self::RES_VALUE] !== false && $res[self::RES_AS_OF] >= $minAsOf ) {
+				// FIXME: This should validate 'version' first and not needlessly invoke
+				// touchedCallback with data from a mismatching version.
 				if ( $touchedCb !== null ) {
 					// Update "last purge time" since the $touchedCb timestamp depends on $value
 					// Get the new "touched timestamp", accounting for callback-checked dependencies
@@ -2037,25 +1861,17 @@ class WANObjectCache implements
 	}
 
 	/**
-	 * @param mixed $busyValue
-	 * @return mixed
-	 */
-	private function resolveBusyValue( $busyValue ) {
-		return ( $busyValue instanceof Closure ) ? $busyValue() : $busyValue;
-	}
-
-	/**
 	 * Method to fetch multiple cache keys at once with regeneration
 	 *
 	 * This works the same as getWithSetCallback() except:
 	 *   - a) The $keys argument must be the result of WANObjectCache::makeMultiKeys()
 	 *   - b) The $callback argument expects a function that returns an entity value, using
 	 *        boolean "false" if it does not exist. The callback takes the following arguments:
-	 *         - $id: ID of the entity to query
-	 *         - $oldValue: prior cache value or false if none was present
-	 *         - &$ttl: reference to the TTL to be assigned to the new value (alterable)
-	 *         - &$setOpts: reference to the new value set() options (alterable)
-	 *         - $oldAsOf: generation UNIX timestamp of $oldValue or null if not present
+	 *        - $id: ID of the entity to query
+	 *        - $oldValue: prior cache value or false if none was present
+	 *        - &$ttl: reference to the TTL to be assigned to the new value (alterable)
+	 *        - &$setOpts: reference to the new value set() options (alterable)
+	 *        - $oldAsOf: generation UNIX timestamp of $oldValue or null if not present
 	 *   - c) The return value is a map of (cache key => value) in the order of $keyedIds
 	 *
 	 * @see WANObjectCache::getWithSetCallback()
@@ -2076,8 +1892,6 @@ class WANObjectCache implements
 	 *         // Function that derives the new key value
 	 *         function ( $id, $oldValue, &$ttl, array &$setOpts ) {
 	 *             $dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
-	 *             // Account for any snapshot/replica DB lag
-	 *             $setOpts += Database::getCacheSetOptions( $dbr );
 	 *
 	 *             // Load the row for this file
 	 *             $queryInfo = File::getQueryInfo();
@@ -2099,7 +1913,7 @@ class WANObjectCache implements
 	 *             'pcGroup' => 'file-versions:500'
 	 *         ]
 	 *     );
-	 *     $files = array_map( [ __CLASS__, 'newFromRow' ], $rows );
+	 *     $files = array_map( self::newFromRow( ... ), $rows );
 	 * @endcode
 	 *
 	 * @param ArrayIterator $keyedIds Result of WANObjectCache::makeMultiKeys()
@@ -2112,6 +1926,13 @@ class WANObjectCache implements
 	final public function getMultiWithSetCallback(
 		ArrayIterator $keyedIds, $ttl, callable $callback, array $opts = []
 	) {
+		$span = $this->startOperationSpan( __FUNCTION__, '' );
+		if ( $span->getContext()->isSampled() ) {
+			$span->setAttributes( [
+				'org.wikimedia.wancache.multi_count' => $keyedIds->count(),
+				'org.wikimedia.wancache.ttl' => $ttl,
+			] );
+		}
 		// Batch load required keys into the in-process warmup cache
 		$this->warmupCache = $this->fetchWrappedValuesForWarmupCache(
 			$this->getNonProcessCachedMultiKeys( $keyedIds, $opts ),
@@ -2178,8 +1999,6 @@ class WANObjectCache implements
 	 *         // Function that derives the new key value
 	 *         function ( array $ids, array &$ttls, array &$setOpts ) {
 	 *             $dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
-	 *             // Account for any snapshot/replica DB lag
-	 *             $setOpts += Database::getCacheSetOptions( $dbr );
 	 *
 	 *             // Load the rows for these files
 	 *             $rows = array_fill_keys( $ids, false );
@@ -2192,17 +2011,12 @@ class WANObjectCache implements
 	 *                 [],
 	 *                 $queryInfo['joins']
 	 *             );
-	 *             foreach ( $res as $row ) {
-	 *                 $rows[$row->id] = $row;
-	 *                 $mtime = wfTimestamp( TS_UNIX, $row->timestamp );
-	 *                 $ttls[$row->id] = $this->adaptiveTTL( $mtime, $ttls[$row->id] );
-	 *             }
 	 *
 	 *             return $rows;
 	 *         },
 	 *         ]
 	 *     );
-	 *     $files = array_map( [ __CLASS__, 'newFromRow' ], $rows );
+	 *     $files = array_map( self::newFromRow( ... ), $rows );
 	 * @endcode
 	 *
 	 * @param ArrayIterator $keyedIds Result of WANObjectCache::makeMultiKeys()
@@ -2215,7 +2029,14 @@ class WANObjectCache implements
 	final public function getMultiWithUnionSetCallback(
 		ArrayIterator $keyedIds, $ttl, callable $callback, array $opts = []
 	) {
-		$checkKeys = $opts['checkKeys'] ?? [];
+		$span = $this->startOperationSpan( __FUNCTION__, '' );
+		if ( $span->getContext()->isSampled() ) {
+			$span->setAttributes( [
+				'org.wikimedia.wancache.multi_count' => $keyedIds->count(),
+				'org.wikimedia.wancache.ttl' => $ttl,
+			] );
+		}
+		$checkKeys = $opts['checkKeys'] ?? [];  // TODO: ???
 		$minAsOf = $opts['minAsOf'] ?? self::MIN_TIMESTAMP_NONE;
 
 		// unset incompatible keys
@@ -2324,32 +2145,22 @@ class WANObjectCache implements
 	}
 
 	/**
-	 * Hash a possibly long string into a suitable component for makeKey()/makeGlobalKey()
-	 *
-	 * @param string $component A raw component used in building a cache key
-	 * @return string 64 character HMAC using a stable secret for public collision resistance
-	 * @since 1.34
-	 */
-	public function hash256( $component ) {
-		return hash_hmac( 'sha256', $component, $this->secret );
-	}
-
-	/**
 	 * Get an iterator of (cache key => entity ID) for a list of entity IDs
 	 *
 	 * The $callback argument expects a function that returns the key for an entity ID via
 	 * makeKey()/makeGlobalKey(). There should be no network nor filesystem I/O used in the
-	 * callback. The entity ID/key mapping must be 1:1 or an exception will be thrown. Use
-	 * the hash256() method for any hashing. The callback takes the following arguments:
+	 * callback. The entity ID/key mapping must be 1:1 or an exception will be thrown.
+	 *
+	 * The callback takes the following arguments:
 	 *   - $id: An entity ID
 	 *   - $cache: This WANObjectCache instance
 	 *
 	 * Example usage for the default keyspace:
 	 * @code
 	 *     $keyedIds = $cache->makeMultiKeys(
-	 *         $modules,
-	 *         function ( $module, $cache ) {
-	 *             return $cache->makeKey( 'example-module', $module );
+	 *         $urls,
+	 *         function ( $url, $cache ) {
+	 *             return $cache->makeKey( 'example-url', $url );
 	 *         }
 	 *     );
 	 * @endcode
@@ -2366,19 +2177,8 @@ class WANObjectCache implements
 	 *     );
 	 * @endcode
 	 *
-	 * Example usage with hashing:
-	 * @code
-	 *     $keyedIds = $cache->makeMultiKeys(
-	 *         $urls,
-	 *         function ( $url, $cache ) {
-	 *             return $cache->makeKey( 'example-url', $cache->hash256( $url ) );
-	 *         }
-	 *     );
-	 * @endcode
-	 *
 	 * @see WANObjectCache::makeKey()
 	 * @see WANObjectCache::makeGlobalKey()
-	 * @see WANObjectCache::hash256()
 	 *
 	 * @param string[]|int[] $ids List of entity IDs
 	 * @param callable $keyCallback Function returning makeKey()/makeGlobalKey() on the input ID
@@ -2388,10 +2188,6 @@ class WANObjectCache implements
 	final public function makeMultiKeys( array $ids, $keyCallback ) {
 		$idByKey = [];
 		foreach ( $ids as $id ) {
-			// Discourage triggering of automatic makeKey() hashing in some backends
-			if ( strlen( $id ) > 64 ) {
-				$this->logger->warning( __METHOD__ . ": long ID '$id'; use hash256()" );
-			}
 			$key = $keyCallback( $id, $this );
 			// Edge case: ignore key collisions due to duplicate $ids like "42" and 42
 			if ( !isset( $idByKey[$key] ) ) {
@@ -2484,24 +2280,15 @@ class WANObjectCache implements
 	final public function getLastError( $watchPoint = 0 ) {
 		$code = $this->cache->getLastError( $watchPoint );
 		switch ( $code ) {
-			case self::ERR_NONE:
-				return self::ERR_NONE;
-			case self::ERR_NO_RESPONSE:
-				return self::ERR_NO_RESPONSE;
-			case self::ERR_UNREACHABLE:
-				return self::ERR_UNREACHABLE;
+			case BagOStuff::ERR_NONE:
+				return BagOStuff::ERR_NONE;
+			case BagOStuff::ERR_NO_RESPONSE:
+				return BagOStuff::ERR_NO_RESPONSE;
+			case BagOStuff::ERR_UNREACHABLE:
+				return BagOStuff::ERR_UNREACHABLE;
 			default:
-				return self::ERR_UNEXPECTED;
+				return BagOStuff::ERR_UNEXPECTED;
 		}
-	}
-
-	/**
-	 * Clear the "last error" registry
-	 * @deprecated Since 1.38, hard deprecated in 1.43
-	 */
-	final public function clearLastError() {
-		wfDeprecated( __METHOD__, '1.38' );
-		$this->cache->clearLastError();
 	}
 
 	/**
@@ -2538,8 +2325,8 @@ class WANObjectCache implements
 	}
 
 	/**
-	 * @param int $flag ATTR_* class constant
-	 * @return int QOS_* class constant
+	 * @param int $flag BagOStuff::ATTR_* class constant
+	 * @return int BagOStuff::QOS_* class constant
 	 * @since 1.28
 	 */
 	public function getQoS( $flag ) {
@@ -2555,7 +2342,7 @@ class WANObjectCache implements
 	 * Example usage:
 	 * @code
 	 *     // Last-modified time of page
-	 *     $mtime = wfTimestamp( TS_UNIX, $page->getTimestamp() );
+	 *     $mtime = wfTimestamp( TS::UNIX, $page->getTimestamp() );
 	 *     // Get adjusted TTL. If $mtime is 3600 seconds ago and $minTTL/$factor left at
 	 *     // defaults, then $ttl is 3600 * .2 = 720. If $minTTL was greater than 720, then
 	 *     // $ttl would be $minTTL. If $maxTTL was smaller than 720, $ttl would be $maxTTL.
@@ -2575,8 +2362,6 @@ class WANObjectCache implements
 	 *         GraphQueryClass::STARTING_TTL,
 	 *         function ( $oldValue, &$ttl, array &$setOpts, $oldAsOf ) use ( $query, $cache ) {
 	 *             $gdb = $this->getReplicaGraphDbConnection();
-	 *             // Account for any snapshot/replica DB lag
-	 *             $setOpts += GraphDatabase::getCacheSetOptions( $gdb );
 	 *
 	 *             $newList = iterator_to_array( $gdb->query( $query ) );
 	 *             sort( $newList, SORT_NUMERIC ); // normalize
@@ -2597,11 +2382,12 @@ class WANObjectCache implements
 	 *        [
 	 *             // Keep stale values around for doing comparisons for TTL calculations.
 	 *             // High values improve long-tail keys hit-rates, though might waste space.
-	 *             'staleTTL' => GraphQueryClass::GRACE_TTL
+	 *             'staleTTL' => GraphQueryClass::STALE_TTL
 	 *        ]
 	 *     );
 	 * @endcode
 	 *
+	 * @deprecated since 1.47 No replacement, usage should be removed
 	 * @param int|float|string|null $mtime UNIX timestamp; null if none
 	 * @param int $maxTTL Maximum TTL (seconds)
 	 * @param int $minTTL Minimum TTL (seconds); Default: 30
@@ -2610,6 +2396,7 @@ class WANObjectCache implements
 	 * @since 1.28
 	 */
 	public function adaptiveTTL( $mtime, $maxTTL, $minTTL = 30, $factor = 0.2 ) {
+		wfDeprecated( __METHOD__, '1.47' );
 		// handle fractional seconds and string integers
 		$mtime = (int)$mtime;
 		if ( $mtime <= 0 ) {
@@ -2633,63 +2420,17 @@ class WANObjectCache implements
 	}
 
 	/**
-	 * Set a sister key to a purge value in all datacenters
-	 *
-	 * This method should not wait for the operation to complete on remote datacenters
-	 *
-	 * Since older purge values can sometimes arrive after newer ones, use a relative expiry
-	 * so that even if the older value replaces the newer value, the TTL will greater than the
-	 * remaining TTL on the older value (assuming that all purges for a key use the same TTL).
-	 *
-	 * @param string $sisterKey A value key or "check" key
-	 * @param string $purgeValue Result of makeTombstonePurgeValue()/makeCheckKeyPurgeValue()
-	 * @param int $ttl Seconds to keep the purge value around
-	 * @return bool Success
-	 */
-	protected function relayVolatilePurge( string $sisterKey, string $purgeValue, int $ttl ) {
-		if ( $this->broadcastRoute !== null ) {
-			$routeKey = $this->prependRoute( $sisterKey, $this->broadcastRoute );
-		} else {
-			$routeKey = $sisterKey;
-		}
-
-		return $this->cache->set(
-			$routeKey,
-			$purgeValue,
-			$ttl,
-			$this->cache::WRITE_BACKGROUND
-		);
-	}
-
-	/**
-	 * Remove a sister key from all datacenters
-	 *
-	 * This method should not wait for the operation to complete on remote datacenters
-	 *
-	 * @param string $sisterKey A value key or "check" key
-	 * @return bool Success
-	 */
-	protected function relayNonVolatilePurge( string $sisterKey ) {
-		if ( $this->broadcastRoute !== null ) {
-			$routeKey = $this->prependRoute( $sisterKey, $this->broadcastRoute );
-		} else {
-			$routeKey = $sisterKey;
-		}
-
-		return $this->cache->delete( $routeKey, $this->cache::WRITE_BACKGROUND );
-	}
-
-	/**
 	 * @param string $sisterKey
-	 * @param string $route Key routing prefix
 	 * @return string
 	 */
-	protected function prependRoute( string $sisterKey, string $route ) {
-		if ( $sisterKey[0] === '/' ) {
-			throw new RuntimeException( "Sister key '$sisterKey' already contains a route." );
+	protected function getRouteKey( string $sisterKey ) {
+		if ( $this->broadcastRoute !== null ) {
+			if ( $sisterKey[0] === '/' ) {
+				throw new RuntimeException( "Sister key '$sisterKey' already contains a route." );
+			}
+			return $this->broadcastRoute . $sisterKey;
 		}
-
-		return $route . $sisterKey;
+		return $sisterKey;
 	}
 
 	/**
@@ -2731,33 +2472,19 @@ class WANObjectCache implements
 	}
 
 	/**
-	 * Check if a key value is non-false, new enough, and either fresh or "gracefully" stale
+	 * Check if a key value is non-false, new enough, and fresh
 	 *
 	 * @param array $res Current value WANObjectCache::RES_* data map
-	 * @param int $graceTTL Consider using stale values if $curTTL is greater than this
 	 * @param float $minAsOf Minimum acceptable value "as of" UNIX timestamp
 	 * @return bool
 	 */
-	private function isAcceptablyFreshValue( $res, $graceTTL, $minAsOf ) {
-		if ( !$this->isValid( $res[self::RES_VALUE], $res[self::RES_AS_OF], $minAsOf ) ) {
-			// Value does not exists or is too old
-			return false;
-		}
-
-		$curTTL = $res[self::RES_CUR_TTL];
-		if ( $curTTL > 0 ) {
-			// Value is definitely still fresh
-			return true;
-		}
-
-		// Remaining seconds during which this stale value can be used
-		$curGraceTTL = $graceTTL + $curTTL;
-
-		return ( $curGraceTTL > 0 )
-			// Chance of using the value decreases as $curTTL goes from 0 to -$graceTTL
-			? !$this->worthRefreshExpiring( $curGraceTTL, $graceTTL, $graceTTL )
-			// Value is too stale to fall in the grace period
-			: false;
+	private function isAcceptablyFreshValue( $res, $minAsOf ) {
+		return (
+			// Value exists and is not not too old
+			$this->isValid( $res[self::RES_VALUE], $res[self::RES_AS_OF], $minAsOf )
+			// Check remaining seconds during which this value is definitely fresh
+			&& $res[self::RES_CUR_TTL] > 0
+		);
 	}
 
 	/**
@@ -2784,20 +2511,42 @@ class WANObjectCache implements
 	/**
 	 * Check if a key is due for randomized regeneration due to its popularity
 	 *
-	 * This is used so that popular keys can preemptively refresh themselves for higher
-	 * consistency (especially in the case of purge loss/delay). Unpopular keys can remain
-	 * in cache with their high nominal TTL. This means popular keys keep good consistency,
-	 * whether the data changes frequently or not, and long-tail keys get to stay in cache
-	 * and get hits too. Similar to worthRefreshExpiring(), randomization is used.
+	 * Suppose we cache a value with a TTL of 50min (3000 seconds) and use the default
+	 * ageNew=60s and hotTTR=900s options. During the first 60s your key is safe from refreshes.
+	 * Then we ramp up the chance for the 30s from age 60s to 90s. After that, we apply a constant
+	 * chance until the key expires. The chance is calculated such that if your key is very hot
+	 * (>1 req/s), we automatically refresh it roughly once every 900s.
+	 *
+	 * See also WANObjectCache::worthRefreshExpiring which plays a role closer to the expiry.
+	 *
+	 * The chance is calculated as follows: At 1 req/s, a 1:900 chance of refresh should trigger
+	 * every 900s. We adjust for 60s being safe (ageNew) and 30s lower chance (RAMPUP_TTL), which
+	 * works out to 1:825 requests, or a 0.1212% chance to truly trigger every 900s.
+	 *
+	 * | Age  | Description
+	 * | ---- | -----------
+	 * | 0s   | miss, regen, set
+	 * | 1s   | get, hit (0% chance of async regen)
+	 * | 60s  | get, hit (0% chance of async regen)
+	 * | 63s  | get, hit (0.01212% chance of async regen, or 1:8250 requests)
+	 * | 70s  | get, hit (0.04040% chance of async regen, or 1:2475 requests)
+	 * | 90s  | get, hit (0.12% chance of async regen, or 1:825 requests)
+	 * | >90s | get, hit (0.12% chance of async regen, or 1:825 requests)
+	 *
+	 * This feature exists to reduce negative impact of lost or delayed cache purges. The impact
+	 * of a heavily referenced key being stale is worse than that of a rarely referenced key.
+	 * Unlike simply lowering $ttl, rare keys are largely unaffected to allow for a high cache-hit
+	 * ratio for the "long-tail" of less-used keys. Similar to worthRefreshExpiring(), this uses
+	 * randomization to avoid causing cache stampedes.
 	 *
 	 * @param float $asOf UNIX timestamp of the value
-	 * @param int $ageNew Age of key when this might recommend refreshing (seconds)
-	 * @param int $timeTillRefresh Age of key when it should be refreshed if popular (seconds)
+	 * @param int $ageNew Age of key when this may recommend a refresh (seconds)
+	 * @param int $hotTTR Age of key by which this should recommend a refresh if popular (seconds)
 	 * @param float $now The current UNIX timestamp
 	 * @return bool
 	 */
-	protected function worthRefreshPopular( $asOf, $ageNew, $timeTillRefresh, $now ) {
-		if ( $ageNew < 0 || $timeTillRefresh <= 0 ) {
+	protected function worthRefreshPopular( $asOf, $ageNew, $hotTTR, $now ) {
+		if ( $ageNew < 0 || $hotTTR <= 0 ) {
 			return false;
 		}
 
@@ -2811,7 +2560,7 @@ class WANObjectCache implements
 		// Lifecycle is: new, ramp-up refresh chance, full refresh chance.
 		// Note that the "expected # of refreshes" for the ramp-up time range is half
 		// of what it would be if P(refresh) was at its full value during that time range.
-		$refreshWindowSec = max( $timeTillRefresh - $ageNew - self::RAMPUP_TTL / 2, 1 );
+		$refreshWindowSec = max( $hotTTR - $ageNew - self::RAMPUP_TTL / 2, 1 );
 		// P(refresh) * (# hits in $refreshWindowSec) = (expected # of refreshes)
 		// P(refresh) * ($refreshWindowSec * $popularHitsPerSec) = 1 (by definition)
 		// P(refresh) = 1/($refreshWindowSec * $popularHitsPerSec)
@@ -2823,21 +2572,39 @@ class WANObjectCache implements
 	}
 
 	/**
-	 * Check if a key is nearing expiration and thus due for randomized regeneration
+	 * Check if a key is nearing expiration and thus due for randomized regeneration.
 	 *
-	 * If $curTTL is greater than the "low" threshold (e.g. not nearing expiration) then this
-	 * returns false. If $curTTL <= 0 (e.g. value already expired), then this returns false.
-	 * Otherwise, the chance of this returning true increases steadily from 0% to 100% as
-	 * $curTTL moves from the "low" threshold down to 0 seconds.
+	 * Suppose we cache a value with a TTL of 50min (3000 seconds), and a lowTTL of 100s.
 	 *
-	 * The logical TTL will be used as the "low" threshold if it is less than $lowTTL.
+	 * | Time passed | Remaining TTL | Description
+	 * | ----------- | ------------- | -----------
+	 * | t=0         | 3000s         | miss, regen, set
+	 * | t=100       | 2900s         | get, hit
+	 * | t=2899      | 101s          | get, hit
+	 * | t=2900      | 100s          | get, hit (0% chance of async regen)
+	 * | t=2950      | 50s           | get, hit (6% chance of async regen)
+	 * | t=2975      | 25s           | get, hit (31% chance of async regen)
+	 * | t=2995      | 5s            | get, hit (81% chance of async regen)
+	 * | t=2999      | 1s            | get, hit (96% chance of async regen)
+	 * | t=3000      | 0s            | miss, regen, set
 	 *
-	 * This method uses deadline-aware randomization in order to handle wide variations
-	 * of cache access traffic without the need for configuration or expensive state.
+	 * We only consider randomized regeneration once $curTTL is less than $lowTTL (i.e. near expiry).
+	 * We do not consider it once $curTTL is <= 0 (i.e. value expired).
+	 *
+	 * The chance of returning true increases steadily from 0% to 100% as
+	 * $curTTL counts down from the "low" threshold to 0 seconds.
+	 *
+	 * If the original TTL passed to WANObjectCache::getWithSetCallback is below $lowTTL (the author
+	 * choose a TTL under 60s, and did not set a custom 'lowTTL' option), then we use the original
+	 * TTL as the low threshold. This ensures the ramp up always starts slowly at 0%,
+	 * instead of breaking caching for intentionally short TTLs (T264787).
+	 *
+	 * This method uses deadline-aware randomization in order to handle wide ranges
+	 * of request rates without the need for complex options or state keeping.
 	 *
 	 * @param float $curTTL Approximate TTL left on the key
 	 * @param float $logicalTTL Full logical TTL assigned to the key; 0 for "infinite"
-	 * @param float $lowTTL Consider a refresh when $curTTL is less than this; the "low" threshold
+	 * @param float $lowTTL Consider a refresh once $curTTL is less than this; the "low" threshold
 	 * @return bool
 	 */
 	protected function worthRefreshExpiring( $curTTL, $logicalTTL, $lowTTL ) {
@@ -2899,7 +2666,7 @@ class WANObjectCache implements
 	}
 
 	/**
-	 * @param array|string|false $wrapped The entry at a cache key (false if key is nonexistant)
+	 * @param array|string|false $wrapped The entry at a cache key (false if key is non-existent)
 	 * @param float $now Unix Current timestamp (preferably pre-query)
 	 * @return array<int,mixed> Result map/n-tuple that includes the following:
 	 *   - WANObjectCache::RES_VALUE: value or false if absent/tombstoned/malformed
@@ -3007,14 +2774,6 @@ class WANObjectCache implements
 
 	/**
 	 * @param float $timestamp UNIX timestamp
-	 * @return string Wrapped purge value; format is "PURGED:<timestamp>"
-	 */
-	private function makeTombstonePurgeValue( float $timestamp ) {
-		return self::PURGE_VAL_PREFIX . ':' . (int)$timestamp;
-	}
-
-	/**
-	 * @param float $timestamp UNIX timestamp
 	 * @param int $holdoff In seconds
 	 * @param array|null &$purge Unwrapped purge value array [returned]
 	 * @return string Wrapped purge value; format is "PURGED:<timestamp>:<holdoff>"
@@ -3076,7 +2835,10 @@ class WANObjectCache implements
 		}
 
 		// Get all the value keys to fetch...
-		$sisterKeys = $this->makeSisterKeys( $keys, self::TYPE_VALUE );
+		$sisterKeys = [];
+		foreach ( $keys as $baseKey ) {
+			$sisterKeys[] = $this->makeSisterKey( $baseKey, self::TYPE_VALUE );
+		}
 		// Get all the "check" keys to fetch...
 		foreach ( $checkKeys as $i => $checkKeyOrKeyGroup ) {
 			// Note: avoid array_merge() inside loop in case there are many keys
@@ -3098,22 +2860,6 @@ class WANObjectCache implements
 	}
 
 	/**
-	 * @param string $key Cache key made with makeKey()/makeGlobalKey()
-	 * @param float $now Current UNIX timestamp
-	 * @return float|null Seconds since the last logged get() miss for this key, or, null
-	 */
-	private function timeSinceLoggedMiss( $key, $now ) {
-		// phpcs:ignore Generic.CodeAnalysis.AssignmentInCondition.Found
-		for ( end( $this->missLog ); $miss = current( $this->missLog ); prev( $this->missLog ) ) {
-			if ( $miss[0] === $key ) {
-				return ( $now - $miss[1] );
-			}
-		}
-
-		return null;
-	}
-
-	/**
 	 * @return float UNIX timestamp
 	 * @codeCoverageIgnore
 	 */
@@ -3131,6 +2877,46 @@ class WANObjectCache implements
 		foreach ( $this->processCaches as $pCache ) {
 			$pCache->setMockTime( $time );
 		}
+	}
+
+	/**
+	 * Convenience function to start an OpenTelemetry span for the given operation.
+	 * The span is deactivated and ended once the returned object goes out of scope,
+	 * but to be sure of timings, callers should call finish() on the returned object.
+	 *
+	 * @param string $opName Name of the operation to instrument (e.g. GET)
+	 * @param string|string[] $keys Cache keys related to the operation
+	 * @param string[]|string[][] $checkKeys 1/2D array of check keys related to the operation
+	 *
+	 * @return SpanInterface
+	 */
+	private function startOperationSpan( $opName, $keys, $checkKeys = [] ) {
+		$span = $this->tracer->createSpan( "WANObjectCache::$opName" )
+			->setSpanKind( SpanInterface::SPAN_KIND_CLIENT )
+			->start();
+
+		if ( !$span->getContext()->isSampled() ) {
+			return $span;
+		}
+
+		$keys = is_array( $keys ) ? implode( ' ', $keys ) : $keys;
+
+		if ( count( $checkKeys ) > 0 ) {
+			$checkKeys = array_map(
+				static fn ( $checkKeyOrKeyGroup ) =>
+					is_array( $checkKeyOrKeyGroup )
+						? implode( ' ', $checkKeyOrKeyGroup )
+						: $checkKeyOrKeyGroup,
+				$checkKeys );
+
+			$checkKeys = implode( ' ', $checkKeys );
+			$span->setAttributes( [ 'org.wikimedia.wancache.check_keys' => $checkKeys ] );
+		}
+
+		$span->setAttributes( [ 'org.wikimedia.wancache.keys' => $keys ] );
+
+		$span->activate();
+		return $span;
 	}
 }
 

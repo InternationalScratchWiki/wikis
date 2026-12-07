@@ -1,26 +1,12 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use MediaWiki\Languages\LanguageNameUtils;
+use MediaWiki\Language\LanguageNameUtils;
 use MediaWiki\Page\RedirectLookup;
 use MediaWiki\SpecialPage\RedirectSpecialArticle;
 use MediaWiki\Title\Title;
@@ -38,20 +24,11 @@ use MediaWiki\Title\Title;
  */
 class SpecialMyLanguage extends RedirectSpecialArticle {
 
-	private LanguageNameUtils $languageNameUtils;
-	private RedirectLookup $redirectLookup;
-
-	/**
-	 * @param LanguageNameUtils $languageNameUtils
-	 * @param RedirectLookup $redirectLookup
-	 */
 	public function __construct(
-		LanguageNameUtils $languageNameUtils,
-		RedirectLookup $redirectLookup
+		private readonly LanguageNameUtils $languageNameUtils,
+		private readonly RedirectLookup $redirectLookup,
 	) {
 		parent::__construct( 'MyLanguage' );
-		$this->languageNameUtils = $languageNameUtils;
-		$this->redirectLookup = $redirectLookup;
 	}
 
 	/**
@@ -127,7 +104,7 @@ class SpecialMyLanguage extends RedirectSpecialArticle {
 				$pos = strrpos( $subpage, '/' );
 				$basepage = substr( $subpage, 0, $pos );
 				$code = substr( $subpage, $pos + 1 );
-				if ( strlen( $code ) && $this->languageNameUtils->isKnownLanguageTag( $code ) ) {
+				if ( $code !== '' && $this->languageNameUtils->isKnownLanguageTag( $code ) ) {
 					$base = Title::newFromText( $basepage );
 				}
 			}
@@ -208,8 +185,10 @@ class SpecialMyLanguage extends RedirectSpecialArticle {
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialMyLanguage::class, 'SpecialMyLanguage' );
+// @codeCoverageIgnoreEnd

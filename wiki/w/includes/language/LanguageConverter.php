@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author Zhengzhu Feng <zhengzhu@gmail.com>
  * @author fdcn <fdcn64@gmail.com>
@@ -29,7 +15,6 @@ use MediaWiki\Context\RequestContext;
 use MediaWiki\Debug\DeprecationHelper;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Html\Html;
-use MediaWiki\Linker\LinkTarget;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
@@ -42,9 +27,14 @@ use MediaWiki\StubObject\StubUserLang;
 use MediaWiki\Title\Title;
 use MediaWiki\User\User;
 use RuntimeException;
-use StringUtils;
 use UnexpectedValueException;
 use Wikimedia\ObjectCache\BagOStuff;
+use Wikimedia\Parsoid\Core\LinkTarget;
+use Wikimedia\Parsoid\DOM\Document;
+use Wikimedia\Parsoid\DOM\DocumentFragment;
+use Wikimedia\Parsoid\Utils\DOMCompat;
+use Wikimedia\ReplacementArray;
+use Wikimedia\StringUtils\StringUtils;
 
 /**
  * Base class for multi-variant language conversion.
@@ -58,11 +48,12 @@ abstract class LanguageConverter implements ILanguageConverter {
 	 * languages supporting variants
 	 * @since 1.20
 	 * @var string[]
+	 * @phpcs-require-sorted-array
 	 */
 	public static $languagesWithVariants = [
 		'ban',
-		'en',
 		'crh',
+		'en',
 		'gan',
 		'iu',
 		'ku',
@@ -83,11 +74,12 @@ abstract class LanguageConverter implements ILanguageConverter {
 	 * for use with DefaultOptionsLookup.php
 	 * @since 1.40
 	 * @var array<string,string>
+	 * @phpcs-require-sorted-array
 	 */
 	public static $languagesWithStaticDefaultVariant = [
 		'ban' => 'ban',
-		'en' => 'en',
 		'crh' => 'crh',
+		'en' => 'en',
 		'gan' => 'gan',
 		'iu' => 'iu',
 		'ku' => 'ku',
@@ -109,8 +101,9 @@ abstract class LanguageConverter implements ILanguageConverter {
 	protected $mTables = [];
 	/** @var Language|StubUserLang */
 	private $mLangObj;
-	/** @var string|false */
-	private $mConvRuleTitle = false;
+
+	private string|DocumentFragment|false $mConvRuleTitle = false;
+
 	/** @var string|null */
 	private $mURLVariant;
 	/** @var string|null */
@@ -122,7 +115,7 @@ abstract class LanguageConverter implements ILanguageConverter {
 	/** @var string|null */
 	private $mVarSeparatorPattern;
 
-	private const CACHE_VERSION_KEY = 'VERSION 7';
+	private const CACHE_VERSION_KEY = 'VERSION 8';
 
 	/**
 	 * @param Language|StubUserLang $langobj
@@ -200,8 +193,8 @@ abstract class LanguageConverter implements ILanguageConverter {
 	/**
 	 * Provides additional flags for converter. By default, it returns empty array and
 	 * typically should be overridden by implementation of converter.
-	 *
-	 * @return array
+	 * @deprecated since 1.46. Unused except by SrConverter, which uses this
+	 *  to define non-functional flags.
 	 */
 	protected function getAdditionalFlags(): array {
 		return [];
@@ -259,31 +252,45 @@ abstract class LanguageConverter implements ILanguageConverter {
 		return ';';
 	}
 
-	/**
-	 * Get variant names.
-	 *
-	 * @return array
-	 */
 	public function getVariantNames(): array {
 		return MediaWikiServices::getInstance()
 			->getLanguageNameUtils()
 			->getLanguageNames();
 	}
 
+	/** @inheritDoc */
 	final public function getVariants() {
 		$disabledVariants = MediaWikiServices::getInstance()->getMainConfig()->get(
 			MainConfigNames::DisabledVariants );
 		return array_diff( $this->getLanguageVariants(), $disabledVariants );
 	}
 
+	/** @inheritDoc */
 	public function getVariantFallbacks( $variant ) {
 		return $this->getVariantsFallbacks()[$variant] ?? $this->getStaticDefaultVariant();
 	}
 
+	/** @inheritDoc */
 	public function getConvRuleTitle() {
-		return $this->mConvRuleTitle;
+		$title = $this->mConvRuleTitle;
+		if ( $title instanceof DocumentFragment ) {
+			return $title->textContent;
+		}
+		return $title;
 	}
 
+	/** @inheritDoc */
+	public function getConvRuleTitleFragment( Document $ownerDocument ): ?DocumentFragment {
+		$title = $this->mConvRuleTitle;
+		if ( $title instanceof DocumentFragment || $title === false ) {
+			return $title ?: null;
+		}
+		$df = $ownerDocument->createDocumentFragment();
+		DOMCompat::replaceChildren( $df, $title );
+		return $df;
+	}
+
+	/** @inheritDoc */
 	public function getPreferredVariant() {
 		$req = $this->getURLVariant();
 
@@ -306,7 +313,7 @@ abstract class LanguageConverter implements ILanguageConverter {
 		$defaultLanguageVariant = $services->getMainConfig()
 			->get( MainConfigNames::DefaultLanguageVariant );
 		if ( !$req && $defaultLanguageVariant ) {
-			$req = $this->validateVariant( $defaultLanguageVariant );
+			$req = $defaultLanguageVariant;
 		}
 
 		$req = $this->validateVariant( $req );
@@ -318,6 +325,7 @@ abstract class LanguageConverter implements ILanguageConverter {
 		return $req ?? $this->getStaticDefaultVariant();
 	}
 
+	/** @inheritDoc */
 	public function getDefaultVariant() {
 		$defaultLanguageVariant = MediaWikiServices::getInstance()->getMainConfig()->get(
 			MainConfigNames::DefaultLanguageVariant );
@@ -331,9 +339,10 @@ abstract class LanguageConverter implements ILanguageConverter {
 		return $req ?? $this->getStaticDefaultVariant();
 	}
 
-	public function validateVariant( $variant = null ) {
+	/** @inheritDoc */
+	public function validateVariant( $variant = null, bool $fallbackToDefault = false ) {
 		if ( $variant === null ) {
-			return null;
+			return $fallbackToDefault ? $this->getStaticDefaultVariant() : null;
 		}
 		// Our internal variants are always lower-case; the variant we
 		// are validating may have mixed cases.
@@ -351,9 +360,10 @@ abstract class LanguageConverter implements ILanguageConverter {
 				return $v;
 			}
 		}
-		return null;
+		return $fallbackToDefault ? $this->getStaticDefaultVariant() : null;
 	}
 
+	/** @inheritDoc */
 	public function getURLVariant() {
 		if ( $this->mURLVariant ) {
 			return $this->mURLVariant;
@@ -390,7 +400,7 @@ abstract class LanguageConverter implements ILanguageConverter {
 				// Get language variant preference from logged in users
 				if (
 					$this->getMainCode() ===
-					$services->getContentLanguage()->getCode()
+					$services->getContentLanguageCode()->toString()
 				) {
 					$optionName = 'variant';
 				} else {
@@ -463,6 +473,7 @@ abstract class LanguageConverter implements ILanguageConverter {
 		return $this->mHeaderVariant;
 	}
 
+	/** @inheritDoc */
 	public function autoConvert( $text, $toVariant = false ) {
 		$this->loadTables();
 
@@ -501,11 +512,16 @@ abstract class LanguageConverter implements ILanguageConverter {
 			$scriptfix = '<script[^>]*+>[^<]*+(?:(?:(?!<\/script>).)[^<]*+)*+<\/script>|';
 			// disable conversion of <pre> tags
 			$prefix = '<pre[^>]*+>[^<]*+(?:(?:(?!<\/pre>).)[^<]*+)*+<\/pre>|';
+			// disable conversion of <math> tags
+			$mathfix = '<math[^>]*+>[^<]*+(?:(?:(?!<\/math>).)[^<]*+)*+<\/math>|';
+			// disable conversion of <svg> tags
+			$svgfix = '<svg[^>]*+>[^<]*+(?:(?:(?!<\/svg>).)[^<]*+)*+<\/svg>|';
 			// The "|.*+)" at the end, is in case we missed some part of html syntax,
 			// we will fail securely (hopefully) by matching the rest of the string.
 			$htmlFullTag = '<(?:[^>=]*+(?>[^>=]*+=\s*+(?:"[^"]*"|\'[^\']*\'|[^\'">\s]*+))*+[^>=]*+>|.*+)|';
 
-			$reg = '/' . $codefix . $scriptfix . $prefix . $htmlFullTag .
+			$reg = '/' . $codefix . $scriptfix . $prefix . $mathfix . $svgfix .
+				$htmlFullTag .
 				'&[a-zA-Z#][a-z0-9]++;' . $marker . $htmlfix . '|\004$/s';
 		}
 		$startPos = 0;
@@ -615,11 +631,25 @@ abstract class LanguageConverter implements ILanguageConverter {
 		return $output;
 	}
 
+	/** @inheritDoc */
 	public function translate( $text, $variant ) {
 		// If $text is empty or only includes spaces, do nothing
 		// Otherwise translate it
 		if ( trim( $text ) ) {
 			$this->loadTables();
+			// (T337427) Debugging / note error state if mTables not initialised
+			if ( !$this->mTables[$variant] ) {
+				$log = LoggerFactory::getInstance( 'languageconverter' );
+				$log->error( "Tables not initialised for variant in " . __METHOD__
+					. ". No language conversion made for this string.",
+					[
+						"method" => __METHOD__,
+						"variant" => $variant,
+						"startOfText" => substr( $text, 0, 500 )
+					]
+				);
+				return $text;
+			}
 			$text = $this->mTables[$variant]->replace( $text );
 		}
 		return $text;
@@ -659,6 +689,7 @@ abstract class LanguageConverter implements ILanguageConverter {
 		return $ret;
 	}
 
+	/** @inheritDoc */
 	public function autoConvertToAllVariants( $text ) {
 		$this->loadTables();
 
@@ -672,16 +703,15 @@ abstract class LanguageConverter implements ILanguageConverter {
 
 	/**
 	 * Apply manual conversion rules.
-	 *
-	 * @param ConverterRule $convRule
+	 * @internal
 	 */
-	protected function applyManualConv( ConverterRule $convRule ) {
+	public function applyManualConv( ConverterRule $convRule ) {
 		// Use syntax -{T|zh-cn:TitleCN; zh-tw:TitleTw}- to custom
 		// title conversion.
 		// T26072: $mConvRuleTitle was overwritten by other manual
 		// rule(s) not for title, this breaks the title conversion.
-		$newConvRuleTitle = $convRule->getTitle();
-		if ( $newConvRuleTitle !== false ) {
+		$newConvRuleTitle = $convRule->getTitleValue();
+		if ( $newConvRuleTitle !== null ) {
 			// So I add an empty check for getTitle()
 			$this->mConvRuleTitle = $newConvRuleTitle;
 		}
@@ -689,6 +719,7 @@ abstract class LanguageConverter implements ILanguageConverter {
 		// merge/remove manual conversion rules to/from global table
 		$convTable = $convRule->getConvTable();
 		$action = $convRule->getRulesAction();
+		$this->loadTables();
 		foreach ( $convTable as $variant => $pair ) {
 			$v = $this->validateVariant( $variant );
 			if ( !$v ) {
@@ -706,18 +737,68 @@ abstract class LanguageConverter implements ILanguageConverter {
 		}
 	}
 
-	public function convertSplitTitle( $title ) {
-		$variant = $this->getPreferredVariant();
+	/** @inheritDoc */
+	public function convertSplitTitle( $title, ?string $variant = null ) {
+		$variant ??= $this->getPreferredVariant();
 
 		$index = $title->getNamespace();
-		$nsText = $this->convertNamespace( $index, $variant );
+		// $title may be a PageReference, which has no ::getText(); derive the
+		// text from the DB key so that both kinds of argument are accepted.
+		$name = str_replace( '_', ' ', $title->getDBkey() );
+		// Resolve the namespace text in a gender-aware way (T425402). convertNamespace()
+		// is gender-blind and caches per (index, variant), so it cannot be used here for
+		// gender-distinct namespaces (e.g. NS_USER on sh: Korisnik vs Korisnica).
+		$nsText = $this->convertNamespaceForTitle( $index, $variant, $name );
 
-		$name = str_replace( '_', ' ', $title->getDBKey() );
 		$mainText = $this->translate( $name, $variant );
 
 		return [ $nsText, ':', $mainText ];
 	}
 
+	/**
+	 * Get the namespace display text in the given variant for a specific title,
+	 * honouring gender-distinct namespace aliases.
+	 *
+	 * Unlike convertNamespace(), the result may depend on the page owner's gender
+	 * (the title text is assumed to be a username) and is therefore not cached.
+	 *
+	 * @param int $index Namespace id
+	 * @param string $variant Variant code
+	 * @param string $titleText Main part of the title, with spaces (assumed
+	 *   to be a username for gender-distinct namespaces)
+	 * @return string Namespace name for display, with spaces
+	 */
+	private function convertNamespaceForTitle( int $index, string $variant, string $titleText ): string {
+		if ( $index === NS_MAIN ) {
+			return '';
+		}
+
+		$services = MediaWikiServices::getInstance();
+		$nsInfo = $services->getNamespaceInfo();
+		$languageFactory = $services->getLanguageFactory();
+		$genderCache = $services->getGenderCache();
+
+		if (
+			!$nsInfo->hasGenderDistinction( $index ) ||
+			!$languageFactory->getLanguage( $variant )->needsGenderDistinction()
+		) {
+			// No gender alias can apply; use the regular cached path.
+			return $this->convertNamespace( $index, $variant );
+		}
+
+		// A variant-specific namespace name override still takes precedence,
+		// matching convertNamespace()/computeNsVariantText().
+		$nsConvMsg = wfMessage( 'conversion-ns' . $index )->inLanguage( $variant );
+		if ( $nsConvMsg->exists() ) {
+			return $nsConvMsg->plain();
+		}
+
+		$gender = $genderCache->getGenderOf( $titleText, __METHOD__ );
+		$variantLang = $languageFactory->getLanguage( $variant );
+		return strtr( $variantLang->getGenderNsText( $index, $gender ), '_', ' ' );
+	}
+
+	/** @inheritDoc */
 	public function convertTitle( $title ) {
 		[ $nsText, $nsSeparator, $mainText ] = $this->convertSplitTitle( $title );
 		return $nsText !== '' ?
@@ -725,6 +806,7 @@ abstract class LanguageConverter implements ILanguageConverter {
 			$mainText;
 	}
 
+	/** @inheritDoc */
 	public function convertNamespace( $index, $variant = null ) {
 		if ( $index === NS_MAIN ) {
 			return '';
@@ -745,42 +827,36 @@ abstract class LanguageConverter implements ILanguageConverter {
 
 	/**
 	 * @param int $index
-	 * @param string|null $variant
+	 * @param string $variant
 	 * @return string
 	 */
-	private function computeNsVariantText( int $index, ?string $variant ): string {
+	private function computeNsVariantText( int $index, string $variant ): string {
 		$nsVariantText = false;
 
-		// First check if a message gives a converted name in the target variant.
+		// Check if a message for this namespace exists. Note that this would follow
+		// the fallback chain, and the site's content language as the last resort.
 		$nsConvMsg = wfMessage( 'conversion-ns' . $index )->inLanguage( $variant );
 		if ( $nsConvMsg->exists() ) {
 			$nsVariantText = $nsConvMsg->plain();
 		}
 
-		// Then check if a message gives a converted name in content language
-		// which needs extra translation to the target variant.
-		if ( $nsVariantText === false ) {
-			$nsConvMsg = wfMessage( 'conversion-ns' . $index )->inContentLanguage();
-			if ( $nsConvMsg->exists() ) {
-				$nsVariantText = $this->translate( $nsConvMsg->plain(), $variant );
-			}
-		}
-
 		if ( $nsVariantText === false ) {
 			// No message exists, retrieve it from the target variant's namespace names.
-			$mLangObj = MediaWikiServices::getInstance()
+			$langObj = MediaWikiServices::getInstance()
 				->getLanguageFactory()
 				->getLanguage( $variant );
-			$nsVariantText = $mLangObj->getFormattedNsText( $index );
+			$nsVariantText = $langObj->getFormattedNsText( $index );
 		}
 		return $nsVariantText;
 	}
 
+	/** @inheritDoc */
 	public function convert( $text ) {
 		$variant = $this->getPreferredVariant();
 		return $this->convertTo( $text, $variant );
 	}
 
+	/** @inheritDoc */
 	public function convertTo( $text, $variant, bool $clearState = true ) {
 		$languageConverterFactory = MediaWikiServices::getInstance()->getLanguageConverterFactory();
 		if ( $languageConverterFactory->isConversionDisabled() ) {
@@ -807,16 +883,21 @@ abstract class LanguageConverter implements ILanguageConverter {
 		$out = '';
 		$length = strlen( $text );
 		$shouldConvert = !$this->guessVariant( $text, $variant );
+		if ( RequestContext::getMain()->getRequest()->getFuzzyBool( 'nolcguess', false ) ) {
+			$shouldConvert = true;
+		}
 		$continue = true;
 
 		$noScript = '<script.*?>.*?<\/script>(*SKIP)(*FAIL)';
 		$noStyle = '<style.*?>.*?<\/style>(*SKIP)(*FAIL)';
+		$noMath = '<math.*?>.*?<\/math>(*SKIP)(*FAIL)';
+		$noSvg = '<svg.*?>.*?<\/svg>(*SKIP)(*FAIL)';
 		// phpcs:ignore Generic.Files.LineLength
 		$noHtml = '<(?:[^>=]*+(?>[^>=]*+=\s*+(?:"[^"]*"|\'[^\']*\'|[^\'">\s]*+))*+[^>=]*+>|.*+)(*SKIP)(*FAIL)';
 		while ( $startPos < $length && $continue ) {
 			$continue = preg_match(
 				// Only match "-{" outside the html.
-				"/$noScript|$noStyle|$noHtml|-\{/",
+				"/$noScript|$noStyle|$noMath|$noSvg|$noHtml|-\{/",
 				$text,
 				$m,
 				PREG_OFFSET_CAPTURE,
@@ -905,8 +986,8 @@ abstract class LanguageConverter implements ILanguageConverter {
 				case '}-':
 					// Apply the rule
 					$startPos += 2;
-					$rule = new ConverterRule( $inner, $this );
-					$rule->parse( $variant );
+					$rule = new ConverterRule( $this );
+					$rule->parse( $inner, $variant );
 					$this->applyManualConv( $rule );
 					return $rule->getDisplay();
 				default:
@@ -922,6 +1003,7 @@ abstract class LanguageConverter implements ILanguageConverter {
 		return '-{' . $this->autoConvert( $inner, $variant );
 	}
 
+	/** @inheritDoc */
 	public function findVariantLink( &$link, &$nt, $ignoreOtherCond = false ) {
 		# If the article has already existed, there is no need to
 		# check it again. Otherwise it may cause a fault.
@@ -996,12 +1078,14 @@ abstract class LanguageConverter implements ILanguageConverter {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getExtraHashOptions() {
 		$variant = $this->getPreferredVariant();
 
 		return '!' . $variant;
 	}
 
+	/** @inheritDoc */
 	public function guessVariant( $text, $variant ) {
 		return false;
 	}
@@ -1009,7 +1093,7 @@ abstract class LanguageConverter implements ILanguageConverter {
 	/**
 	 * Load default conversion tables.
 	 *
-	 * @return array
+	 * @return array<string,ReplacementArray>
 	 */
 	abstract protected function loadDefaultTables(): array;
 
@@ -1053,7 +1137,7 @@ abstract class LanguageConverter implements ILanguageConverter {
 	/**
 	 * Hook for post-processing after conversion tables are loaded.
 	 *
-	 * @param ReplacementArray[] &$tables
+	 * @param array<string,ReplacementArray> &$tables
 	 */
 	protected function postLoadTables( &$tables ) {
 	}
@@ -1197,6 +1281,7 @@ abstract class LanguageConverter implements ILanguageConverter {
 		return $ret;
 	}
 
+	/** @inheritDoc */
 	public function markNoConversion( $text, $noParse = false ) {
 		# don't mark if already marked
 		if ( str_contains( $text, '-{' ) || str_contains( $text, '}-' ) ) {
@@ -1206,13 +1291,19 @@ abstract class LanguageConverter implements ILanguageConverter {
 		return "-{R|$text}-";
 	}
 
+	/** @inheritDoc */
 	public function convertCategoryKey( $key ) {
 		return $key;
 	}
 
-	public function updateConversionTable( LinkTarget $linkTarget ) {
-		if ( $linkTarget->getNamespace() === NS_MEDIAWIKI ) {
-			$t = explode( '/', $linkTarget->getDBkey(), 3 );
+	/**
+	 * @param PageIdentity $page Message page
+	 *
+	 * @return void
+	 */
+	public function updateConversionTable( PageIdentity $page ) {
+		if ( $page->getNamespace() === NS_MEDIAWIKI ) {
+			$t = explode( '/', $page->getDBkey(), 3 );
 			$c = count( $t );
 			if ( $c > 1 && $t[0] == 'Conversiontable' && $this->validateVariant( $t[1] ) ) {
 				$this->reloadTables();
@@ -1263,14 +1354,17 @@ abstract class LanguageConverter implements ILanguageConverter {
 		return $this->mVarSeparatorPattern;
 	}
 
+	/** @inheritDoc */
 	public function hasVariants() {
 		return count( $this->getVariants() ) > 1;
 	}
 
+	/** @inheritDoc */
 	public function hasVariant( $variant ) {
 		return $variant && ( $variant === $this->validateVariant( $variant ) );
 	}
 
+	/** @inheritDoc */
 	public function convertHtml( $text ) {
 		// @phan-suppress-next-line SecurityCheck-DoubleEscaped convert() is documented to return html
 		return htmlspecialchars( $this->convert( $text ) );

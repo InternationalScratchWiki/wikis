@@ -1,6 +1,6 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Title\Hook;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -23,8 +23,11 @@ interface CanonicalNamespacesHook {
 	 *
 	 * @since 1.35
 	 *
-	 * @param string[] &$namespaces Array of namespace numbers with corresponding canonical names
+	 * @param array<int,string> &$namespaces Array of namespace numbers with corresponding canonical names
 	 * @return bool|void True or no return value to continue or false to abort
 	 */
 	public function onCanonicalNamespaces( &$namespaces );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( CanonicalNamespacesHook::class, 'MediaWiki\\Hook\\CanonicalNamespacesHook' );

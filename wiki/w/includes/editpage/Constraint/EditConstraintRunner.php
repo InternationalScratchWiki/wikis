@@ -1,28 +1,14 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\EditPage\Constraint;
 
 use MediaWiki\Logger\LoggerFactory;
+use MediaWiki\PageEdit\PageEditStatus;
 use Psr\Log\LoggerInterface;
-use Wikimedia\Assert\Assert;
 
 /**
  * Back end to process the edit constraints
@@ -38,26 +24,19 @@ class EditConstraintRunner {
 	private LoggerInterface $logger;
 
 	/**
-	 * @var IEditConstraint[]
+	 * @var EditConstraint[]
 	 *
 	 * Constraints to check.
 	 */
 	private $constraints = [];
 
 	/**
-	 * @var IEditConstraint|false
-	 *
-	 * The constraint that failed, so that its status can be fetched, or false if none failed.
-	 */
-	private $failedConstraint = false;
-
-	/**
 	 * Create a new runner
 	 */
-	public function __construct() {
-		// TODO allow passing an array here as the starting constraints?
+	public function __construct( EditConstraint ...$constraints ) {
 		// TODO consider injecting this?
 		$this->logger = LoggerFactory::getInstance( 'EditConstraintRunner' );
+		$this->addConstraints( ...$constraints );
 	}
 
 	/**
@@ -67,79 +46,79 @@ class EditConstraintRunner {
 	 * an edit
 	 *
 	 * For constraints that have dependencies, use the EditConstraintFactory.
-	 *
-	 * @param IEditConstraint $constraint
 	 */
-	public function addConstraint( IEditConstraint $constraint ) {
+	public function addConstraint( EditConstraint $constraint ) {
 		$this->constraints[] = $constraint;
 	}
 
 	/**
-	 * Run constraint checks
-	 *
-	 * Returns true if all constraints pass, false otherwise.
-	 * Check getLegacyStatus for the reason
-	 *
-	 * @return bool
+	 * Add multiple edit constraints to check.
+	 * @see addConstraint()
 	 */
-	public function checkConstraints(): bool {
+	public function addConstraints( EditConstraint ...$constraints ) {
+		foreach ( $constraints as $constraint ) {
+			$this->addConstraint( $constraint );
+		}
+	}
+
+	/**
+	 * Run constraint checks until one fails.
+	 *
+	 * @return PageEditStatus Good if all constraints pass, otherwise the status returned by the constraint that failed.
+	 */
+	public function checkConstraints(): PageEditStatus {
 		foreach ( $this->constraints as $constraint ) {
-			$result = $constraint->checkConstraint();
-			if ( $result !== IEditConstraint::CONSTRAINT_PASSED ) {
-				// Use `info` instead of `debug` for the one constraint that failed
-				$this->logger->info(
-					'Checked {name}, got result: {result}',
-					[
-						'name' => $this->getConstraintName( $constraint ),
-						'result' => $result
-					]
-				);
+			$status = $constraint->checkConstraint();
+			$this->logConstraintCheck( $constraint, $status );
 
-				$this->failedConstraint = $constraint;
-				return false;
+			if ( !$status->isOK() ) {
+				$status->setFailedConstraint( $constraint );
+				return $status;
 			}
+		}
 
-			// Pass, log at `debug` level
+		return PageEditStatus::newGood();
+	}
+
+	/**
+	 * Run all constraint checks and merge the returned statuses.
+	 *
+	 * @return PageEditStatus Good if all constraints pass, otherwise a status that was merged with all
+	 * statuses that were returned by constraint checks.
+	 * Note: This status does not have the failed constraint set, since multiple constraints may have failed.
+	 */
+	public function checkAllConstraints(): PageEditStatus {
+		$statusValue = PageEditStatus::newGood();
+
+		foreach ( $this->constraints as $constraint ) {
+			$constraintStatus = $constraint->checkConstraint();
+			$this->logConstraintCheck( $constraint, $constraintStatus );
+			$statusValue->merge( $constraintStatus );
+		}
+
+		return $statusValue;
+	}
+
+	/**
+	 * Log the result of a constraint check.
+	 * Passes use the `debug` level; failures use `info`.
+	 */
+	private function logConstraintCheck( EditConstraint $constraint, PageEditStatus $status ): void {
+		if ( $status->isOK() ) {
 			$this->logger->debug(
-				'Checked {name}, got result: {result}',
+				'Check for {name} succeeded',
 				[
-					'name' => $this->getConstraintName( $constraint ),
-					'result' => $result
+					'name' => $constraint->getName(),
+				]
+			);
+		} else {
+			$this->logger->info(
+				'Check for {name} failed',
+				[
+					'name' => $constraint->getName(),
 				]
 			);
 		}
-		return true;
-	}
-
-	/**
-	 * @param IEditConstraint $constraint
-	 * @return string
-	 */
-	private function getConstraintName( IEditConstraint $constraint ): string {
-		// Used for debug logging
-		$fullClassName = explode( '\\', get_class( $constraint ) );
-		$constraintName = end( $fullClassName );
-		if ( $constraint instanceof PageSizeConstraint ) {
-			// TODO "When you need to do this instanceof, it's a code smell"
-			// Convert IEditConstraint to abstract class with a getName method
-			// once the initial migration to edit constraints is complete
-			// PageSizeConstraint is used twice, make sure they can be told apart
-			$constraintName .= ' ' . $constraint->getType();
-		}
-		return $constraintName;
-	}
-
-	/**
-	 * Get the constraint that failed
-	 *
-	 * @return IEditConstraint
-	 */
-	public function getFailedConstraint(): IEditConstraint {
-		Assert::precondition(
-			$this->failedConstraint !== false,
-			'getFailedConstraint called with no failed constraint'
-		);
-		return $this->failedConstraint;
 	}
 
 }

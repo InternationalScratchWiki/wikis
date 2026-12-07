@@ -1,12 +1,24 @@
 <?php
 
+namespace MediaWiki\Logging;
+
 use MediaWiki\Message\Message;
 use MediaWiki\Title\Title;
+use MediaWiki\Title\TitleParser;
 
 /**
  * LogFormatter for renameuser/renameuser logs
  */
 class RenameuserLogFormatter extends LogFormatter {
+	private TitleParser $titleParser;
+
+	public function __construct(
+		LogEntry $entry,
+		TitleParser $titleParser
+	) {
+		parent::__construct( $entry );
+		$this->titleParser = $titleParser;
+	}
 
 	/**
 	 * @inheritDoc
@@ -23,7 +35,7 @@ class RenameuserLogFormatter extends LogFormatter {
 		 *    (not available except in newest log entries)
 		 * 7: new username (raw format for GENDER)
 		 * Note that the arrays are zero-indexed, while message parameters
-		 * start from 1, so substract one to get array entries below.
+		 * start from 1, so subtract one to get array entries below.
 		 */
 
 		if ( !isset( $params[3] ) ) {
@@ -42,18 +54,11 @@ class RenameuserLogFormatter extends LogFormatter {
 
 		// Nice link to old user page
 		$title = Title::makeTitleSafe( NS_USER, $params[3] );
-		// @phan-suppress-next-line SecurityCheck-DoubleEscaped
-		$link = $this->myPageLink( $title, $params[3],
-			[ 'redirect' => 'no' ] );
-		// @phan-suppress-next-line SecurityCheck-XSS
-		$params[3] = Message::rawParam( $link );
+		$params[3] = Message::rawParam( $this->myPageLink( $title, $params[3], [ 'redirect' => 'no' ] ) );
 
 		// Nice link to new user page
 		$title = Title::makeTitleSafe( NS_USER, $params[4] );
-		// @phan-suppress-next-line SecurityCheck-DoubleEscaped
-		$link = $this->myPageLink( $title, $params[4] );
-		// @phan-suppress-next-line SecurityCheck-XSS
-		$params[4] = Message::rawParam( $link );
+		$params[4] = Message::rawParam( $this->myPageLink( $title, $params[4] ) );
 		// GENDER support (using new user page)
 		$params[6] = $title->getText();
 
@@ -63,9 +68,9 @@ class RenameuserLogFormatter extends LogFormatter {
 	/**
 	 * @param Title|null $title
 	 * @param string $text
+	 * @param-taint $text escapes_html
 	 * @param array $query
 	 * @return string wikitext or html
-	 * @return-taint onlysafefor_html
 	 */
 	protected function myPageLink( ?Title $title, $text, $query = [] ) {
 		if ( !$this->plaintext ) {
@@ -85,6 +90,7 @@ class RenameuserLogFormatter extends LogFormatter {
 		return $link;
 	}
 
+	/** @inheritDoc */
 	public function getMessageKey() {
 		$key = parent::getMessageKey();
 		$params = $this->extractParameters();
@@ -102,6 +108,7 @@ class RenameuserLogFormatter extends LogFormatter {
 		return $key;
 	}
 
+	/** @inheritDoc */
 	public function getPreloadTitles() {
 		$params = $this->extractParameters();
 		if ( !isset( $params[3] ) ) {
@@ -115,7 +122,7 @@ class RenameuserLogFormatter extends LogFormatter {
 			$newUserName = $params[4];
 		}
 
-		$title = Title::makeTitleSafe( NS_USER, $newUserName );
+		$title = $this->titleParser->makeTitleValueSafe( NS_USER, $newUserName );
 		if ( $title ) {
 			return [ $title ];
 		}
@@ -123,3 +130,6 @@ class RenameuserLogFormatter extends LogFormatter {
 		return [];
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( RenameuserLogFormatter::class, 'RenameuserLogFormatter' );

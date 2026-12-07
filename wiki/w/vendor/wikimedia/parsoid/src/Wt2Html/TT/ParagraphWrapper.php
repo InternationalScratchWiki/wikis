@@ -6,57 +6,49 @@ namespace Wikimedia\Parsoid\Wt2Html\TT;
 use Wikimedia\Assert\Assert;
 use Wikimedia\Assert\UnreachableException;
 use Wikimedia\Parsoid\Tokens\CommentTk;
+use Wikimedia\Parsoid\Tokens\CompoundTk;
+use Wikimedia\Parsoid\Tokens\EmptyLineTk;
 use Wikimedia\Parsoid\Tokens\EndTagTk;
 use Wikimedia\Parsoid\Tokens\EOFTk;
+use Wikimedia\Parsoid\Tokens\IndentPreTk;
+use Wikimedia\Parsoid\Tokens\ListTk;
 use Wikimedia\Parsoid\Tokens\NlTk;
 use Wikimedia\Parsoid\Tokens\SelfclosingTagTk;
 use Wikimedia\Parsoid\Tokens\TagTk;
 use Wikimedia\Parsoid\Tokens\Token;
+use Wikimedia\Parsoid\Tokens\XMLTagTk;
 use Wikimedia\Parsoid\Utils\PHPUtils;
 use Wikimedia\Parsoid\Utils\TokenUtils;
+use Wikimedia\Parsoid\Utils\WTUtils;
 use Wikimedia\Parsoid\Wikitext\Consts;
-use Wikimedia\Parsoid\Wt2Html\TokenTransformManager;
+use Wikimedia\Parsoid\Wt2Html\TokenHandlerPipeline;
 
 /**
  * Insert paragraph tags where needed -- smartly and carefully
  * -- there is much fun to be had mimicking "wikitext visual newlines"
  * behavior as implemented by the PHP parser.
  */
-class ParagraphWrapper extends TokenHandler {
+class ParagraphWrapper extends LineBasedHandler {
 
-	private bool $inPre = false;
 	private bool $hasOpenPTag = false;
 	private bool $inBlockElem = false;
 	private bool $inBlockquote = false;
 
-	/**
-	 * The state machine in the PreHandler is line based and only suppresses
-	 * indent-pres when encountering blocks on a line.  However, the legacy
-	 * parser's `doBlockLevels` has a concept of being "$inBlockElem", which
-	 * is mimicked here.  Rather than replicate that awareness in both passes,
-	 * we piggyback on it here to undo indent-pres when they're found to be
-	 * undesirable.
-	 */
-	private bool $undoIndentPre = false;
 	private array $tokenBuffer = [];
 	private array $nlWsTokens = [];
 	private int $newLineCount = 0;
 
-	/** @var array */
-	private $currLineTokens = [];
-	/** @var bool */
-	private $currLineHasWrappableTokens = false;
-	/** @var bool */
-	private $currLineBlockTagSeen = false;
-	/** @var bool */
-	private $currLineBlockTagOpen = false;
+	private array $currLineTokens = [];
+	private bool $currLineHasWrappableTokens = false;
+	private bool $currLineBlockTagSeen = false;
+	private bool $currLineBlockTagOpen = false;
 
 	/**
 	 * Constructor for paragraph wrapper.
-	 * @param TokenTransformManager $manager manager enviroment
+	 * @param TokenHandlerPipeline $manager manager enviroment
 	 * @param array $options various configuration options
 	 */
-	public function __construct( TokenTransformManager $manager, array $options ) {
+	public function __construct( TokenHandlerPipeline $manager, array $options ) {
 		parent::__construct( $manager, $options );
 		// Disable p-wrapper
 		$this->disabled = !empty( $this->options['inlineContext'] );
@@ -66,15 +58,36 @@ class ParagraphWrapper extends TokenHandler {
 	/**
 	 * @inheritDoc
 	 */
-	public function onNewline( NlTk $token ): ?TokenHandlerResult {
-		return $this->inPre ? null : $this->onNewlineOrEOF( $token );
+	public function onNewline( NlTk $token ): ?array {
+		return $this->onNewlineOrEOF( $token );
 	}
 
 	/**
 	 * @inheritDoc
 	 */
-	public function onEnd( EOFTk $token ): ?TokenHandlerResult {
+	public function onEnd( EOFTk $token ): ?array {
 		return $this->onNewlineOrEOF( $token );
+	}
+
+	/**
+	 * Pass through the tokens unchanged.
+	 *
+	 * @inheritDoc
+	 */
+	public function onCompoundTk( CompoundTk $ctk, TokenHandler $tokensHandler ): ?array {
+		if ( $ctk instanceof ListTk ) {
+			if ( $ctk->isDLDDList() ) {
+				return $tokensHandler->process( $ctk->getNestedTokens() );
+			} else {
+				return null;
+			}
+		} elseif ( $ctk instanceof IndentPreTk || $ctk instanceof EmptyLineTk ) {
+			return null;
+		} else {
+			throw new UnreachableException(
+				"ParagraphWrapper: Unsupported compound token."
+			);
+		}
 	}
 
 	/**
@@ -95,8 +108,6 @@ class ParagraphWrapper extends TokenHandler {
 		$this->resetBuffers();
 		$this->resetCurrLine();
 		$this->hasOpenPTag = false;
-		$this->inPre = false;
-		$this->undoIndentPre = false;
 		// NOTE: This flag is the local equivalent of what we're mimicking with
 		// the 'inlineContext' pipeline option.
 		$this->inBlockElem = false;
@@ -130,7 +141,7 @@ class ParagraphWrapper extends TokenHandler {
 	 *
 	 * @param Token|string $token token
 	 * @param bool $flushCurrentLine option to flush current line or preserve it
-	 * @return array
+	 * @return array<string|Token>
 	 */
 	private function processBuffers( $token, bool $flushCurrentLine ): array {
 		$res = $this->processPendingNLs();
@@ -139,9 +150,7 @@ class ParagraphWrapper extends TokenHandler {
 			PHPUtils::pushArray( $res, $this->currLineTokens );
 			$this->resetCurrLine();
 		}
-		$this->env->log( 'trace/p-wrap', $this->pipelineId, '---->  ', static function () use( $res ) {
-			return PHPUtils::jsonEncode( $res );
-		} );
+		$this->env->trace( 'p-wrap', $this->pipelineId, '---->  ', $res );
 		return $res;
 	}
 
@@ -149,7 +158,7 @@ class ParagraphWrapper extends TokenHandler {
 	 * Process and flush existing buffer contents
 	 *
 	 * @param Token|string $token token
-	 * @return array
+	 * @return array<string|Token>
 	 */
 	private function flushBuffers( $token ): array {
 		Assert::invariant( $this->newLineCount === 0, "PWrap: Trying to flush buffers with pending newlines" );
@@ -161,10 +170,7 @@ class ParagraphWrapper extends TokenHandler {
 		$nlWsTokens = $this->nlWsTokens;
 		$this->resetBuffers();
 		PHPUtils::pushArray( $resToks, $nlWsTokens );
-		$this->env->log( 'trace/p-wrap', $this->pipelineId, '---->  ',
-			static function () use( $resToks ) {
-				return PHPUtils::jsonEncode( $resToks );
-			} );
+		$this->env->trace( 'p-wrap', $this->pipelineId, '---->  ', $resToks );
 		return $resToks;
 	}
 
@@ -175,7 +181,7 @@ class ParagraphWrapper extends TokenHandler {
 	 *
 	 * @param array &$out array to append to
 	 * @param int &$offset The offset reference to update
-	 * @return Token
+	 * @return NlTk
 	 */
 	public function processOneNlTk( array &$out, &$offset ) {
 		$n = count( $this->nlWsTokens );
@@ -203,7 +209,7 @@ class ParagraphWrapper extends TokenHandler {
 			$countOut = count( $out );
 			for ( $i = 0; $i < $countOut; $i++ ) {
 				$t = $out[$i];
-				if ( !is_string( $t ) && $t->getName() === 'meta' ) {
+				if ( ( $t instanceof XMLTagTk ) && $t->getName() === 'meta' ) {
 					if ( TokenUtils::hasTypeOf( $t, 'mw:Transclusion' ) ) {
 						// We hit a start tag and everything before it is sol-transparent.
 						$tplStartIndex = $i;
@@ -243,7 +249,7 @@ class ParagraphWrapper extends TokenHandler {
 			// Look for open markers before closing.
 			for ( $i = count( $out ) - 1; $i > -1; $i-- ) {
 				$t = $out[$i];
-				if ( !is_string( $t ) && $t->getName() === 'meta' ) {
+				if ( ( $t instanceof XMLTagTk ) && $t->getName() === 'meta' ) {
 					if ( TokenUtils::hasTypeOf( $t, 'mw:Transclusion' ) ) {
 						// We hit a start tag and everything after it is sol-transparent.
 						// Don't include the sol-transparent tags OR the start tag.
@@ -274,15 +280,10 @@ class ParagraphWrapper extends TokenHandler {
 
 	/**
 	 * Handle newline tokens
-	 *
-	 * @param Token $token token
-	 * @return TokenHandlerResult
+	 * @return array<string|Token>
 	 */
-	private function onNewlineOrEOF( Token $token ): TokenHandlerResult {
-		$this->env->log( 'trace/p-wrap', $this->pipelineId, 'NL    |',
-			static function () use( $token ) {
-				return PHPUtils::jsonEncode( $token );
-			} );
+	private function onNewlineOrEOF( Token $token ): array {
+		$this->env->trace( 'p-wrap', $this->pipelineId, 'NL    |', $token );
 		if ( $this->currLineBlockTagSeen ) {
 			$this->closeOpenPTag( $this->currLineTokens );
 		} elseif ( !$this->inBlockElem && !$this->hasOpenPTag && $this->currLineHasWrappableTokens ) {
@@ -292,7 +293,7 @@ class ParagraphWrapper extends TokenHandler {
 		// Assertion to catch bugs in p-wrapping; both cannot be true.
 		if ( $this->newLineCount > 0 && count( $this->currLineTokens ) > 0 ) {
 			$this->env->log( 'error/p-wrap', 'Failed assertion in onNewlineOrEOF: newline-count:',
-			$this->newLineCount, '; current line tokens: ', PHPUtils::jsonEncode( $this->currLineTokens ) );
+				$this->newLineCount, '; current line tokens: ', $this->currLineTokens );
 		}
 
 		PHPUtils::pushArray( $this->tokenBuffer, $this->currLineTokens );
@@ -302,31 +303,27 @@ class ParagraphWrapper extends TokenHandler {
 			$this->closeOpenPTag( $this->tokenBuffer );
 			$res = $this->processPendingNLs();
 			$this->reset();
-			$this->env->log( 'trace/p-wrap', $this->pipelineId, '---->  ', static function () use( $res ) {
-				return PHPUtils::jsonEncode( $res );
-			} );
-			return new TokenHandlerResult( $res, true );
+			$this->env->trace( 'p-wrap', $this->pipelineId, '---->  ', $res );
+			return $res;
 		} else {
 			$this->resetCurrLine();
 			$this->newLineCount++;
 			$this->nlWsTokens[] = $token;
-			return new TokenHandlerResult( [] );
+			return [];
 		}
 	}
 
 	/**
 	 * Process pending newlines
 	 *
-	 * @return array
+	 * @return array<string|Token>
 	 */
 	private function processPendingNLs(): array {
 		$resToks = $this->tokenBuffer;
 		$newLineCount = $this->newLineCount;
-		$nlTk = null;
 		$nlOffset = 0;
 
-		$this->env->log( 'trace/p-wrap', $this->pipelineId, '        NL-count: ',
-			$newLineCount );
+		$this->env->trace( 'p-wrap', $this->pipelineId, '        NL-count:', $newLineCount );
 
 		if ( $newLineCount >= 2 && !$this->inBlockElem ) {
 			$this->closeOpenPTag( $resToks );
@@ -374,93 +371,83 @@ class ParagraphWrapper extends TokenHandler {
 		return $resToks;
 	}
 
+	private function undoIndentPre( IndentPreTk $ipre ): array {
+		$ret = $this->newLineCount === 0 ? $this->flushBuffers( '' ) : [];
+
+		$this->env->trace( 'p-wrap', $this->pipelineId, '---- UNDOING PRE ----' );
+		$nestedTokens = $ipre->getNestedTokens();
+		$n = count( $nestedTokens );
+		$i = 1; // skip the <pre>
+		while ( $i < $n ) {
+			$token = $nestedTokens[$i];
+			if ( PreHandler::isIndentPreWS( $token ) ) {
+				$this->nlWsTokens[] = ' ';
+			} elseif ( $token instanceof NlTk ) {
+				PHPUtils::pushArray( $ret, $this->onNewlineOrEOF( $token ) );
+			} elseif ( $token instanceof EndTagTk && $token->getName() === 'pre' ) {
+				// Skip </pre>
+				// There may be other tokens after this in cases where
+				// tags are unbalanced in the input.
+			} else {
+				PHPUtils::pushArray( $ret, $this->onAny( $token ) );
+			}
+
+			$i++;
+		}
+
+		$this->env->trace( 'p-wrap', $this->pipelineId, '---- DONE UNDOING PRE ----' );
+		return $ret;
+	}
+
 	/**
 	 * @inheritDoc
 	 */
-	public function onAny( $token ): ?TokenHandlerResult {
-		$this->env->log( 'trace/p-wrap', $this->pipelineId, 'ANY   |',
-			static function () use( $token ) {
-				return PHPUtils::jsonEncode( $token );
-			} );
-		$res = null;
-		if ( $token instanceof TagTk && $token->getName() === 'pre'
-			 && !TokenUtils::isHTMLTag( $token )
-		) {
-			if ( $this->inBlockElem || $this->inBlockquote ) {
-				$this->undoIndentPre = true;
-				if ( $this->newLineCount === 0 ) {
-					return new TokenHandlerResult( $this->flushBuffers( '' ) );
-				} else {
-					return new TokenHandlerResult( [] );
-				}
-			} else {
-				$this->inPre = true;
-				// This will put us `inBlockElem`, so we need the extra `!inPre`
-				// condition below.  Presumably, we couldn't have entered
-				// `inBlockElem` while being `inPre`.  Alternatively, we could say
-				// that indent-pre is "never suppressing" and set the `blockTagOpen`
-				// flag to false. The point of all this is that we want to close
-				// any open p-tags.
-				$this->currLineBlockTagSeen = true;
-				$this->currLineBlockTagOpen = true;
-				// skip ensures this doesn't hit the AnyHandler
-				return new TokenHandlerResult( $this->processBuffers( $token, true ) );
-			}
-		} elseif ( $token instanceof EndTagTk && $token->getName() === 'pre' &&
-			!TokenUtils::isHTMLTag( $token )
-		) {
-			if ( ( $this->inBlockElem && !$this->inPre ) || $this->inBlockquote ) {
-				$this->undoIndentPre = false;
-				// No pre-tokens inside block tags -- swallow it.
-				return new TokenHandlerResult( [] );
-			} else {
-				$this->inPre = false;
-				$this->currLineBlockTagSeen = true;
-				$this->currLineBlockTagOpen = false;
-				$this->env->log( 'trace/p-wrap', $this->pipelineId, '---->  ',
-					static function () use( $token ) {
-						return PHPUtils::jsonEncode( $token );
-					} );
-				$res = [ $token ];
-				return new TokenHandlerResult( $res );
-			}
-		} elseif ( $token instanceof EOFTk || $this->inPre ) {
-			$this->env->log( 'trace/p-wrap', $this->pipelineId, '---->  ',
-				static function () use( $token ) {
-					return PHPUtils::jsonEncode( $token );
-				}
-			 );
-			$res = [ $token ];
-			return new TokenHandlerResult( $res );
-		} elseif (
-			$token instanceof CommentTk
-			|| ( is_string( $token ) && preg_match( '/^[\t ]*$/D', $token ) )
-			|| TokenUtils::isEmptyLineMetaToken( $token )
+	public function onAny( $token ): ?array {
+		$this->env->trace( 'p-wrap', $this->pipelineId, 'ANY   |', $token );
+		$tokenName = ( $token instanceof XMLTagTk ) ? $token->getName() : '';
+
+		// The conditions in TokenUtils::isSolTransparent are split between
+		// the following two blocks since certain SOL constructs swallow a
+		// newline and others do not
+
+		// 1. Inline some of the conditions of TokenUtils::isSolTransparent
+		if (
+			( is_string( $token ) && preg_match( '/^[\t ]*$/D', $token ) ) ||
+			$token instanceof EmptyLineTk ||
+			$token instanceof CommentTk ||
+			TokenUtils::isBehaviorSwitch( $this->env, $token )
 		) {
 			if ( $this->newLineCount === 0 ) {
 				// Since we have no pending newlines to trip us up,
 				// no need to buffer -- just flush everything
-				return new TokenHandlerResult( $this->flushBuffers( $token ) );
+				return $this->flushBuffers( $token );
 			} else {
 				// We are in buffering mode waiting till we are ready to
 				// process pending newlines.
 				$this->nlWsTokens[] = $token;
-				return new TokenHandlerResult( [] );
+				return [];
 			}
-		} elseif (
+		}
+
+		// 2. Inline the rest of the conditions of TokenUtils::isSolTransparent
+		if (
+			TokenUtils::isSolTransparentLinkTag( $token ) ||
+			// FIXME: We decided not to do template boundaries in T355099
+			// but do any other metas belong above?
+			(
+				$tokenName === 'meta' &&
+				$token instanceof SelfclosingTagTk &&
+				!WTUtils::hasLiteralHTMLMarker( $token->dataParsoid )
+			) ||
 			// T186965: <style> behaves similarly to sol transparent tokens in
 			// that it doesn't open/close paragraphs, but also doesn't induce
 			// a new paragraph by itself.
-			TokenUtils::isSolTransparent( $this->env, $token ) ||
-			( !is_string( $token ) && $token->getName() === 'style' )
+			$tokenName === 'style'
 		) {
-			if ( $this->undoIndentPre && PreHandler::isIndentPreWS( $token ) ) {
-				$this->nlWsTokens[] = ' ';
-				return new TokenHandlerResult( [] );
-			} elseif ( $this->newLineCount === 0 ) {
+			if ( $this->newLineCount === 0 ) {
 				// Since we have no pending newlines to trip us up,
 				// no need to buffer -- just flush everything
-				return new TokenHandlerResult( $this->flushBuffers( $token ) );
+				return $this->flushBuffers( $token );
 			} elseif ( $this->newLineCount === 1 ) {
 				// Swallow newline, whitespace, comments, and the current line
 				PHPUtils::pushArray( $this->tokenBuffer, $this->nlWsTokens );
@@ -471,30 +458,62 @@ class ParagraphWrapper extends TokenHandler {
 
 				// But, don't process the new token yet.
 				$this->currLineTokens[] = $token;
-				return new TokenHandlerResult( [] );
+				return [];
 			} else {
-				return new TokenHandlerResult( $this->processBuffers( $token, false ) );
+				return $this->processBuffers( $token, false );
 			}
-		} else {
-			if ( !is_string( $token ) ) {
-				$name = $token->getName();
-				if ( isset( Consts::$wikitextBlockElems[$name] ) ) {
-					$this->currLineBlockTagSeen = true;
-					$this->currLineBlockTagOpen = true;
-					if (
-						( isset( Consts::$blockElems[$name] ) && $token instanceof EndTagTk ) ||
-						( isset( Consts::$antiBlockElems[$name] ) && !$token instanceof EndTagTk ) ||
-						isset( Consts::$neverBlockElems[$name] )
-					) {
-						$this->currLineBlockTagOpen = false;
-					}
-				}
-				if ( $name === 'blockquote' ) {
-					$this->inBlockquote = !( $token instanceof EndTagTk );
-				}
-			}
-			$this->currLineHasWrappableTokens = true;
-			return new TokenHandlerResult( $this->processBuffers( $token, false ) );
 		}
+
+		if ( is_string( $token ) ) {
+			$this->currLineHasWrappableTokens = true;
+			return $this->processBuffers( $token, false );
+		}
+
+		// Skip the entire list token - dont process nested tokens
+		if ( $token instanceof ListTk ) {
+			$this->currLineBlockTagSeen = true;
+			return $this->processBuffers( $token, true );
+		}
+
+		// Skip the entire indent-pre token - dont process nested tokens
+		// But, if nested in blockquote, process specially
+		if ( $token instanceof IndentPreTk ) {
+			if ( $this->inBlockElem || $this->inBlockquote ) {
+				// The state machine in the PreHandler is line based and only suppresses
+				// indent-pres when encountering blocks on a line.  However, the legacy
+				// parser's `doBlockLevels` has a concept of being "$inBlockElem", which
+				// is mimicked here.  Rather than replicate that awareness in both passes,
+				// we piggyback on it here to undo indent-pres when they're found to be
+				// undesirable.
+				return $this->undoIndentPre( $token );
+			} else {
+				$this->currLineBlockTagSeen = true;
+				return $this->processBuffers( $token, true );
+			}
+		}
+
+		if ( $token instanceof EOFTk ) {
+			$this->env->log( 'trace/p-wrap', $this->pipelineId, '---->   ', $token );
+			return null;
+		}
+
+		if ( isset( Consts::$wikitextBlockElems[$tokenName] ) ) {
+			$this->currLineBlockTagSeen = true;
+			$this->currLineBlockTagOpen = true;
+			if (
+				( isset( Consts::$blockElems[$tokenName] ) && $token instanceof EndTagTk ) ||
+				( isset( Consts::$antiBlockElems[$tokenName] ) && !$token instanceof EndTagTk ) ||
+				isset( Consts::$neverBlockElems[$tokenName] )
+			) {
+				$this->currLineBlockTagOpen = false;
+			}
+		}
+
+		if ( $tokenName === 'blockquote' ) {
+			$this->inBlockquote = !( $token instanceof EndTagTk );
+		}
+
+		$this->currLineHasWrappableTokens = true;
+		return $this->processBuffers( $token, false );
 	}
 }

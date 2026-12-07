@@ -1,22 +1,6 @@
 <?php
 /**
- * Represents the membership of a user to a user group.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -29,36 +13,34 @@ use MediaWiki\Message\Message;
 use MediaWiki\Title\Title;
 
 /**
- * Represents a "user group membership" -- a specific instance of a user belonging
- * to a group. For example, the fact that user Mary belongs to the sysop group is a
- * user group membership.
+ * Represents the membership of one user in one user group.
  *
- * The class is a pure value object. Use UserGroupManager to modify user group memberships.
+ * For example, if user "Mary" belongs to "sysop" and "bureaucrat" groups,
+ * those memberships can be represented by two UserGroupMembership objects.
+ *
+ * The class is a value object. Use UserGroupManager to modify user group memberships.
  *
  * @since 1.29
+ * @ingroup User
  */
 class UserGroupMembership {
 
-	/** @var int The ID of the user who belongs to the group */
-	private $userId;
-
-	/** @var string */
-	private $group;
-
-	/** @var string|null Timestamp of expiry in TS_MW format, or null if no expiry */
-	private $expiry;
+	/** @var string|null Timestamp of expiry in TS::MW format, or null if no expiry */
+	private readonly ?string $expiry;
 
 	/** @var bool Expiration flag */
-	private $expired;
+	private readonly bool $expired;
 
 	/**
 	 * @param int $userId The ID of the user who belongs to the group
 	 * @param string|null $group The internal group name
-	 * @param string|null $expiry Timestamp of expiry in TS_MW format, or null if no expiry
+	 * @param string|null $expiry Timestamp of expiry in TS::MW format, or null if no expiry
 	 */
-	public function __construct( int $userId = 0, ?string $group = null, ?string $expiry = null ) {
-		$this->userId = $userId;
-		$this->group = $group;
+	public function __construct(
+		private readonly int $userId = 0,
+		private readonly ?string $group = null,
+		?string $expiry = null,
+	) {
 		$this->expiry = $expiry ?: null;
 		$this->expired = $expiry && wfTimestampNow() > $expiry;
 	}
@@ -78,7 +60,7 @@ class UserGroupMembership {
 	}
 
 	/**
-	 * @return string|null Timestamp of expiry in TS_MW format, or null if no expiry
+	 * @return string|null Timestamp of expiry in TS::MW format, or null if no expiry
 	 */
 	public function getExpiry() {
 		return $this->expiry;
@@ -205,7 +187,7 @@ class UserGroupMembership {
 	 * @param self|string $ugm
 	 * @param IContextSource $context
 	 * @param string|null $userName
-	 * @return array
+	 * @return array{expiry:?string,linkTitle:Title|false,groupName:string}
 	 */
 	private static function getLinkInfo( $ugm, $context, $userName = null ): array {
 		if ( $ugm instanceof UserGroupMembership ) {
@@ -252,7 +234,7 @@ class UserGroupMembership {
 		$msg = wfMessage( "grouppage-$group" )->inContentLanguage();
 		if ( $msg->exists() ) {
 			$title = Title::newFromText( $msg->text() );
-			if ( is_object( $title ) ) {
+			if ( $title ) {
 				return $title;
 			}
 		}

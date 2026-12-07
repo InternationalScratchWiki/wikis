@@ -1,9 +1,9 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\RecentChanges\Hook;
 
-use EnhancedChangesList;
-use RecentChange;
+use MediaWiki\RecentChanges\EnhancedChangesList;
+use MediaWiki\RecentChanges\RecentChange;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -28,3 +28,7 @@ interface EnhancedChangesListModifyBlockLineDataHook {
 		$rc
 	);
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( EnhancedChangesListModifyBlockLineDataHook::class,
+	'MediaWiki\\Hook\\EnhancedChangesListModifyBlockLineDataHook' );

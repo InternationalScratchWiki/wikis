@@ -1,24 +1,7 @@
 <?php
 /**
- * Secondary authentication provider interface
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Auth
  */
 
 namespace MediaWiki\Auth;
@@ -27,8 +10,7 @@ use MediaWiki\User\User;
 use StatusValue;
 
 /**
- * A secondary provider mostly acts when the submitted authentication data has
- * already been associated to a MediaWiki user account.
+ * Secondary providers act after input data is already associated with a MediaWiki account.
  *
  * For login, a secondary provider performs additional authentication steps
  * after a PrimaryAuthenticationProvider has identified which MediaWiki user is
@@ -72,8 +54,8 @@ interface SecondaryAuthenticationProvider extends AuthenticationProvider {
 
 	/**
 	 * Continue an authentication flow
-	 * @param User $user User being authenticated. This may become a
-	 *   "UserValue" in the future, or User may be refactored into such.
+	 *
+	 * @param User $user User being authenticated. This may become a "UserIdentity" in the future.
 	 * @param AuthenticationRequest[] $reqs
 	 * @return AuthenticationResponse Expected responses:
 	 *  - PASS: The user is authenticated. Additional secondary providers may run.
@@ -91,10 +73,9 @@ interface SecondaryAuthenticationProvider extends AuthenticationProvider {
 	 * login attempts that fail by the session timing out.
 	 *
 	 * @param User|null $user User that was attempted to be logged in, if known.
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
+	 *  This may become a "UserIdentity" in the future.
 	 * @param AuthenticationResponse $response Authentication response that will be returned
-	 *   (PASS or FAIL)
+	 *  (PASS or FAIL)
 	 */
 	public function postAuthentication( $user, AuthenticationResponse $response );
 
@@ -148,8 +129,6 @@ interface SecondaryAuthenticationProvider extends AuthenticationProvider {
 	 * It can be assumed that providerAllowsAuthenticationDataChange with $checkData === true
 	 * was called before this, and passed. This method should never fail (other than throwing an
 	 * exception).
-	 *
-	 * @param AuthenticationRequest $req
 	 */
 	public function providerChangeAuthenticationData( AuthenticationRequest $req );
 
@@ -160,10 +139,8 @@ interface SecondaryAuthenticationProvider extends AuthenticationProvider {
 	 *
 	 * @note No need to test if the account exists, AuthManager checks that
 	 * @param User $user User being created (not added to the database yet).
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
-	 * @param User $creator User doing the creation. This may become a
-	 *   "UserValue" in the future, or User may be refactored into such.
+	 *  This may become a "UserIdentity" in the future.
+	 * @param User $creator User doing the creation. This may become a "UserIdentity" in the future.
 	 * @param AuthenticationRequest[] $reqs
 	 * @return StatusValue
 	 */
@@ -178,10 +155,8 @@ interface SecondaryAuthenticationProvider extends AuthenticationProvider {
 	 *   account. Be prepared to handle any database inconsistencies that result
 	 *   from this or continueSecondaryAccountCreation() not being called.
 	 * @param User $user User being created (has been added to the database).
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
-	 * @param User $creator User doing the creation. This may become a
-	 *   "UserValue" in the future, or User may be refactored into such.
+	 *  This may become a "UserIdentity" in the future.
+	 * @param User $creator User doing the creation. This may become a "UserIdentity" in the future.
 	 * @param AuthenticationRequest[] $reqs
 	 * @return AuthenticationResponse Expected responses:
 	 *  - PASS: The user creation is ok. Additional secondary providers may run.
@@ -195,10 +170,8 @@ interface SecondaryAuthenticationProvider extends AuthenticationProvider {
 	 * Continue an authentication flow
 	 *
 	 * @param User $user User being created (has been added to the database).
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
-	 * @param User $creator User doing the creation. This may become a
-	 *   "UserValue" in the future, or User may be refactored into such.
+	 *  This may become a "UserIdentity" in the future.
+	 * @param User $creator User doing the creation. This may become a "UserIdentity" in the future.
 	 * @param AuthenticationRequest[] $reqs
 	 * @return AuthenticationResponse Expected responses:
 	 *  - PASS: The user creation is ok. Additional secondary providers may run.
@@ -216,10 +189,8 @@ interface SecondaryAuthenticationProvider extends AuthenticationProvider {
 	 * user creation, while a secondary provider is waiting for a response).
 	 *
 	 * @param User $user User that was attempted to be created.
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
-	 * @param User $creator User doing the creation. This may become a
-	 *   "UserValue" in the future, or User may be refactored into such.
+	 *  This may become a "UserIdentity" in the future.
+	 * @param User $creator User doing the creation. This may become a "UserIdentity" in the future.
 	 * @param AuthenticationResponse $response Authentication response that will be returned
 	 *   (PASS or FAIL)
 	 */
@@ -229,29 +200,31 @@ interface SecondaryAuthenticationProvider extends AuthenticationProvider {
 	 * Determine whether an account may be created
 	 *
 	 * @param User $user User being created (not added to the database yet).
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
+	 *   This may become a "UserIdentity" in the future.
 	 * @param bool|string $autocreate False if this is not an auto-creation, or
 	 *  the source of the auto-creation passed to AuthManager::autoCreateUser().
-	 * @param array $options
-	 *  - flags: (int) Bitfield of IDBAccessObject::READ_* constants, default IDBAccessObject::READ_NORMAL
-	 *  - creating: (bool) If false (or missing), this call is only testing if
-	 *    a user could be created. If set, this (non-autocreation) is for
+	 * @phpcs:ignore Generic.Files.LineLength.TooLong
+	 * @param array{flags?:int,creating?:bool,canAlwaysAutocreate?:bool,performer?:User|\MediaWiki\Permissions\Authority} $options
+	 * Options for the account creation check.
+	 *  - `flags`: Bitfield of IDBAccessObject::READ_* constants, default IDBAccessObject::READ_NORMAL.
+	 *  - `creating`: If false (or missing), this call is only testing whether
+	 *    a user could be created. If true, this (non-autocreation) call is for
 	 *    actually creating an account and will be followed by a call to
 	 *    testForAccountCreation(). In this case, the provider might return
 	 *    StatusValue::newGood() here and let the later call to
 	 *    testForAccountCreation() do a more thorough test.
-	 *  - canAlwaysAutocreate: (bool) If true the session provider is exempt from
-	 *    autocreate user permissions checks.
+	 *  - `canAlwaysAutocreate`: If true, the session provider is exempt from
+	 *    autocreate user permission checks.
+	 *  - `performer`: The performer of the action, used for user rights checking.
 	 * @return StatusValue
 	 */
 	public function testUserForCreation( $user, $autocreate, array $options = [] );
 
 	/**
 	 * Post-auto-creation callback
+	 *
 	 * @param User $user User being created (has been added to the database now).
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
+	 *  This may become a "UserIdentity" in the future.
 	 * @param string $source The source of the auto-creation passed to
 	 *  AuthManager::autoCreateUser().
 	 */

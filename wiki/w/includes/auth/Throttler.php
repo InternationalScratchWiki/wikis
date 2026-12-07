@@ -1,27 +1,14 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Auth
  */
 
 namespace MediaWiki\Auth;
 
 use InvalidArgumentException;
+use MediaWiki\Context\RequestContext;
+use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
@@ -32,13 +19,15 @@ use Wikimedia\ObjectCache\BagOStuff;
 
 /**
  * A helper class for throttling authentication attempts.
- * @package MediaWiki\Auth
+ *
  * @ingroup Auth
  * @since 1.27
  */
 class Throttler implements LoggerAwareInterface {
+
 	/** @var string */
 	protected $type;
+
 	/**
 	 * See documentation of $wgPasswordAttemptThrottle for format. Old (pre-1.27) format is not
 	 * allowed here.
@@ -46,12 +35,13 @@ class Throttler implements LoggerAwareInterface {
 	 * @see https://www.mediawiki.org/wiki/Manual:$wgPasswordAttemptThrottle
 	 */
 	protected $conditions;
-	/** @var BagOStuff */
-	protected $cache;
-	/** @var LoggerInterface */
-	protected $logger;
+
 	/** @var int|float */
 	protected $warningLimit;
+
+	protected BagOStuff $cache;
+	protected LoggerInterface $logger;
+	private HookRunner $hookRunner;
 
 	/**
 	 * @param array|null $conditions An array of arrays describing throttling conditions.
@@ -71,6 +61,8 @@ class Throttler implements LoggerAwareInterface {
 		}
 
 		$services = MediaWikiServices::getInstance();
+		$this->hookRunner = new HookRunner( $services->getHookContainer() );
+
 		$objectCacheFactory = $services->getObjectCacheFactory();
 
 		if ( $conditions === null ) {
@@ -97,7 +89,7 @@ class Throttler implements LoggerAwareInterface {
 		$this->setLogger( LoggerFactory::getInstance( 'throttler' ) );
 	}
 
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
 	}
 
@@ -147,6 +139,9 @@ class Throttler implements LoggerAwareInterface {
 					'method' => $caller ?: __METHOD__,
 					// @codeCoverageIgnoreEnd
 				] );
+
+				// Allow extensions to perform actions when a throttle causes throttling.
+				$this->hookRunner->onAuthenticationAttemptThrottled( $this->type, $username, $ip );
 
 				return [ 'throttleIndex' => $index, 'count' => $count, 'wait' => $expiry ];
 			} else {
@@ -219,6 +214,10 @@ class Throttler implements LoggerAwareInterface {
 		// It should be noted that once the throttle is hit, every attempt to login will
 		// generate the log message until the throttle expires, not just the attempt that
 		// puts the throttle over the top.
+		$user = $context['username'] ?
+			MediaWikiServices::getInstance()->getUserFactory()->newFromName( $context['username'] ) :
+			null;
+		$context += RequestContext::getMain()->getRequest()->getSecurityLogContext( $user );
 		$this->logger->log( $level, $logMsg, $context );
 	}
 

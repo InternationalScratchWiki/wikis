@@ -1,5 +1,7 @@
 <?php
 
+namespace MediaWiki\ExternalStore;
+
 use MediaWiki\MediaWikiServices;
 use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerInterface;
@@ -38,10 +40,10 @@ class ExternalStoreFactory implements LoggerAwareInterface {
 		$this->protocols = array_map( 'strtolower', $externalStores );
 		$this->writeBaseUrls = $defaultStores;
 		$this->localDomainId = $localDomainId;
-		$this->logger = $logger ?: new NullLogger();
+		$this->logger = $logger ?? new NullLogger();
 	}
 
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
 	}
 
@@ -84,8 +86,10 @@ class ExternalStoreFactory implements LoggerAwareInterface {
 		}
 
 		if ( $protoLowercase === 'db' ) {
-			$class = 'ExternalStoreDB';
+			$class = ExternalStoreDB::class;
 		} else {
+			// Custom stores are registered under their non-namespaced name (and core's
+			// own stores keep a class_alias() for that name), so resolve the bare class.
 			$class = 'ExternalStore' . ucfirst( $proto );
 		}
 		if ( isset( $params['wiki'] ) ) {
@@ -111,6 +115,15 @@ class ExternalStoreFactory implements LoggerAwareInterface {
 		// Any custom modules should be added to $wgAutoLoadClasses for on-demand loading
 		$this->stores[$cacheKey] = new $class( $params );
 		return $this->stores[$cacheKey];
+	}
+
+	/**
+	 * Shorthand for better type inference.
+	 * @since 1.46
+	 */
+	public function getDatabaseStore( array $params = [] ): ExternalStoreDB {
+		// @phan-suppress-next-line PhanTypeMismatchReturnSuperType
+		return $this->getStore( 'DB', $params );
 	}
 
 	/**
@@ -182,3 +195,6 @@ class ExternalStoreFactory implements LoggerAwareInterface {
 		return $parts;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ExternalStoreFactory::class, 'ExternalStoreFactory' );

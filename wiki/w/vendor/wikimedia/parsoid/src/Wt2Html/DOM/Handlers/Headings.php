@@ -4,12 +4,12 @@ declare( strict_types = 1 );
 namespace Wikimedia\Parsoid\Wt2Html\DOM\Handlers;
 
 use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\DomSourceRange;
 use Wikimedia\Parsoid\Core\Sanitizer;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\DOM\Text;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\DTState;
@@ -44,7 +44,7 @@ class Headings {
 		while ( $c ) {
 			$next = $c->nextSibling;
 			if ( $c instanceof Element ) {
-				$cName = DOMCompat::nodeName( $c );
+				$cName = DOMUtils::nodeName( $c );
 				if ( DOMUtils::hasTypeOf( $c, 'mw:LanguageVariant' ) ) {
 					// Special case for -{...}-
 					$dp = DOMDataUtils::getDataParsoid( $c );
@@ -70,7 +70,7 @@ class Headings {
 					} else {
 						# We strip any parameter from accepted tags except dir="rtl|ltr" from <span>,
 						# to allow setting directionality in toc items.
-						foreach ( DOMUtils::attributes( $c ) as $key => $val ) {
+						foreach ( DOMCompat::attributes( $c ) as $key => $val ) {
 							if ( $cName === 'span' ) {
 								if ( $key !== 'dir' || ( $val !== 'ltr' && $val !== 'rtl' ) ) {
 									$c->removeAttribute( $key );
@@ -118,13 +118,6 @@ class Headings {
 		$tmp = $dp->getTemp();
 
 		// Cannot generate an anchor id if the heading already has an id!
-		//
-		// NOTE: Divergence from PHP parser behavior.
-		//
-		// The PHP parser generates a <h*><span id="anchor-id-here-">..</span><h*>
-		// So, it can preserve the existing id if any. However, in Parsoid, we are
-		// generating a <h* id="anchor-id-here"> ..</h*> => we either overwrite or
-		// preserve the existing id and use it for TOC, etc. We choose to preserve it.
 		if ( $node->hasAttribute( 'id' ) ) {
 			$linkAnchorId = DOMCompat::getAttribute( $node, 'id' );
 			$dp->reusedId = true;
@@ -137,7 +130,7 @@ class Headings {
 
 		// Additional processing for $anchor
 		$anchorText = $clone->textContent; // strip all tags
-		$anchorText = Sanitizer::normalizeSectionNameWhiteSpace( $anchorText );
+		$anchorText = Sanitizer::normalizeSectionNameWhitespace( $anchorText );
 		$anchorText = self::normalizeSectionName( $anchorText, $state->env );
 
 		# NOTE: Parsoid defaults to html5 mode. So, if we want to replicate
@@ -160,11 +153,13 @@ class Headings {
 			$span = $node->ownerDocument->createElement( 'span' );
 			$span->setAttribute( 'id', $fallbackId );
 			DOMUtils::addTypeOf( $span, 'mw:FallbackId' );
-			$nodeDsr = DOMDataUtils::getDataParsoid( $node )->dsr ?? null;
+			$nodeDsr = $dp->dsr ?? null;
 			// Set a zero-width dsr range for the fallback id
 			if ( Utils::isValidDSR( $nodeDsr ) ) {
 				$offset = $nodeDsr->innerStart();
-				DOMDataUtils::getDataParsoid( $span )->dsr = new DomSourceRange( $offset, $offset, null, null );
+				DOMDataUtils::getDataParsoid( $span )->dsr = new DomSourceRange(
+					$offset, $offset, null, null, source: $nodeDsr->source
+				);
 			}
 			$node->insertBefore( $span, $node->firstChild );
 		}
@@ -182,7 +177,7 @@ class Headings {
 		try {
 			$title = $env->makeTitleFromURLDecodedStr( "#{$text}" );
 			return $title->getFragment();
-		} catch ( TitleException $e ) {
+		} catch ( TitleException ) {
 			return $text;
 		}
 	}

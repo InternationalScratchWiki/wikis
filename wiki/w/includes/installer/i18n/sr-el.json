@@ -2,11 +2,11 @@
 	"@metadata": {
 		"authors": [
 			"Kizule",
+			"Krinkle",
 			"Milicevic01",
 			"Obsuser",
 			"Zoranzoki21",
-			"Сербијана",
-			"Krinkle"
+			"Сербијана"
 		]
 	},
 	"config-desc": "Instalacioni program za MediaWiki",
@@ -94,9 +94,9 @@
 	"config-sqlite-dir": "Direktorijum SQLite podataka:",
 	"config-type-mysql": "MariaDB, MySQL ili kompatibilan",
 	"config-support-info": "MediaWiki podržava sledeće sisteme baza podataka:\n\n$1\n\nAko ne vidite sistem koji pokušavate da koristite na listi ispod, onda pratite povezana uputstva iznad kako biste omogućili podršku.",
-	"config-dbsupport-mysql": "* [{{int:version-db-mariadb-url}} MariaDB] je primarna meta za Medijaviki i najbolje je podržana. Medijaviki radi i sa [{{int:version-db-mysql-url}} MySQL-om] i [{{int:version-db-percona-url}} Percona Server-om], koji su kompatibilni sa MariaDB-om. ([https://www.php.net/manual/en/mysqli.installation.php Kako kompajlirati PHP sa podrškom MySQL-a])",
-	"config-dbsupport-postgres": "* [{{int:version-db-postgres-url}} PostgreSQL] je popularan sistem baza podataka otvorenog koda kao alternativa MySQL-u. ([https://www.php.net/manual/en/pgsql.installation.php Kako kompajlirati PHP sa podrškom PostgreSQL-a])",
-	"config-dbsupport-sqlite": "* [{{int:version-db-sqlite-url}} SQLite] je lagan sistem baze podataka koji je veoma dobro podržan. ([https://www.php.net/manual/en/pdo.installation.php Kako kompajlirati PHP sa podrškom SQLite-a], koristi PDO)",
+	"config-dbsupport-mysql": "* [{{int:version-db-mariadb-url}} MariaDB] je primarna meta za Medijaviki i najbolje je podržana. Medijaviki radi i sa [{{int:version-db-mysql-url}} MySQL-om] i [{{int:version-db-percona-url}} Percona Server-om], koji su kompatibilni sa MariaDB-om. ([https://www.php.net/mysqli.installation Kako kompajlirati PHP sa podrškom MySQL-a])",
+	"config-dbsupport-postgres": "* [{{int:version-db-postgres-url}} PostgreSQL] je popularan sistem baza podataka otvorenog koda kao alternativa MySQL-u. ([https://www.php.net/pgsql.installation Kako kompajlirati PHP sa podrškom PostgreSQL-a])",
+	"config-dbsupport-sqlite": "* [{{int:version-db-sqlite-url}} SQLite] je lagan sistem baze podataka koji je veoma dobro podržan. ([https://www.php.net/pdo.installation Kako kompajlirati PHP sa podrškom SQLite-a], koristi PDO)",
 	"config-header-mysql": "Podešavanja MariaDB/MySQL-a",
 	"config-header-postgres": "Podešavanja PostgreSQL-a",
 	"config-header-sqlite": "Podešavanja SQLite-a",
@@ -230,14 +230,13 @@
 	"config-install-user-missing": "Navedeni korisnik „$1” ne postoji.",
 	"config-install-user-missing-create": "Navedeni korisnik „$1” ne postoji.\nKliknite na polje za potvrdu „otvori nalog” ispod ako želite da ga otvorite.",
 	"config-install-restore-services": "Vraćanje servisa Medijavikija",
-	"config-install-tables": "Pravljenje tabela, prvi korak",
+	"config-install-tables": "Pravljenje tabela",
 	"config-install-tables-exist": "<strong>Upozorenje:</strong> Izgleda da MediaWiki tabele već postoje.\nPreskakanje pravljenja.",
 	"config-install-tables-failed": "<strong>Greška:</strong> Pravljenje tabele nije uspelo zbog sledeće greške: $1",
 	"config-install-interwiki": "Popunjavanje podrazumevane tabele međuvikija",
 	"config-install-interwiki-list": "Nije moguće čitati datoteku <code>interwiki.list</code>.",
 	"config-install-interwiki-exists": "<strong>Upozorenje:</strong> Izgleda da tabela međuvikija već ima unose.\nPreskakanje podrazumevane liste.",
 	"config-install-stats": "Pokretanje statistike",
-	"config-install-keys": "Generisanje tajnih ključeva",
 	"config-install-updates": "Spreči pokretanje nepotrebnih ažuriranja",
 	"config-install-updates-failed": "<strong>Greška:</strong> Umetanje klučeva za ažuriranje u tabele nije uspelo zbog sledeće greške: $1",
 	"config-install-sysop": "Otvaranje korisničkog naloga administratora",

@@ -2,15 +2,15 @@
 
 namespace MediaWiki\Specials;
 
-use ErrorPageError;
 use LogicException;
 use MediaWiki\Auth\AuthenticationRequest;
 use MediaWiki\Auth\AuthenticationResponse;
 use MediaWiki\Auth\AuthManager;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Exception\PermissionsError;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\MainConfigNames;
 use MediaWiki\SpecialPage\AuthManagerSpecialPage;
-use PermissionsError;
 use StatusValue;
 
 /**
@@ -27,11 +27,8 @@ class SpecialLinkAccounts extends AuthManagerSpecialPage {
 		AuthManager::ACTION_LINK, AuthManager::ACTION_LINK_CONTINUE,
 	];
 
-	/**
-	 * @param AuthManager $authManager
-	 */
 	public function __construct( AuthManager $authManager ) {
-		parent::__construct( 'LinkAccounts', 'editmyprivateinfo' );
+		parent::__construct( 'LinkAccounts' );
 		$this->setAuthManager( $authManager );
 	}
 
@@ -40,14 +37,17 @@ class SpecialLinkAccounts extends AuthManagerSpecialPage {
 		return 'editmyprivateinfo';
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'login';
 	}
 
+	/** @inheritDoc */
 	public function isListed() {
 		return $this->getAuthManager()->canLinkAccounts();
 	}
 
+	/** @inheritDoc */
 	protected function getRequestBlacklist() {
 		return $this->getConfig()->get( MainConfigNames::ChangeCredentialsBlacklist );
 	}
@@ -109,6 +109,7 @@ class SpecialLinkAccounts extends AuthManagerSpecialPage {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function getDefaultAction( $subPage ) {
 		return AuthManager::ACTION_LINK;
 	}
@@ -129,9 +130,11 @@ class SpecialLinkAccounts extends AuthManagerSpecialPage {
 	 */
 	protected function success() {
 		$this->loadAuth( '', AuthManager::ACTION_LINK, true );
-		$this->displayForm( StatusValue::newFatal( $this->msg( 'linkaccounts-success-text' ) ) );
+		$this->displayForm( StatusValue::newFatal( 'linkaccounts-success-text' ) );
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialLinkAccounts::class, 'SpecialLinkAccounts' );
+// @codeCoverageIgnoreEnd

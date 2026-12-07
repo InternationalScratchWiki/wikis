@@ -1,51 +1,39 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace MediaWiki\Page;
 
 use InvalidArgumentException;
-use MapCacheLRU;
-use MediaWiki\Logger\Spi as LoggerSpi;
+use MediaWiki\Config\Config;
 use MediaWiki\MainConfigNames;
-use MediaWiki\MediaWikiServices;
+use MediaWiki\OutputTransform\OutputTransformPipeline;
 use MediaWiki\Parser\ParserCache;
 use MediaWiki\Parser\ParserCacheFactory;
 use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Parser\ParserOutput;
-use MediaWiki\Parser\Parsoid\PageBundleParserOutputConverter;
 use MediaWiki\Parser\RevisionOutputCache;
+use MediaWiki\PoolCounter\PoolCounterFactory;
 use MediaWiki\PoolCounter\PoolCounterWork;
-use MediaWiki\PoolCounter\PoolWorkArticleView;
-use MediaWiki\PoolCounter\PoolWorkArticleViewCurrent;
-use MediaWiki\PoolCounter\PoolWorkArticleViewOld;
+use MediaWiki\PoolCounter\PoolCounterWorkViaCallback;
 use MediaWiki\Revision\RevisionLookup;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\RevisionRenderer;
-use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\TitleFormatter;
+use MediaWiki\Utils\MWTimestamp;
 use MediaWiki\WikiMap\WikiMap;
+use Psr\Log\LoggerAwareInterface;
+use Psr\Log\LoggerInterface;
+use Psr\Log\NullLogger;
 use Wikimedia\Assert\Assert;
+use Wikimedia\ObjectCache\MapCacheLRU;
 use Wikimedia\Parsoid\Parsoid;
 use Wikimedia\Rdbms\ChronologyProtector;
-use Wikimedia\Rdbms\ILBFactory;
 use Wikimedia\Stats\StatsFactory;
+use Wikimedia\Telemetry\SpanInterface;
+use Wikimedia\Telemetry\TracerInterface;
 
 /**
  * Service for getting rendered output of a given page.
@@ -56,13 +44,16 @@ use Wikimedia\Stats\StatsFactory;
  * @since 1.36
  * @ingroup Page
  */
-class ParserOutputAccess {
+class ParserOutputAccess implements LoggerAwareInterface {
 
 	/** @internal */
 	public const PARSOID_PCACHE_NAME = 'parsoid-' . ParserCacheFactory::DEFAULT_NAME;
 
 	/** @internal */
 	public const PARSOID_RCACHE_NAME = 'parsoid-' . ParserCacheFactory::DEFAULT_RCACHE_NAME;
+
+	/** @internal */
+	public const POSTPROC_CACHE_PREFIX = 'postproc-';
 
 	/**
 	 * @var int Do not check the cache before parsing (force parse)
@@ -107,6 +98,8 @@ class ParserOutputAccess {
 	 *
 	 * @see Bug T352837
 	 * @since 1.42
+	 * @deprecated since 1.45, instead use OPT_POOL_COUNTER => POOL_COUNTER_ARTICLE_VIEW
+	 *             and OPT_POOL_COUNTER_FALLBACK => true.
 	 */
 	public const OPT_FOR_ARTICLE_VIEW = 16;
 
@@ -115,6 +108,47 @@ class ParserOutputAccess {
 	 *      Otherwise, if it's not Parsoid's default, it will be invalidated.
 	 */
 	public const OPT_IGNORE_PROFILE_VERSION = 128;
+
+	/**
+	 * @var int ignore postprocessing cache
+	 */
+	public const OPT_NO_POSTPROC_CACHE = 256;
+
+	/**
+	 * @var int Retrieve the ParserOutput from the primary cache, even if it's outdated
+	 * @since 1.47
+	 */
+	public const OPT_ALLOW_STALE = 512;
+
+	/**
+	 * Whether to fall back to using stale content when failing to
+	 * get a poolcounter lock.
+	 */
+	public const OPT_POOL_COUNTER_FALLBACK = 'poolcounter-fallback';
+
+	/**
+	 * @see MainConfigSchema::PoolCounterConf
+	 */
+	public const OPT_POOL_COUNTER = 'poolcounter-type';
+
+	/**
+	 * @see MainConfigSchema::PoolCounterConf
+	 */
+	public const POOL_COUNTER_ARTICLE_VIEW = 'ArticleView';
+
+	/**
+	 * @see MainConfigSchema::PoolCounterConf
+	 */
+	public const POOL_COUNTER_REST_API = 'HtmlRestApi';
+
+	/**
+	 * Defaults for options that are not covered by initializing
+	 * bit-based keys to zero.
+	 */
+	private const DEFAULT_OPTIONS = [
+		self::OPT_POOL_COUNTER => null,
+		self::OPT_POOL_COUNTER_FALLBACK => false
+	];
 
 	/** @var string Do not read or write any cache */
 	private const CACHE_NONE = 'none';
@@ -136,34 +170,91 @@ class ParserOutputAccess {
 	private RevisionLookup $revisionLookup;
 	private RevisionRenderer $revisionRenderer;
 	private StatsFactory $statsFactory;
-	private ILBFactory $lbFactory;
 	private ChronologyProtector $chronologyProtector;
-	private LoggerSpi $loggerSpi;
 	private WikiPageFactory $wikiPageFactory;
 	private TitleFormatter $titleFormatter;
+	private TracerInterface $tracer;
+	private PoolCounterFactory $poolCounterFactory;
+	private LoggerInterface $logger;
 
 	public function __construct(
+		private readonly Config $config,
+		private readonly OutputTransformPipeline $outputTransformPipeline,
 		ParserCacheFactory $parserCacheFactory,
 		RevisionLookup $revisionLookup,
 		RevisionRenderer $revisionRenderer,
 		StatsFactory $statsFactory,
-		ILBFactory $lbFactory,
 		ChronologyProtector $chronologyProtector,
-		LoggerSpi $loggerSpi,
 		WikiPageFactory $wikiPageFactory,
-		TitleFormatter $titleFormatter
+		TitleFormatter $titleFormatter,
+		TracerInterface $tracer,
+		PoolCounterFactory $poolCounterFactory
 	) {
 		$this->parserCacheFactory = $parserCacheFactory;
 		$this->revisionLookup = $revisionLookup;
 		$this->revisionRenderer = $revisionRenderer;
 		$this->statsFactory = $statsFactory;
-		$this->lbFactory = $lbFactory;
 		$this->chronologyProtector = $chronologyProtector;
-		$this->loggerSpi = $loggerSpi;
 		$this->wikiPageFactory = $wikiPageFactory;
 		$this->titleFormatter = $titleFormatter;
+		$this->tracer = $tracer;
+		$this->poolCounterFactory = $poolCounterFactory;
 
 		$this->localCache = new MapCacheLRU( 10 );
+		$this->logger = new NullLogger();
+	}
+
+	public function setLogger( LoggerInterface $logger ): void {
+		$this->logger = $logger;
+	}
+
+	/**
+	 * Converts bitfield options to an associative array.
+	 *
+	 * If the input is an array, any integer key that has multiple bits set will
+	 * be split into separate keys for each bit. String keys remain unchanged.
+	 *
+	 * @param int|array $options
+	 *
+	 * @return array An associative array with one key for each bit,
+	 *         plus any keys already present in the input.
+	 */
+	private static function normalizeOptions( $options ): array {
+		$bits = 0;
+
+		// Starting in 1.47, we emit deprecation warnings when getting an int.
+		if ( is_array( $options ) ) {
+			if ( $options['_normalized_'] ?? false ) {
+				// already normalized.
+				return $options;
+			}
+
+			// Collect all bits from array keys, in case one of the keys
+			// sets multiple bits.
+			foreach ( $options as $opt => $enabled ) {
+				if ( is_int( $opt ) && $enabled === true ) {
+					$bits |= $opt;
+				}
+			}
+		} else {
+			$bits = $options;
+			$options = [];
+		}
+
+		// From the (numerically) smallest to the largest option that can possibly exist
+		for ( $b = self::OPT_NO_CHECK_CACHE; $b <= self::OPT_ALLOW_STALE; $b <<= 1 ) {
+			$options[$b] = (bool)( $bits & $b );
+		}
+
+		if ( $options[ self::OPT_FOR_ARTICLE_VIEW ] ) {
+			$options[ self::OPT_POOL_COUNTER ] = self::POOL_COUNTER_ARTICLE_VIEW;
+			$options[ self::OPT_POOL_COUNTER_FALLBACK ] = true;
+		}
+
+		$options += self::DEFAULT_OPTIONS;
+
+		$options['_normalized_'] = true;
+		return $options;
 	}
 
 	/**
@@ -206,31 +297,40 @@ class ParserOutputAccess {
 	}
 
 	/**
-	 * Returns the rendered output for the given page if it is present in the cache.
+	 * Get the rendered output for the given page if it is present in the cache.
 	 *
 	 * @param PageRecord $page
 	 * @param ParserOptions $parserOptions
 	 * @param RevisionRecord|null $revision
-	 * @param int $options Bitfield using the OPT_XXX constants
-	 *
+	 * @param int|array $options Bitfield or associative array using the OPT_XXX constants.
+	 *        Passing an int is deprecated and will trigger deprecation warnings
+	 *        in the future.
 	 * @return ParserOutput|null
 	 */
 	public function getCachedParserOutput(
 		PageRecord $page,
 		ParserOptions $parserOptions,
 		?RevisionRecord $revision = null,
-		int $options = 0
+		$options = []
 	): ?ParserOutput {
+		if ( !is_array( $options ) ) {
+			wfDeprecated( __METHOD__ . ' with int options', '1.47' );
+		}
+		$options = self::normalizeOptions( $options );
+
+		$span = $this->startOperationSpan( __FUNCTION__, $page, $revision );
 		$isOld = $revision && $revision->getId() !== $page->getLatest();
 		$useCache = $this->shouldUseCache( $page, $revision );
 		$primaryCache = $this->getPrimaryCache( $parserOptions );
 		$classCacheKey = $primaryCache->makeParserOutputKey( $page, $parserOptions );
 
 		if ( $useCache === self::CACHE_PRIMARY ) {
-			if ( $this->localCache->hasField( $classCacheKey, $page->getLatest() ) && !$isOld ) {
+			if ( !$isOld && $this->localCache->hasField( $classCacheKey, $page->getLatest() ) ) {
 				return $this->localCache->getField( $classCacheKey, $page->getLatest() );
 			}
-			$output = $primaryCache->get( $page, $parserOptions );
+			$output = $primaryCache->get(
+				$page, $parserOptions, useOutdated: $options[ self::OPT_ALLOW_STALE ]
+			);
 		} elseif ( $useCache === self::CACHE_SECONDARY && $revision ) {
 			$secondaryCache = $this->getSecondaryCache( $parserOptions );
 			$output = $secondaryCache->get( $revision, $parserOptions );
@@ -238,48 +338,105 @@ class ParserOutputAccess {
 			$output = null;
 		}
 
-		$notHitReason = 'miss';
+		$statType = $statReason = $output ? 'hit' : 'miss';
+
 		if (
-			$output && !( $options & self::OPT_IGNORE_PROFILE_VERSION ) &&
-			$parserOptions->getUseParsoid()
+			$output && !$options[ self::OPT_IGNORE_PROFILE_VERSION ] &&
+			$output->getContentHolder()->isParsoidContent()
 		) {
-			$pageBundleData = $output->getExtensionData(
-				PageBundleParserOutputConverter::PARSOID_PAGE_BUNDLE_KEY
-			);
+			$pageBundle = $output->getContentHolder()->getBasePageBundle();
 			// T333606: Force a reparse if the version coming from cache is not the default
-			$cachedVersion = $pageBundleData['version'] ?? null;
+			$cachedVersion = $pageBundle->getContentVersion();
 			if (
 				$cachedVersion !== null && // T325137: BadContentModel, no sense in reparsing
 				$cachedVersion !== Parsoid::defaultHTMLVersion()
 			) {
-				$notHitReason = 'obsolete';
+				$statType = 'miss';
+				$statReason = 'obsolete';
 				$output = null;
 			}
 		}
 
-		if ( $output && !$isOld ) {
+		if ( $output && !$isOld && !$parserOptions->getPostproc() ) {
 			$this->localCache->setField( $classCacheKey, $page->getLatest(), $output );
 		}
 
-		if ( $output ) {
-			$this->statsFactory
-				->getCounter( 'parseroutputaccess_cache' )
-				->setLabel( 'cache', $useCache )
-				->setLabel( 'reason', 'hit' )
-				->setLabel( 'type', 'hit' )
-				->copyToStatsdAt( "ParserOutputAccess.Cache.$useCache.hit" )
-				->increment();
-		} else {
-			$this->statsFactory
-				->getCounter( 'parseroutputaccess_cache' )
-				->setLabel( 'reason', $notHitReason )
-				->setLabel( 'cache', $useCache )
-				->setLabel( 'type', 'miss' )
-				->copyToStatsdAt( "ParserOutputAccess.Cache.$useCache.$notHitReason" )
-				->increment();
-		}
+		$this->statsFactory
+			->getCounter( 'parseroutputaccess_cache_total' )
+			->setLabel( 'cache', $useCache )
+			->setLabel( 'reason', $statReason )
+			->setLabel( 'type', $statType )
+			->setLabel( 'postproc', $parserOptions->getPostproc() ? 'true' : 'false' )
+			->increment();
 
 		return $output ?: null; // convert false to null
+	}
+
+	/**
+	 * Fallback for use with PoolCounterWork.
+	 * Returns stale cached output if appropriate.
+	 *
+	 * @return Status<ParserOutput>|false
+	 */
+	private function getFallbackOutputForLatest(
+		PageRecord $page,
+		ParserOptions $parserOptions,
+		string $workKey,
+		bool $fast
+	) {
+		$parserOutput = $this->getPrimaryCache( $parserOptions )
+			->getDirty( $page, $parserOptions );
+
+		if ( !$parserOutput && $parserOptions->getPostproc() ) {
+			// The postprocessing cache can be empty, or it can be disabled
+			// with $wgParserCacheFilterConfig. Then use the stale output
+			// from the parser cache, and postprocess it.
+			$preParserOptions = $parserOptions->clearPostproc();
+			$preParserCache = $this->getPrimaryCache( $preParserOptions );
+			$parserOutput = $preParserCache->getDirty( $page, $preParserOptions );
+			// If we go on to wait for the lock and render the page, this
+			// outdated entry must not hide the output that the lock holder
+			// saves in the meantime.
+			$preParserCache->clearProcessCache( $page );
+			if ( $parserOutput ) {
+				$parserOutput = $this->postprocess( $parserOutput, $parserOptions, $page );
+			}
+		}
+
+		if ( !$parserOutput ) {
+			$this->logger->info( 'dirty missing' );
+			return false;
+		}
+
+		if ( $fast ) {
+			// If this user recently made DB changes, then don't eagerly serve stale output,
+			// so that users generally see their own edits after page save.
+			//
+			// If PoolCounter is overloaded, we may end up here a second time (with fast=false),
+			// in which case we will serve a stale fallback then.
+			//
+			// Note that CP reports anything in the last 10 seconds from the same client,
+			// including to other pages and other databases, so we bias towards avoiding
+			// fast-stale responses for several seconds after saving an edit.
+			if ( $this->chronologyProtector->getTouched() ) {
+				$this->logger->info(
+					'declining fast-fallback to stale output since ChronologyProtector ' .
+					'reports the client recently made changes',
+					[ 'workKey' => $workKey ]
+				);
+				// Forget this ParserOutput -- we will request it again if
+				// necessary in slow mode. There might be a newer entry
+				// available by that time.
+				return false;
+			}
+		}
+
+		$this->logger->info( $fast ? 'fast dirty output' : 'dirty output', [ 'workKey' => $workKey ] );
+
+		$status = Status::newGood( $parserOutput );
+		$status->warning( 'view-pool-dirty-output' );
+		$status->warning( $fast ? 'view-pool-contention' : 'view-pool-overload' );
+		return $status;
 	}
 
 	/**
@@ -289,33 +446,41 @@ class ParserOutputAccess {
 	 * @param PageRecord $page
 	 * @param ParserOptions $parserOptions
 	 * @param RevisionRecord|null $revision
-	 * @param int $options Bitfield using the OPT_XXX constants
+	 * @param int|array $options Bitfield or associative array using the OPT_XXX constants.
+	 *   Passing an int is deprecated and will trigger deprecation warnings
+	 *   in the future.
 	 *
-	 * @return Status containing a ParserOutput if no error occurred.
-	 *         Well known errors and warnings include the following messages:
-	 *         - 'view-pool-dirty-output' (warning) The output is dirty (from a stale cache entry).
-	 *         - 'view-pool-contention' (warning) Dirty output was returned immediately instead of
-	 *           waiting to acquire a work lock (when "fast stale" mode is enabled in PoolCounter).
-	 *         - 'view-pool-timeout' (warning) Dirty output was returned after failing to acquire
-	 *           a work lock (got QUEUE_FULL or TIMEOUT from PoolCounter).
-	 *         - 'pool-queuefull' (error) unable to acquire work lock, and no cached content found.
-	 *         - 'pool-timeout' (error) unable to acquire work lock, and no cached content found.
-	 *         - 'pool-servererror' (error) PoolCounterWork failed due to a lock service error.
-	 *         - 'pool-unknownerror' (error) PoolCounterWork failed for an unknown reason.
-	 *         - 'nopagetext' (error) The page does not exist
+	 * @return Status<ParserOutput> containing a ParserOutput if no error occurred.
+	 *   Well-known errors and warnings include the following messages:
+	 *   - 'view-pool-dirty-output' (warning) The output is dirty (from a stale cache entry).
+	 *   - 'view-pool-contention' (warning) Dirty output was returned immediately instead of
+	 *     waiting to acquire a work lock (when "fast stale" mode is enabled in PoolCounter).
+	 *   - 'view-pool-timeout' (warning) Dirty output was returned after failing to acquire
+	 *     a work lock (got QUEUE_FULL or TIMEOUT from PoolCounter).
+	 *   - 'pool-queuefull' (error) unable to acquire work lock, and no cached content found.
+	 *   - 'pool-timeout' (error) unable to acquire work lock, and no cached content found.
+	 *   - 'pool-servererror' (error) PoolCounterWork failed due to a lock service error.
+	 *   - 'pool-unknownerror' (error) PoolCounterWork failed for an unknown reason.
+	 *   - 'nopagetext' (error) The page does not exist
 	 */
 	public function getParserOutput(
 		PageRecord $page,
 		ParserOptions $parserOptions,
 		?RevisionRecord $revision = null,
-		int $options = 0
+		$options = []
 	): Status {
+		if ( !is_array( $options ) ) {
+			wfDeprecated( __METHOD__ . ' with int options', '1.47' );
+		}
+		$options = self::normalizeOptions( $options );
+
+		$span = $this->startOperationSpan( __FUNCTION__, $page, $revision );
 		$error = $this->checkPreconditions( $page, $revision, $options );
 		if ( $error ) {
 			$this->statsFactory
 				->getCounter( 'parseroutputaccess_case' )
 				->setLabel( 'case', 'error' )
-				->copyToStatsdAt( 'ParserOutputAccess.Case.error' )
+				->setLabel( 'postproc', $parserOptions->getPostproc() ? 'true' : 'false' )
 				->increment();
 			return $error;
 		}
@@ -325,17 +490,17 @@ class ParserOutputAccess {
 			$this->statsFactory
 				->getCounter( 'parseroutputaccess_case' )
 				->setLabel( 'case', 'old' )
-				->copyToStatsdAt( 'ParserOutputAccess.Case.old' )
+				->setLabel( 'postproc', $parserOptions->getPostproc() ? 'true' : 'false' )
 				->increment();
 		} else {
 			$this->statsFactory
 				->getCounter( 'parseroutputaccess_case' )
 				->setLabel( 'case', 'current' )
-				->copyToStatsdAt( 'ParserOutputAccess.Case.current' )
+				->setLabel( 'postproc', $parserOptions->getPostproc() ? 'true' : 'false' )
 				->increment();
 		}
 
-		if ( !( $options & self::OPT_NO_CHECK_CACHE ) ) {
+		if ( $this->shouldCheckCache( $parserOptions, $options ) ) {
 			$output = $this->getCachedParserOutput( $page, $parserOptions, $revision );
 			if ( $output ) {
 				return Status::newGood( $output );
@@ -350,47 +515,48 @@ class ParserOutputAccess {
 				$this->statsFactory
 					->getCounter( 'parseroutputaccess_status' )
 					->setLabel( 'status', 'norev' )
-					->copyToStatsdAt( "ParserOutputAccess.Status.norev" )
+					->setLabel( 'postproc', $parserOptions->getPostproc() ? 'true' : 'false' )
 					->increment();
 				return Status::newFatal( 'missing-revision', $revId );
 			}
 		}
 
-		if ( $options & self::OPT_FOR_ARTICLE_VIEW ) {
-			$work = $this->newPoolWorkArticleView( $page, $parserOptions, $revision, $options );
+		if ( $options[ self::OPT_POOL_COUNTER ] ) {
+			$work = $this->newPoolWork( $page, $parserOptions, $revision, $options );
 			/** @var Status $status */
 			$status = $work->execute();
 		} else {
 			// XXX: we could try harder to reuse a cache lookup above to
 			// provide the $previous argument here
+			$this->statsFactory->getCounter( 'parseroutputaccess_render_total' )
+				->setLabel( 'pool', 'none' )
+				->setLabel( 'cache', self::CACHE_NONE )
+				->setLabel( 'postproc', $parserOptions->getPostproc() ? 'true' : 'false' )
+				->increment();
+
 			$status = $this->renderRevision( $page, $parserOptions, $revision, $options, null );
 		}
 
 		$output = $status->getValue();
 		Assert::postcondition( $output || !$status->isOK(), 'Inconsistent status' );
 
-		if ( $output && !$isOld ) {
+		// T301310: cache even uncacheable content locally
+		// T348255: temporarily disable local cache of postprocessed
+		// content out of an abundance of caution
+		if ( $output && !$isOld && !$parserOptions->getPostproc() ) {
 			$primaryCache = $this->getPrimaryCache( $parserOptions );
 			$classCacheKey = $primaryCache->makeParserOutputKey( $page, $parserOptions );
 			$this->localCache->setField( $classCacheKey, $page->getLatest(), $output );
 		}
 
-		if ( $status->isGood() ) {
-			$this->statsFactory->getCounter( 'parseroutputaccess_status' )
-				->setLabel( 'status', 'good' )
-				->copyToStatsdAt( 'ParserOutputAccess.Status.good' )
-				->increment();
-		} elseif ( $status->isOK() ) {
-			$this->statsFactory->getCounter( 'parseroutputaccess_status' )
-				->setLabel( 'status', 'ok' )
-				->copyToStatsdAt( 'ParserOutputAccess.Status.ok' )
-				->increment();
-		} else {
-			$this->statsFactory->getCounter( 'parseroutputaccess_status' )
-				->setLabel( 'status', 'error' )
-				->copyToStatsdAt( 'ParserOutputAccess.Status.error' )
-				->increment();
-		}
+		$labels = [
+			'postproc' => $parserOptions->getPostproc() ? 'true' : 'false',
+			'status' => $status->isGood() ? 'good' : ( $status->isOK() ? 'ok' : 'error' ),
+		];
+
+		$this->statsFactory->getCounter( 'parseroutputaccess_status' )
+			->setLabels( $labels )
+			->increment();
 
 		return $status;
 	}
@@ -408,53 +574,59 @@ class ParserOutputAccess {
 	 * unnecessary double-lookup in the cache.
 	 *
 	 * @see PoolWorkArticleView::renderRevision
+	 * @return Status<ParserOutput>
 	 */
 	private function renderRevision(
 		PageRecord $page,
 		ParserOptions $parserOptions,
 		RevisionRecord $revision,
-		int $options,
+		array $options,
 		?ParserOutput $previousOutput = null
 	): Status {
-		$this->statsFactory->getCounter( 'parseroutputaccess_poolwork' )
-			->copyToStatsdAt( 'ParserOutputAccess.PoolWork.None' )
-			->setLabel( 'cache', self::CACHE_NONE )
-			->increment();
+		$span = $this->startOperationSpan( __FUNCTION__, $page, $revision );
 
-		$useCache = $this->shouldUseCache( $page, $revision );
+		$isCurrent = $revision->getId() === $page->getLatest();
 
 		// T371713: Temporary statistics collection code to determine
 		// feasibility of Parsoid selective update
-		$sampleRate = MediaWikiServices::getInstance()->getMainConfig()->get(
+		$sampleRate = $this->config->get(
 			MainConfigNames::ParsoidSelectiveUpdateSampleRate
 		);
 		$doSample = ( $sampleRate && mt_rand( 1, $sampleRate ) === 1 );
 
-		if ( $previousOutput === null && ( $doSample || $parserOptions->getUseParsoid() ) ) {
+		// T442669: Always check the cache for Parsoid because it should be
+		// worth it to enable selective updates but disabled for now because
+		// of the memory footprint
+		if ( $previousOutput === null && ( $doSample /* || $parserOptions->getUseParsoid() */ ) ) {
 			// If $useCache === self::CACHE_SECONDARY we could potentially
 			// try to reuse the parse of $revision-1 from the secondary cache,
 			// but it is likely those template transclusions are out of date.
 			// Try to reuse the template transclusions from the most recent
 			// parse, which are more likely to reflect the current template.
-			if ( !( $options & self::OPT_NO_CHECK_CACHE ) ) {
+			if ( $this->shouldCheckCache( $parserOptions, $options ) ) {
 				$previousOutput = $this->getPrimaryCache( $parserOptions )->getDirty( $page, $parserOptions ) ?: null;
 			}
 		}
 
-		$renderedRev = $this->revisionRenderer->getRenderedRevision(
-			$revision,
-			$parserOptions,
-			null,
-			[
-				'audience' => RevisionRecord::RAW,
-				'previous-output' => $previousOutput,
-			]
-		);
+		$preStatus = null;
+		if ( $parserOptions->getPostproc() ) {
+			$preParserOptions = $parserOptions->clearPostproc();
+			$preStatus = $this->getParserOutput( $page, $preParserOptions, $revision, $options );
+			$output = $preStatus->getValue();
+			if ( $output ) {
+				$output = $this->postprocess( $output, $parserOptions, $page, $revision );
+			}
+		} else {
+			$renderedRev = $this->revisionRenderer->getRenderedRevision( $revision, $parserOptions, null, [
+					'audience' => RevisionRecord::RAW,
+					'previous-output' => $previousOutput,
+				] );
 
-		$output = $renderedRev->getRevisionParserOutput();
+			$output = $renderedRev->getRevisionParserOutput();
+		}
 
 		if ( $doSample ) {
-			$content = $revision->getContent( SlotRecord::MAIN );
+			# Keep these labels in sync with those in RefreshLinksJob
 			$labels = [
 				'source' => 'ParserOutputAccess',
 				'type' => $previousOutput === null ? 'full' : 'selective',
@@ -462,7 +634,8 @@ class ParserOutputAccess {
 				'parser' => $parserOptions->getUseParsoid() ? 'parsoid' : 'legacy',
 				'opportunistic' => 'false',
 				'wiki' => WikiMap::getCurrentWikiId(),
-				'model' => $content ? $content->getModel() : 'unknown',
+				'model' => $revision->getMainContentModel(),
+				'postproc' => $parserOptions->getPostproc() ? 'true' : 'false',
 			];
 			$this->statsFactory
 				->getCounter( 'ParserCache_selective_total' )
@@ -471,44 +644,37 @@ class ParserOutputAccess {
 			$this->statsFactory
 				->getCounter( 'ParserCache_selective_cpu_seconds' )
 				->setLabels( $labels )
-				->incrementBy( $output->getTimeProfile( 'cpu' ) );
+				->incrementBy( $output->getTimeProfile( 'cpu' ) ?? 0 );
 		}
 
-		if ( !( $options & self::OPT_NO_UPDATE_CACHE ) && $output->isCacheable() ) {
-			if ( $useCache === self::CACHE_PRIMARY ) {
-				$primaryCache = $this->getPrimaryCache( $parserOptions );
-				$primaryCache->save( $output, $page, $parserOptions );
-			} elseif ( $useCache === self::CACHE_SECONDARY ) {
-				$secondaryCache = $this->getSecondaryCache( $parserOptions );
-				$secondaryCache->save( $output, $revision, $parserOptions );
-			}
+		$res = Status::newGood( $output );
+		if ( $preStatus ) {
+			$res->merge( $preStatus );
 		}
 
-		if ( $options & self::OPT_LINKS_UPDATE ) {
+		if ( $output && $res->isGood() ) {
+			// do not cache the result if the parsercache result wasn't good (e.g. stale)
+			$this->saveToCache( $parserOptions, $output, $page, $revision, $options );
+		}
+
+		if ( $output && $options[ self::OPT_LINKS_UPDATE ] && !$parserOptions->getPostproc() ) {
 			$this->wikiPageFactory->newFromTitle( $page )
 				->triggerOpportunisticLinksUpdate( $output );
 		}
 
-		return Status::newGood( $output );
+		return $res;
 	}
 
-	/**
-	 * @param PageRecord $page
-	 * @param RevisionRecord|null $revision
-	 * @param int $options
-	 *
-	 * @return Status|null
-	 */
 	private function checkPreconditions(
 		PageRecord $page,
 		?RevisionRecord $revision = null,
-		int $options = 0
+		array $options = []
 	): ?Status {
 		if ( !$page->exists() ) {
 			return Status::newFatal( 'nopagetext' );
 		}
 
-		if ( !( $options & self::OPT_NO_UPDATE_CACHE ) && $revision && !$revision->getId() ) {
+		if ( !$options[ self::OPT_NO_UPDATE_CACHE ] && $revision && !$revision->getId() ) {
 			throw new InvalidArgumentException(
 				'The revision does not have a known ID. Use OPT_NO_CACHE.'
 			);
@@ -520,7 +686,7 @@ class ParserOutputAccess {
 			);
 		}
 
-		if ( $revision && !( $options & self::OPT_NO_AUDIENCE_CHECK ) ) {
+		if ( $revision && !$options[ self::OPT_NO_AUDIENCE_CHECK ] ) {
 			// NOTE: If per-user checks are desired, the caller should perform them and
 			//       then set OPT_NO_AUDIENCE_CHECK if they passed.
 			if ( !$revision->audienceCan( RevisionRecord::DELETED_TEXT, RevisionRecord::FOR_PUBLIC ) ) {
@@ -528,7 +694,7 @@ class ParserOutputAccess {
 					'missing-revision-permission',
 					$revision->getId(),
 					$revision->getTimestamp(),
-					$this->titleFormatter->getPrefixedDBkey( $page )
+					$this->titleFormatter->getPrefixedURL( $page )
 				);
 			}
 		}
@@ -536,28 +702,40 @@ class ParserOutputAccess {
 		return null;
 	}
 
-	/**
-	 * @param PageRecord $page
-	 * @param ParserOptions $parserOptions
-	 * @param RevisionRecord $revision
-	 * @param int $options
-	 *
-	 * @return PoolCounterWork
-	 */
-	protected function newPoolWorkArticleView(
+	protected function newPoolWork(
 		PageRecord $page,
 		ParserOptions $parserOptions,
 		RevisionRecord $revision,
-		int $options
+		array $options
 	): PoolCounterWork {
+		$profile = $options[ self::OPT_POOL_COUNTER ];
+		// Once we're in a pool counter, don't spawn another poolcounter job
+		$options[self::OPT_POOL_COUNTER] = false;
+		// Default behavior (no caching)
+		$callbacks = [
+			'doWork' => fn () => $this->renderRevision(
+				$page,
+				$parserOptions,
+				$revision,
+				$options
+			),
+			// uncached
+			'doCachedWork' => static fn () => false,
+			// no fallback
+			'fallback' => static fn ( $fast ) => false,
+			'error' => static fn ( $status ) => $status,
+		];
+
 		$useCache = $this->shouldUseCache( $page, $revision );
+
+		$this->statsFactory->getCounter( 'parseroutputaccess_render_total' )
+			->setLabel( 'pool', 'articleview' )
+			->setLabel( 'cache', $useCache )
+			->setLabel( 'postproc', $parserOptions->getPostproc() ? 'true' : 'false' )
+			->increment();
 
 		switch ( $useCache ) {
 			case self::CACHE_PRIMARY:
-				$this->statsFactory->getCounter( 'parseroutputaccess_poolwork' )
-					->setLabel( 'cache', self::CACHE_PRIMARY )
-					->copyToStatsdAt( 'ParserOutputAccess.PoolWork.Current' )
-					->increment();
 				$primaryCache = $this->getPrimaryCache( $parserOptions );
 				$parserCacheMetadata = $primaryCache->getMetadata( $page );
 				$cacheKey = $primaryCache->makeParserOutputKey( $page, $parserOptions,
@@ -566,78 +744,227 @@ class ParserOutputAccess {
 
 				$workKey = $cacheKey . ':revid:' . $revision->getId();
 
-				return new PoolWorkArticleViewCurrent(
-					$workKey,
-					$page,
-					$revision,
-					$parserOptions,
-					$this->revisionRenderer,
-					$primaryCache,
-					$this->lbFactory,
-					$this->chronologyProtector,
-					$this->loggerSpi,
-					$this->wikiPageFactory,
-					!( $options & self::OPT_NO_UPDATE_CACHE ),
-					(bool)( $options & self::OPT_LINKS_UPDATE )
-				);
+				$callbacks['doCachedWork'] =
+					static function () use ( $primaryCache, $page, $parserOptions ) {
+						// The process we waited for saved new output. Don't let the
+						// metadata we read before waiting hide it.
+						$primaryCache->clearProcessCache( $page );
+						$parserOutput = $primaryCache->get( $page, $parserOptions );
+						return $parserOutput ? Status::newGood( $parserOutput ) : false;
+					};
+
+				$callbacks['fallback'] =
+					function ( $fast ) use ( $page, $parserOptions, $workKey, $options ) {
+						if ( $options[ self::OPT_POOL_COUNTER_FALLBACK ] ) {
+							return $this->getFallbackOutputForLatest(
+								$page, $parserOptions, $workKey, $fast
+							);
+						} else {
+							return false;
+						}
+					};
+
+				break;
 
 			case self::CACHE_SECONDARY:
-				$this->statsFactory->getCounter( 'parseroutputaccess_poolwork' )
-					->setLabel( 'cache', self::CACHE_SECONDARY )
-					->copyToStatsdAt( 'ParserOutputAccess.PoolWork.Old' )
-					->increment();
 				$secondaryCache = $this->getSecondaryCache( $parserOptions );
 				$workKey = $secondaryCache->makeParserOutputKey( $revision, $parserOptions );
-				return new PoolWorkArticleViewOld(
-					$workKey,
-					$secondaryCache,
-					$revision,
-					$parserOptions,
-					$this->revisionRenderer,
-					$this->loggerSpi
-				);
+
+				$callbacks['doCachedWork'] =
+					static function () use ( $secondaryCache, $revision, $parserOptions ) {
+						$parserOutput = $secondaryCache->get( $revision, $parserOptions );
+
+						return $parserOutput ? Status::newGood( $parserOutput ) : false;
+					};
+
+				break;
 
 			default:
-				$this->statsFactory->getCounter( 'parseroutputaccess_poolwork' )
-					->setLabel( 'cache', self::CACHE_NONE )
-					->copyToStatsdAt( 'ParserOutputAccess.PoolWork.Uncached' )
-					->increment();
 				$secondaryCache = $this->getSecondaryCache( $parserOptions );
 				$workKey = $secondaryCache->makeParserOutputKeyOptionalRevId( $revision, $parserOptions );
-				return new PoolWorkArticleView(
-					$workKey,
-					$revision,
-					$parserOptions,
-					$this->revisionRenderer,
-					$this->loggerSpi
-				);
 		}
 
-		// unreachable
+		$pool = $this->poolCounterFactory->create( $profile, $workKey );
+		return new PoolCounterWorkViaCallback(
+			$pool,
+			$workKey,
+			$callbacks
+		);
 	}
 
-	private function getPrimaryCache( ParserOptions $pOpts ): ParserCache {
-		if ( $pOpts->getUseParsoid() ) {
-			return $this->parserCacheFactory->getParserCache(
-				self::PARSOID_PCACHE_NAME
-			);
-		}
-
-		return $this->parserCacheFactory->getParserCache(
-			ParserCacheFactory::DEFAULT_NAME
+	/** @internal */
+	public function getPrimaryCache( ParserOptions $pOpts ): ParserCache {
+		$split = $this->config->get(
+			MainConfigNames::SplitParsoidParserCache
 		);
+		$name = $split && $pOpts->getUseParsoid() ? self::PARSOID_PCACHE_NAME : ParserCacheFactory::DEFAULT_NAME;
+		if ( $pOpts->getPostproc() ) {
+			$name = self::POSTPROC_CACHE_PREFIX . $name;
+		}
+		return $this->parserCacheFactory->getParserCache( $name );
 	}
 
 	private function getSecondaryCache( ParserOptions $pOpts ): RevisionOutputCache {
-		if ( $pOpts->getUseParsoid() ) {
-			return $this->parserCacheFactory->getRevisionOutputCache(
-				self::PARSOID_RCACHE_NAME
-			);
+		$split = $this->config->get(
+			MainConfigNames::SplitParsoidParserCache
+		);
+		$name = $split && $pOpts->getUseParsoid() ? self::PARSOID_RCACHE_NAME : ParserCacheFactory::DEFAULT_RCACHE_NAME;
+		if ( $pOpts->getPostproc() ) {
+			$name = self::POSTPROC_CACHE_PREFIX . $name;
 		}
+		return $this->parserCacheFactory->getRevisionOutputCache( $name );
+	}
 
-		return $this->parserCacheFactory->getRevisionOutputCache(
-			ParserCacheFactory::DEFAULT_RCACHE_NAME
+	private function startOperationSpan(
+		string $opName,
+		PageRecord $page,
+		?RevisionRecord $revision = null
+	): SpanInterface {
+		$span = $this->tracer->createSpan( "ParserOutputAccess::$opName" );
+		if ( $span->getContext()->isSampled() ) {
+			$span->setAttributes( [
+				'org.wikimedia.parser.page' => $page->__toString(),
+				'org.wikimedia.parser.page.id' => $page->getId(),
+				'org.wikimedia.parser.page.wiki' => $page->getWikiId(),
+			] );
+			if ( $revision ) {
+				$span->setAttributes( [
+					'org.wikimedia.parser.revision.id' => $revision->getId(),
+					'org.wikimedia.parser.revision.parent_id' => $revision->getParentId(),
+				] );
+			}
+		}
+		return $span->start()->activate();
+	}
+
+	/**
+	 * Clear the local cache
+	 * @since 1.45
+	 */
+	public function clearLocalCache() {
+		$this->localCache->clear();
+	}
+
+	/** @internal */
+	public function saveToCache(
+		ParserOptions $parserOptions, ParserOutput $output, PageRecord $page,
+		RevisionRecord $revision, array $options, ?string $cacheTime = null
+	): void {
+		$options = self::normalizeOptions( $options );
+		$useCache = $this->shouldUseCache( $page, $revision );
+		if ( !$options[ self::OPT_NO_UPDATE_CACHE ] && $output->isCacheable() ) {
+			if ( $useCache === self::CACHE_PRIMARY ) {
+				$primaryCache = $this->getPrimaryCache( $parserOptions );
+				$primaryCache->save( $output, $page, $parserOptions, $cacheTime, $revision->getId() );
+				// Don't let a local cache entry for this revision shadow the output just saved
+				$this->localCache->clear( $primaryCache->makeParserOutputKey( $page, $parserOptions ) );
+			} elseif ( $useCache === self::CACHE_SECONDARY ) {
+				$secondaryCache = $this->getSecondaryCache( $parserOptions );
+				$secondaryCache->save( $output, $revision, $parserOptions, $cacheTime );
+			}
+		}
+	}
+
+	/**
+	 * Postprocess the given ParserOutput.
+	 * @internal
+	 */
+	public function postprocess(
+		ParserOutput $output, ParserOptions $parserOptions,
+		PageRecord $page, ?RevisionRecord $revision = null
+	): ParserOutput {
+		$useCache = $this->shouldUseCache( $page, $revision );
+		return self::postprocessInPipeline(
+			$this->outputTransformPipeline, $output, $parserOptions, $page,
+			fn ( $used ) => match ( $useCache ) {
+				self::CACHE_NONE => null,
+				self::CACHE_PRIMARY =>
+					$this->getPrimaryCache( $parserOptions )
+						 ->makeParserOutputKey( $page, $parserOptions, $used ),
+				self::CACHE_SECONDARY =>
+					$this->getSecondaryCache( $parserOptions )
+						// @phan-suppress-next-line PhanTypeMismatchArgumentNullable $revision is non-null here
+						->makeParserOutputKey( $revision, $parserOptions, $used ),
+			}
 		);
 	}
 
+	/**
+	 * Postprocess the given ParserOutput in the given pipeline.
+	 *
+	 * If debugging information is requested in the parser options,
+	 * $getCache will be used to obtain an appropriate ParserCache
+	 * in order to include the cache key in the debugging output.
+	 *
+	 * @param OutputTransformPipeline $outputTransformPipeline
+	 * @param ParserOutput $output
+	 * @param ParserOptions $parserOptions
+	 * @param PageRecord $page
+	 * @param callable(array):(string|null) $getCacheKey a function to return
+	 *   the cache key used, given an array of used parser options; null
+	 *   indicates that the postprocessed output will not be cached
+	 * @return ParserOutput a new ParserOutput
+	 */
+	public static function postprocessInPipeline(
+		OutputTransformPipeline $outputTransformPipeline,
+		ParserOutput $output, ParserOptions $parserOptions, PageRecord $page,
+		callable $getCacheKey
+	): ParserOutput {
+		// Kludgey workaround: extract $textOptions from the $parserOptions
+		$textOptions = [];
+		// Don't add these to the used options set of $output because we
+		// don't want to mutate that, and the actual return value ParserOutput
+		// doesn't yet exist.
+		$parserOptions->registerWatcher( null );
+		foreach ( ParserOptions::$postprocOptions as $key ) {
+			$textOptions[$key] = $parserOptions->getOption( $key );
+		}
+		$textOptions = [
+			'allowClone' => true,
+		] + $textOptions;
+
+		$output = $outputTransformPipeline->run( $output, $parserOptions, $textOptions );
+		// Ensure this ParserOptions is watching the resulting ParserOutput,
+		// now that it exists.
+		$parserOptions->registerWatcher( $output->recordOption( ... ) );
+		// Ensure "postproc" is in the set of used options
+		// (Probably not necessary, but it doesn't hurt to be safe.)
+		$parserOptions->getPostproc();
+		// Ensure all postprocOptions are in the set of used options
+		// (Since we can't detect accesses via $textOptions)
+		foreach ( ParserOptions::$postprocOptions as $key ) {
+			$parserOptions->getOption( $key );
+		}
+		// Add a cache message if debug info is requested (this used to
+		// be part of $textOptions)
+		$keyForDebugInfo = $parserOptions->getOption( 'includeDebugInfo' ) ?
+			$getCacheKey( $output->getUsedOptions() ) : null;
+		if ( $keyForDebugInfo !== null ) {
+			# Note that we can't make the key before postprocessing because
+			# the set of used options may vary during postprocessing; similarly
+			# we can't use ParserOutput::addCacheMsg() because the
+			# RenderDebugInfo stage has already run by the time we get here.
+			# So add the debug info "the hard way", but consistent with how
+			# RenderDebugInfo does it.
+			$timestamp = MWTimestamp::now();
+			$msg = "Post-processing cache key $keyForDebugInfo, generated at $timestamp";
+			// Sanitize for comment. Note '‐' in the replacement is U+2010,
+			// which looks much like the problematic '-'.
+			$msg = str_replace( [ '-', '>' ], [ '‐', '&gt;' ], $msg );
+			$output->setContentHolderText(
+				$output->getContentHolderText() . "<!--\n$msg\n-->"
+			);
+		}
+		return $output;
+	}
+
+	private function shouldCheckCache( ParserOptions $parserOptions, array $options ): bool {
+		if ( $options[ self::OPT_NO_CHECK_CACHE ] ) {
+			return false;
+		}
+		if ( $parserOptions->getPostproc() ) {
+			return !$options[ self::OPT_NO_POSTPROC_CACHE ];
+		}
+		return true;
+	}
 }

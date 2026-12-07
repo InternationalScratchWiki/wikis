@@ -1,28 +1,17 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Language;
 
-use MediaWiki\Linker\LinkTarget;
+use MediaWiki\Page\PageIdentity;
 use MediaWiki\Page\PageReference;
 use MediaWiki\Title\Title;
+use Wikimedia\Parsoid\Core\LinkTarget;
+use Wikimedia\Parsoid\DOM\Document;
+use Wikimedia\Parsoid\DOM\DocumentFragment;
 
 /**
  * The shared interface for all language converters.
@@ -61,6 +50,14 @@ interface ILanguageConverter {
 	public function getConvRuleTitle();
 
 	/**
+	 * Get the title produced by the conversion rule, as a DocumentFragment
+	 * owned by $ownerDocument.
+	 *
+	 * @return ?DocumentFragment The converted title text
+	 */
+	public function getConvRuleTitleFragment( Document $ownerDocument ): ?DocumentFragment;
+
+	/**
 	 * Get preferred language variant.
 	 *
 	 * @return string The preferred language code
@@ -80,10 +77,12 @@ interface ILanguageConverter {
 	 * which does a strict test.
 	 *
 	 * @param string|null $variant The variant to validate
+	 * @param bool $fallbackToDefault If true, returns a valid default variant
+	 *   instead of `null`
 	 * @return string|null Returns an equivalent valid variant code if possible,
 	 *   null otherwise
 	 */
-	public function validateVariant( $variant = null );
+	public function validateVariant( $variant = null, bool $fallbackToDefault = false );
 
 	/**
 	 * Get the variant specified in the URL
@@ -129,10 +128,11 @@ interface ILanguageConverter {
 	 *
 	 * @since 1.39
 	 * @param LinkTarget|PageReference $title
+	 * @param ?string $variant The preferred variant
 	 * @return string[] Three elements: converted namespace text, converted namespace separator,
 	 *   and the converted main part of the title
 	 */
-	public function convertSplitTitle( $title );
+	public function convertSplitTitle( $title, ?string $variant = null );
 
 	/**
 	 * Automatically convert a LinkTarget or PageReference to a readable string in the
@@ -241,9 +241,9 @@ interface ILanguageConverter {
 	 * Refresh the cache of conversion tables when
 	 * MediaWiki:Conversiontable* is updated.
 	 *
-	 * @param LinkTarget $linkTarget The LinkTarget of the page being updated
+	 * @param PageIdentity $page The page being updated
 	 */
-	public function updateConversionTable( LinkTarget $linkTarget );
+	public function updateConversionTable( PageIdentity $page );
 
 	/**
 	 * Check if this is a language with variants

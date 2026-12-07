@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -24,6 +10,9 @@ use MediaWiki\Status\Status;
 use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
+use Wikimedia\Telemetry\NoopTracer;
+use Wikimedia\Telemetry\SpanInterface;
+use Wikimedia\Telemetry\TracerInterface;
 
 /**
  * Semaphore semantics to restrict how many workers may concurrently perform a task.
@@ -67,6 +56,7 @@ abstract class PoolCounter implements LoggerAwareInterface {
 
 	/** @var string All workers with the same key share the lock */
 	protected $key;
+	protected string $type;
 	/** @var int Maximum number of workers working on tasks with the same key simultaneously */
 	protected $workers;
 	/**
@@ -81,6 +71,8 @@ abstract class PoolCounter implements LoggerAwareInterface {
 	/** @var int Maximum time in seconds to wait for the lock */
 	protected $timeout;
 	protected LoggerInterface $logger;
+	protected TracerInterface $tracer;
+	protected ?SpanInterface $heldLockSpan = null;
 
 	/**
 	 * @var bool Whether the key is a "might wait" key
@@ -110,11 +102,13 @@ abstract class PoolCounter implements LoggerAwareInterface {
 		}
 		$this->fastStale = $conf['fastStale'] ?? false;
 		$this->logger = new NullLogger();
+		$this->tracer = new NoopTracer();
 
 		if ( $this->slots ) {
 			$key = $this->hashKeyIntoSlots( $type, $key, $this->slots );
 		}
 
+		$this->type = $type;
 		$this->key = $key;
 		$this->isMightWaitKey = !preg_match( '/^nowait:/', $this->key );
 	}
@@ -124,6 +118,13 @@ abstract class PoolCounter implements LoggerAwareInterface {
 	 */
 	public function getKey() {
 		return $this->key;
+	}
+
+	/**
+	 * @return string
+	 */
+	public function getType() {
+		return $this->type;
 	}
 
 	/**
@@ -172,7 +173,7 @@ abstract class PoolCounter implements LoggerAwareInterface {
 				 */
 				return Status::newFatal(
 					'poolcounter-usage-error',
-					'You may only aquire a single non-nowait lock.'
+					'You may only acquire a single non-nowait lock.'
 				);
 			}
 		} elseif ( $this->timeout !== 0 ) {
@@ -189,7 +190,14 @@ abstract class PoolCounter implements LoggerAwareInterface {
 	 * @since 1.25
 	 */
 	final protected function onAcquire() {
-		self::$acquiredMightWaitKey |= $this->isMightWaitKey;
+		self::$acquiredMightWaitKey |= (int)$this->isMightWaitKey;
+		$this->heldLockSpan = $this->tracer->createSpan( "PoolCounterLocked::{$this->type}" )->start();
+		$this->heldLockSpan->activate();
+		if ( $this->heldLockSpan->getContext()->isSampled() ) {
+			$this->heldLockSpan->setAttributes( [
+				'org.wikimedia.poolcounter.key' => $this->key,
+			] );
+		}
 	}
 
 	/**
@@ -197,7 +205,12 @@ abstract class PoolCounter implements LoggerAwareInterface {
 	 * @since 1.25
 	 */
 	final protected function onRelease() {
+		// @phan-suppress-next-line PhanTypeInvalidRightOperandOfBitwiseOp
 		self::$acquiredMightWaitKey &= !$this->isMightWaitKey;
+		if ( $this->heldLockSpan ) {
+			$this->heldLockSpan->end();
+			$this->heldLockSpan = null;
+		}
 	}
 
 	/**
@@ -213,7 +226,7 @@ abstract class PoolCounter implements LoggerAwareInterface {
 	 * @return string Slot key with the type and slot number
 	 */
 	protected function hashKeyIntoSlots( $type, $key, $slots ) {
-		return $type . ':' . ( hexdec( substr( sha1( $key ), 0, 4 ) ) % $slots );
+		return $type . ':' . ( (int)hexdec( substr( sha1( $key ), 0, 4 ) ) % $slots );
 	}
 
 	/**
@@ -231,8 +244,17 @@ abstract class PoolCounter implements LoggerAwareInterface {
 	 * @param LoggerInterface $logger
 	 * @return void
 	 */
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
+	}
+
+	/**
+	 * @since 1.45
+	 * @param TracerInterface $tracer
+	 * @return void
+	 */
+	public function setTracer( TracerInterface $tracer ) {
+		$this->tracer = $tracer;
 	}
 
 	/**

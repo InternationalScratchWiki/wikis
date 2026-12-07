@@ -1,6 +1,6 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Parser\Hook;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -13,8 +13,7 @@ interface ParserLimitReportFormatHook {
 	/**
 	 * This hook is called for each row in the parser limit report that
 	 * needs formatting. If nothing handles this hook, the default is to use "$key" to
-	 * get the label, and "$key-value" or "$key-value-text"/"$key-value-html" to
-	 * format the value.
+	 * get the label, and "$key-value" to format the value.
 	 *
 	 * @since 1.35
 	 *
@@ -30,3 +29,6 @@ interface ParserLimitReportFormatHook {
 		$localize
 	);
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ParserLimitReportFormatHook::class, 'MediaWiki\\Hook\\ParserLimitReportFormatHook' );

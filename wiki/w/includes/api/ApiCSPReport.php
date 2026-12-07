@@ -2,21 +2,7 @@
 /**
  * Copyright © 2015 Brian Wolff
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -44,15 +30,11 @@ class ApiCSPReport extends ApiBase {
 	 */
 	private const MAX_POST_SIZE = 8192;
 
-	private UrlUtils $urlUtils;
-
 	public function __construct(
 		ApiMain $main,
 		string $action,
-		UrlUtils $urlUtils
 	) {
 		parent::__construct( $main, $action );
-		$this->urlUtils = $urlUtils;
 	}
 
 	/**
@@ -68,25 +50,33 @@ class ApiCSPReport extends ApiBase {
 		$report = $this->getReport();
 		$flags = $this->getFlags( $report, $userAgent );
 
-		$warningText = $this->generateLogLine( $flags, $report );
-		$this->logReport( $flags, $warningText, [
-			// XXX Is it ok to put untrusted data into log??
-			'csp-report' => $report,
-			'method' => __METHOD__,
-			'user_id' => $this->getUser()->getId() ?: 'logged-out',
-			'user-agent' => $userAgent,
-			'source' => $this->getParameter( 'source' ),
-		] );
+		$this->logReport(
+			'[{flags}] Received CSP report: <{blockedOrigin}> blocked from being loaded on <{documentUri}>:{line}',
+			[
+				'flags' => implode( ', ', $flags ),
+				'blockedOrigin' => isset( $report['blocked-uri'] ) ?
+					$this->originFromUrl( $report['blocked-uri'] ) : 'n/a',
+				'documentUri' => $report['document-uri'] ?? 'n/a',
+				'line' => $report['line-number'] ?? '',
+				// XXX Is it ok to put untrusted data into log??
+				'csp-report' => $report,
+				'method' => __METHOD__,
+				'user_id' => $this->getUser()->getId() ?: 'logged-out',
+				'user-agent' => $userAgent,
+				'source' => $this->getParameter( 'source' ),
+			],
+			$flags
+		);
 		$this->getResult()->addValue( null, $this->getModuleName(), 'success' );
 	}
 
 	/**
 	 * Log CSP report, with a different severity depending on $flags
-	 * @param array $flags Flags for this report
 	 * @param string $logLine text of log entry
 	 * @param array $context logging context
+	 * @param array $flags Flags for this report
 	 */
-	private function logReport( $flags, $logLine, $context ) {
+	private function logReport( $logLine, $context, $flags ) {
 		if ( in_array( 'false-positive', $flags ) ) {
 			// These reports probably don't matter much
 			$this->log->debug( $logLine, $context );
@@ -148,14 +138,8 @@ class ApiCSPReport extends ApiBase {
 			return true;
 		}
 
-		$bits = $this->urlUtils->parse( $url );
-		if ( !$bits ) {
-			return false;
-		}
+		$serverUrl = $this->originFromUrl( $url );
 
-		unset( $bits['user'], $bits['pass'], $bits['query'], $bits['fragment'] );
-		$bits['path'] = '';
-		$serverUrl = UrlUtils::assemble( $bits );
 		if ( isset( $patterns[$serverUrl] ) ) {
 			// The origin of the url matches a pattern,
 			// e.g. "https://example.org" matches "https://example.org/foo/b?a#r"
@@ -217,38 +201,29 @@ class ApiCSPReport extends ApiBase {
 	}
 
 	/**
-	 * Get text of log line.
+	 * Extract the origin (scheme and host) from a URL.
 	 *
-	 * @param array $flags of additional markers for this report
-	 * @param array $report the csp report
-	 * @return string Text to put in log
-	 */
-	private function generateLogLine( $flags, $report ) {
-		$flagText = '';
-		if ( $flags ) {
-			$flagText = '[' . implode( ', ', $flags ) . ']';
-		}
-
-		$blockedOrigin = isset( $report['blocked-uri'] )
-			? $this->originFromUrl( $report['blocked-uri'] )
-			: 'n/a';
-		$page = $report['document-uri'] ?? 'n/a';
-		$line = isset( $report['line-number'] )
-			? ':' . $report['line-number']
-			: '';
-		return $flagText .
-			' Received CSP report: <' . $blockedOrigin . '>' .
-			' blocked from being loaded on <' . $page . '>' . $line;
-	}
-
-	/**
+	 * Uses parse_url() instead of UrlUtils->parse() to handle URLs with protocols
+	 * not in $wgUrlProtocols (e.g., chrome-extension://). This is safe because
+	 * we only use the result for logging CSP reports.
+	 *
 	 * @param string $url
-	 * @return string
+	 * @return string Origin URL, or the original URL if parsing fails
 	 */
 	private function originFromUrl( $url ) {
-		$bits = $this->urlUtils->parse( $url ) ?? [];
+		$bits = parse_url( $url );
+
+		if ( !$bits || !isset( $bits['scheme'] ) ) {
+			return $url;
+		}
+
 		unset( $bits['user'], $bits['pass'], $bits['query'], $bits['fragment'] );
 		$bits['path'] = '';
+
+		if ( !isset( $bits['delimiter'] ) ) {
+			$bits['delimiter'] = '://';
+		}
+
 		// e.g. "https://example.org" from "https://example.org/foo/b?a#r"
 		return UrlUtils::assemble( $bits );
 	}
@@ -258,9 +233,8 @@ class ApiCSPReport extends ApiBase {
 	 *
 	 * @param string $code error code
 	 * @param string $method method that made error
-	 * @throws ApiUsageException Always
 	 */
-	private function error( $code, $method ) {
+	private function error( $code, $method ): never {
 		$this->log->info( 'Error reading CSP report: ' . $code, [
 			'method' => $method,
 			'user-agent' => $this->getRequest()->getHeader( 'user-agent' )
@@ -271,6 +245,7 @@ class ApiCSPReport extends ApiBase {
 		);
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'reportonly' => [
@@ -285,6 +260,7 @@ class ApiCSPReport extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function mustBePosted() {
 		return true;
 	}

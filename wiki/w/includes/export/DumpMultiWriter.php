@@ -5,35 +5,23 @@
  * Copyright © 2003, 2005, 2006 Brooke Vibber <bvibber@wikimedia.org>
  * https://www.mediawiki.org/
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\Export;
 
 /**
  * @ingroup Dump
  */
 class DumpMultiWriter {
-	/** @var array */
+	/** @var (DumpOutput|DumpFilter)[] */
 	private $sinks;
 	/** @var int */
 	private $count;
 
 	/**
-	 * @param array $sinks
+	 * @param (DumpOutput|DumpFilter)[] $sinks
 	 */
 	public function __construct( $sinks ) {
 		$this->sinks = $sinks;
@@ -59,7 +47,7 @@ class DumpMultiWriter {
 	}
 
 	/**
-	 * @param stdClass $page
+	 * @param \stdClass $page
 	 * @param string $string
 	 */
 	public function writeOpenPage( $page, $string ) {
@@ -78,7 +66,7 @@ class DumpMultiWriter {
 	}
 
 	/**
-	 * @param stdClass $rev
+	 * @param \stdClass $rev
 	 * @param string $string
 	 */
 	public function writeRevision( $rev, $string ) {
@@ -115,3 +103,6 @@ class DumpMultiWriter {
 		return $filenames;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( DumpMultiWriter::class, 'DumpMultiWriter' );

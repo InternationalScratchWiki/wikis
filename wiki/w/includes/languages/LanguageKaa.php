@@ -1,22 +1,10 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\Languages;
 
 use MediaWiki\Language\Language;
 use MediaWiki\MainConfigNames;
@@ -45,27 +33,30 @@ class LanguageKaa extends Language {
 	}
 
 	/**
-	 * Fixes an issue with ucfirst for transforming 'i' to 'İ'
+	 * Fixes an issue with ucfirst for transforming 'ı' to 'Í'
 	 *
 	 * @inheritDoc
 	 */
 	public function ucfirst( $str ) {
-		if ( substr( $str, 0, 1 ) === 'i' ) {
-			return 'İ' . substr( $str, 1 );
+		if ( str_starts_with( $str, 'ı' ) ) {
+			return 'Í' . mb_substr( $str, 1 );
 		}
 		return parent::ucfirst( $str );
 	}
 
 	/**
-	 * Fixes an issue with lcfirst for transforming 'I' to 'ı'
+	 * Fixes an issue with lcfirst for transforming 'Í' to 'ı'
 	 *
 	 * @inheritDoc
 	 */
 	public function lcfirst( $str ) {
-		if ( substr( $str, 0, 1 ) === 'I' ) {
-			return 'ı' . substr( $str, 1 );
+		if ( str_starts_with( $str, 'Í' ) ) {
+			return 'ı' . mb_substr( $str, 1 );
 		}
 		return parent::lcfirst( $str );
 	}
 
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( LanguageKaa::class, 'LanguageKaa' );

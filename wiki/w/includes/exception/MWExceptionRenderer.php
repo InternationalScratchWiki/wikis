@@ -1,31 +1,25 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Exception;
+
+use Exception;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\Html\Html;
+use MediaWiki\Language\LocalisationCache;
 use MediaWiki\Language\RawMessage;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
+use MediaWiki\Request\ContentSecurityPolicy;
 use MediaWiki\Request\WebRequest;
-use Wikimedia\AtEase;
+use Throwable;
+use Wikimedia\Http\HttpHeader;
+use Wikimedia\Http\HttpStatus;
+use Wikimedia\Message\MessageParam;
 use Wikimedia\Message\MessageSpecifier;
 use Wikimedia\Rdbms\DBConnectionError;
 use Wikimedia\Rdbms\DBExpectedError;
@@ -74,7 +68,7 @@ class MWExceptionRenderer {
 	 */
 	public static function output( Throwable $e, $mode, ?Throwable $eNew = null ) {
 		$showExceptionDetails = self::shouldShowExceptionDetails();
-		if ( $e instanceof RequestTimeoutException && headers_sent() ) {
+		if ( $e instanceof RequestTimeoutException && HttpHeader::headersSent() ) {
 			// Excimer's flag check happens on function return, so, a timeout
 			// can be thrown after exiting, say, `doPostOutputShutdown`, where
 			// headers are sent.  In which case, it's probably fine not to
@@ -89,9 +83,8 @@ class MWExceptionRenderer {
 			// The client should not be blocked on "post-send" updates. If apache decides that
 			// a response should be gzipped, it will wait for PHP to finish since it cannot gzip
 			// anything until it has the full response (even with "Transfer-Encoding: chunked").
-			AtEase\AtEase::suppressWarnings();
-			apache_setenv( 'no-gzip', '1' );
-			AtEase\AtEase::restoreWarnings();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			@apache_setenv( 'no-gzip', '1' );
 		}
 
 		if ( defined( 'MW_API' ) ) {
@@ -113,6 +106,7 @@ class MWExceptionRenderer {
 		} else {
 			ob_start();
 			self::statusHeader( 500 );
+			self::cspHeader();
 			self::header( 'Content-Type: text/html; charset=UTF-8' );
 			if ( $eNew ) {
 				$message = "MediaWiki internal error.\n\n";
@@ -138,6 +132,7 @@ class MWExceptionRenderer {
 				$message = MWExceptionHandler::getPublicLogMessage( $e );
 			}
 			print nl2br( htmlspecialchars( $message ) ) . "\n";
+			print '<meta name="color-scheme" content="light dark">';
 			self::header( "Content-Length: " . ob_get_length() );
 			ob_end_flush();
 		}
@@ -155,29 +150,31 @@ class MWExceptionRenderer {
 			}
 		}
 
+		$context = RequestContext::getMain();
+
 		// Don't even bother with OutputPage if there's no Title context set,
 		// (e.g. we're in RL code on load.php) - the Skin system (and probably
 		// most of MediaWiki) won't work.
 		return (
 			!empty( $GLOBALS['wgFullyInitialised'] ) &&
 			!empty( $GLOBALS['wgOut'] ) &&
-			RequestContext::getMain()->getTitle() &&
 			!defined( 'MEDIAWIKI_INSTALL' ) &&
 			// Don't send a skinned HTTP 500 page to API clients.
 			!defined( 'MW_API' ) &&
-			!defined( 'MW_REST_API' )
+			!defined( 'MW_REST_API' ) &&
+			$context->getTitle() &&
+			!$context->getOutput()->isDisabled()
 		);
 	}
 
 	/**
 	 * Output the throwable report using HTML
-	 *
-	 * @param Throwable $e
 	 */
 	private static function reportHTML( Throwable $e ) {
 		if ( self::useOutputPage( $e ) ) {
 			$out = RequestContext::getMain()->getOutput();
 			$out->prepareErrorPage();
+			$out->addModuleStyles( 'mediawiki.codex.messagebox.styles' );
 			$out->setPageTitleMsg( self::getExceptionTitle( $e ) );
 
 			// Show any custom GUI message before the details
@@ -189,6 +186,7 @@ class MWExceptionRenderer {
 			// Content-Type is set by OutputPage::output
 			$out->output();
 		} else {
+			self::cspHeader();
 			self::header( 'Content-Type: text/html; charset=UTF-8' );
 			$pageTitle = self::msg( 'internalerror', 'Internal error' );
 			echo "<!DOCTYPE html>\n" .
@@ -245,7 +243,9 @@ class MWExceptionRenderer {
 	 * @param string $key Message name
 	 * @param string $fallback Default message if the message cache can't be
 	 *                  called by the exception
-	 * @param mixed ...$params To pass to wfMessage()
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param MessageParam|MessageSpecifier|string|int|float|list<MessageParam|MessageSpecifier|string|int|float> ...$params
+	 *   See Message::params()
 	 * @return string Message with arguments replaced
 	 */
 	public static function msg( $key, $fallback, ...$params ) {
@@ -261,14 +261,16 @@ class MWExceptionRenderer {
 	 * @param string $key Message name
 	 * @param string $fallback Default message if the message cache can't be
 	 *                  called by the exception
-	 * @param mixed ...$params To pass to wfMessage()
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param MessageParam|MessageSpecifier|string|int|float|list<MessageParam|MessageSpecifier|string|int|float> ...$params
+	 *   See Message::params()
 	 * @return Message|RawMessage
 	 */
 	private static function msgObj( string $key, string $fallback, ...$params ): Message {
 		// NOTE: Keep logic in sync with MWException::msg.
 		try {
 			$res = wfMessage( $key, ...$params );
-		} catch ( Exception $e ) {
+		} catch ( Exception ) {
 			// Fallback to static message text and generic sitename.
 			// Avoid live config as this must work before Setup/MediaWikiServices finish.
 			$res = new RawMessage( $fallback, $params );
@@ -340,7 +342,7 @@ class MWExceptionRenderer {
 				return null;
 			}
 			$text = $msg->text();
-		} catch ( Exception $e2 ) {
+		} catch ( Exception ) {
 			return null;
 		}
 		return $text;
@@ -357,8 +359,8 @@ class MWExceptionRenderer {
 	 * @param string $header
 	 */
 	private static function header( $header ) {
-		if ( !headers_sent() ) {
-			header( $header );
+		if ( !HttpHeader::headersSent() ) {
+			HttpHeader::send( $header );
 		}
 	}
 
@@ -366,7 +368,7 @@ class MWExceptionRenderer {
 	 * @param int $code
 	 */
 	private static function statusHeader( $code ) {
-		if ( !headers_sent() ) {
+		if ( !HttpHeader::headersSent() ) {
 			HttpStatus::header( $code );
 		}
 	}
@@ -389,9 +391,6 @@ class MWExceptionRenderer {
 		}
 	}
 
-	/**
-	 * @param Throwable $e
-	 */
 	private static function reportOutageHTML( Throwable $e ) {
 		$mainConfig = MediaWikiServices::getInstance()->getMainConfig();
 		$showExceptionDetails = $mainConfig->get( MainConfigNames::ShowExceptionDetails );
@@ -432,7 +431,17 @@ class MWExceptionRenderer {
 		}
 
 		$html .= '</body></html>';
+		self::cspHeader();
 		self::header( 'Content-Type: text/html; charset=UTF-8' );
 		echo $html;
 	}
+
+	private static function cspHeader(): void {
+		if ( !HttpHeader::headersSent() ) {
+			ContentSecurityPolicy::sendRestrictiveHeader();
+		}
+	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( MWExceptionRenderer::class, 'MWExceptionRenderer' );

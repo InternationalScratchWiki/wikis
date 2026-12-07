@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Import\Hook;
 
-use WikiImporter;
+use MediaWiki\Import\WikiImporter;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -24,3 +24,6 @@ interface ImportHandleContentXMLTagHook {
 	 */
 	public function onImportHandleContentXMLTag( $reader, $contentInfo );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ImportHandleContentXMLTagHook::class, 'MediaWiki\\Hook\\ImportHandleContentXMLTagHook' );

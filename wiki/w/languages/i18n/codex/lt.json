@@ -7,6 +7,7 @@
 	"cdx-dialog-close-button-label": "Uždaryti",
 	"cdx-label-optional-flag": "(nebūtina)",
 	"cdx-message-dismiss-button-label": "Uždaryti",
+	"cdx-popover-close-button-label": "Uždaryti",
 	"cdx-search-input-search-button-label": "Ieškoti",
 	"cdx-table-select-all-label": "Pasirinkti visas eilutes",
 	"cdx-table-select-row-label": "Pasirinkti $1 eilutę iš $2",
@@ -23,5 +24,6 @@
 	"cdx-table-pagination-status-message-indeterminate-long": "Rodomi rezultatai $1–$2 iš daugelio",
 	"cdx-table-pagination-status-message-indeterminate-short": "$1–$2 iš daugelio",
 	"cdx-table-pagination-status-message-indeterminate-final": "{{PLURAL:$1|Rodoma paskutinis $1 rezultatas|Rodomi paskutiniai $1 rezultatai|Rodoma paskutinis $1 rezultatų}}",
-	"cdx-table-pagination-status-message-pending": "Įkeliami rezultatai..."
+	"cdx-table-pagination-status-message-pending": "Įkeliami rezultatai...",
+	"cdx-table-no-data-message": "Nėra duomenų."
 }

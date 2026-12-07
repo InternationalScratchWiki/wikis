@@ -13,22 +13,19 @@ use Wikimedia\ParamValidator\ParamValidator;
  */
 class ApiValidatePassword extends ApiBase {
 
-	private AuthManager $authManager;
-	private UserFactory $userFactory;
-
 	public function __construct(
 		ApiMain $mainModule,
 		string $moduleName,
-		AuthManager $authManager,
-		UserFactory $userFactory
+		private readonly AuthManager $authManager,
+		private readonly UserFactory $userFactory,
 	) {
 		parent::__construct( $mainModule, $moduleName );
-		$this->authManager = $authManager;
-		$this->userFactory = $userFactory;
 	}
 
 	public function execute() {
 		$params = $this->extractRequestParams();
+
+		$this->logFeatureUsage( 'action=validatepassword' );
 
 		$this->requirePostedParameters( [ 'password' ] );
 
@@ -71,10 +68,12 @@ class ApiValidatePassword extends ApiBase {
 		$this->getResult()->addValue( null, $this->getModuleName(), $r );
 	}
 
+	/** @inheritDoc */
 	public function mustBePosted() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'password' => [
@@ -90,6 +89,7 @@ class ApiValidatePassword extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=validatepassword&password=foobar'
@@ -99,6 +99,7 @@ class ApiValidatePassword extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Validatepassword';
 	}

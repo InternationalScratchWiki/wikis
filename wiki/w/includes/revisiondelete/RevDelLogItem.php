@@ -1,31 +1,26 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup RevisionDelete
  */
 
+namespace MediaWiki\RevisionDelete;
+
 use MediaWiki\Api\ApiResult;
+use MediaWiki\ChangeTags\ChangeTagsFormatter;
 use MediaWiki\CommentStore\CommentStore;
 use MediaWiki\Html\Html;
+use MediaWiki\Logging\DatabaseLogEntry;
+use MediaWiki\Logging\LogEventsList;
+use MediaWiki\Logging\LogFormatter;
+use MediaWiki\Logging\LogFormatterFactory;
+use MediaWiki\Logging\LogPage;
+use MediaWiki\RecentChanges\RecentChange;
 use MediaWiki\RevisionList\RevisionListBase;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
-use MediaWiki\Xml\Xml;
+use stdClass;
 use Wikimedia\Rdbms\IConnectionProvider;
 
 /**
@@ -33,65 +28,68 @@ use Wikimedia\Rdbms\IConnectionProvider;
  */
 class RevDelLogItem extends RevDelItem {
 
-	/** @var CommentStore */
-	private $commentStore;
-	private IConnectionProvider $dbProvider;
-	private LogFormatterFactory $logFormatterFactory;
-
 	/**
 	 * @param RevisionListBase $list
 	 * @param stdClass $row DB result row
 	 * @param CommentStore $commentStore
 	 * @param IConnectionProvider $dbProvider
 	 * @param LogFormatterFactory $logFormatterFactory
+	 * @param ChangeTagsFormatter $changeTagsFormatter
 	 */
 	public function __construct(
 		RevisionListBase $list,
 		$row,
-		CommentStore $commentStore,
-		IConnectionProvider $dbProvider,
-		LogFormatterFactory $logFormatterFactory
+		private readonly CommentStore $commentStore,
+		private readonly IConnectionProvider $dbProvider,
+		private readonly LogFormatterFactory $logFormatterFactory,
+		private readonly ChangeTagsFormatter $changeTagsFormatter,
 	) {
 		parent::__construct( $list, $row );
-		$this->commentStore = $commentStore;
-		$this->dbProvider = $dbProvider;
-		$this->logFormatterFactory = $logFormatterFactory;
 	}
 
+	/** @inheritDoc */
 	public function getIdField() {
 		return 'log_id';
 	}
 
+	/** @inheritDoc */
 	public function getTimestampField() {
 		return 'log_timestamp';
 	}
 
+	/** @inheritDoc */
 	public function getAuthorIdField() {
 		return 'log_user';
 	}
 
+	/** @inheritDoc */
 	public function getAuthorNameField() {
 		return 'log_user_text';
 	}
 
+	/** @inheritDoc */
 	public function getAuthorActorField() {
 		return 'log_actor';
 	}
 
+	/** @inheritDoc */
 	public function canView() {
 		return LogEventsList::userCan(
 			$this->row, LogPage::DELETED_RESTRICTED, $this->list->getAuthority()
 		);
 	}
 
+	/** @inheritDoc */
 	public function canViewContent() {
 		return true; // none
 	}
 
-	public function getBits() {
+	/** @inheritDoc */
+	public function getBits(): int {
 		return (int)$this->row->log_deleted;
 	}
 
+	/** @inheritDoc */
 	public function setBits( $bits ) {
 		$dbw = $this->dbProvider->getPrimaryDatabase();
 
@@ -124,6 +122,7 @@ class RevDelLogItem extends RevDelItem {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function getHTML() {
 		$date = htmlspecialchars( $this->list->getLanguage()->userTimeAndDate(
 			$this->row->log_timestamp, $this->list->getUser() ) );
@@ -149,17 +148,18 @@ class RevDelLogItem extends RevDelItem {
 		$content = "$loglink $date $action $comment";
 		$attribs = [];
 		if ( $this->row->ts_tags ) {
-			[ $tagSummary, $classes ] = ChangeTags::formatSummaryRow(
+			[ $tagSummary, $classes ] = $this->changeTagsFormatter->formatTagsAsSummaryList(
 				$this->row->ts_tags,
-				'revisiondelete',
-				$this->list->getContext()
+				$this->list->getContext(),
+				$this->list->getAuthority()
 			);
 			$content .= " $tagSummary";
-			$attribs['class'] = implode( ' ', $classes );
+			$attribs['class'] = $classes;
 		}
-		return Xml::tags( 'li', $attribs, $content );
+		return Html::rawElement( 'li', $attribs, $content );
 	}
 
+	/** @inheritDoc */
 	public function getApiData( ApiResult $result ) {
 		$logEntry = DatabaseLogEntry::newFromRow( $this->row );
 		$user = $this->list->getAuthority();
@@ -190,3 +190,6 @@ class RevDelLogItem extends RevDelItem {
 		return $ret;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( RevDelLogItem::class, 'RevDelLogItem' );

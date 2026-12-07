@@ -1,26 +1,7 @@
 <?php
 /**
- * Content handler for wiki text pages.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
- * @since 1.21
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Content
  */
 
 namespace MediaWiki\Content;
@@ -28,56 +9,43 @@ namespace MediaWiki\Content;
 use MediaWiki\Content\Renderer\ContentParseParams;
 use MediaWiki\Content\Transform\PreloadTransformParams;
 use MediaWiki\Content\Transform\PreSaveTransformParams;
-use MediaWiki\Languages\LanguageNameUtils;
+use MediaWiki\Language\LanguageNameUtils;
 use MediaWiki\Linker\LinkRenderer;
 use MediaWiki\Logger\LoggerFactory;
+use MediaWiki\Page\WikiPage;
 use MediaWiki\Parser\MagicWordFactory;
 use MediaWiki\Parser\ParserFactory;
 use MediaWiki\Parser\ParserOutput;
 use MediaWiki\Parser\ParserOutputFlags;
 use MediaWiki\Parser\Parsoid\ParsoidParserFactory;
 use MediaWiki\Revision\RevisionRecord;
+use MediaWiki\Search\SearchEngine;
+use MediaWiki\Search\SearchIndexField;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleFactory;
-use SearchEngine;
-use SearchIndexField;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
 use Wikimedia\UUID\GlobalIdGenerator;
-use WikiPage;
 
 /**
  * Content handler for wiki text pages.
  *
+ * @since 1.21
  * @ingroup Content
  */
 class WikitextContentHandler extends TextContentHandler {
 
-	private TitleFactory $titleFactory;
-	private ParserFactory $parserFactory;
-	private GlobalIdGenerator $globalIdGenerator;
-	private LanguageNameUtils $languageNameUtils;
-	private LinkRenderer $linkRenderer;
-	private MagicWordFactory $magicWordFactory;
-	private ParsoidParserFactory $parsoidParserFactory;
-
 	public function __construct(
 		string $modelId,
-		TitleFactory $titleFactory,
-		ParserFactory $parserFactory,
-		GlobalIdGenerator $globalIdGenerator,
-		LanguageNameUtils $languageNameUtils,
-		LinkRenderer $linkRenderer,
-		MagicWordFactory $magicWordFactory,
-		ParsoidParserFactory $parsoidParserFactory
+		private readonly TitleFactory $titleFactory,
+		private readonly ParserFactory $parserFactory,
+		private readonly GlobalIdGenerator $globalIdGenerator,
+		private readonly LanguageNameUtils $languageNameUtils,
+		private readonly LinkRenderer $linkRenderer,
+		private readonly MagicWordFactory $magicWordFactory,
+		private ParsoidParserFactory $parsoidParserFactory,
 	) {
 		// $modelId should always be CONTENT_MODEL_WIKITEXT
 		parent::__construct( $modelId, [ CONTENT_FORMAT_WIKITEXT ] );
-		$this->titleFactory = $titleFactory;
-		$this->parserFactory = $parserFactory;
-		$this->globalIdGenerator = $globalIdGenerator;
-		$this->languageNameUtils = $languageNameUtils;
-		$this->linkRenderer = $linkRenderer;
-		$this->magicWordFactory = $magicWordFactory;
-		$this->parsoidParserFactory = $parsoidParserFactory;
 	}
 
 	/**
@@ -182,6 +150,7 @@ class WikitextContentHandler extends TextContentHandler {
 		);
 	}
 
+	/** @inheritDoc */
 	public function getFieldsForSearchIndex( SearchEngine $engine ) {
 		$fields = parent::getFieldsForSearchIndex( $engine );
 
@@ -202,6 +171,7 @@ class WikitextContentHandler extends TextContentHandler {
 		return array_merge( $fields, $this->getFileHandler()->getFieldsForSearchIndex( $engine ) );
 	}
 
+	/** @inheritDoc */
 	public function getDataForSearchIndex(
 		WikiPage $page,
 		ParserOutput $parserOutput,
@@ -302,9 +272,15 @@ class WikitextContentHandler extends TextContentHandler {
 	 *
 	 * @since 1.41 (used to be a method on WikitextContent since 1.23)
 	 *
+	 * @param WikitextContent $content
+	 * @param bool $allowInvalidTarget Whether to return the target even if it is invalid
+	 *
 	 * @return array List of two elements: LinkTarget|null and WikitextContent object.
 	 */
-	public function extractRedirectTargetAndText( WikitextContent $content ): array {
+	public function extractRedirectTargetAndText(
+		WikitextContent $content,
+		bool $allowInvalidTarget = false
+	): array {
 		$redir = $this->magicWordFactory->get( 'redirect' );
 		$text = ltrim( $content->getText() );
 
@@ -319,7 +295,7 @@ class WikitextContentHandler extends TextContentHandler {
 		if ( preg_match( '!^\s*:?\s*\[{2}(.*?)(?:\|.*?)?\]{2}\s*!', $text, $m ) ) {
 			// Strip preceding colon used to "escape" categories, etc.
 			// and URL-decode links
-			if ( strpos( $m[1], '%' ) !== false ) {
+			if ( str_contains( $m[1], '%' ) ) {
 				// Match behavior of inline link parsing here;
 				$m[1] = rawurldecode( ltrim( $m[1], ':' ) );
 			}
@@ -327,8 +303,9 @@ class WikitextContentHandler extends TextContentHandler {
 			// TODO: Move isValidRedirectTarget() out Title, so we can use a TitleValue here.
 			$title = $this->titleFactory->newFromText( $m[1] );
 
-			// If the title is a redirect to bad special pages or is invalid, return null
-			if ( !$title instanceof Title || !$title->isValidRedirectTarget() ) {
+			// If the title is a redirect to bad special pages
+			// or is invalid and $allowInvalidTarget is false, return null
+			if ( !$title instanceof Title || ( !$allowInvalidTarget && !$title->isValidRedirectTarget() ) ) {
 				return [ null, $content ];
 			}
 
@@ -357,6 +334,7 @@ class WikitextContentHandler extends TextContentHandler {
 		'@phan-var WikitextContent $content';
 		$title = $this->titleFactory->newFromPageReference( $cpoParams->getPage() );
 		$parserOptions = $cpoParams->getParserOptions();
+		$revision = $cpoParams->getRevision();
 		$revId = $cpoParams->getRevId();
 
 		[ $redir, $contentWithoutRedirect ] = $this->extractRedirectTargetAndText( $content );
@@ -378,11 +356,11 @@ class WikitextContentHandler extends TextContentHandler {
 			$extraArgs = [];
 		}
 
-		$time = -microtime( true );
+		$parseStart = ConvertibleTimestamp::hrtime();
 
 		$parserOutput = $parser
-			->parse( $text, $title, $parserOptions, true, true, $revId, ...$extraArgs );
-		$time += microtime( true );
+			->parse( $text, $title, $parserOptions, true, true, $revision ?? $revId, ...$extraArgs );
+		$time = ( ConvertibleTimestamp::hrtime() - $parseStart ) / 1e9;
 
 		// Timing hack
 		if ( $time > 3 ) {
@@ -410,12 +388,15 @@ class WikitextContentHandler extends TextContentHandler {
 			if ( $cpoParams->getGenerateHtml() ) {
 				$parserOutput->setRedirectHeader(
 					$this->linkRenderer->makeRedirectHeader(
-						$title->getPageLanguage(), $redir, false
+						$title->getPageLanguage(), $redir, false,
+						// Add link tag only if we're not using parsoid,
+						// since Parsoid adds one itself.
+						!$parserOptions->getUseParsoid()
 					)
 				);
 				$parserOutput->addModuleStyles( [ 'mediawiki.action.view.redirectPage' ] );
 			} else {
-				$parserOutput->setRawText( null );
+				$parserOutput->setContentHolderText( null );
 			}
 		}
 

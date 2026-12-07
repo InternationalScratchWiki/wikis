@@ -2,21 +2,7 @@
 /**
  * Copyright © 2012 Szymon Świerkosz beau@adres.pl
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -24,9 +10,11 @@ namespace MediaWiki\Api;
 
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\Logger\LoggerFactory;
+use MediaWiki\MainConfigNames;
 use MediaWiki\Message\Message;
 use MediaWiki\Preferences\DefaultPreferencesFactory;
 use MediaWiki\Preferences\PreferencesFactory;
+use MediaWiki\User\Options\UserOptionsLookup;
 use MediaWiki\User\Options\UserOptionsManager;
 use MediaWiki\User\User;
 use Wikimedia\ParamValidator\ParamValidator;
@@ -38,11 +26,8 @@ use Wikimedia\ParamValidator\ParamValidator;
  * @ingroup API
  */
 abstract class ApiOptionsBase extends ApiBase {
-	/** @var User User account to modify */
-	private $userForUpdates;
-
-	private UserOptionsManager $userOptionsManager;
-	private PreferencesFactory $preferencesFactory;
+	/** @var User|null User account to modify */
+	private ?User $userFromPrimary = null;
 
 	/** @var mixed[][]|null */
 	private $preferences;
@@ -52,27 +37,24 @@ abstract class ApiOptionsBase extends ApiBase {
 
 	/** @var string[]|null */
 	private $prefsKinds;
-
-	/** @var array */
-	private $params;
+	private int $userJsLimit;
 
 	public function __construct(
 		ApiMain $main,
 		string $action,
-		UserOptionsManager $userOptionsManager,
-		PreferencesFactory $preferencesFactory
+		private readonly UserOptionsManager $userOptionsManager,
+		private readonly PreferencesFactory $preferencesFactory,
 	) {
 		parent::__construct( $main, $action );
-		$this->userOptionsManager = $userOptionsManager;
-		$this->preferencesFactory = $preferencesFactory;
+		$this->userJsLimit = $this->getConfig()->get( MainConfigNames::UserJsPrefLimit );
 	}
 
 	/**
 	 * Changes preferences of the current user.
 	 */
 	public function execute() {
-		$user = $this->getUserForUpdatesOrNull();
-		if ( !$user || !$user->isNamed() ) {
+		$user = $this->getUser();
+		if ( !$user->isNamed() ) {
 			$this->dieWithError(
 				[ 'apierror-mustbeloggedin', $this->msg( 'action-editmyoptions' ) ], 'notloggedin'
 			);
@@ -203,7 +185,7 @@ abstract class ApiOptionsBase extends ApiBase {
 					$field = $this->getHtmlForm()->getField( $key );
 					$validation = $field->validate(
 						$value,
-						$this->userOptionsManager->getOptions( $this->getUserForUpdates() )
+						$this->userOptionsManager->getOptions( $this->getUser() )
 					);
 				}
 				break;
@@ -220,6 +202,11 @@ abstract class ApiOptionsBase extends ApiBase {
 					$validation = $this->msg( 'apiwarn-validationfailed-keytoolong', Message::numParam( 255 ) );
 				} elseif ( preg_match( '/[^a-zA-Z0-9_-]/', $key ) !== 0 ) {
 					$validation = $this->msg( 'apiwarn-validationfailed-badchars' );
+				} elseif ( $this->countUserJsOptions() >= $this->userJsLimit ) {
+					$validation = $this->msg(
+						'apiwarn-validationfailed-toomanyuserjs',
+						Message::numParam( $this->userJsLimit )
+					);
 				} else {
 					$validation = true;
 				}
@@ -232,7 +219,7 @@ abstract class ApiOptionsBase extends ApiBase {
 						'OptionValue' => substr( $value ?? '', 0, 255 ),
 						'OptionSize' => strlen( $value ?? '' ),
 						'OptionValidation' => $validation,
-						'UserId' => $this->getUserForUpdates()->getId(),
+						'UserId' => $this->getUser()->getId(),
 						'RequestIP' => $this->getRequest()->getIP(),
 						'RequestUA' => $this->getRequest()->getHeader( 'User-Agent' )
 					]
@@ -257,28 +244,38 @@ abstract class ApiOptionsBase extends ApiBase {
 		return $validation;
 	}
 
-	/**
-	 * Load the user from the primary to reduce CAS errors on double post (T95839)
-	 * Will throw if the user is anonymous.
-	 *
-	 * @return User
-	 */
-	protected function getUserForUpdates(): User {
-		// @phan-suppress-next-line PhanTypeMismatchReturnNullable
-		return $this->getUserForUpdatesOrNull();
+	private function countUserJsOptions(): int {
+		$options = $this->userOptionsManager->getOptions(
+			$this->getUser(),
+			UserOptionsLookup::EXCLUDE_DEFAULTS
+		);
+		$userJsCount = 0;
+		foreach ( $options as $prefName => $value ) {
+			if ( str_starts_with( $prefName, 'userjs-' ) ) {
+				$userJsCount += 1;
+			}
+		}
+		return $userJsCount;
 	}
 
 	/**
-	 * Get the user for updates, or null if the user is anonymous
-	 *
-	 * @return User|null
+	 * Load the user from the primary to reduce CAS errors on double post (T95839)
+	 * Will throw if the user is anonymous.
 	 */
-	protected function getUserForUpdatesOrNull(): ?User {
-		if ( !$this->userForUpdates ) {
-			$this->userForUpdates = $this->getUser()->getInstanceForUpdate();
+	protected function getUserFromPrimary(): User {
+		// @phan-suppress-next-line PhanTypeMismatchReturnNullable
+		return $this->getUserFromPrimaryOrNull();
+	}
+
+	/**
+	 * Get the user from the primary, or null if the user is anonymous
+	 */
+	protected function getUserFromPrimaryOrNull(): ?User {
+		if ( !$this->userFromPrimary ) {
+			$this->userFromPrimary = $this->getUser()->getInstanceFromPrimary();
 		}
 
-		return $this->userForUpdates;
+		return $this->userFromPrimary;
 	}
 
 	/**
@@ -288,7 +285,7 @@ abstract class ApiOptionsBase extends ApiBase {
 	protected function getPreferences() {
 		if ( !$this->preferences ) {
 			$this->preferences = $this->preferencesFactory->getFormDescriptor(
-				$this->getUserForUpdates(),
+				$this->getUser(),
 				$this->getContext()
 			);
 		}
@@ -306,7 +303,7 @@ abstract class ApiOptionsBase extends ApiBase {
 	/**
 	 * Reset preferences of the specified kinds
 	 *
-	 * @param string[] $kinds One or more types returned by UserOptionsManager::listOptionKinds() or 'all'
+	 * @param string[] $kinds One or more types returned by PreferencesFactory::listResetKinds() or 'all'
 	 */
 	abstract protected function resetPreferences( array $kinds );
 
@@ -323,14 +320,17 @@ abstract class ApiOptionsBase extends ApiBase {
 	 */
 	abstract protected function commitChanges();
 
+	/** @inheritDoc */
 	public function mustBePosted() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isWriteMode() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		$optionKinds = $this->preferencesFactory->listResetKinds();
 		$optionKinds[] = 'all';
@@ -354,6 +354,7 @@ abstract class ApiOptionsBase extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function needsToken() {
 		return 'csrf';
 	}

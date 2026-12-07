@@ -2,29 +2,14 @@
 /**
  * Functions to be used with PHP's output buffer.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Output;
 
 use MediaWiki\Logger\LoggerFactory;
-use MediaWiki\MainConfigNames;
-use MediaWiki\MediaWikiServices;
+use Wikimedia\Http\HttpHeader;
 
 /**
  * @since 1.31
@@ -41,8 +26,12 @@ class OutputHandler {
 	 * @return string
 	 */
 	public static function handle( $s, $phase ) {
-		$config = MediaWikiServices::getInstance()->getMainConfig();
-		$disableOutputCompression = $config->get( MainConfigNames::DisableOutputCompression );
+		// NOTE: Use global instead of MediaWikiServices::getMainConfig which is unsafe
+		// during Setup.php before reaching MediaWikiServices::allowGlobalInstance.
+		// For example, when serving ExtensionDependencyError after loading an extension
+		// with a missing dependency.
+		global $wgDisableOutputCompression;
+
 		// Don't send headers if output is being discarded (T278579)
 		if ( ( $phase & PHP_OUTPUT_HANDLER_CLEAN ) === PHP_OUTPUT_HANDLER_CLEAN ) {
 			$logger = LoggerFactory::getInstance( 'output' );
@@ -71,7 +60,7 @@ class OutputHandler {
 			// Compression is not disabled by the application entry point
 			!defined( 'MW_NO_OUTPUT_COMPRESSION' ) &&
 			// Compression is not disabled by site configuration
-			!$disableOutputCompression
+			!$wgDisableOutputCompression
 		) {
 			$s = self::handleGzip( $s );
 		}
@@ -134,7 +123,7 @@ class OutputHandler {
 			wfDebug( __METHOD__ . "() skipping compression (gzencode unavailable)" );
 			return $s;
 		}
-		if ( headers_sent() ) {
+		if ( HttpHeader::headersSent() ) {
 			wfDebug( __METHOD__ . "() skipping compression (headers already sent)" );
 			return $s;
 		}
@@ -157,22 +146,13 @@ class OutputHandler {
 
 		if ( wfClientAcceptsGzip() ) {
 			wfDebug( __METHOD__ . "() is compressing output" );
-			header( 'Content-Encoding: gzip' );
+			HttpHeader::send( 'Content-Encoding: gzip' );
 			$s = gzencode( $s, 6 );
 		}
 
 		// Set vary header if it hasn't been set already
-		$headers = headers_list();
-		$foundVary = false;
-		foreach ( $headers as $header ) {
-			$headerName = strtolower( substr( $header, 0, 5 ) );
-			if ( $headerName == 'vary:' ) {
-				$foundVary = true;
-				break;
-			}
-		}
-		if ( !$foundVary ) {
-			header( 'Vary: Accept-Encoding' );
+		if ( !preg_grep( '/^Vary:/i', headers_list() ) ) {
+			HttpHeader::send( 'Vary: Accept-Encoding' );
 		}
 		return $s;
 	}
@@ -193,7 +173,7 @@ class OutputHandler {
 	 * @param int $length
 	 */
 	private static function emitContentLength( $length ) {
-		if ( headers_sent() ) {
+		if ( HttpHeader::headersSent() ) {
 			wfDebug( __METHOD__ . "() headers already sent" );
 			return;
 		}
@@ -202,7 +182,7 @@ class OutputHandler {
 			in_array( http_response_code(), [ 200, 404 ], true ) ||
 			( $_SERVER['SERVER_PROTOCOL'] ?? null ) === 'HTTP/1.0'
 		) {
-			header( "Content-Length: $length" );
+			HttpHeader::send( "Content-Length: $length" );
 		}
 	}
 }

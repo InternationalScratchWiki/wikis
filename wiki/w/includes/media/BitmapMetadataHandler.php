@@ -2,24 +2,12 @@
 /**
  * Extraction of metadata from different bitmap image types.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
+
+namespace MediaWiki\Media;
 
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
@@ -222,8 +210,20 @@ class BitmapMetadataHandler {
 				$meta->addMetadata( $xmpSection, $type );
 			}
 		}
+
+		if ( $array['exif'] ) {
+			// The Exif section is essentially an embedded tiff file,
+			// so just extract it and read it.
+			$tmpFile = MediaWikiServices::getInstance()->
+				getTempFSFileFactory()->
+				newTempFSFile( 'png-exif_', 'tiff' );
+			$exifDataFile = $tmpFile->getPath();
+			file_put_contents( $exifDataFile, $array['exif'] );
+			$byteOrder = self::getTiffByteOrder( $exifDataFile );
+			$meta->getExif( $exifDataFile, $byteOrder );
+		}
+		unset( $array['exif'] );
 		unset( $array['text']['xmp'] );
-		// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset xmp is not alone in text, makes text always set
 		$meta->addMetadata( $array['text'], 'native' );
 		unset( $array['text'] );
 		$array['metadata'] = $meta->getMetadataArray();
@@ -283,7 +283,10 @@ class BitmapMetadataHandler {
 		if ( file_exists( $filename ) ) {
 			$byteOrder = self::getTiffByteOrder( $filename );
 			if ( !$byteOrder ) {
-				throw new InvalidTiffException( "Error determining byte order of $filename" );
+				throw new InvalidTiffException(
+					'Error determining byte order of {filename}',
+					[ 'filename' => $filename ]
+				);
 			}
 			$exif = new Exif( $filename, $byteOrder );
 			$data = $exif->getFilteredData();
@@ -292,10 +295,16 @@ class BitmapMetadataHandler {
 
 				return $data;
 			} else {
-				throw new InvalidTiffException( "Could not extract data from tiff file $filename" );
+				throw new InvalidTiffException(
+					'Could not extract data from tiff file {filename}',
+					[ 'filename' => $filename ]
+				);
 			}
 		} else {
-			throw new InvalidTiffException( "File doesn't exist - $filename" );
+			throw new InvalidTiffException(
+				"File {filename} doesn't exist",
+				[ 'filename' => $filename ]
+			);
 		}
 	}
 
@@ -325,3 +334,6 @@ class BitmapMetadataHandler {
 		}
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( BitmapMetadataHandler::class, 'BitmapMetadataHandler' );

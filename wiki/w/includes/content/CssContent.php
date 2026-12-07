@@ -1,28 +1,7 @@
 <?php
 /**
- * Content object for CSS pages.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
- * @since 1.21
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Content
- *
- * @author Daniel Kinzler
  */
 
 namespace MediaWiki\Content;
@@ -33,7 +12,9 @@ use MediaWiki\Title\Title;
  * Content object for CSS pages.
  *
  * @newable
+ * @since 1.21
  * @ingroup Content
+ * @author Daniel Kinzler
  */
 class CssContent extends TextContent {
 
@@ -73,7 +54,7 @@ class CssContent extends TextContent {
 		}
 		$this->redirectTarget = null;
 		$text = $this->getText();
-		if ( strpos( $text, '/* #REDIRECT */' ) === 0 ) {
+		if ( str_starts_with( $text, '/* #REDIRECT */' ) ) {
 			// Extract the title from the url
 			if ( preg_match( '/title=(.*?)&action=raw/', $text, $matches ) ) {
 				$title = Title::newFromText( urldecode( $matches[1] ) );

@@ -1,23 +1,18 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\JobQueue;
+
+use MediaWiki\JobQueue\Exceptions\JobQueueConnectionError;
+use MediaWiki\JobQueue\Exceptions\JobQueueError;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Profiler\Profiler;
+use stdClass;
+use UnexpectedValueException;
+use Wikimedia\Iterators\MappedIterator;
 use Wikimedia\Rdbms\DBConnectionError;
 use Wikimedia\Rdbms\DBError;
 use Wikimedia\Rdbms\IDatabase;
@@ -26,6 +21,7 @@ use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\RawSQLValue;
 use Wikimedia\Rdbms\SelectQueryBuilder;
 use Wikimedia\Rdbms\ServerInfo;
+use Wikimedia\ScopedCallback;
 
 /**
  * Database-backed job queue storage.
@@ -61,7 +57,6 @@ class JobQueueDB extends JobQueue {
 	 *               If not specified, the primary DB cluster for the wiki will be used.
 	 *               This can be overridden with a custom cluster so that DB handles will
 	 *               be retrieved via LBFactory::getExternalLB() and getConnection().
-	 * @param array $params
 	 */
 	protected function __construct( array $params ) {
 		parent::__construct( $params );
@@ -76,10 +71,12 @@ class JobQueueDB extends JobQueue {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function supportedOrders() {
 		return [ 'random', 'timestamp', 'fifo' ];
 	}
 
+	/** @inheritDoc */
 	protected function optimalOrder() {
 		return 'random';
 	}
@@ -111,7 +108,7 @@ class JobQueueDB extends JobQueue {
 	protected function doGetSize() {
 		$key = $this->getCacheKey( 'size' );
 
-		$size = $this->wanCache->get( $key );
+		$size = $this->localClusterCache->get( $key );
 		if ( is_int( $size ) ) {
 			return $size;
 		}
@@ -125,7 +122,7 @@ class JobQueueDB extends JobQueue {
 		} catch ( DBError $e ) {
 			throw $this->getDBException( $e );
 		}
-		$this->wanCache->set( $key, $size, self::CACHE_TTL_SHORT );
+		$this->localClusterCache->set( $key, $size, self::CACHE_TTL_SHORT );
 
 		return $size;
 	}
@@ -141,7 +138,7 @@ class JobQueueDB extends JobQueue {
 
 		$key = $this->getCacheKey( 'acquiredcount' );
 
-		$count = $this->wanCache->get( $key );
+		$count = $this->localClusterCache->get( $key );
 		if ( is_int( $count ) ) {
 			return $count;
 		}
@@ -158,7 +155,7 @@ class JobQueueDB extends JobQueue {
 		} catch ( DBError $e ) {
 			throw $this->getDBException( $e );
 		}
-		$this->wanCache->set( $key, $count, self::CACHE_TTL_SHORT );
+		$this->localClusterCache->set( $key, $count, self::CACHE_TTL_SHORT );
 
 		return $count;
 	}
@@ -176,7 +173,7 @@ class JobQueueDB extends JobQueue {
 
 		$key = $this->getCacheKey( 'abandonedcount' );
 
-		$count = $this->wanCache->get( $key );
+		$count = $this->localClusterCache->get( $key );
 		if ( is_int( $count ) ) {
 			return $count;
 		}
@@ -197,7 +194,7 @@ class JobQueueDB extends JobQueue {
 			throw $this->getDBException( $e );
 		}
 
-		$this->wanCache->set( $key, $count, self::CACHE_TTL_SHORT );
+		$this->localClusterCache->set( $key, $count, self::CACHE_TTL_SHORT );
 
 		return $count;
 	}
@@ -206,11 +203,15 @@ class JobQueueDB extends JobQueue {
 	 * @see JobQueue::doBatchPush()
 	 * @param IJobSpecification[] $jobs
 	 * @param int $flags
-	 * @throws DBError|Exception
+	 * @throws DBError|\Exception
 	 * @return void
 	 */
 	protected function doBatchPush( array $jobs, $flags ) {
+		// Silence expectations related to getting a primary DB, as we have to get a primary DB to insert the job.
+		$transactionProfiler = Profiler::instance()->getTransactionProfiler();
+		$scope = $transactionProfiler->silenceForScope();
 		$dbw = $this->getPrimaryDB();
+		ScopedCallback::consume( $scope );
 		// In general, there will be two cases here:
 		// a) sqlite; DB connection is probably a regular round-aware handle.
 		// If the connection is busy with a transaction, then defer the job writes
@@ -222,9 +223,7 @@ class JobQueueDB extends JobQueue {
 		// errors that bubble up will rollback the main commit round.
 		$fname = __METHOD__;
 		$dbw->onTransactionPreCommitOrIdle(
-			function ( IDatabase $dbw ) use ( $jobs, $flags, $fname ) {
-				$this->doBatchPushInternal( $dbw, $jobs, $flags, $fname );
-			},
+			fn () => $this->doBatchPushInternal( $dbw, $jobs, $flags, $fname ),
 			$fname
 		);
 	}
@@ -280,6 +279,10 @@ class JobQueueDB extends JobQueue {
 			}
 			// Build the full list of job rows to insert
 			$rows = array_merge( $rowList, array_values( $rowSet ) );
+			// Silence expectations related to inserting to the job table, because we have to perform the inserts to
+			// track the job.
+			$transactionProfiler = Profiler::instance()->getTransactionProfiler();
+			$scope = $transactionProfiler->silenceForScope();
 			// Insert the job rows in chunks to avoid replica DB lag...
 			foreach ( array_chunk( $rows, 50 ) as $rowBatch ) {
 				$dbw->newInsertQueryBuilder()
@@ -287,6 +290,7 @@ class JobQueueDB extends JobQueue {
 					->rows( $rowBatch )
 					->caller( $method )->execute();
 			}
+			ScopedCallback::consume( $scope );
 			$this->incrStats( 'inserts', $this->type, count( $rows ) );
 			$this->incrStats( 'dupe_inserts', $this->type,
 				count( $rowSet ) + count( $rowList ) - count( $rows )
@@ -350,7 +354,7 @@ class JobQueueDB extends JobQueue {
 	protected function claimRandom( $uuid, $rand, $gte ) {
 		$dbw = $this->getPrimaryDB();
 		// Check cache to see if the queue has <= OFFSET items
-		$tinyQueue = $this->wanCache->get( $this->getCacheKey( 'small' ) );
+		$tinyQueue = $this->localClusterCache->get( $this->getCacheKey( 'small' ) );
 
 		$invertedDirection = false; // whether one job_random direction was already scanned
 		// This uses a replication safe method for acquiring jobs. One could use UPDATE+LIMIT
@@ -398,7 +402,7 @@ class JobQueueDB extends JobQueue {
 					->caller( __METHOD__ )->fetchRow();
 				if ( !$row ) {
 					$tinyQueue = true; // we know the queue must have <= MAX_OFFSET rows
-					$this->wanCache->set( $this->getCacheKey( 'small' ), 1, 30 );
+					$this->localClusterCache->set( $this->getCacheKey( 'small' ), 1, 30 );
 					continue; // use job_random
 				}
 			}
@@ -582,13 +586,13 @@ class JobQueueDB extends JobQueue {
 	 */
 	protected function doFlushCaches() {
 		foreach ( [ 'size', 'acquiredcount' ] as $type ) {
-			$this->wanCache->delete( $this->getCacheKey( $type ) );
+			$this->localClusterCache->delete( $this->getCacheKey( $type ) );
 		}
 	}
 
 	/**
 	 * @see JobQueue::getAllQueuedJobs()
-	 * @return Iterator<RunnableJob>
+	 * @return \Iterator<RunnableJob>
 	 */
 	public function getAllQueuedJobs() {
 		return $this->getJobIterator( [ 'job_cmd' => $this->getType(), 'job_token' => '' ] );
@@ -596,7 +600,7 @@ class JobQueueDB extends JobQueue {
 
 	/**
 	 * @see JobQueue::getAllAcquiredJobs()
-	 * @return Iterator<RunnableJob>
+	 * @return \Iterator<RunnableJob>
 	 */
 	public function getAllAcquiredJobs() {
 		$dbr = $this->getReplicaDB();
@@ -605,7 +609,7 @@ class JobQueueDB extends JobQueue {
 
 	/**
 	 * @see JobQueue::getAllAbandonedJobs()
-	 * @return Iterator<RunnableJob>
+	 * @return \Iterator<RunnableJob>
 	 */
 	public function getAllAbandonedJobs() {
 		$dbr = $this->getReplicaDB();
@@ -618,7 +622,7 @@ class JobQueueDB extends JobQueue {
 
 	/**
 	 * @param array $conds Query conditions
-	 * @return Iterator<RunnableJob>
+	 * @return \Iterator<RunnableJob>
 	 */
 	protected function getJobIterator( array $conds ) {
 		$dbr = $this->getReplicaDB();
@@ -629,15 +633,14 @@ class JobQueueDB extends JobQueue {
 		try {
 			return new MappedIterator(
 				$qb->caller( __METHOD__ )->fetchResultSet(),
-				function ( $row ) {
-					return $this->jobFromRow( $row );
-				}
+				$this->jobFromRow( ... )
 			);
 		} catch ( DBError $e ) {
 			throw $this->getDBException( $e );
 		}
 	}
 
+	/** @inheritDoc */
 	public function getCoalesceLocationInternal() {
 		if ( $this->server ) {
 			return null; // not using the LBFactory instance
@@ -648,27 +651,23 @@ class JobQueueDB extends JobQueue {
 			: "LBFactory:{$this->domain}";
 	}
 
+	/** @inheritDoc */
 	protected function doGetSiblingQueuesWithJobs( array $types ) {
 		$dbr = $this->getReplicaDB();
 		// @note: this does not check whether the jobs are claimed or not.
 		// This is useful so JobQueueGroup::pop() also sees queues that only
 		// have stale jobs. This lets recycleAndDeleteStaleJobs() re-enqueue
 		// failed jobs so that they can be popped again for that edge case.
-		$res = $dbr->newSelectQueryBuilder()
+		return $dbr->newSelectQueryBuilder()
 			->select( 'job_cmd' )
 			->distinct()
 			->from( 'job' )
 			->where( [ 'job_cmd' => $types ] )
-			->caller( __METHOD__ )->fetchResultSet();
-
-		$types = [];
-		foreach ( $res as $row ) {
-			$types[] = $row->job_cmd;
-		}
-
-		return $types;
+			->caller( __METHOD__ )
+			->fetchFieldValues();
 	}
 
+	/** @inheritDoc */
 	protected function doGetSiblingQueueSizes( array $types ) {
 		$dbr = $this->getReplicaDB();
 
@@ -708,7 +707,7 @@ class JobQueueDB extends JobQueue {
 				// Get the IDs of jobs that have be claimed but not finished after too long.
 				// These jobs can be recycled into the queue by expiring the claim. Selecting
 				// the IDs first means that the UPDATE can be done by primary key (less deadlocks).
-				$res = $dbw->newSelectQueryBuilder()
+				$ids = $dbw->newSelectQueryBuilder()
 					->select( 'job_id' )
 					->from( 'job' )
 					->where(
@@ -719,13 +718,9 @@ class JobQueueDB extends JobQueue {
 							$dbw->expr( 'job_attempts', '<', $this->maxTries ), // retries left
 						]
 					)
-					->caller( __METHOD__ )->fetchResultSet();
-				$ids = array_map(
-					static function ( $o ) {
-						return $o->job_id;
-					}, iterator_to_array( $res )
-				);
-				if ( count( $ids ) ) {
+					->caller( __METHOD__ )
+					->fetchFieldValues();
+				if ( $ids ) {
 					// Reset job_token for these jobs so that other runners will pick them up.
 					// Set the timestamp to the current time, as it is useful to now that the job
 					// was already tried before (the timestamp becomes the "released" time).
@@ -764,13 +759,8 @@ class JobQueueDB extends JobQueue {
 			}
 			// Get the IDs of jobs that are considered stale and should be removed. Selecting
 			// the IDs first means that the UPDATE can be done by primary key (less deadlocks).
-			$res = $qb->caller( __METHOD__ )->fetchResultSet();
-			$ids = array_map(
-				static function ( $o ) {
-					return $o->job_id;
-				}, iterator_to_array( $res )
-			);
-			if ( count( $ids ) ) {
+			$ids = $qb->caller( __METHOD__ )->fetchFieldValues();
+			if ( $ids ) {
 				$dbw->newDeleteQueryBuilder()
 					->deleteFrom( 'job' )
 					->where( [ 'job_id' => $ids ] )
@@ -802,7 +792,7 @@ class JobQueueDB extends JobQueue {
 			'job_params' => self::makeBlob( $job->getParams() ),
 			// Additional job metadata
 			'job_timestamp' => $db->timestamp(),
-			'job_sha1' => Wikimedia\base_convert(
+			'job_sha1' => \Wikimedia\base_convert(
 				sha1( serialize( $job->getDeduplicationInfo() ) ),
 				16, 36, 31
 			),
@@ -884,8 +874,8 @@ class JobQueueDB extends JobQueue {
 	private function getCacheKey( $property ) {
 		$cluster = is_string( $this->cluster ) ? $this->cluster : 'main';
 
-		return $this->wanCache->makeGlobalKey(
-			'jobqueue',
+		return $this->localClusterCache->makeGlobalKey(
+			'jobqueue-prop',
 			$this->domain,
 			$cluster,
 			$this->type,
@@ -910,7 +900,9 @@ class JobQueueDB extends JobQueue {
 	 * @return RunnableJob
 	 */
 	protected function jobFromRow( $row ) {
-		$params = ( (string)$row->job_params !== '' ) ? unserialize( $row->job_params ) : [];
+		$params = ( (string)$row->job_params !== '' )
+			? unserialize( $row->job_params, [ 'allowed_classes' => false ] )
+			: [];
 		if ( !is_array( $params ) ) { // this shouldn't happen
 			throw new UnexpectedValueException(
 				"Could not unserialize job with ID '{$row->job_id}'." );
@@ -953,3 +945,6 @@ class JobQueueDB extends JobQueue {
 		];
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( JobQueueDB::class, 'JobQueueDB' );

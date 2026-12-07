@@ -1,9 +1,9 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Specials\Hook;
 
 use MediaWiki\Html\FormOptions;
-use MediaWiki\Pager\NewPagesPager;
+use MediaWiki\Specials\Pager\NewPagesPager;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -30,3 +30,6 @@ interface SpecialNewpagesConditionsHook {
 		&$tables, &$fields, &$join_conds
 	);
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( SpecialNewpagesConditionsHook::class, 'MediaWiki\\Hook\\SpecialNewpagesConditionsHook' );

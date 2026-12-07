@@ -1,10 +1,12 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Utils;
 
 use PHPUnit\Framework\MockObject\MockObject;
 use Wikimedia\Bcp47Code\Bcp47CodeValue;
 use Wikimedia\Parsoid\Mocks\MockSiteConfig;
+use Wikimedia\Parsoid\Utils\PHPUtils;
 use Wikimedia\Parsoid\Utils\Title;
 use Wikimedia\Parsoid\Utils\TitleException;
 
@@ -12,6 +14,11 @@ use Wikimedia\Parsoid\Utils\TitleException;
  * @coversDefaultClass \Wikimedia\Parsoid\Utils\Title
  */
 class TitleTest extends \PHPUnit\Framework\TestCase {
+
+	protected function tearDown(): void {
+		PHPUtils::clearDeprecationFilters();
+	}
+
 	private static function newTitle( ...$args ) {
 		// Access non-public constructor
 		$classReflection = new \ReflectionClass( Title::class );
@@ -23,7 +30,6 @@ class TitleTest extends \PHPUnit\Framework\TestCase {
 
 	/**
 	 * @covers ::__construct
-	 * @covers ::getKey
 	 * @covers ::getPrefixedDBKey
 	 * @covers ::getPrefixedText
 	 * @covers ::getFragment
@@ -32,7 +38,7 @@ class TitleTest extends \PHPUnit\Framework\TestCase {
 	 */
 	public function testBasics( $args, $key, $pKey, $pText, $fragment, $ns ) {
 		$title = self::newTitle( '', ...$args );
-		$this->assertSame( $key, $title->getKey() );
+		$this->assertSame( $key, $title->getDBkey() );
 		$this->assertSame( $pKey, $title->getPrefixedDBKey() );
 		$this->assertSame( $pText, $title->getPrefixedText() );
 		$this->assertSame( $fragment, $title->getFragment() ?: null );
@@ -45,7 +51,7 @@ class TitleTest extends \PHPUnit\Framework\TestCase {
 		$this->assertSame( $fragment ?? '', $title->getFragment() );
 	}
 
-	public function provideBasics() {
+	public static function provideBasics() {
 		return [
 			'Basic article' => [ [ 'Basic_page', 0, '' ], 'Basic_page', 'Basic_page', 'Basic page', null, 0 ],
 			'User-namespace page' => [
@@ -94,7 +100,6 @@ class TitleTest extends \PHPUnit\Framework\TestCase {
 	public function testNewFromText( $args, $key, $ns, $fragment, $lang = null, $interwiki = '', $rawKey = null ) {
 		array_splice( $args, 1, 0, [ $this->getMockSiteConfig( $lang ?? 'en' ) ] );
 		$title = Title::newFromText( ...$args );
-		$this->assertSame( $key, $title->getKey() );
 		$this->assertSame( $ns, $title->getNamespace() );
 		$this->assertSame( $fragment, $title->getFragment() ?: null );
 
@@ -105,7 +110,7 @@ class TitleTest extends \PHPUnit\Framework\TestCase {
 		$this->assertSame( $fragment ?? '', $title->getFragment() );
 	}
 
-	public function provideNewFromText() {
+	public static function provideNewFromText() {
 		$x255 = str_repeat( 'X', 255 );
 		$x512 = str_repeat( 'X', 512 );
 		$poo63 = str_repeat( '💩', 63 );
@@ -117,14 +122,14 @@ class TitleTest extends \PHPUnit\Framework\TestCase {
 			'Default NS, overridden to main' => [ [ ':Foo bar', 2 ], 'Foo_bar', 0, null ],
 			'Default NS, overridden to not-main' => [ [ ':File:Foo bar', 2 ], 'Foo_bar', 6, null ],
 			'With fragment' => [ [ 'User:Basic page#frag#ment' ], 'Basic_page', 2, 'frag#ment' ],
-			'Should normalize fragment' => [ [ 'User:Basic page#frag ment' ], 'Basic_page', 2, 'frag_ment' ],
+			'Should normalize fragment' => [ [ 'User:Basic page#frag ment' ], 'Basic_page', 2, 'frag ment' ],
 
 			'Capitalization' => [ [ 'UsEr:foo Bar' ], 'Foo_Bar', 2, null ],
 			'Capitalization, case-sensitive' => [ [ 'foo Bar', 15 ], 'foo_Bar', 15, null ],
 
 			'Trim whitespace' => [ [ ' _ Basic _ page _ ' ], 'Basic_page', 0, null ],
 			'Trim whitespace with namespace and fragment' => [
-				[ ' _ User _ : _ Basic page _ #__ fragment _ ' ], 'Basic_page', 2, '_fragment'
+				[ ' _ User _ : _ Basic page _ #__ fragment _ ' ], 'Basic_page', 2, ' fragment'
 			],
 			'Replace whitespace' => [ [ "Bas\u{200E}ic\u{00A0}page" ], 'Basic_page', 0, null ],
 
@@ -250,7 +255,7 @@ class TitleTest extends \PHPUnit\Framework\TestCase {
 		}
 	}
 
-	public function provideNewFromText_errors() {
+	public static function provideNewFromText_errors() {
 		$x256 = str_repeat( 'X', 256 );
 		$x513 = str_repeat( 'X', 513 );
 		$poo64 = str_repeat( '💩', 64 );

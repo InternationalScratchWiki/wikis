@@ -1,58 +1,48 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use BitmapHandler;
-use ChangeTags;
-use ErrorPageError;
-use ImageGalleryBase;
-use JobQueueGroup;
-use LocalFile;
-use LocalRepo;
-use LogEventsList;
+use MediaWiki\ChangeTags\ChangeTags;
 use MediaWiki\Config\Config;
+use MediaWiki\Content\WikitextContent;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Exception\PermissionsError;
+use MediaWiki\Exception\UserBlockedError;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\File\LocalFile;
+use MediaWiki\FileRepo\LocalRepo;
+use MediaWiki\FileRepo\RepoGroup;
+use MediaWiki\Gallery\ImageGalleryBase;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
+use MediaWiki\JobQueue\JobQueueGroup;
+use MediaWiki\JobQueue\Jobs\UploadFromUrlJob;
 use MediaWiki\Logger\LoggerFactory;
+use MediaWiki\Logging\LogEventsList;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Media\BitmapHandler;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\WikiPageFactory;
 use MediaWiki\Request\FauxRequest;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\SpecialPage\SpecialPage;
+use MediaWiki\Specials\Forms\UploadForm;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
+use MediaWiki\Upload\Exception\UploadStashException;
+use MediaWiki\Upload\UploadBase;
+use MediaWiki\Upload\UploadFromStash;
 use MediaWiki\User\Options\UserOptionsLookup;
 use MediaWiki\User\User;
 use MediaWiki\Watchlist\WatchlistManager;
-use PermissionsError;
 use Psr\Log\LoggerInterface;
-use RepoGroup;
 use UnexpectedValueException;
-use UploadBase;
-use UploadForm;
-use UploadFromStash;
-use UserBlockedError;
-use WikiFilePage;
 
 /**
  * Form for uploading media files.
@@ -62,28 +52,22 @@ use WikiFilePage;
  */
 class SpecialUpload extends SpecialPage {
 
-	private LocalRepo $localRepo;
-	private UserOptionsLookup $userOptionsLookup;
-	private NamespaceInfo $nsInfo;
-	private WatchlistManager $watchlistManager;
-	/** @var bool wether uploads by url should be asynchronous or not */
-	public bool $allowAsync;
-	private JobQueueGroup $jobQueueGroup;
-	private LoggerInterface $log;
+	private readonly LocalRepo $localRepo;
+	private readonly UserOptionsLookup $userOptionsLookup;
+	private readonly NamespaceInfo $nsInfo;
+	private readonly WatchlistManager $watchlistManager;
+	private readonly WikiPageFactory $wikiPageFactory;
+	private readonly JobQueueGroup $jobQueueGroup;
+	private readonly LoggerInterface $log;
 
-	/**
-	 * @param RepoGroup|null $repoGroup
-	 * @param UserOptionsLookup|null $userOptionsLookup
-	 * @param NamespaceInfo|null $nsInfo
-	 * @param WatchlistManager|null $watchlistManager
-	 */
 	public function __construct(
 		?RepoGroup $repoGroup = null,
 		?UserOptionsLookup $userOptionsLookup = null,
 		?NamespaceInfo $nsInfo = null,
-		?WatchlistManager $watchlistManager = null
+		?WatchlistManager $watchlistManager = null,
+		?WikiPageFactory $wikiPageFactory = null
 	) {
-		parent::__construct( 'Upload', 'upload' );
+		parent::__construct( 'Upload' );
 		// This class is extended and therefor fallback to global state - T265300
 		$services = MediaWikiServices::getInstance();
 		$this->jobQueueGroup = $services->getJobQueueGroup();
@@ -92,13 +76,20 @@ class SpecialUpload extends SpecialPage {
 		$this->userOptionsLookup = $userOptionsLookup ?? $services->getUserOptionsLookup();
 		$this->nsInfo = $nsInfo ?? $services->getNamespaceInfo();
 		$this->watchlistManager = $watchlistManager ?? $services->getWatchlistManager();
-		$this->allowAsync = (
-			$this->getConfig()->get( MainConfigNames::EnableAsyncUploads ) &&
-			$this->getConfig()->get( MainConfigNames::EnableAsyncUploadsByURL )
-		);
+		$this->wikiPageFactory = $wikiPageFactory ?? $services->getWikiPageFactory();
 		$this->log = LoggerFactory::getInstance( 'SpecialUpload' );
 	}
 
+	/** @inheritDoc */
+	public function getRestriction(): string {
+		return 'upload';
+	}
+
+	private function addMessageBoxStyling() {
+		$this->getOutput()->addModuleStyles( 'mediawiki.codex.messagebox.styles' );
+	}
+
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
@@ -110,7 +101,7 @@ class SpecialUpload extends SpecialPage {
 	/** @var string */
 	public $mSourceType;
 
-	/** @var string The cache key to use to retreive the status of your async upload */
+	/** @var string The cache key to use to retrieve the status of your async upload */
 	public $mCacheKey;
 
 	/** @var UploadBase */
@@ -206,7 +197,7 @@ class SpecialUpload extends SpecialPage {
 		// If this is an upload from Url and we're allowing async processing,
 		// check for the presence of the cache key parameter, or compute it. Else, it should be empty.
 		if ( $this->isAsyncUpload() ) {
-			$this->mCacheKey = \UploadFromUrl::getCacheKeyFromRequest( $request );
+			$this->mCacheKey = \MediaWiki\Upload\UploadFromUrl::getCacheKeyFromRequest( $request );
 		} else {
 			$this->mCacheKey = '';
 		}
@@ -221,7 +212,9 @@ class SpecialUpload extends SpecialPage {
 	 * @return bool
 	 */
 	protected function isAsyncUpload() {
-		return ( $this->mSourceType === 'url' && $this->allowAsync );
+		return $this->mSourceType === 'url'
+			&& $this->getConfig()->get( MainConfigNames::EnableAsyncUploads )
+			&& $this->getConfig()->get( MainConfigNames::EnableAsyncUploadsByURL );
 	}
 
 	/**
@@ -273,7 +266,12 @@ class SpecialUpload extends SpecialPage {
 		# Check whether we actually want to allow changing stuff
 		$this->checkReadOnly();
 
-		$this->loadRequest();
+		try {
+			$this->loadRequest();
+		} catch ( UploadStashException $e ) {
+			$this->showUploadError( $this->msg( 'upload-stash-error', $e->getMessageObject() )->escaped() );
+			return;
+		}
 
 		# Unsave the temporary file in case this was a cancelled upload
 		if ( $this->mCancelUpload && !$this->unsaveUploadedFile() ) {
@@ -303,7 +301,7 @@ class SpecialUpload extends SpecialPage {
 
 				return;
 			}
-			$this->showUploadForm( $this->getUploadForm() );
+			$this->showUploadForm( $this->getUploadForm( '', $this->mUpload?->getStashFile()?->getFileKey() ) );
 		}
 
 		# Cleanup
@@ -342,7 +340,7 @@ class SpecialUpload extends SpecialPage {
 						$title = Title::makeTitleSafe( NS_FILE, $this->mRequest->getText( 'wpDestFile' ) );
 						if ( $title ) {
 							$this->log->debug( 'Purging page', [ 'title' => $title->getText() ] );
-							$page = new WikiFilePage( $title );
+							$page = $this->wikiPageFactory->newFromTitle( $title );
 							$page->doPurge();
 						}
 						$this->getOutput()->redirect(
@@ -370,6 +368,9 @@ class SpecialUpload extends SpecialPage {
 						break;
 					default:
 						// unknown result, just show a generic error
+						if ( $status->isOK() ) {
+							$status = Status::newFatal( 'upload-progress-unknown' );
+						}
 						$this->showUploadError( $this->getOutput()->parseAsInterface(
 							$status->getWikiText( false, false, $this->getLanguage() ) )
 						);
@@ -382,7 +383,7 @@ class SpecialUpload extends SpecialPage {
 				break;
 			case 'fetching':
 				switch ( $result ) {
-					case 'Success':
+					case 'Poll':
 						// The file is being downloaded from a URL
 						// TODO: show active progress bar saying we're downloading the file
 						$this->showUploadProgress( [ 'active' => true, 'msg' => 'upload-progress-downloading' ] );
@@ -395,6 +396,9 @@ class SpecialUpload extends SpecialPage {
 						break;
 					default:
 						// unknown result, just show a generic error
+						if ( $status->isOK() ) {
+							$status = Status::newFatal( 'upload-progress-unknown' );
+						}
 						$this->showUploadError( $this->getOutput()->parseAsInterface(
 							$status->getWikiText( false, false, $this->getLanguage() ) )
 						);
@@ -409,7 +413,8 @@ class SpecialUpload extends SpecialPage {
 				$statusmsg = $this->getOutput()->parseAsInterface(
 					$status->getWikiText( false, false, $this->getLanguage() )
 				);
-				$message = '<h2>' . $this->msg( 'uploaderror' )->escaped() . '</h2>' . HTML::errorBox( $statusmsg );
+				$message = '<h2>' . $this->msg( 'uploaderror' )->escaped() . '</h2>' . Html::errorBox( $statusmsg );
+				$this->addMessageBoxStyling();
 				$this->showUploadForm( $this->getUploadForm( $message ) );
 				break;
 		}
@@ -435,9 +440,6 @@ class SpecialUpload extends SpecialPage {
 			$destName = $this->mRequest->getText( 'wpDestFile' );
 		}
 
-		// Needed if we have warnings to show
-		$sourceURL = $this->mRequest->getText( 'wpUploadFileURL' );
-
 		$form = new HTMLForm( [
 			'CacheKey' => [
 				'type' => 'hidden',
@@ -451,21 +453,27 @@ class SpecialUpload extends SpecialPage {
 				'type' => 'hidden',
 				'default' => $destName,
 			],
-			'UploadFileURL' => [
-				'type' => 'hidden',
-				'default' => $sourceURL,
-			],
 		], $this->getContext(), 'uploadProgress' );
-		$form->setSubmitText( $this->msg( 'upload-refresh' )->escaped() );
+		$form->setSubmitText( $this->msg( 'upload-refresh' )->text() );
 		// TODO: use codex, add a progress bar
 		//$preHtml = "<cdx-progress-bar aria--label='upload progressbar' $progressBarProperty />";
 		$preHtml = "<div id='upload-progress-message'>$message</div>";
 		$form->addPreHtml( $preHtml );
-		$form->setSubmitCallback(
-			static function ( $formData ) {
-				return true;
-			}
-		);
+		$form->setSubmitCallback( static fn ( $formData ) => true );
+		// Needed if we have warnings to show
+		$form->addHiddenFields( array_diff_key(
+			$this->mRequest->getValues(),
+			[
+				'title' => null,
+				'wpEditToken' => null,
+				'wpCacheKey' => null,
+				'wpSourceType' => null,
+				'wpDestUrl' => null,
+				'wpDestFile' => null,
+				'wpUpload' => null,
+				'wpUploadIgnoreWarning' => null,
+			]
+		) );
 		$form->prepareForm();
 		$this->getOutput()->addHTML( $form->getHTML( false ) );
 	}
@@ -533,7 +541,8 @@ class SpecialUpload extends SpecialPage {
 				'', [ 'lim' => 10,
 					'conds' => [ $this->localRepo->getReplicaDB()->expr( 'log_action', '!=', 'revision' ) ],
 					'showIfEmpty' => false,
-					'msgKey' => [ 'upload-recreate-warning' ] ]
+					'msgKey' => [ 'upload-recreate-warning' ] ],
+				$this->getContext()
 			);
 		}
 		$form->addPreHtml( $delNotice );
@@ -567,9 +576,15 @@ class SpecialUpload extends SpecialPage {
 	 * @param string $message HTML message to be passed to mainUploadForm
 	 */
 	protected function showRecoverableUploadError( $message ) {
-		$stashStatus = $this->mUpload->tryStashFile( $this->getUser() );
-		if ( $stashStatus->isGood() ) {
-			$sessionKey = $stashStatus->getValue()->getFileKey();
+		$stashFile = $this->mUpload->getStashFile();
+		if ( !$stashFile ) {
+			$stashStatus = $this->mUpload->tryStashFile( $this->getUser() );
+			if ( $stashStatus->isGood() ) {
+				$stashFile = $stashStatus->getValue();
+			}
+		}
+		if ( $stashFile ) {
+			$sessionKey = $stashFile->getFileKey();
 			$uploadWarning = 'upload-tryagain';
 		} else {
 			$sessionKey = null;
@@ -578,8 +593,9 @@ class SpecialUpload extends SpecialPage {
 		$message = '<h2>' . $this->msg( 'uploaderror' )->escaped() . '</h2>' .
 			Html::errorBox( $message );
 
+		$this->addMessageBoxStyling();
 		$form = $this->getUploadForm( $message, $sessionKey );
-		$form->setSubmitText( $this->msg( $uploadWarning )->escaped() );
+		$form->setSubmitText( $this->msg( $uploadWarning )->text() );
 		$this->showUploadForm( $form );
 	}
 
@@ -604,9 +620,15 @@ class SpecialUpload extends SpecialPage {
 		}
 
 		if ( $this->mUpload ) {
-			$stashStatus = $this->mUpload->tryStashFile( $this->getUser() );
-			if ( $stashStatus->isGood() ) {
-				$sessionKey = $stashStatus->getValue()->getFileKey();
+			$stashFile = $this->mUpload->getStashFile();
+			if ( !$stashFile ) {
+				$stashStatus = $this->mUpload->tryStashFile( $this->getUser() );
+				if ( $stashStatus->isGood() ) {
+					$stashFile = $stashStatus->getValue();
+				}
+			}
+			if ( $stashFile ) {
+				$sessionKey = $stashFile->getFileKey();
 				$uploadWarning = 'uploadwarning-text';
 			} else {
 				$sessionKey = null;
@@ -704,6 +726,7 @@ class SpecialUpload extends SpecialPage {
 		$message = '<h2>' . $this->msg( 'uploadwarning' )->escaped() . '</h2>' .
 			Html::errorBox( $message );
 		$this->showUploadForm( $this->getUploadForm( $message ) );
+		$this->addMessageBoxStyling();
 	}
 
 	/**
@@ -744,10 +767,13 @@ class SpecialUpload extends SpecialPage {
 
 		// Verify permissions for this title
 		$user = $this->getUser();
-		$permErrors = $this->mUpload->verifyTitlePermissions( $user );
-		if ( $permErrors !== true ) {
-			$code = array_shift( $permErrors[0] );
-			$this->showRecoverableUploadError( $this->msg( $code, $permErrors[0] )->parse() );
+		$status = $this->mUpload->authorizeUpload( $user );
+		if ( !$status->isGood() ) {
+			$this->showRecoverableUploadError(
+				$this->getOutput()->parseAsInterface(
+					Status::wrap( $status )->getWikiText( false, false, $this->getLanguage() )
+				)
+			);
 
 			return false;
 		}
@@ -845,7 +871,7 @@ class SpecialUpload extends SpecialPage {
 	 */
 	protected function processAsyncUpload() {
 		// Ensure the upload we're dealing with is an UploadFromUrl
-		if ( !$this->mUpload instanceof \UploadFromUrl ) {
+		if ( !$this->mUpload instanceof \MediaWiki\Upload\UploadFromUrl ) {
 			$this->showUploadError( $this->msg( 'uploaderror' )->escaped() );
 
 			return;
@@ -864,7 +890,7 @@ class SpecialUpload extends SpecialPage {
 		[ $pageText, $changeTags ] = $pageAndTags;
 
 		// Create a new job to process the upload from url
-		$job = new \UploadFromUrlJob(
+		$job = new UploadFromUrlJob(
 			[
 				'filename' => $this->mUpload->getDesiredDestName(),
 				'url' => $this->mUpload->getUrl(),
@@ -911,43 +937,44 @@ class SpecialUpload extends SpecialPage {
 			$config = MediaWikiServices::getInstance()->getMainConfig();
 		}
 
-		$msg = [];
+		$header = [];
 		$forceUIMsgAsContentMsg = (array)$config->get( MainConfigNames::ForceUIMsgAsContentMsg );
 		/* These messages are transcluded into the actual text of the description page.
 		 * Thus, forcing them as content messages makes the upload to produce an int: template
 		 * instead of hardcoding it there in the uploader language.
 		 */
 		foreach ( [ 'license-header', 'filedesc', 'filestatus', 'filesource' ] as $msgName ) {
-			if ( in_array( $msgName, $forceUIMsgAsContentMsg ) ) {
-				$msg[$msgName] = "{{int:$msgName}}";
+			$msg = wfMessage( $msgName )->inContentLanguage();
+			if ( $msg->isDisabled() ) {
+				$header[$msgName] = '';
 			} else {
-				$msg[$msgName] = wfMessage( $msgName )->inContentLanguage()->text();
+				$headerText = in_array( $msgName, $forceUIMsgAsContentMsg ) ? "{{int:$msgName}}" : $msg->text();
+				$header[$msgName] = WikitextContent::getSectionHeader( $headerText );
 			}
 		}
 
 		$licenseText = '';
 		if ( $license !== '' ) {
-			$licenseText = '== ' . $msg['license-header'] . " ==\n{{" . $license . "}}\n";
+			$licenseText = $header['license-header'] . "{{" . $license . "}}\n";
 		}
 
 		$pageText = $comment . "\n";
-		$headerText = '== ' . $msg['filedesc'] . ' ==';
-		if ( $comment !== '' && !str_contains( $comment, $headerText ) ) {
+		if ( $comment !== '' && !str_contains( $comment, $header['filedesc'] ) ) {
 			// prepend header to page text unless it's already there (or there is no content)
-			$pageText = $headerText . "\n" . $pageText;
+			$pageText = $header['filedesc'] . $pageText;
 		}
 
 		if ( $config->get( MainConfigNames::UseCopyrightUpload ) ) {
-			$pageText .= '== ' . $msg['filestatus'] . " ==\n" . $copyStatus . "\n";
+			$pageText .= $header['filestatus'] . $copyStatus . "\n";
 			$pageText .= $licenseText;
-			$pageText .= '== ' . $msg['filesource'] . " ==\n" . $source;
+			$pageText .= $header['filesource'] . $source;
 		} else {
 			$pageText .= $licenseText;
 		}
 
 		// allow extensions to modify the content
 		( new HookRunner( MediaWikiServices::getInstance()->getHookContainer() ) )
-			->onUploadForm_getInitialPageText( $pageText, $msg, $config );
+			->onUploadForm_getInitialPageText( $pageText, $header, $config );
 
 		return $pageText;
 	}
@@ -1050,17 +1077,6 @@ class SpecialUpload extends SpecialPage {
 				$code = array_shift( $details['details'] );
 				$this->showUploadError( $this->msg( $code, $details['details'] )->parse() );
 				break;
-			case UploadBase::HOOK_ABORTED:
-				if ( is_array( $details['error'] ) ) { # allow hooks to return error details in an array
-					$args = $details['error'];
-					$error = array_shift( $args );
-				} else {
-					$error = $details['error'];
-					$args = null;
-				}
-
-				$this->showUploadError( $this->msg( $error, $args )->parse() );
-				break;
 			default:
 				throw new UnexpectedValueException( __METHOD__ . ": Unknown value `{$details['status']}`" );
 		}
@@ -1095,7 +1111,7 @@ class SpecialUpload extends SpecialPage {
 	 * Formats a result of UploadBase::getExistsWarning as HTML
 	 * This check is static and can be done pre-upload via AJAX
 	 *
-	 * @param array $exists The result of UploadBase::getExistsWarning
+	 * @param array|false $exists The result of UploadBase::getExistsWarning
 	 * @return string Empty string if there is no warning or an HTML fragment
 	 */
 	public static function getExistsWarning( $exists ) {
@@ -1104,6 +1120,12 @@ class SpecialUpload extends SpecialPage {
 		}
 
 		$file = $exists['file'];
+		if ( !$file instanceof File ) {
+			// File deleted while showing entry from cache for async-url-upload
+			// Or serialize error, see T409830
+			return '';
+		}
+
 		$filename = $file->getTitle()->getPrefixedText();
 		$warnMsg = null;
 
@@ -1154,6 +1176,7 @@ class SpecialUpload extends SpecialPage {
 			$gallery->toHTML() . "</li>\n";
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'media';
 	}
@@ -1172,8 +1195,10 @@ class SpecialUpload extends SpecialPage {
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialUpload::class, 'SpecialUpload' );
+// @codeCoverageIgnoreEnd

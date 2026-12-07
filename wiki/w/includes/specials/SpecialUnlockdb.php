@@ -1,32 +1,17 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use ErrorPageError;
+use MediaWiki\Exception\ErrorPageError;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\MainConfigNames;
 use MediaWiki\SpecialPage\FormSpecialPage;
 use MediaWiki\Status\Status;
 use MediaWiki\User\User;
-use Wikimedia\AtEase\AtEase;
 
 /**
  * Implements Special:Unlockdb
@@ -37,13 +22,23 @@ use Wikimedia\AtEase\AtEase;
 class SpecialUnlockdb extends FormSpecialPage {
 
 	public function __construct() {
-		parent::__construct( 'Unlockdb', 'siteadmin' );
+		parent::__construct( 'Unlockdb' );
 	}
 
+	/** @inheritDoc */
+	public function getRestriction(): string {
+		return 'siteadmin';
+	}
+
+	/**
+	 * @codeCoverageIgnore Merely declarative
+	 * @inheritDoc
+	 */
 	public function doesWrites() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function requiresWrite() {
 		return false;
 	}
@@ -56,6 +51,7 @@ class SpecialUnlockdb extends FormSpecialPage {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function getFormFields() {
 		return [
 			'Confirm' => [
@@ -71,20 +67,23 @@ class SpecialUnlockdb extends FormSpecialPage {
 			->setSubmitTextMsg( 'unlockbtn' );
 	}
 
+	/** @inheritDoc */
 	public function onSubmit( array $data ) {
 		if ( !$data['Confirm'] ) {
 			return Status::newFatal( 'locknoconfirm' );
 		}
 
 		$readOnlyFile = $this->getConfig()->get( MainConfigNames::ReadOnlyFile );
-		AtEase::suppressWarnings();
-		$res = unlink( $readOnlyFile );
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$res = @unlink( $readOnlyFile );
 
 		if ( $res ) {
 			return Status::newGood();
 		} else {
+			// Not easy to test via PHPUnit tests, ignore this line
+			// @codeCoverageIgnoreStart
 			return Status::newFatal( 'filedeleteerror', $readOnlyFile );
+			// @codeCoverageIgnoreEnd
 		}
 	}
 
@@ -94,17 +93,24 @@ class SpecialUnlockdb extends FormSpecialPage {
 		$out->addWikiMsg( 'unlockdbsuccesstext' );
 	}
 
+	/** @inheritDoc */
 	protected function getDisplayFormat() {
 		return 'ooui';
 	}
 
+	/**
+	 * @codeCoverageIgnore Merely declarative
+	 * @inheritDoc
+	 */
 	protected function getGroupName() {
 		return 'wiki';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialUnlockdb::class, 'SpecialUnlockdb' );
+// @codeCoverageIgnoreEnd

@@ -5,27 +5,17 @@
  * Copyright © 2003,2005 Brooke Vibber <bvibber@wikimedia.org>
  * https://www.mediawiki.org/
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup SpecialPage
  */
 
+namespace MediaWiki\Import;
+
 use MediaWiki\Content\Content;
 use MediaWiki\Content\ContentHandler;
+use MediaWiki\Content\UnknownContentModelException;
+use MediaWiki\Logging\LogEntryBase;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Revision\MutableRevisionSlots;
 use MediaWiki\Revision\SlotRecord;
@@ -33,6 +23,7 @@ use MediaWiki\Title\Title;
 use MediaWiki\User\ExternalUserNames;
 use MediaWiki\User\User;
 use MediaWiki\User\UserIdentityValue;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Represents a revision, log entry or upload during the import process.
@@ -58,7 +49,7 @@ class WikiRevision implements ImportableUploadRevision, ImportableOldRevision {
 
 	/**
 	 * @since 1.2
-	 * @var string TS_MW timestamp, a string with 14 digits
+	 * @var string TS::MW timestamp, a string with 14 digits
 	 */
 	public $timestamp = "20010115000000";
 
@@ -121,7 +112,7 @@ class WikiRevision implements ImportableUploadRevision, ImportableOldRevision {
 	 */
 	public $comment = "";
 
-	private MutableRevisionSlots $slots;
+	private readonly MutableRevisionSlots $slots;
 
 	/**
 	 * @since 1.5.7
@@ -196,9 +187,6 @@ class WikiRevision implements ImportableUploadRevision, ImportableOldRevision {
 		$this->slots = new MutableRevisionSlots();
 	}
 
-	/**
-	 * @param Title $title
-	 */
 	public function setTitle( Title $title ) {
 		$this->title = $title;
 	}
@@ -217,7 +205,7 @@ class WikiRevision implements ImportableUploadRevision, ImportableOldRevision {
 	 */
 	public function setTimestamp( $ts ) {
 		# 2003-08-05T18:30:02Z
-		$this->timestamp = wfTimestamp( TS_MW, $ts );
+		$this->timestamp = wfTimestamp( TS::MW, $ts );
 	}
 
 	/**
@@ -274,7 +262,7 @@ class WikiRevision implements ImportableUploadRevision, ImportableOldRevision {
 	 * @param string $text
 	 */
 	public function setText( $text ) {
-		$handler = ContentHandler::getForModelID( $this->getModel() );
+		$handler = $this->getContentHandler();
 		$content = $handler->unserializeContent( $text );
 		$this->setContent( SlotRecord::MAIN, $content );
 	}
@@ -420,7 +408,7 @@ class WikiRevision implements ImportableUploadRevision, ImportableOldRevision {
 
 	/**
 	 * @since 1.2
-	 * @return string TS_MW timestamp, a string with 14 digits
+	 * @return string TS::MW timestamp, a string with 14 digits
 	 */
 	public function getTimestamp() {
 		return $this->timestamp;
@@ -455,7 +443,7 @@ class WikiRevision implements ImportableUploadRevision, ImportableOldRevision {
 	 * @since 1.24
 	 * @deprecated since 1.35, use getContent
 	 * @return ContentHandler
-	 * @throws MWUnknownContentModelException
+	 * @throws UnknownContentModelException
 	 */
 	public function getContentHandler() {
 		$this->contentHandler ??= MediaWikiServices::getInstance()
@@ -543,7 +531,7 @@ class WikiRevision implements ImportableUploadRevision, ImportableOldRevision {
 	 */
 	public function getSha1() {
 		if ( $this->sha1base36 ) {
-			return Wikimedia\base_convert( $this->sha1base36, 36, 16 );
+			return \Wikimedia\base_convert( $this->sha1base36, 36, 16 );
 		}
 		return false;
 	}
@@ -652,13 +640,15 @@ class WikiRevision implements ImportableUploadRevision, ImportableOldRevision {
 
 		// Check for unsafe log_params, in case other code elsewhere uses unserialize() directly
 		// instead of safely calling LogEntryBase::extractParams(). (T422244)
-		if ( LogEntryBase::containsUnsafeParams(
-			LogEntryBase::extractParams( $this->params, "{$this->type}/{$this->action}" ),
-		) ) {
+		$params = LogEntryBase::extractParams( $this->params, "{$this->type}/{$this->action}" );
+		if ( $params !== false && LogEntryBase::containsUnsafeParams( $params ) ) {
 			wfDebug( __METHOD__
 				. ": skipping {$this->type}/{$this->action} with unsafe params" );
 			return false;
 		}
+		// TODO: Consider transforming legacy log entry params (which don't use unserialize())
+		// to the current storage format, like in T179080, and rejecting invalid serialized data.
+		// This will need to happen before we can remove support for the old format (T72999).
 
 		$userName = $this->getUser();
 		if ( ExternalUserNames::isExternal( $userName ) ) {
@@ -712,3 +702,6 @@ class WikiRevision implements ImportableUploadRevision, ImportableOldRevision {
 	}
 
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( WikiRevision::class, 'WikiRevision' );

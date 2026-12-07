@@ -1,44 +1,27 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\EditPage\Constraint;
 
+use MediaWiki\PageEdit\PageEditStatus;
 use MediaWiki\Permissions\Authority;
+use MediaWiki\Permissions\PermissionStatus;
 use MediaWiki\Title\Title;
-use StatusValue;
 
 /**
  * Verify user permissions if changing content model:
  *    Must have editcontentmodel rights
  *    Must be able to edit under the new content model
+ *    Must not have exceeded the rate limit
  *
  * @since 1.36
  * @internal
  * @author DannyS712
  */
-class ContentModelChangeConstraint implements IEditConstraint {
-
-	private Authority $performer;
-	private Title $title;
-	private string $newContentModel;
-	private string $result;
+class ContentModelChangeConstraint extends EditConstraint {
 
 	/**
 	 * @param Authority $performer
@@ -46,53 +29,50 @@ class ContentModelChangeConstraint implements IEditConstraint {
 	 * @param string $newContentModel
 	 */
 	public function __construct(
-		Authority $performer,
-		Title $title,
-		string $newContentModel
+		private readonly Authority $performer,
+		private readonly Title $title,
+		private readonly string $newContentModel,
 	) {
-		$this->performer = $performer;
-		$this->title = $title;
-		$this->newContentModel = $newContentModel;
 	}
 
-	public function checkConstraint(): string {
+	public function checkConstraint(): PageEditStatus {
 		if ( $this->newContentModel === $this->title->getContentModel() ) {
-			// No change
-			$this->result = self::CONSTRAINT_PASSED;
-			return self::CONSTRAINT_PASSED;
+			return PageEditStatus::newGood();
 		}
 
-		if ( !$this->performer->isAllowed( 'editcontentmodel' ) ) {
-			$this->result = self::CONSTRAINT_FAILED;
-			return self::CONSTRAINT_FAILED;
+		$status = PermissionStatus::newEmpty();
+		$perm = $this->title->exists() ? 'editcontentmodel' : 'createwithcontentmodel';
+
+		if ( !$this->performer->authorizeWrite( $perm, $this->title, $status ) ) {
+			return $this->castPermissionStatus( $status );
 		}
 
-		// Make sure the user can edit the page under the new content model too
+		// Make sure the user can edit the page under the new content model too.
+		// We rely on caching in UserAuthority to avoid bumping the rate limit counter twice.
 		$titleWithNewContentModel = clone $this->title;
 		$titleWithNewContentModel->setContentModel( $this->newContentModel );
-
-		$canEditModel = $this->performer->authorizeWrite(
-			'editcontentmodel',
-			$titleWithNewContentModel
-		);
-
 		if (
-			!$canEditModel
-			|| !$this->performer->authorizeWrite( 'edit', $titleWithNewContentModel )
+			!$this->performer->authorizeWrite( $perm, $titleWithNewContentModel, $status )
+			|| !$this->performer->authorizeWrite( 'edit', $titleWithNewContentModel, $status )
 		) {
-			$this->result = self::CONSTRAINT_FAILED;
-			return self::CONSTRAINT_FAILED;
+			return $this->castPermissionStatus( $status );
 		}
 
-		$this->result = self::CONSTRAINT_PASSED;
-		return self::CONSTRAINT_PASSED;
+		return PageEditStatus::newGood();
 	}
 
-	public function getLegacyStatus(): StatusValue {
-		$statusValue = StatusValue::newGood();
+	private function castPermissionStatus( PermissionStatus $status ): PageEditStatus {
+		$statusValue = PageEditStatus::newGood();
 
-		if ( $this->result === self::CONSTRAINT_FAILED ) {
-			$statusValue->setResult( false, self::AS_NO_CHANGE_CONTENT_MODEL );
+		if ( !$status->isGood() ) {
+			if ( $status->isRateLimitExceeded() ) {
+				$statusValue->merge( $status );
+				$statusValue->setResult( false, self::AS_RATE_LIMITED );
+			} else {
+				$statusValue
+					->setResult( false, self::AS_NO_CHANGE_CONTENT_MODEL )
+					->setErrorFunction( $status->throwErrorPageError( ... ) );
+			}
 		}
 
 		return $statusValue;

@@ -1,26 +1,13 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
 use BadMethodCallException;
+use MediaWiki\Deferred\LinksUpdate\CategoryLinksTable;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\SpecialPage\FormSpecialPage;
 use MediaWiki\Status\Status;
@@ -28,6 +15,7 @@ use MediaWiki\Title\Title;
 use stdClass;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\SelectQueryBuilder;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Redirect to a random page in a category
@@ -66,19 +54,14 @@ class SpecialRandomInCategory extends FormSpecialPage {
 	/** @var int|null */
 	private $minTimestamp = null;
 
-	private IConnectionProvider $dbProvider;
-
-	/**
-	 * @param IConnectionProvider $dbProvider
-	 */
-	public function __construct( IConnectionProvider $dbProvider ) {
+	public function __construct(
+		private readonly IConnectionProvider $dbProvider,
+	) {
 		parent::__construct( 'RandomInCategory' );
-		$this->dbProvider = $dbProvider;
 	}
 
 	/**
 	 * Set which category to use.
-	 * @param Title $cat
 	 */
 	public function setCategory( Title $cat ) {
 		$this->category = $cat;
@@ -86,6 +69,7 @@ class SpecialRandomInCategory extends FormSpecialPage {
 		$this->minTimestamp = null;
 	}
 
+	/** @inheritDoc */
 	protected function getFormFields() {
 		$this->addHelpLink( 'Help:RandomInCategory' );
 
@@ -100,10 +84,12 @@ class SpecialRandomInCategory extends FormSpecialPage {
 		];
 	}
 
+	/** @inheritDoc */
 	public function requiresPost() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function getDisplayFormat() {
 		return 'ooui';
 	}
@@ -112,10 +98,12 @@ class SpecialRandomInCategory extends FormSpecialPage {
 		$form->setSubmitTextMsg( 'randomincategory-submit' );
 	}
 
+	/** @inheritDoc */
 	protected function getSubpageField() {
 		return 'category';
 	}
 
+	/** @inheritDoc */
 	public function onSubmit( array $data ) {
 		$cat = false;
 
@@ -215,12 +203,13 @@ class SpecialRandomInCategory extends FormSpecialPage {
 		if ( !$this->category instanceof Title ) {
 			throw new BadMethodCallException( 'No category set' );
 		}
-		$dbr = $this->dbProvider->getReplicaDatabase();
+		$dbr = $this->dbProvider->getReplicaDatabase( CategoryLinksTable::VIRTUAL_DOMAIN );
 		$queryBuilder = $dbr->newSelectQueryBuilder()
 			->select( [ 'page_title', 'page_namespace' ] )
 			->from( 'categorylinks' )
+			->join( 'linktarget', null, 'cl_target_id = lt_id' )
 			->join( 'page', null, 'cl_from = page_id' )
-			->where( [ 'cl_to' => $this->category->getDBkey() ] )
+			->where( [ 'lt_title' => $this->category->getDBkey(), 'lt_namespace' => NS_CATEGORY ] )
 			->andWhere( $this->extra )
 			->orderBy( 'cl_timestamp', $up ? SelectQueryBuilder::SORT_ASC : SelectQueryBuilder::SORT_DESC )
 			->limit( 1 )
@@ -265,17 +254,20 @@ class SpecialRandomInCategory extends FormSpecialPage {
 	 * @return array|null The lowest and highest timestamp, or null if the category has no entries.
 	 */
 	protected function getMinAndMaxForCat() {
-		$dbr = $this->dbProvider->getReplicaDatabase();
+		$dbr = $this->dbProvider->getReplicaDatabase( CategoryLinksTable::VIRTUAL_DOMAIN );
 		$res = $dbr->newSelectQueryBuilder()
 			->select( [ 'low' => 'MIN( cl_timestamp )', 'high' => 'MAX( cl_timestamp )' ] )
 			->from( 'categorylinks' )
-			->where( [ 'cl_to' => $this->category->getDBkey(), ] )
-			->caller( __METHOD__ )->fetchRow();
+			->join( 'linktarget', null, 'cl_target_id = lt_id' )
+			->where( [ 'lt_title' => $this->category->getDBkey(), 'lt_namespace' => NS_CATEGORY ] )
+			->caller( __METHOD__ )
+			->fetchRow();
+
 		if ( !$res ) {
 			return null;
 		}
 
-		return [ (int)wfTimestamp( TS_UNIX, $res->low ), (int)wfTimestamp( TS_UNIX, $res->high ) ];
+		return [ (int)wfTimestamp( TS::UNIX, $res->low ), (int)wfTimestamp( TS::UNIX, $res->high ) ];
 	}
 
 	/**
@@ -289,13 +281,16 @@ class SpecialRandomInCategory extends FormSpecialPage {
 		return $this->getQueryBuilder( $rand, $offset, $up )->caller( $fname )->fetchRow();
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'redirects';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialRandomInCategory::class, 'SpecialRandomInCategory' );
+// @codeCoverageIgnoreEnd

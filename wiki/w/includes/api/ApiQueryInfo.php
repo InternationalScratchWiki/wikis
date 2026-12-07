@@ -2,35 +2,25 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use MediaWiki\Cache\LinkBatchFactory;
+use MediaWiki\Deferred\LinksUpdate\ImageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\TemplateLinksTable;
 use MediaWiki\EditPage\IntroMessageBuilder;
 use MediaWiki\EditPage\PreloadedContentBuilder;
 use MediaWiki\Language\ILanguageConverter;
 use MediaWiki\Language\Language;
-use MediaWiki\Languages\LanguageConverterFactory;
+use MediaWiki\Language\LanguageConverterFactory;
+use MediaWiki\Language\MessageLocalizer;
+use MediaWiki\Linker\LinkRenderer;
 use MediaWiki\Linker\LinksMigration;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Page\PageReference;
 use MediaWiki\ParamValidator\TypeDef\TitleDef;
@@ -46,11 +36,10 @@ use MediaWiki\Title\TitleValue;
 use MediaWiki\User\TempUser\TempUserCreator;
 use MediaWiki\User\UserFactory;
 use MediaWiki\Utils\UrlUtils;
-use MediaWiki\Watchlist\WatchedItem;
 use MediaWiki\Watchlist\WatchedItemStore;
-use MessageLocalizer;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\EnumDef;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * A query module to show basic page information.
@@ -60,19 +49,6 @@ use Wikimedia\ParamValidator\TypeDef\EnumDef;
 class ApiQueryInfo extends ApiQueryBase {
 
 	private ILanguageConverter $languageConverter;
-	private LinkBatchFactory $linkBatchFactory;
-	private NamespaceInfo $namespaceInfo;
-	private TitleFactory $titleFactory;
-	private TitleFormatter $titleFormatter;
-	private WatchedItemStore $watchedItemStore;
-	private RestrictionStore $restrictionStore;
-	private LinksMigration $linksMigration;
-	private TempUserCreator $tempUserCreator;
-	private UserFactory $userFactory;
-	private IntroMessageBuilder $introMessageBuilder;
-	private PreloadedContentBuilder $preloadedContentBuilder;
-	private RevisionLookup $revisionLookup;
-	private UrlUtils $urlUtils;
 
 	private bool $fld_protection = false;
 	private bool $fld_talkid = false;
@@ -80,6 +56,7 @@ class ApiQueryInfo extends ApiQueryBase {
 	private bool $fld_url = false;
 	private bool $fld_readable = false;
 	private bool $fld_watched = false;
+	private bool $fld_watchlistlabels = false;
 	private bool $fld_watchers = false;
 	private bool $fld_visitingwatchers = false;
 	private bool $fld_notificationtimestamp = false;
@@ -142,6 +119,8 @@ class ApiQueryInfo extends ApiQueryBase {
 	private $restrictionTypes;
 	/** @var bool[][] */
 	private $watched;
+	/** @var array[][][] */
+	private $watchlistLabels;
 	/** @var int[][] */
 	private $watchers;
 	/** @var int[][] */
@@ -179,36 +158,24 @@ class ApiQueryInfo extends ApiQueryBase {
 		ApiQuery $queryModule,
 		string $moduleName,
 		Language $contentLanguage,
-		LinkBatchFactory $linkBatchFactory,
-		NamespaceInfo $namespaceInfo,
-		TitleFactory $titleFactory,
-		TitleFormatter $titleFormatter,
-		WatchedItemStore $watchedItemStore,
+		private readonly LinkBatchFactory $linkBatchFactory,
+		private readonly NamespaceInfo $namespaceInfo,
+		private readonly TitleFactory $titleFactory,
+		private readonly TitleFormatter $titleFormatter,
+		private readonly WatchedItemStore $watchedItemStore,
 		LanguageConverterFactory $languageConverterFactory,
-		RestrictionStore $restrictionStore,
-		LinksMigration $linksMigration,
-		TempUserCreator $tempUserCreator,
-		UserFactory $userFactory,
-		IntroMessageBuilder $introMessageBuilder,
-		PreloadedContentBuilder $preloadedContentBuilder,
-		RevisionLookup $revisionLookup,
-		UrlUtils $urlUtils
+		private readonly RestrictionStore $restrictionStore,
+		private readonly LinksMigration $linksMigration,
+		private readonly TempUserCreator $tempUserCreator,
+		private readonly UserFactory $userFactory,
+		private readonly IntroMessageBuilder $introMessageBuilder,
+		private readonly PreloadedContentBuilder $preloadedContentBuilder,
+		private readonly RevisionLookup $revisionLookup,
+		private readonly UrlUtils $urlUtils,
+		private readonly LinkRenderer $linkRenderer,
 	) {
 		parent::__construct( $queryModule, $moduleName, 'in' );
 		$this->languageConverter = $languageConverterFactory->getLanguageConverter( $contentLanguage );
-		$this->linkBatchFactory = $linkBatchFactory;
-		$this->namespaceInfo = $namespaceInfo;
-		$this->titleFactory = $titleFactory;
-		$this->titleFormatter = $titleFormatter;
-		$this->watchedItemStore = $watchedItemStore;
-		$this->restrictionStore = $restrictionStore;
-		$this->linksMigration = $linksMigration;
-		$this->tempUserCreator = $tempUserCreator;
-		$this->userFactory = $userFactory;
-		$this->introMessageBuilder = $introMessageBuilder;
-		$this->preloadedContentBuilder = $preloadedContentBuilder;
-		$this->revisionLookup = $revisionLookup;
-		$this->urlUtils = $urlUtils;
 	}
 
 	/**
@@ -237,6 +204,8 @@ class ApiQueryInfo extends ApiQueryBase {
 			$prop = array_fill_keys( $this->params['prop'], true );
 			$this->fld_protection = isset( $prop['protection'] );
 			$this->fld_watched = isset( $prop['watched'] );
+			$this->fld_watchlistlabels = isset( $prop['watchlistlabels'] )
+				&& $this->getConfig()->get( MainConfigNames::EnableWatchlistLabels );
 			$this->fld_watchers = isset( $prop['watchers'] );
 			$this->fld_visitingwatchers = isset( $prop['visitingwatchers'] );
 			$this->fld_notificationtimestamp = isset( $prop['notificationtimestamp'] );
@@ -270,7 +239,7 @@ class ApiQueryInfo extends ApiQueryBase {
 			);
 		}
 
-		uasort( $this->everything, [ Title::class, 'compare' ] );
+		uasort( $this->everything, Title::compare( ... ) );
 		if ( $this->params['continue'] !== null ) {
 			// Throw away any titles we're gonna skip so they don't
 			// clutter queries
@@ -302,7 +271,7 @@ class ApiQueryInfo extends ApiQueryBase {
 			$this->getProtectionInfo();
 		}
 
-		if ( $this->fld_watched || $this->fld_notificationtimestamp ) {
+		if ( $this->fld_watched || $this->fld_watchlistlabels || $this->fld_notificationtimestamp ) {
 			$this->getWatchedInfo();
 		}
 
@@ -328,7 +297,7 @@ class ApiQueryInfo extends ApiQueryBase {
 		}
 
 		if ( $this->fld_linkclasses ) {
-			$this->getLinkClasses( $this->params['linkcontext'] );
+			$this->getLinkClasses( $this->params['linkcontext'], $this->params['defaultlinkcaption'] );
 		}
 
 		/** @var PageIdentity $page */
@@ -369,7 +338,7 @@ class ApiQueryInfo extends ApiQueryBase {
 		$pageInfo['pagelanguagedir'] = $pageLanguage->getDir();
 
 		if ( $pageExists ) {
-			$pageInfo['touched'] = wfTimestamp( TS_ISO_8601, $this->pageTouched[$pageid] );
+			$pageInfo['touched'] = wfTimestamp( TS::ISO_8601, $this->pageTouched[$pageid] );
 			$pageInfo['lastrevid'] = (int)$this->pageLatest[$pageid];
 			$pageInfo['length'] = (int)$this->pageLength[$pageid];
 
@@ -409,6 +378,14 @@ class ApiQueryInfo extends ApiQueryBase {
 			}
 		}
 
+		if ( $this->fld_watchlistlabels ) {
+			$pageInfo['watchlistlabels'] = [];
+			if ( isset( $this->watchlistLabels[$ns][$dbkey] ) ) {
+				$pageInfo['watchlistlabels'] = $this->watchlistLabels[$ns][$dbkey];
+			}
+			ApiResult::setIndexedTagName( $pageInfo['watchlistlabels'], 'label' );
+		}
+
 		if ( $this->fld_watchers ) {
 			if ( $this->watchers !== null && $this->watchers[$ns][$dbkey] !== 0 ) {
 				$pageInfo['watchers'] = $this->watchers[$ns][$dbkey];
@@ -429,7 +406,7 @@ class ApiQueryInfo extends ApiQueryBase {
 			$pageInfo['notificationtimestamp'] = '';
 			if ( isset( $this->notificationtimestamps[$ns][$dbkey] ) ) {
 				$pageInfo['notificationtimestamp'] =
-					wfTimestamp( TS_ISO_8601, $this->notificationtimestamps[$ns][$dbkey] );
+					wfTimestamp( TS::ISO_8601, $this->notificationtimestamps[$ns][$dbkey] );
 			}
 		}
 
@@ -463,14 +440,11 @@ class ApiQueryInfo extends ApiQueryBase {
 		}
 
 		if ( $this->fld_preload ) {
-			if ( $pageExists ) {
-				$pageInfo['preload'] = '';
-			} else {
-				$text = '';
+			$text = '';
+			if ( !$pageExists ) {
 				$this->getHookRunner()->onEditFormPreloadText( $text, $title );
-
-				$pageInfo['preload'] = $text;
 			}
+			$pageInfo['preload'] = $text;
 		}
 
 		if ( $this->fld_preloadcontent ) {
@@ -588,7 +562,7 @@ class ApiQueryInfo extends ApiQueryBase {
 				}
 
 				if ( $detailLevel === 'boolean' ) {
-					$pageInfo['actions'][$action] = $authority->authorizeRead( $action, $page );
+					$pageInfo['actions'][$action] = $authority->definitelyCan( $action, $page );
 				} else {
 					$status = new PermissionStatus();
 					if ( $detailLevel === 'quick' ) {
@@ -596,7 +570,7 @@ class ApiQueryInfo extends ApiQueryBase {
 					} else {
 						$authority->definitelyCan( $action, $page, $status );
 					}
-					$this->addBlockInfoToStatus( $status );
+
 					$pageInfo['actions'][$action] = $errorFormatter->arrayFromStatus( $status );
 				}
 
@@ -614,7 +588,6 @@ class ApiQueryInfo extends ApiQueryBase {
 	 */
 	private function getProtectionInfo() {
 		$this->protections = [];
-		$db = $this->getDB();
 
 		// Get normal protections for existing titles
 		if ( count( $this->titles ) ) {
@@ -646,7 +619,7 @@ class ApiQueryInfo extends ApiQueryBase {
 			$lb = $this->linkBatchFactory->newLinkBatch( $this->missing );
 			$this->addTables( 'protected_titles' );
 			$this->addFields( [ 'pt_title', 'pt_namespace', 'pt_create_perm', 'pt_expiry' ] );
-			$this->addWhere( $lb->constructSet( 'pt', $db ) );
+			$this->addWhere( $lb->constructSet( 'pt', $this->getDB() ) );
 			$res = $this->select( __METHOD__ );
 			foreach ( $res as $row ) {
 				$this->protections[$row->pt_namespace][$row->pt_title][] = [
@@ -671,55 +644,94 @@ class ApiQueryInfo extends ApiQueryBase {
 				array_values( $this->restrictionStore->listApplicableRestrictionTypes( $page ) );
 		}
 
-		[ $blNamespace, $blTitle ] = $this->linksMigration->getTitleFields( 'templatelinks' );
-		$queryInfo = $this->linksMigration->getQueryInfo( 'templatelinks' );
-
 		if ( count( $others ) ) {
-			// Non-images: check templatelinks
-			$lb = $this->linkBatchFactory->newLinkBatch( $others );
 			$this->resetQueryParams();
-			$this->addTables( array_merge( [ 'page_restrictions', 'page' ], $queryInfo['tables'] ) );
-			// templatelinks must use PRIMARY index and not the tl_target_id.
-			$this->addOption( 'USE INDEX', [ 'templatelinks' => 'PRIMARY' ] );
+			$this->addTables( [ 'page_restrictions', 'page' ] );
 			$this->addFields( [ 'pr_type', 'pr_level', 'pr_expiry',
-				'page_title', 'page_namespace',
-				$blNamespace, $blTitle ] );
-			$this->addWhere( $lb->constructSet( 'tl', $db ) );
+				'page_title', 'page_namespace', 'page_id' ] );
 			$this->addWhere( 'pr_page = page_id' );
-			$this->addWhere( 'pr_page = tl_from' );
 			$this->addWhereFld( 'pr_cascade', 1 );
-			$this->addJoinConds( $queryInfo['joins'] );
 
 			$res = $this->select( __METHOD__ );
+
+			$protectedPages = [];
 			foreach ( $res as $row ) {
-				$this->protections[$row->$blNamespace][$row->$blTitle][] = [
+				$protectedPages[$row->page_id] = [
 					'type' => $row->pr_type,
 					'level' => $row->pr_level,
 					'expiry' => ApiResult::formatExpiry( $row->pr_expiry ),
 					'source' => $this->titleFormatter->formatTitle( $row->page_namespace, $row->page_title ),
 				];
 			}
+
+			if ( $protectedPages ) {
+				$this->setVirtualDomain( TemplateLinksTable::VIRTUAL_DOMAIN );
+
+				$lb = $this->linkBatchFactory->newLinkBatch( $others );
+
+				$queryInfo = $this->linksMigration->getQueryInfo( 'templatelinks' );
+				$res = $this->getDB()->newSelectQueryBuilder()
+					->select( [ 'tl_from', 'lt_namespace', 'lt_title' ] )
+					->tables( $queryInfo['tables'] )
+					->joinConds( $queryInfo['joins'] )
+					->where( [ 'tl_from' => array_keys( $protectedPages ) ] )
+					->andWhere( $lb->constructSet( 'tl', $this->getDB() ) )
+					->useIndex( [ 'templatelinks' => 'PRIMARY' ] )
+					->caller( __METHOD__ )
+					->fetchResultSet();
+
+				foreach ( $res as $row ) {
+					$protection = $protectedPages[$row->tl_from];
+					$this->protections[$row->lt_namespace][$row->lt_title][] = $protection;
+				}
+
+				$this->resetVirtualDomain();
+			}
 		}
 
 		if ( count( $images ) ) {
-			// Images: check imagelinks
 			$this->resetQueryParams();
-			$this->addTables( [ 'page_restrictions', 'page', 'imagelinks' ] );
+			$this->addTables( [ 'page_restrictions', 'page' ] );
 			$this->addFields( [ 'pr_type', 'pr_level', 'pr_expiry',
-				'page_title', 'page_namespace', 'il_to' ] );
+				'page_title', 'page_namespace', 'page_id' ] );
 			$this->addWhere( 'pr_page = page_id' );
-			$this->addWhere( 'pr_page = il_from' );
 			$this->addWhereFld( 'pr_cascade', 1 );
-			$this->addWhereFld( 'il_to', $images );
 
 			$res = $this->select( __METHOD__ );
+
+			$protectedPages = [];
 			foreach ( $res as $row ) {
-				$this->protections[NS_FILE][$row->il_to][] = [
+				$protectedPages[$row->page_id] = [
 					'type' => $row->pr_type,
 					'level' => $row->pr_level,
 					'expiry' => ApiResult::formatExpiry( $row->pr_expiry ),
 					'source' => $this->titleFormatter->formatTitle( $row->page_namespace, $row->page_title ),
 				];
+			}
+
+			if ( $protectedPages ) {
+				$this->setVirtualDomain( ImageLinksTable::VIRTUAL_DOMAIN );
+
+				$queryInfo = $this->linksMigration->getQueryInfo( 'imagelinks' );
+
+				$res = $this->getDB()->newSelectQueryBuilder()
+					->fields( [ 'il_from', 'lt_title' ] )
+					->tables( $queryInfo['tables'] )
+					->where( [ 'il_from' => array_keys( $protectedPages ) ] )
+					->joinConds( $queryInfo['joins'] )
+					->andWhere( [ 'lt_title' => $images, 'lt_namespace' => NS_FILE ] )
+					// Prevent RDBMS from picking the il_target_id index here, which can cause
+					// massive table scans in the case of linking to a highly used image.
+					->useIndex( [ 'imagelinks' => 'PRIMARY' ] )
+					->caller( __METHOD__ )
+					->fetchResultSet();
+
+				foreach ( $res as $row ) {
+					$protection = $protectedPages[$row->il_from];
+					$this->protections[NS_FILE][$row->lt_title][] = $protection;
+				}
+
+				$this->resetVirtualDomain();
 			}
 		}
 	}
@@ -795,8 +807,11 @@ class ApiQueryInfo extends ApiQueryBase {
 	 * given context page.
 	 * @param ?LinkTarget $context_title The page context in which link
 	 *   colors are determined.
+	 * @param bool $default_link_caption Whether to treat links as having
+	 *   default captions for the purpose of determining link colors.
+	 *   Default caption is defined as for {@see LinkRenderer::isDefaultLinkCaption()}.
 	 */
-	private function getLinkClasses( ?LinkTarget $context_title = null ) {
+	private function getLinkClasses( ?LinkTarget $context_title = null, bool $default_link_caption = false ) {
 		if ( $this->titles === [] ) {
 			return;
 		}
@@ -811,7 +826,7 @@ class ApiQueryInfo extends ApiQueryBase {
 		foreach ( $this->titles as $pageId => $page ) {
 			$pdbk = $this->titleFormatter->getPrefixedDBkey( $page );
 			$pagemap[$pageId] = $pdbk;
-			$classes[$pdbk] = isset( $this->pageIsRedir[$pageId] ) && $this->pageIsRedir[$pageId] ? 'mw-redirect' : '';
+			$classes[$pdbk] = $this->linkRenderer->getLinkClasses( $page, $default_link_caption );
 		}
 		// legacy hook requires a real Title, not a LinkTarget
 		$context_title = $this->titleFactory->newFromLinkTarget(
@@ -846,7 +861,7 @@ class ApiQueryInfo extends ApiQueryBase {
 		}
 	}
 
-	private function getAllVariants( $text, $ns = NS_MAIN ) {
+	private function getAllVariants( string $text, int $ns = NS_MAIN ): array {
 		$result = [];
 		foreach ( $this->languageConverter->getVariants() as $variant ) {
 			$convertTitle = $this->languageConverter->autoConvert( $text, $variant );
@@ -874,9 +889,9 @@ class ApiQueryInfo extends ApiQueryBase {
 
 		$this->watched = [];
 		$this->watchlistExpiries = [];
+		$this->watchlistLabels = [];
 		$this->notificationtimestamps = [];
 
-		/** @var WatchedItem[] $items */
 		$items = $this->watchedItemStore->loadWatchedItemsBatch( $user, $this->everything );
 
 		foreach ( $items as $item ) {
@@ -886,9 +901,23 @@ class ApiQueryInfo extends ApiQueryBase {
 			if ( $this->fld_watched ) {
 				$this->watched[$nsId][$dbKey] = true;
 
-				$expiry = $item->getExpiry( TS_ISO_8601 );
+				$expiry = $item->getExpiry( TS::ISO_8601 );
 				if ( $expiry ) {
 					$this->watchlistExpiries[$nsId][$dbKey] = $expiry;
+				}
+			}
+
+			if ( $this->fld_watchlistlabels ) {
+				$labels = $item->getLabels();
+				if ( $labels ) {
+					$labelData = [];
+					foreach ( $labels as $label ) {
+						$labelData[] = [
+							'id' => $label->getId(),
+							'name' => $label->getName(),
+						];
+					}
+					$this->watchlistLabels[$nsId][$dbKey] = $labelData;
 				}
 			}
 
@@ -962,7 +991,7 @@ class ApiQueryInfo extends ApiQueryBase {
 			$age = $config->get( MainConfigNames::WatchersMaxAge );
 			$timestamps = [];
 			foreach ( $timestampRes as $row ) {
-				$revTimestamp = wfTimestamp( TS_UNIX, (int)$row->rev_timestamp );
+				$revTimestamp = wfTimestamp( TS::UNIX, (int)$row->rev_timestamp );
 				$timestamps[$row->page_namespace][$row->page_title] = (int)$revTimestamp - $age;
 			}
 			$titlesWithThresholds = array_map(
@@ -992,6 +1021,7 @@ class ApiQueryInfo extends ApiQueryBase {
 		);
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		// Other props depend on something about the current user
 		$publicProps = [
@@ -1016,6 +1046,7 @@ class ApiQueryInfo extends ApiQueryBase {
 		return 'public';
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'prop' => [
@@ -1024,6 +1055,7 @@ class ApiQueryInfo extends ApiQueryBase {
 					'protection',
 					'talkid',
 					'watched', # private
+					'watchlistlabels', # private
 					'watchers', # private
 					'visitingwatchers', # private
 					'notificationtimestamp', # private
@@ -1050,6 +1082,10 @@ class ApiQueryInfo extends ApiQueryBase {
 				ParamValidator::PARAM_TYPE => 'title',
 				ParamValidator::PARAM_DEFAULT => $this->titleFactory->newMainPage()->getPrefixedText(),
 				TitleDef::PARAM_RETURN_OBJECT => true,
+			],
+			'defaultlinkcaption' => [
+				ParamValidator::PARAM_TYPE => 'boolean',
+				ParamValidator::PARAM_DEFAULT => false,
 			],
 			'testactions' => [
 				ParamValidator::PARAM_TYPE => 'string',
@@ -1098,6 +1134,7 @@ class ApiQueryInfo extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		$title = Title::newMainPage()->getPrefixedText();
 		$mp = rawurlencode( $title );
@@ -1110,6 +1147,7 @@ class ApiQueryInfo extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Info';
 	}

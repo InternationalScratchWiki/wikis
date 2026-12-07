@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -52,6 +38,7 @@ class Names {
 		'aa' => 'Qafár af', # Afar
 		'aae' => 'Arbërisht', # Arbëresh
 		'ab' => 'аԥсшәа', # Abkhaz
+		'abr' => 'Abron', # Bono
 		'abs' => 'bahasa ambon', # Ambonese Malay, T193566
 		'ace' => 'Acèh', # Aceh
 		'acf' => 'Kwéyòl Sent Lisi', # Saint Lucian Creole
@@ -62,6 +49,7 @@ class Names {
 		'aeb-arab' => 'تونسي', # Tunisian Arabic (Arabic Script)
 		'aeb-latn' => 'Tûnsî', # Tunisian Arabic (Latin Script)
 		'af' => 'Afrikaans', # Afrikaans
+		'aig' => 'Aanteegan an\' Baabyuudan', # Antiguan and Barbudan Creole English
 		'aln' => 'Gegë', # Gheg Albanian
 		'als' => 'Alemannisch', # Alemannic -- not a valid code, for compatibility. See gsw.
 		'alt' => 'алтай тил', # Altai, T254854
@@ -114,6 +102,7 @@ class Names {
 		'bm' => 'bamanankan', # Bambara
 		'bn' => 'বাংলা', # Bengali
 		'bo' => 'བོད་ཡིག', # Tibetan
+		'bol' => 'bòo pìkkà', # Bole
 		'bpy' => 'বিষ্ণুপ্রিয়া মণিপুরী', # Bishnupriya Manipuri
 		'bqi' => 'بختیاری', # Bakthiari
 		'br' => 'brezhoneg', # Breton
@@ -122,11 +111,14 @@ class Names {
 		'btm' => 'Batak Mandailing', # Batak Mandailing
 		'bto' => 'Iriga Bicolano', # Rinconada Bikol
 		'bug' => 'Basa Ugi', # Buginese
+		'bug-bugi' => 'ᨅᨔ ᨕᨘᨁᨗ', # Buginese (Buginese script), T389916
 		'bxr' => 'буряад', # Buryat (Russia)
 		'ca' => 'català', # Catalan
 		'cbk-zam' => 'Chavacano de Zamboanga', # Zamboanga Chavacano, T124657
 		'ccp' => '𑄌𑄋𑄴𑄟𑄳𑄦', # Chakma
-		'cdo' => '閩東語 / Mìng-dĕ̤ng-ngṳ̄', # Min-dong (multiple scripts - defaults to Latin)
+		'cdo' => '閩東語 / Mìng-dĕ̤ng-ngṳ̄', # Mindong (multiple scripts - defaults to Latin)
+		'cdo-hant' => '閩東語（傳統漢字）', # Mindong (Traditional Han script)
+		'cdo-latn' => 'Mìng-dĕ̤ng-ngṳ̄ (Bàng-uâ-cê)', # Mindong (Latin script)
 		'ce' => 'нохчийн', # Chechen
 		'ceb' => 'Cebuano', # Cebuano
 		'ch' => 'Chamoru', # Chamorro
@@ -136,6 +128,7 @@ class Names {
 		'chy' => 'Tsetsêhestâhese', # Cheyenne
 		'ckb' => 'کوردی', # Central Kurdish
 		'co' => 'corsu', # Corsican
+		'cop' => 'ϯⲙⲉⲧⲣⲉⲙⲛ̀ⲭⲏⲙⲓ', # Coptic
 		'cps' => 'Capiceño', # Capiznon
 		'cpx' => '莆仙語 / Pó-sing-gṳ̂', # Puxian (multiple scripts - defaults to Traditional Han)
 		'cpx-hans' => '莆仙语（简体）', # Puxian (Simplified Han script)
@@ -160,6 +153,7 @@ class Names {
 		'dga' => 'Dagaare', # Southern Dagaare
 		'din' => 'Thuɔŋjäŋ', # Dinka
 		'diq' => 'Zazaki', # Zazaki
+		'dlg' => 'долган тыла', # Dolgan
 		'dsb' => 'dolnoserbski', # Lower Sorbian
 		'dtp' => 'Kadazandusun', # Central Dusun
 		'dty' => 'डोटेली', # Doteli
@@ -195,7 +189,9 @@ class Names {
 		'frc' => 'français cadien', # Cajun French
 		'frp' => 'arpetan', # Franco-Provençal/Arpitan
 		'frr' => 'Nordfriisk', # North Frisian
+		'frs' => 'Oostfräisk', # East Frisian Low Saxon
 		'fur' => 'furlan', # Friulian
+		'fvr' => 'poor’íŋ belé’ŋ', # Fur
 		'fy' => 'Frysk', # Frisian
 		'ga' => 'Gaeilge', # Irish
 		'gaa' => 'Ga', # Ga
@@ -234,8 +230,10 @@ class Names {
 		'hif' => 'Fiji Hindi', # Fijian Hindi (multiple scripts - defaults to Latin)
 		'hif-latn' => 'Fiji Hindi', # Fiji Hindi (Latin script)
 		'hil' => 'Ilonggo', # Hiligaynon
+		'hke' => 'kihunde', # Hunde
 		'hno' => 'ہندکو', # Hindko
 		'ho' => 'Hiri Motu', # Hiri Motu
+		'hoc-latn' => 'Ho', # Ho (Latin script), T393086
 		'hr' => 'hrvatski', # Croatian
 		'hrx' => 'Hunsrik', # Riograndenser Hunsrückisch
 		'hsb' => 'hornjoserbsce', # Upper Sorbian
@@ -261,6 +259,7 @@ class Names {
 		'inh' => 'гӀалгӀай', # Ingush
 		'io' => 'Ido', # Ido
 		'is' => 'íslenska', # Icelandic
+		'isv' => 'medžuslovjansky', # Interslavic
 		'isv-cyrl' => 'меджусловјанскы', # Interslavic (Cyrillic)
 		'isv-latn' => 'medžuslovjansky', # Interslavic (Latin)
 		'it' => 'italiano', # Italian
@@ -270,10 +269,12 @@ class Names {
 		'jbo' => 'la .lojban.', # Lojban
 		'jut' => 'jysk', # Jutish / Jutlandic
 		'jv' => 'Jawa', # Javanese
+		'jv-java' => 'ꦗꦮ', # Javanese (Javanese script)
 		'ka' => 'ქართული', # Georgian
 		'kaa' => 'Qaraqalpaqsha', # Karakalpak
 		'kab' => 'Taqbaylit', # Kabyle
 		'kai' => 'Karai-karai', # Karekare
+		'kaj' => 'Jju', # Jju
 		'kbd' => 'адыгэбзэ', # Kabardian
 		'kbd-cyrl' => 'адыгэбзэ', # Kabardian (Cyrillic)
 		'kbp' => 'Kabɩyɛ', # Kabiyè
@@ -306,8 +307,10 @@ class Names {
 		'kri' => 'Krio', # Krio
 		'krj' => 'Kinaray-a', # Kinaray-a
 		'krl' => 'karjal', # Karelian
-		'ks' => 'कॉशुर / کٲشُر', # Kashmiri (multiple scripts - defaults to Perso-Arabic)
+		'ks' => 'کٲشُر', # Kashmiri (defaults to Perso-Arabic script)
+		# Backwards compatibility
 		'ks-arab' => 'کٲشُر', # Kashmiri (Perso-Arabic script)
+		# Backwards compatibility, deprecated, to be removed
 		'ks-deva' => 'कॉशुर', # Kashmiri (Devanagari script)
 		'ksh' => 'Ripoarisch', # Ripuarian
 		'ksw' => 'စှီၤ', # S'gaw Karen
@@ -329,7 +332,9 @@ class Names {
 		'li' => 'Limburgs', # Limburgian
 		'lij' => 'Ligure', # Ligurian
 		'liv' => 'Līvõ kēļ', # Livonian
+		'ljp' => 'Lampung Api', # Lampung Api
 		'lki' => 'لەکی', # Laki
+		'lkt' => 'Lakȟótiyapi', # Lakota
 		'lld' => 'Ladin', # Ladin
 		'lmo' => 'lombard', # Lombard - T283423
 		'ln' => 'lingála', # Lingala
@@ -378,10 +383,10 @@ class Names {
 		'mzn' => 'مازِرونی', # Mazanderani
 		'na' => 'Dorerin Naoero', # Nauruan
 		'nah' => 'Nāhuatl', # Nahuatl (added to ISO 639-3 on 2006-10-31)
-		'nan' => '閩南語 / Bân-lâm-gú', # Minnan (multiple scripts), T10217, T354937
+		'nan' => '閩南語 / Bân-lâm-gí', # Minnan (multiple scripts), T10217, T354937
 		'nan-hant' => '閩南語（傳統漢字）', # Minnan (Traditional Han script), T354937
-		'nan-latn-pehoeji' => 'Bân-lâm-gú (Pe̍h-ōe-jī)', # Minnan (Pe̍h-ōe-jī), T354937
-		'nan-latn-tailo' => 'Bân-lâm-gú (Tâi-lô)', # Minnan (Tâi-lô), T354937
+		'nan-latn-pehoeji' => 'Bân-lâm-gí (Pe̍h-ōe-jī)', # Minnan (Pe̍h-ōe-jī), T354937
+		'nan-latn-tailo' => 'Bân-lâm-gí (Tâi-lô)', # Minnan (Tâi-lô), T354937
 		'nap' => 'Napulitano', # Neapolitan, T45793
 		'nb' => 'norsk bokmål', # Norwegian (Bokmal)
 		'nds' => 'Plattdüütsch', # Low German ''or'' Low Saxon
@@ -420,6 +425,7 @@ class Names {
 		'pag' => 'Pangasinan', # Pangasinan
 		'pam' => 'Kapampangan', # Pampanga
 		'pap' => 'Papiamentu', # Papiamentu
+		'pap-aw' => 'Papiamento (Aruba)', # Papiamento (Aruba), T387000
 		'pcd' => 'Picard', # Picard
 		'pcm' => 'Naijá', # Nigerian Pidgin
 		'pdc' => 'Deitsch', # Pennsylvania German
@@ -431,6 +437,7 @@ class Names {
 		'pms' => 'Piemontèis', # Piedmontese
 		'pnb' => 'پنجابی', # Western Punjabi
 		'pnt' => 'Ποντιακά', # Pontic/Pontic Greek
+		'ppl' => 'Nawat', # Nawat
 		'prg' => 'prūsiskan', # Prussian
 		'ps' => 'پښتو', # Pashto
 		'pt' => 'português', # Portuguese
@@ -460,6 +467,7 @@ class Names {
 		'ryu' => 'うちなーぐち', # Okinawan
 		'sa' => 'संस्कृतम्', # Sanskrit
 		'sah' => 'саха тыла', # Sakha
+		'sas' => 'Sasak', # Sasak
 		'sat' => 'ᱥᱟᱱᱛᱟᱲᱤ', # Santali
 		'sc' => 'sardu', # Sardinian
 		'scn' => 'sicilianu', # Sicilian
@@ -481,7 +489,7 @@ class Names {
 		'shi' => 'Taclḥit', # Tachelhit, Shilha (multiple scripts - defaults to Latin)
 		'shi-latn' => 'Taclḥit', # Tachelhit (Latin script)
 		'shi-tfng' => 'ⵜⴰⵛⵍⵃⵉⵜ', # Tachelhit (Tifinagh script)
-		'shn' => 'ၽႃႇသႃႇတႆး ', # Shan
+		'shn' => 'တႆး', # Shan
 		'shy' => 'tacawit', # Shawiya (Multiple scripts - defaults to Latin)
 		'shy-latn' => 'tacawit', # Shawiya (Latin script) - T194047
 		'si' => 'සිංහල', # Sinhalese
@@ -571,6 +579,7 @@ class Names {
 		'wal' => 'wolaytta', # Wolaytta
 		'war' => 'Winaray', # Waray-Waray
 		'wls' => 'Fakaʻuvea', # Wallisian
+		'wlx' => 'waale', # Wali
 		'wo' => 'Wolof', # Wolof
 		'wuu' => '吴语', # Wu (multiple scripts - defaults to Simplified Han)
 		'wuu-hans' => '吴语（简体）', # Wu (Simplified Han)
@@ -582,6 +591,7 @@ class Names {
 		'yi' => 'ייִדיש', # Yiddish
 		'yo' => 'Yorùbá', # Yoruba
 		'yrl' => 'Nhẽẽgatú', # Nheengatu
+		'yua' => 'maaya t’aan', # Yucatec Maya
 		'yue' => '粵語', # Cantonese (multiple scripts - defaults to Traditional Han)
 		'yue-hans' => '粵语（简体）', # Cantonese (Simplified Han)
 		'yue-hant' => '粵語（繁體）', # Cantonese (Traditional Han)

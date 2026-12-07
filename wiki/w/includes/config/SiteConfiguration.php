@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -189,6 +175,29 @@ class SiteConfiguration {
 		$params = [],
 		$wikiTags = []
 	) {
+		if ( !is_string( $settingName ) ) {
+			wfDeprecated( __METHOD__ . ' with non-string $settingName', '1.44' );
+			$settingName = (string)$settingName;
+		}
+		if ( $wiki === null ) {
+			wfDeprecated( __METHOD__ . ' with null $wiki', '1.44' );
+		}
+		if ( !is_string( $wiki ) ) {
+			wfDeprecated( __METHOD__ . ' with non-string $wiki', '1.44' );
+		}
+		$wiki = (string)$wiki;
+		if ( $site !== null && !is_string( $site ) ) {
+			wfDeprecated( __METHOD__ . ' with non-string $site', '1.44' );
+			$site = (string)$site;
+		}
+		if ( !is_array( $params ) ) {
+			wfDeprecated( __METHOD__ . ' with non-array $params', '1.44' );
+			$params = (array)$params;
+		}
+		if ( !is_array( $wikiTags ) ) {
+			wfDeprecated( __METHOD__ . ' with non-array $wikiTags', '1.44' );
+			$wikiTags = (array)$wikiTags;
+		}
 		$params = $this->mergeParams( $wiki, $site, $params, $wikiTags );
 		$overrides = $this->settings[$settingName] ?? null;
 		$value = $overrides ? $this->processSetting( $overrides, $wiki, $params['tags'] ) : null;
@@ -248,7 +257,7 @@ class SiteConfiguration {
 			$retval = $thisSetting[$wiki];
 		} else {
 			if ( array_key_exists( "+$wiki", $thisSetting ) ) {
-				// Found mergable override by Wiki ID.
+				// Found mergeable override by Wiki ID.
 				// We continue to look for more merge candidates.
 				$retval = $thisSetting["+$wiki"];
 			}
@@ -256,18 +265,18 @@ class SiteConfiguration {
 			foreach ( $tags as $tag ) {
 				if ( array_key_exists( $tag, $thisSetting ) ) {
 					if ( is_array( $retval ) && is_array( $thisSetting[$tag] ) ) {
-						// Found a mergable override by Tag, without "+" operator.
+						// Found a mergeable override by Tag, without "+" operator.
 						// Merge it with any "+wiki" match from before, and stop the cascade.
 						$retval = self::arrayMerge( $retval, $thisSetting[$tag] );
 					} else {
-						// Found a non-mergable override by Tag.
+						// Found a non-mergeable override by Tag.
 						// This could in theory replace a "+wiki" match, but it should never happen
-						// that a setting uses both mergable array values and non-array values.
+						// that a setting uses both mergeable array values and non-array values.
 						$retval = $thisSetting[$tag];
 					}
 					return $retval;
 				} elseif ( array_key_exists( "+$tag", $thisSetting ) ) {
-					// Found a mergable override by Tag with "+" operator.
+					// Found a mergeable override by Tag with "+" operator.
 					// Merge it with any "+wiki" or "+tag" matches from before,
 					// and keep looking for more merge candidates.
 					$retval = self::arrayMerge( $retval ?? [], $thisSetting["+$tag"] );
@@ -276,7 +285,7 @@ class SiteConfiguration {
 
 			if ( array_key_exists( 'default', $thisSetting ) ) {
 				if ( is_array( $retval ) && is_array( $thisSetting['default'] ) ) {
-					// Found a mergable default
+					// Found a mergeable default
 					// Merge it with any "+wiki" or "+tag" matches from before.
 					$retval = self::arrayMerge( $retval, $thisSetting['default'] );
 				} else {
@@ -321,6 +330,25 @@ class SiteConfiguration {
 	 * @return array Array of settings requested.
 	 */
 	public function getAll( $wiki, $site = null, $params = [], $wikiTags = [] ) {
+		if ( $wiki === null ) {
+			wfDeprecated( __METHOD__ . ' with null $wiki', '1.44' );
+		}
+		if ( !is_string( $wiki ) ) {
+			wfDeprecated( __METHOD__ . ' with non-string $wiki', '1.44' );
+		}
+		$wiki = (string)$wiki;
+		if ( $site !== null && !is_string( $site ) ) {
+			wfDeprecated( __METHOD__ . ' with non-string $site', '1.44' );
+			$site = (string)$site;
+		}
+		if ( !is_array( $params ) ) {
+			wfDeprecated( __METHOD__ . ' with non-array $params', '1.44' );
+			$params = (array)$params;
+		}
+		if ( !is_array( $wikiTags ) ) {
+			wfDeprecated( __METHOD__ . ' with non-array $wikiTags', '1.44' );
+			$wikiTags = (array)$wikiTags;
+		}
 		$params = $this->mergeParams( $wiki, $site, $params, $wikiTags );
 		$tags = $params['tags'];
 		$localSettings = [];
@@ -362,6 +390,25 @@ class SiteConfiguration {
 	 * @return bool The value of the setting requested.
 	 */
 	public function getBool( $setting, $wiki, $site = null, $wikiTags = [] ) {
+		if ( !is_string( $setting ) ) {
+			wfDeprecated( __METHOD__ . ' with non-string $setting', '1.44' );
+			$setting = (string)$setting;
+		}
+		if ( $wiki === null ) {
+			wfDeprecated( __METHOD__ . ' with null $wiki', '1.44' );
+		}
+		if ( !is_string( $wiki ) ) {
+			wfDeprecated( __METHOD__ . ' with non-string $wiki', '1.44' );
+		}
+		$wiki = (string)$wiki;
+		if ( $site !== null && !is_string( $site ) ) {
+			wfDeprecated( __METHOD__ . ' with non-string $site', '1.44' );
+			$site = (string)$site;
+		}
+		if ( !is_array( $wikiTags ) ) {
+			wfDeprecated( __METHOD__ . ' with non-array $wikiTags', '1.44' );
+			$wikiTags = (array)$wikiTags;
+		}
 		return (bool)$this->get( $setting, $wiki, $site, [], $wikiTags );
 	}
 
@@ -379,7 +426,7 @@ class SiteConfiguration {
 	 * @param string $wiki
 	 * @param array $params
 	 */
-	public function extractGlobalSetting( $setting, $wiki, $params ) {
+	private function extractGlobalSetting( $setting, $wiki, $params ) {
 		$overrides = $this->settings[$setting] ?? null;
 		$value = $overrides ? $this->processSetting( $overrides, $wiki, $params['tags'] ) : null;
 		if ( !array_key_exists( '@replaceableSettings', $this->settings )
@@ -414,9 +461,28 @@ class SiteConfiguration {
 		$params = [],
 		$wikiTags = []
 	) {
+		if ( $wiki === null ) {
+			wfDeprecated( __METHOD__ . ' with null $wiki', '1.44' );
+		}
+		if ( !is_string( $wiki ) ) {
+			wfDeprecated( __METHOD__ . ' with non-string $wiki', '1.44' );
+		}
+		$wiki = (string)$wiki;
+		if ( $site !== null && !is_string( $site ) ) {
+			wfDeprecated( __METHOD__ . ' with non-string $site', '1.44' );
+			$site = (string)$site;
+		}
+		if ( !is_array( $params ) ) {
+			wfDeprecated( __METHOD__ . ' with non-array $params', '1.44' );
+			$params = (array)$params;
+		}
+		if ( !is_array( $wikiTags ) ) {
+			wfDeprecated( __METHOD__ . ' with non-array $wikiTags', '1.44' );
+			$wikiTags = (array)$wikiTags;
+		}
 		$params = $this->mergeParams( $wiki, $site, $params, $wikiTags );
-		foreach ( $this->settings as $varName => $setting ) {
-			$this->extractGlobalSetting( $varName, $wiki, $params );
+		foreach ( $this->settings as $setting => $overrides ) {
+			$this->extractGlobalSetting( $setting, $wiki, $params );
 		}
 	}
 
@@ -475,7 +541,9 @@ class SiteConfiguration {
 		// Make tags based on the db suffix (e.g. wiki family) automatically
 		// available for use in wgConf. The user does not have to maintain
 		// wiki tag lookups (e.g. dblists at WMF) for the wiki family.
-		$wikiTags[] = $ret['suffix'];
+		if ( $ret['suffix'] !== null ) {
+			$wikiTags[] = $ret['suffix'];
+		}
 
 		$ret['tags'] = array_unique( array_merge( $ret['tags'], $wikiTags ) );
 
@@ -493,7 +561,6 @@ class SiteConfiguration {
 		// Optimization: For hot getAll() code path, precompute replacements to re-use
 		// over hundreds of processSetting() calls.
 		$ret['replacements'] = [];
-		// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 		foreach ( $ret['params'] as $key => $value ) {
 			$ret['replacements']['$' . $key] = $value;
 		}
@@ -508,6 +575,13 @@ class SiteConfiguration {
 	 * @return array [ string|null $site, string|null $languageCode ]
 	 */
 	public function siteFromDB( $wiki ) {
+		if ( $wiki === null ) {
+			wfDeprecated( __METHOD__ . ' with null $wiki', '1.44' );
+		}
+		if ( !is_string( $wiki ) ) {
+			wfDeprecated( __METHOD__ . ' with non-string $wiki', '1.44' );
+		}
+		$wiki = (string)$wiki;
 		// Allow override
 		$def = $this->getWikiParams( $wiki );
 		if ( $def['suffix'] !== null && $def['lang'] !== null ) {

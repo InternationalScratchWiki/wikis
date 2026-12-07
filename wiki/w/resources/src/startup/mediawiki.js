@@ -15,7 +15,7 @@
 	 * This is an internal class that backs the mw.config and mw.messages APIs.
 	 *
 	 * It allows reading and writing to the collection via public methods,
-	 * and allows batch iteraction for all its methods.
+	 * and allows batch interaction for all its methods.
 	 *
 	 * For mw.config, scripts sometimes choose to "import" a set of keys locally,
 	 * like so:
@@ -216,7 +216,7 @@
 			if ( mw.track ) {
 				mw.track( 'resourceloader.exception', data );
 			} else {
-				mw.trackQueue.push( { topic: 'resourceloader.exception', data: data } );
+				mw.trackQueue.push( { topic: 'resourceloader.exception', args: [ data ] } );
 			}
 
 			// Log an error message to window.console, even in production mode.

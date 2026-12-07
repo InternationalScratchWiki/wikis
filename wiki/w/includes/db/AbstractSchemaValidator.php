@@ -1,21 +1,7 @@
 <?php
 
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -35,45 +21,26 @@ use function is_object;
  *
  * This is used for static validation from the command-line via
  * generateSchemaSql.php, generateSchemaChangeSql, and the PHPUnit structure test suite
- * (AbstractSchemaValidationTest).
+ * (AbstractSchemaTest).
  *
  * The files are normally read by the generateSchemaSql.php and generateSchemaSqlChange.php maintenance scripts.
  *
  * @since 1.38
  */
 class AbstractSchemaValidator {
-	/**
-	 * @var callable(string):void
-	 */
-	private $missingDepCallback;
-
-	/**
-	 * @param callable(string):void $missingDepCallback
-	 */
-	public function __construct( callable $missingDepCallback ) {
-		$this->missingDepCallback = $missingDepCallback;
-	}
-
-	/**
-	 * @codeCoverageIgnore
-	 * @return bool
-	 */
-	public function checkDependencies(): bool {
+	/** @throws AbstractSchemaValidationError */
+	public function __construct() {
 		if ( !class_exists( Validator::class ) ) {
-			( $this->missingDepCallback )(
+			throw new AbstractSchemaValidationError(
 				'The JsonSchema library cannot be found, please install it through composer.'
 			);
-			return false;
 		}
 
 		if ( !class_exists( JsonParser::class ) ) {
-			( $this->missingDepCallback )(
+			throw new AbstractSchemaValidationError(
 				'The JSON lint library cannot be found, please install it through composer.'
 			);
-			return false;
 		}
-
-		return true;
 	}
 
 	/**
@@ -100,6 +67,9 @@ class AbstractSchemaValidator {
 		} else {
 			throw new AbstractSchemaValidationError( "$path is not a supported JSON object" );
 		}
+
+		// Adjust uri on windows
+		$schemaPath = str_replace( '\\', '/', $schemaPath );
 
 		$validator = new Validator;
 		$validator->check( $data, (object)[ '$ref' => 'file://' . $schemaPath ] );

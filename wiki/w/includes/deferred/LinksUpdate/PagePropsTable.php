@@ -2,9 +2,9 @@
 
 namespace MediaWiki\Deferred\LinksUpdate;
 
-use HTMLCacheUpdateJob;
-use JobQueueGroup;
 use MediaWiki\Config\ServiceOptions;
+use MediaWiki\JobQueue\JobQueueGroup;
+use MediaWiki\JobQueue\Jobs\HTMLCacheUpdateJob;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Parser\ParserOutput;
 
@@ -21,11 +21,11 @@ class PagePropsTable extends LinksTable {
 	/** @var JobQueueGroup */
 	private $jobQueueGroup;
 
-	/** @var array */
-	private $newProps = [];
+	/** @var array<string,?scalar> */
+	private array $newProps = [];
 
-	/** @var array|null */
-	private $existingProps;
+	/** @var array<string,string>|null */
+	private ?array $existingProps = null;
 
 	/**
 	 * The configured PagePropLinkInvalidations. An associative array where the
@@ -33,9 +33,9 @@ class PagePropsTable extends LinksTable {
 	 * giving the link table names which will be used for backlink cache
 	 * invalidation.
 	 *
-	 * @var array
+	 * @var array<string,string|string[]>
 	 */
-	private $linkInvalidations;
+	private array $linkInvalidations;
 
 	public const CONSTRUCTOR_OPTIONS = [ MainConfigNames::PagePropLinkInvalidations ];
 
@@ -52,18 +52,22 @@ class PagePropsTable extends LinksTable {
 		$this->newProps = $parserOutput->getPageProperties();
 	}
 
+	/** @inheritDoc */
 	protected function getTableName() {
 		return 'page_props';
 	}
 
+	/** @inheritDoc */
 	protected function getFromField() {
 		return 'pp_page';
 	}
 
+	/** @inheritDoc */
 	protected function getExistingFields() {
 		return [ 'pp_propname', 'pp_value' ];
 	}
 
+	/** @inheritDoc */
 	protected function getNewLinkIDs() {
 		foreach ( $this->newProps as $name => $value ) {
 			yield [ (string)$name, $value ];
@@ -73,9 +77,9 @@ class PagePropsTable extends LinksTable {
 	/**
 	 * Get the existing page_props as an associative array
 	 *
-	 * @return array
+	 * @return array<string,string>
 	 */
-	private function getExistingProps() {
+	private function getExistingProps(): array {
 		if ( $this->existingProps === null ) {
 			$this->existingProps = [];
 			foreach ( $this->fetchExistingRows() as $row ) {
@@ -85,12 +89,14 @@ class PagePropsTable extends LinksTable {
 		return $this->existingProps;
 	}
 
+	/** @inheritDoc */
 	protected function getExistingLinkIDs() {
 		foreach ( $this->getExistingProps() as $name => $value ) {
 			yield [ (string)$name, $value ];
 		}
 	}
 
+	/** @inheritDoc */
 	protected function isExisting( $linkId ) {
 		$existing = $this->getExistingProps();
 		[ $name, $value ] = $linkId;
@@ -98,13 +104,17 @@ class PagePropsTable extends LinksTable {
 			&& $this->encodeValue( $existing[$name] ) === $this->encodeValue( $value );
 	}
 
+	/** @inheritDoc */
 	protected function isInNewSet( $linkId ) {
 		[ $name, $value ] = $linkId;
 		return \array_key_exists( $name, $this->newProps )
 			&& $this->encodeValue( $this->newProps[$name] ) === $this->encodeValue( $value );
 	}
 
-	private function encodeValue( $value ) {
+	/**
+	 * @param mixed $value
+	 */
+	private function encodeValue( $value ): string {
 		if ( is_bool( $value ) ) {
 			return (string)(int)$value;
 		} elseif ( $value === null ) {
@@ -114,6 +124,7 @@ class PagePropsTable extends LinksTable {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function insertLink( $linkId ) {
 		[ $name, $value ] = $linkId;
 		$this->insertRow( [
@@ -143,6 +154,7 @@ class PagePropsTable extends LinksTable {
 		return null;
 	}
 
+	/** @inheritDoc */
 	protected function deleteLink( $linkId ) {
 		$this->deleteRow( [
 			'pp_propname' => $linkId[0]
@@ -188,7 +200,7 @@ class PagePropsTable extends LinksTable {
 	 * Get the properties for a given link set as an associative array
 	 *
 	 * @param int $setType The set type as in LinksTable::getLinkIDs()
-	 * @return array
+	 * @return array<string,mixed>
 	 */
 	public function getAssocArray( $setType ) {
 		$props = [];
