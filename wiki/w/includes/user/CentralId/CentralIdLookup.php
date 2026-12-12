@@ -1,22 +1,6 @@
 <?php
 /**
- * A central user id lookup service
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -24,55 +8,40 @@ namespace MediaWiki\User\CentralId;
 
 use InvalidArgumentException;
 use LogicException;
-use MediaWiki\MediaWikiServices;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\User\UserFactory;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityLookup;
-use Throwable;
+use MediaWiki\WikiMap\WikiMap;
 use Wikimedia\Rdbms\IDBAccessObject;
 
 /**
- * The CentralIdLookup service allows for connecting local users with
- * cluster-wide IDs.
+ * Find central user IDs associated with local user IDs, e.g. across a wiki farm.
+ *
+ * Default implementation is MediaWiki\User\CentralId\LocalIdLookup.
  *
  * @since 1.27
  * @stable to extend
+ * @ingroup User
  */
 abstract class CentralIdLookup {
 	// Audience options for accessors
 	public const AUDIENCE_PUBLIC = 1;
 	public const AUDIENCE_RAW = 2;
 
+	public const FILTER_NONE = 'none';
+	public const FILTER_ATTACHED = 'attached';
+	public const FILTER_OWNED = 'owned';
+
 	/** @var string */
 	private $providerId;
 
-	/** @var UserIdentityLookup */
-	private $userIdentityLookup;
+	private UserIdentityLookup $userIdentityLookup;
 	private UserFactory $userFactory;
-
-	/**
-	 * Fetch a CentralIdLookup
-	 * @deprecated since 1.37 Use MediaWikiServices to obtain an instance.
-	 * @param string|null $providerId Provider ID from $wgCentralIdLookupProviders
-	 * @return CentralIdLookup|null
-	 */
-	public static function factory( $providerId = null ) {
-		wfDeprecated( __METHOD__, '1.37' );
-		try {
-			return MediaWikiServices::getInstance()
-				->getCentralIdLookupFactory()
-				->getLookup( $providerId );
-		} catch ( Throwable $unused ) {
-			return null;
-		}
-	}
 
 	/**
 	 * Initialize the provider.
 	 *
-	 * @param string $providerId
-	 * @param UserIdentityLookup $userIdentityLookup
 	 * @internal
 	 */
 	public function init(
@@ -88,11 +57,6 @@ abstract class CentralIdLookup {
 		$this->userFactory = $userFactory;
 	}
 
-	/**
-	 * Get the provider id.
-	 *
-	 * @return string
-	 */
 	public function getProviderId(): string {
 		return $this->providerId;
 	}
@@ -150,8 +114,10 @@ abstract class CentralIdLookup {
 
 	/**
 	 * Given central user IDs, return the (local) user names
-	 * @note There's no requirement that the user names actually exist locally,
-	 *  or if they do that they're actually attached to the central account.
+	 *
+	 * There's no requirement that the user names actually exist locally,
+	 * or if they do that they're actually attached to the central account.
+	 *
 	 * @param array $idToName Array with keys being central user IDs
 	 * @param int|Authority $audience One of the audience constants, or a specific authority
 	 * @param int $flags IDBAccessObject read flags
@@ -165,8 +131,10 @@ abstract class CentralIdLookup {
 
 	/**
 	 * Given (local) user names, return the central IDs
-	 * @note There's no requirement that the user names actually exist locally,
-	 *  or if they do that they're actually attached to the central account.
+	 *
+	 * There's no requirement that the user names actually exist locally,
+	 * or if they do that they're actually attached to the central account.
+	 *
 	 * @param array $nameToId Array with keys being canonicalized user names
 	 * @param int|Authority $audience One of the audience constants, or a specific authority
 	 * @param int $flags IDBAccessObject read flags
@@ -174,14 +142,96 @@ abstract class CentralIdLookup {
 	 *  Names not corresponding to a user (or $audience lacks the rights needed
 	 *  to see it) are unchanged.
 	 */
-	abstract public function lookupUserNames(
+	public function lookupUserNames(
 		array $nameToId, $audience = self::AUDIENCE_PUBLIC, $flags = IDBAccessObject::READ_NORMAL
+	): array {
+		return $this->lookupUserNamesWithFilter( $nameToId, self::FILTER_NONE,
+			$audience, $flags );
+	}
+
+	/**
+	 * Given user names on the wiki specified by $wikiId, return the central
+	 * IDs, but only include IDs for local users owned by the central user,
+	 * i.e. isOwned() would be true.
+	 *
+	 * @since 1.44
+	 *
+	 * @param array $nameToId Array with keys being canonicalized user names
+	 * @param int|Authority $audience One of the audience constants, or a specific authority
+	 * @param int $flags IDBAccessObject read flags
+	 * @param string|false $wikiId Wiki to check attachment status. If false, check the current
+	 *   wiki.
+	 * @return int[] Copy of $nameToId with values set to central IDs.
+	 *   Names not owned by the central user are unchanged.
+	 */
+	public function lookupOwnedUserNames(
+		array $nameToId,
+		$audience = self::AUDIENCE_PUBLIC,
+		$flags = IDBAccessObject::READ_NORMAL,
+		$wikiId = UserIdentity::LOCAL
+	) {
+		return $this->lookupUserNamesWithFilter( $nameToId, self::FILTER_OWNED,
+			$audience, $flags, $wikiId );
+	}
+
+	/**
+	 * Given user names on the wiki specified by $wikiId, return the central
+	 * IDs, but only include IDs for local users attached to the central user,
+	 * i.e. isAttached() would be true.
+	 *
+	 * @since 1.44
+	 *
+	 * @param array $nameToId Array with keys being canonicalized user names
+	 * @param int|Authority $audience One of the audience constants, or a specific authority
+	 * @param int $flags IDBAccessObject read flags
+	 * @param string|false $wikiId Wiki to check attachment status. If false, check the current
+	 *   wiki.
+	 * @return int[] Copy of $nameToId with values set to central IDs.
+	 *   Names not attached to the central user are unchanged.
+	 */
+	public function lookupAttachedUserNames(
+		array $nameToId,
+		$audience = self::AUDIENCE_PUBLIC,
+		$flags = IDBAccessObject::READ_NORMAL,
+		$wikiId = UserIdentity::LOCAL
+	) {
+		return $this->lookupUserNamesWithFilter( $nameToId, self::FILTER_ATTACHED,
+			$audience, $flags, $wikiId );
+	}
+
+	/**
+	 * Given user names on the wiki specified by $wikiId, return the central
+	 * IDs. If $filter is not FILTER_NONE, filter the users by owned or
+	 * attached status.
+	 *
+	 * @since 1.44
+	 *
+	 * @param array $nameToId Array with keys being canonicalized user names
+	 * @param string $filter One of:
+	 *   - self::FILTER_NONE: Get all users with the specified names
+	 *   - self::FILTER_ATTACHED: Only get IDs for attached users
+	 *   - self::FILTER_OWNED: Only get IDs for owned users
+	 * @param int|Authority $audience One of the audience constants, or a specific authority
+	 * @param int $flags IDBAccessObject read flags
+	 * @param string|false $wikiId Wiki to check attachment status. If false, check the current
+	 *   wiki.
+	 * @return int[] Copy of $nameToId with values set to central IDs.
+	 *   Names not owned by the central user are unchanged.
+	 */
+	abstract protected function lookupUserNamesWithFilter(
+		array $nameToId,
+		$filter,
+		$audience = self::AUDIENCE_PUBLIC,
+		$flags = IDBAccessObject::READ_NORMAL,
+		$wikiId = UserIdentity::LOCAL
 	): array;
 
 	/**
 	 * Given a central user ID, return the (local) user name
-	 * @note There's no requirement that the user name actually exists locally,
-	 *  or if it does that it's actually attached to the central account.
+	 *
+	 * There's no requirement that the user name actually exists locally,
+	 * or if it does that it's actually attached to the central account.
+	 *
 	 * @param int $id Central user ID
 	 * @param int|Authority $audience One of the audience constants, or a specific authority
 	 * @param int $flags IDBAccessObject read flags
@@ -218,8 +268,10 @@ abstract class CentralIdLookup {
 
 	/**
 	 * Given a (local) user name, return the central ID
-	 * @note There's no requirement that the user name actually exists locally,
-	 *  or if it does that it's actually attached to the central account.
+	 *
+	 * There's no requirement that the user name actually exists locally,
+	 * or if it does that it's actually attached to the central account.
+	 *
 	 * @param string $name Canonicalized user name
 	 * @param int|Authority $audience One of the audience constants, or a specific authority
 	 * @param int $flags IDBAccessObject read flags
@@ -256,8 +308,10 @@ abstract class CentralIdLookup {
 
 	/**
 	 * Given a central user ID, return a local user object
-	 * @note Unlike nameFromCentralId(), this does guarantee that the local
-	 *  user exists and is attached to the central account.
+	 *
+	 * Unlike nameFromCentralId(), this does guarantee that the local
+	 * user exists and is attached to the central account.
+	 *
 	 * @stable to override
 	 * @param int $id Central user ID
 	 * @param int|Authority $audience One of the audience constants, or a specific authority
@@ -282,9 +336,11 @@ abstract class CentralIdLookup {
 
 	/**
 	 * Given a local UserIdentity object, return the central ID
+	 *
+	 * Unlike centralIdFromName(), this does guarantee that the local
+	 * user is attached to the central account.
+	 *
 	 * @stable to override
-	 * @note Unlike centralIdFromName(), this does guarantee that the local
-	 *  user is attached to the central account.
 	 * @param UserIdentity $user Local user
 	 * @param int|Authority $audience One of the audience constants, or a specific authority
 	 * @param int $flags IDBAccessObject read flags
@@ -295,9 +351,30 @@ abstract class CentralIdLookup {
 	public function centralIdFromLocalUser(
 		UserIdentity $user, $audience = self::AUDIENCE_PUBLIC, $flags = IDBAccessObject::READ_NORMAL
 	): int {
-		return $this->isAttached( $user )
-			? $this->centralIdFromName( $user->getName(), $audience, $flags )
-			: 0;
+		$name = $user->getName();
+		$nameToId = $this->lookupAttachedUserNames( [ $name => 0 ], $audience, $flags );
+		return $nameToId[$name];
+	}
+
+	/**
+	 * Return a scope that can be used to differentiate the central IDs returned by this object
+	 * from central IDs returned by different CentralIdLookup implementations and/or on
+	 * different wikis of the same farm.
+	 *
+	 * The scope will take the form of `<provider-id>:<instance-id>` where `<provider-id>` is the
+	 * CentralIdLookup provider's ID (as in {@link ::getProviderId()}), and `<instance-id>` is used
+	 * to differentiate between multiple instances of the same provider (e.g. could be a wiki ID
+	 * for farms where each wiki has its own userbase); it is an arbitrary string (possibly empty)
+	 * except it can't contain any more `:` characters.
+	 *
+	 * Most subclasses should override the default implementation.
+	 *
+	 * @stable to override
+	 * @return string
+	 * @since 1.45
+	 */
+	public function getScope(): string {
+		return $this->getProviderId() . ':' . strtr( WikiMap::getCurrentWikiId(), [ ':' => '-' ] );
 	}
 
 }

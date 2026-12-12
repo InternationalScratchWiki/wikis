@@ -1,25 +1,12 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Preferences;
 
+use MediaWiki\Actions\WatchAction;
 use MediaWiki\Auth\AuthManager;
 use MediaWiki\Auth\PasswordAuthenticationRequest;
 use MediaWiki\Config\ServiceOptions;
@@ -35,10 +22,10 @@ use MediaWiki\HTMLForm\HTMLFormField;
 use MediaWiki\HTMLForm\HTMLNestedFilterable;
 use MediaWiki\Language\ILanguageConverter;
 use MediaWiki\Language\Language;
-use MediaWiki\Language\LanguageCode;
 use MediaWiki\Language\LanguageConverter;
-use MediaWiki\Languages\LanguageConverterFactory;
-use MediaWiki\Languages\LanguageNameUtils;
+use MediaWiki\Language\LanguageConverterFactory;
+use MediaWiki\Language\LanguageNameUtils;
+use MediaWiki\Language\MessageLocalizer;
 use MediaWiki\Linker\LinkRenderer;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
@@ -48,7 +35,10 @@ use MediaWiki\Parser\Parser;
 use MediaWiki\Parser\ParserFactory;
 use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Permissions\PermissionManager;
+use MediaWiki\Skin\SkinFactory;
 use MediaWiki\SpecialPage\SpecialPage;
+use MediaWiki\Specials\Forms\PreferencesFormOOUI;
+use MediaWiki\Specials\SpecialListGroupRights;
 use MediaWiki\Specials\SpecialWatchlist;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\NamespaceInfo;
@@ -58,17 +48,16 @@ use MediaWiki\User\Options\UserOptionsManager;
 use MediaWiki\User\User;
 use MediaWiki\User\UserGroupManager;
 use MediaWiki\User\UserGroupMembership;
+use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserTimeCorrection;
-use MediaWiki\Xml\Xml;
-use MessageLocalizer;
 use OOUI\ButtonWidget;
 use OOUI\FieldLayout;
+use OOUI\HorizontalLayout;
 use OOUI\HtmlSnippet;
 use OOUI\LabelWidget;
-use PreferencesFormOOUI;
+use OOUI\MessageWidget;
 use Psr\Log\LoggerAwareTrait;
 use Psr\Log\NullLogger;
-use SkinFactory;
 use UnexpectedValueException;
 use Wikimedia\Rdbms\IDBAccessObject;
 
@@ -136,7 +125,7 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 		MainConfigNames::EnableEditRecovery,
 		MainConfigNames::EnableEmail,
 		MainConfigNames::EnableUserEmail,
-		MainConfigNames::EnableUserEmailMuteList,
+		MainConfigNames::EnableWatchlistLabels,
 		MainConfigNames::EnotifMinorEdits,
 		MainConfigNames::EnotifRevealEditorAddress,
 		MainConfigNames::EnotifUserTalk,
@@ -157,6 +146,7 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 		MainConfigNames::SkinsPreferred,
 		MainConfigNames::ThumbLimits,
 		MainConfigNames::ThumbnailNamespaces,
+		MainConfigNames::WatchlistExpiry,
 	];
 
 	/**
@@ -281,7 +271,7 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 			// text, skip all of them.
 			if ( ( isset( $params['type'] ) && $params['type'] === 'info' ) ||
 				// Checking old alias for compatibility with unchanged extensions
-				( isset( $params['class'] ) && $params['class'] === \HTMLInfoField::class ) ||
+				( isset( $params['class'] ) && $params['class'] === 'HTMLInfoField' ) ||
 				( isset( $params['class'] ) && $params['class'] === HTMLInfoField::class )
 			) {
 				unset( $descriptor[$name] );
@@ -348,7 +338,7 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 
 			// If it validates, set it as the default
 			// FIXME: That's not how the validate() function works! Values of nested fields
-			// (e.g. CheckMatix) would be missing.
+			// (e.g. CheckMatrix) would be missing.
 			if ( $prefFromUser !== null && // Make sure we're not just pulling nothing
 					$field->validate( $prefFromUser, $this->userOptionsManager->getOptions( $user ) ) === true ) {
 				$info['default'] = $prefFromUser;
@@ -408,7 +398,7 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 		// Handling for multiselect preferences
 		if ( ( isset( $info['type'] ) && $info['type'] == 'multiselect' ) ||
 			// Checking old alias for compatibility with unchanged extensions
-			( isset( $info['class'] ) && $info['class'] === \HTMLMultiSelectField::class ) ||
+			( isset( $info['class'] ) && $info['class'] === 'HTMLMultiSelectField' ) ||
 			( isset( $info['class'] ) && $info['class'] === HTMLMultiSelectField::class )
 		) {
 			$options = HTMLFormField::flattenOptions( $info['options-messages'] ?? $info['options'] );
@@ -425,7 +415,7 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 		// Handling for checkmatrix preferences
 		if ( ( isset( $info['type'] ) && $info['type'] == 'checkmatrix' ) ||
 			// Checking old alias for compatibility with unchanged extensions
-			( isset( $info['class'] ) && $info['class'] === \HTMLCheckMatrix::class ) ||
+			( isset( $info['class'] ) && $info['class'] === 'HTMLCheckMatrix' ) ||
 			( isset( $info['class'] ) && $info['class'] === HTMLCheckMatrix::class )
 		) {
 			$columns = HTMLFormField::flattenOptions( $info['columns'] );
@@ -477,42 +467,32 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 			'type' => 'info',
 			'label-message' => [ 'prefs-memberingroups',
 				Message::numParam( count( $userEffectiveGroups ) ), $userName ],
-			'default' => function () use ( $user, $userEffectiveGroups, $context, $lang, $userName ) {
-				$userGroupMemberships = $this->userGroupManager->getUserGroupMemberships( $user );
-				$userGroups = $userMembers = $userTempGroups = $userTempMembers = [];
-				foreach ( $userEffectiveGroups as $ueg ) {
-					$groupStringOrObject = $userGroupMemberships[$ueg] ?? $ueg;
-
-					$userG = UserGroupMembership::getLinkHTML( $groupStringOrObject, $context );
-					$userM = UserGroupMembership::getLinkHTML( $groupStringOrObject, $context, $userName );
-
-					// Store expiring groups separately, so we can place them before non-expiring
-					// groups in the list. This is to avoid the ambiguity of something like
-					// "administrator, bureaucrat (until X date)" -- users might wonder whether the
-					// expiry date applies to both groups, or just the last one
-					if ( $groupStringOrObject instanceof UserGroupMembership &&
-						$groupStringOrObject->getExpiry()
-					) {
-						$userTempGroups[] = $userG;
-						$userTempMembers[] = $userM;
-					} else {
-						$userGroups[] = $userG;
-						$userMembers[] = $userM;
-					}
-				}
-				sort( $userGroups );
-				sort( $userMembers );
-				sort( $userTempGroups );
-				sort( $userTempMembers );
-				$userGroups = array_merge( $userTempGroups, $userGroups );
-				$userMembers = array_merge( $userTempMembers, $userMembers );
-				return $context->msg( 'prefs-memberingroups-type' )
-					->rawParams( $lang->commaList( $userGroups ), $lang->commaList( $userMembers ) )
-					->escaped();
+			'default' => function () use ( $user, $userEffectiveGroups, $context ) {
+				return $this->renderUserGroupList( $user, $userEffectiveGroups, $context );
 			},
 			'raw' => true,
 			'section' => 'personal/info',
 		];
+
+		$userDisabledGroups = $this->userGroupManager->getUserDisabledGroups( $user );
+		if ( $userDisabledGroups ) {
+			$conditionsLink = SpecialPage::getTitleFor(
+				'Listgrouprights', false,
+				SpecialListGroupRights::RESTRICTED_GROUPS_SECTION_ID
+			)->getFullText();
+			$defaultPreferences['usergroups-disabled'] = [
+				'type' => 'info',
+				'label-message' => [ 'prefs-memberingroupsdisabled',
+					Message::numParam( count( $userDisabledGroups ) ), $userName ],
+				'default' => function () use ( $user, $userDisabledGroups, $context ) {
+					return $this->renderUserGroupList( $user, $userDisabledGroups, $context );
+				},
+				'help-message' => [ 'prefs-memberingroupsdisabled-help',
+					Message::numParam( count( $userDisabledGroups ) ), $user->getName(), $conditionsLink ],
+				'raw' => true,
+				'section' => 'personal/info',
+			];
+		}
 
 		$contribTitle = SpecialPage::getTitleFor( "Contributions", $userName );
 		$formattedEditCount = $lang->formatNum( $user->getEditCount() );
@@ -570,11 +550,11 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 				] ),
 				'label-message' => 'yourpassword',
 				// email password reset feature only works for users that have an email set up
-				'help' => $user->getEmail()
+				'help-raw' => $user->getEmail()
 					? $context->msg( 'prefs-help-yourpassword',
 						'[[#mw-prefsection-personal-email|{{int:prefs-email}}]]' )->parse()
 					: '',
-				'section' => 'personal/info',
+				'section' => 'personal/accountsecurity',
 			];
 		}
 		// Only show prefershttps if secure login is turned on
@@ -633,14 +613,15 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 
 		$options = [];
 		foreach ( $languages as $code => $name ) {
-			$display = LanguageCode::bcp47( $code ) . ' - ' . $name;
-			$options[$display] = $code;
+			$options[$code] = $name;
 		}
+
 		$defaultPreferences['language'] = [
-			'type' => 'select',
+			'type' => 'language',
 			'section' => 'personal/i18n',
-			'options' => $options,
+			'useCodex' => true,
 			'label-message' => 'yourlanguage',
+			'languages' => $options,
 		];
 
 		$neutralGenderMessage = $context->msg( 'gender-notknown' )->escaped() . (
@@ -681,16 +662,16 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 
 					$options = [];
 					foreach ( $variantArray as $code => $name ) {
-						$display = LanguageCode::bcp47( $code ) . ' - ' . $name;
-						$options[$display] = $code;
+						$options[$code] = $name;
 					}
 
 					$defaultPreferences['variant'] = [
 						'label-message' => 'yourvariant',
-						'type' => 'select',
-						'options' => $options,
+						'type' => 'language',
 						'section' => 'personal/i18n',
 						'help-message' => 'prefs-help-variant',
+						'useCodex' => true,
+						'languages' => $options,
 					];
 				} else {
 					$defaultPreferences["variant-$langCode"] = [
@@ -896,16 +877,14 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 					'disabled' => $disableEmailPrefs,
 				];
 
-				if ( $this->options->get( MainConfigNames::EnableUserEmailMuteList ) ) {
-					$defaultPreferences['email-blacklist'] = [
-						'type' => 'usersmultiselect',
-						'label-message' => 'email-mutelist-label',
-						'section' => 'personal/email',
-						'disabled' => $disableEmailPrefs,
-						'filter' => MultiUsernameFilter::class,
-						'excludetemp' => true,
-					];
-				}
+				$defaultPreferences['email-blacklist'] = [
+					'type' => 'usersmultiselect',
+					'label-message' => 'email-mutelist-label',
+					'section' => 'personal/email',
+					'disabled' => $disableEmailPrefs,
+					'filter' => MultiUsernameFilter::class,
+					'excludetemp' => true,
+				];
 			}
 
 			if ( $this->options->get( MainConfigNames::EnotifWatchlist ) ) {
@@ -963,22 +942,11 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 				'options' => $this->generateSkinOptions( $user, $context, $validSkinNames ),
 				'section' => 'rendering/skin',
 			];
-			$hideCond = [ 'AND' ];
-			foreach ( $validSkinNames as $skinName => $_ ) {
-				$options = $this->skinFactory->getSkinOptions( $skinName );
-				if ( $options['responsive'] ?? false ) {
-					$hideCond[] = [ '!==', 'skin', $skinName ];
-				}
-			}
-			if ( $hideCond === [ 'AND' ] ) {
-				$hideCond = [];
-			}
 			$defaultPreferences['skin-responsive'] = [
 				'type' => 'check',
 				'label-message' => 'prefs-skin-responsive',
 				'section' => 'rendering/skin/skin-prefs',
 				'help-message' => 'prefs-help-skin-responsive',
-				'hide-if' => $hideCond,
 			];
 		}
 
@@ -993,8 +961,14 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 				$defaultPreferences['customcssjs-safemode'] = [
 					'type' => 'info',
 					'raw' => true,
-					'default' => Html::warningBox( $context->msg( 'prefs-custom-cssjs-safemode' )->parse() ),
+					'rawrow' => true,
 					'section' => 'rendering/skin',
+					'default' => new FieldLayout(
+						new MessageWidget( [
+							'label' => new HtmlSnippet( $context->msg( 'prefs-custom-cssjs-safemode' )->parse() ),
+							'type' => 'warning',
+						] )
+					),
 				];
 			} else {
 				$linkTools = [];
@@ -1034,12 +1008,31 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 			'label-message' => 'imagemaxsize',
 			'section' => 'rendering/files',
 		];
+		$sizes = self::getNormalizedThumbSizes(
+			$this->options->get( MainConfigNames::ThumbLimits ),
+			$this->userOptionsManager->getDefaultOptions()
+		);
 		$defaultPreferences['thumbsize'] = [
 			'type' => 'select',
 			'options' => $this->getThumbSizes( $context ),
 			'label-message' => 'thumbsize',
+			'help' => $context->msg( 'thumbsize-help' )->params( $sizes[ 1 ] ),
 			'section' => 'rendering/files',
 		];
+		$user = $context->getUser();
+		$limits = $this->options->get( MainConfigNames::ThumbLimits );
+		$currentSize = $limits[ $this->userOptionsManager->getOption( $user, 'thumbsize' ) ];
+		// Correct legacy values in next save (can be removed once T376152 is resolved)
+		if ( !in_array( $currentSize, $sizes ) ) {
+			// using a non-standard preference so map to the closest.
+			$closestSize = $limits[1];
+			if ( $currentSize < $limits[0] ) {
+				$closestSize = $limits[0];
+			} elseif ( $currentSize > $limits[1] ) {
+				$closestSize = $limits[2];
+			}
+			$defaultPreferences['thumbsize']['default'] = array_search( $closestSize, $limits );
+		}
 	}
 
 	/**
@@ -1063,7 +1056,7 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 		// Info
 		$now = wfTimestampNow();
 		$lang = $context->getLanguage();
-		$nowlocal = Xml::element( 'span', [ 'id' => 'wpLocalTime' ],
+		$nowlocal = Html::element( 'span', [ 'id' => 'wpLocalTime' ],
 			$lang->userTime( $now, $user ) );
 		$nowserver = $lang->userTime( $now, $user,
 				[ 'format' => false, 'timecorrection' => false ] ) .
@@ -1365,15 +1358,15 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 		$watchlistdaysMax = ceil( $this->options->get( MainConfigNames::RCMaxAge ) / ( 3600 * 24 ) );
 
 		if ( $user->isAllowed( 'editmywatchlist' ) ) {
-			$editWatchlistLinks = '';
+			$editWatchlistLinks = [];
 			$editWatchlistModes = [
 				'edit' => [ 'subpage' => false, 'flags' => [] ],
 				'raw' => [ 'subpage' => 'raw', 'flags' => [] ],
-				'clear' => [ 'subpage' => 'clear', 'flags' => [ 'destructive' ] ],
+				'clear' => [ 'subpage' => 'clear', 'flags' => [] ],
 			];
 			foreach ( $editWatchlistModes as $mode => $options ) {
 				// Messages: prefs-editwatchlist-edit, prefs-editwatchlist-raw, prefs-editwatchlist-clear
-				$editWatchlistLinks .=
+				$editWatchlistLinks[] =
 					new ButtonWidget( [
 						'href' => SpecialPage::getTitleFor( 'EditWatchlist', $options['subpage'] )->getLinkURL(),
 						'flags' => $options[ 'flags' ],
@@ -1386,10 +1379,30 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 			$defaultPreferences['editwatchlist'] = [
 				'type' => 'info',
 				'raw' => true,
-				'default' => $editWatchlistLinks,
+				// Improve button spacing when they are wrapped (T353365)
+				'default' => (string)new HorizontalLayout( [ 'items' => $editWatchlistLinks ] ),
 				'label-message' => 'prefs-editwatchlist-label',
 				'section' => 'watchlist/editwatchlist',
 			];
+
+			// If watchlist labels are enabled, show WatchlistLabels button
+			if ( $this->options->get( MainConfigNames::EnableWatchlistLabels ) ) {
+				$watchlistLabelsLink = new ButtonWidget( [
+					'href' => SpecialPage::getTitleFor( 'WatchlistLabels' )->getLinkURL(),
+					'label' => new HtmlSnippet(
+						$context->msg( 'prefs-managewatchlistlabels' )->parse()
+					),
+				] );
+
+				$defaultPreferences['editwatchlistlabels'] = [
+					'type' => 'info',
+					'raw' => true,
+					'default' => (string)$watchlistLabelsLink,
+					'label-message' => 'prefs-editwatchlistlabels-label',
+					'section' => 'watchlist/editwatchlist',
+				];
+			}
+
 		}
 
 		$defaultPreferences['watchlistdays'] = [
@@ -1470,6 +1483,15 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 			];
 		}
 
+		if ( $this->options->get( MainConfigNames::WatchlistExpiry ) ) {
+			$defaultPreferences["watchstar-expiry"] = [
+				'type' => 'select',
+				'options' => WatchAction::getExpiryOptionsFromMessage( $context ),
+				'label-message' => "tog-watchstar-expiry",
+				'section' => 'watchlist/pageswatchlist',
+			];
+		}
+
 		$watchTypes = [
 			'edit' => 'watchdefault',
 			'move' => 'watchmoves',
@@ -1490,17 +1512,35 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 		foreach ( $watchTypes as $action => $pref ) {
 			if ( $user->isAllowed( $action ) ) {
 				// Messages:
-				// tog-watchdefault, tog-watchmoves, tog-watchdeletion, tog-watchcreations, tog-watchuploads
-				// tog-watchrollback
+				// tog-watchdefault, tog-watchmoves, tog-watchdeletion,
+				// tog-watchcreations, tog-watchuploads, tog-watchrollback
 				$defaultPreferences[$pref] = [
 					'type' => 'toggle',
 					'section' => 'watchlist/pageswatchlist',
 					'label-message' => "tog-$pref",
 				];
+
+				if ( in_array( $action, [ 'edit', 'read', 'rollback' ] ) &&
+					$this->options->get( MainConfigNames::WatchlistExpiry )
+				) {
+					$defaultPreferences["$pref-expiry"] = [
+						'type' => 'select',
+						'options' => WatchAction::getExpiryOptionsFromMessage( $context ),
+						'label-message' => "tog-watch-expiry",
+						'section' => 'watchlist/pageswatchlist',
+						'hide-if' => [ '!==', $pref, '1' ],
+						'cssclass' => 'mw-prefs-indent',
+					];
+				}
 			}
 		}
 
 		$defaultPreferences['watchlisttoken'] = [
+			'type' => 'api',
+		];
+
+		// T408235
+		$defaultPreferences['watchlistlabelonboarding'] = [
 			'type' => 'api',
 		];
 
@@ -1590,16 +1630,16 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 				'label-message' => 'search-thumbnail-extra-namespaces-label',
 				'help-message' => $context->msg(
 					'search-thumbnail-extra-namespaces-message',
-					$context->getLanguage()->listToText( $extraThumbNamespacesFormatted ),
+					Message::listParam( $extraThumbNamespacesFormatted ),
 					count( $extraThumbNamespacesFormatted ),
-					$context->getLanguage()->listToText( $defaultThumbNamespacesFormatted ),
+					Message::listParam( $defaultThumbNamespacesFormatted ),
 					count( $defaultThumbNamespacesFormatted )
 				),
 			];
 		}
 	}
 
-	/*
+	/**
 	 * Custom skin string comparison function that takes into account current and preferred skins.
 	 *
 	 * @param string $a
@@ -1682,6 +1722,53 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 		} );
 
 		return $validSkinNames;
+	}
+
+	/**
+	 * Renders a list of user groups, sorting them so that temporary memberships are
+	 * listed before non-temporary ones.
+	 *
+	 * @param UserIdentity $user User for who load the group expiration data
+	 * @param array $userGroupsToShow List of user groups to show
+	 * @param IContextSource $context
+	 */
+	private function renderUserGroupList(
+		UserIdentity $user,
+		array $userGroupsToShow,
+		IContextSource $context
+	): string {
+		$userGroupMemberships = $this->userGroupManager->getUserGroupMemberships( $user );
+		$userGroups = $userMembers = $userTempGroups = $userTempMembers = [];
+		foreach ( $userGroupsToShow as $ug ) {
+			$groupStringOrObject = $userGroupMemberships[$ug] ?? $ug;
+
+			$userG = UserGroupMembership::getLinkHTML( $groupStringOrObject, $context );
+			$userM = UserGroupMembership::getLinkHTML( $groupStringOrObject, $context, $user->getName() );
+
+			// Store expiring groups separately, so we can place them before non-expiring
+			// groups in the list. This is to avoid the ambiguity of something like
+			// "administrator, bureaucrat (until X date)" -- users might wonder whether the
+			// expiry date applies to both groups, or just the last one
+			if ( $groupStringOrObject instanceof UserGroupMembership &&
+				$groupStringOrObject->getExpiry()
+			) {
+				$userTempGroups[] = $userG;
+				$userTempMembers[] = $userM;
+			} else {
+				$userGroups[] = $userG;
+				$userMembers[] = $userM;
+			}
+		}
+		sort( $userGroups );
+		sort( $userMembers );
+		sort( $userTempGroups );
+		sort( $userTempMembers );
+		$userGroups = array_merge( $userTempGroups, $userGroups );
+		$userMembers = array_merge( $userTempMembers, $userMembers );
+		$lang = $context->getLanguage();
+		return $context->msg( 'prefs-memberingroups-type' )
+			->rawParams( $lang->commaList( $userGroups ), $lang->commaList( $userMembers ) )
+			->escaped();
 	}
 
 	/**
@@ -1802,19 +1889,42 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 	}
 
 	/**
+	 * Normalizes thumbnail options (which can support more than 3 values) to min, default and max values
+	 * for correspondance with user preferences options available to the user (small, regular, large).
+	 *
+	 * Note, for now, this requires that the small size is at least 180px to smoothness the transition to three
+	 * thumbnail sizes. Numbers below 180px are historical artifacts and we do not want users on Wikimedia sites to
+	 * ever receive thumbnails that small. This is temporary until migrations on Wikimedia sites have occurred and must
+	 * be removed before the 1.48 release so third parties are not impacted by the change and can make their own
+	 * decisions.
+	 *
+	 * @internal only for use outside this class by ResourceLoader/SkinModule
+	 * @param array $limits as defined in $wgThumbLimits
+	 * @param array $defaultUserOptions
+	 * @return array of three thumbnail sizes representing small, medium, large
+	 */
+	public static function getNormalizedThumbSizes( array $limits, array $defaultUserOptions ) {
+		$smallSize = max( 180, min( $limits ) );
+		$defaultIndex = $defaultUserOptions[ 'thumbsize' ] ?? 0;
+		$defaultSize = $limits[ $defaultIndex ];
+		$largeSize = max( $limits );
+		return [ $smallSize, $defaultSize, $largeSize ];
+	}
+
+	/**
 	 * @param MessageLocalizer $l10n
 	 * @return array
 	 */
 	protected function getThumbSizes( MessageLocalizer $l10n ) {
-		$ret = [];
-		$pixels = $l10n->msg( 'unit-pixel' )->text();
+		$config = $this->options;
+		$limits = $config->get( MainConfigNames::ThumbLimits );
+		$sizes = self::getNormalizedThumbSizes( $limits, $this->userOptionsManager->getDefaultOptions() );
 
-		foreach ( $this->options->get( MainConfigNames::ThumbLimits ) as $index => $size ) {
-			$display = $size . $pixels;
-			$ret[$display] = $index;
-		}
-
-		return $ret;
+		return [
+			$l10n->msg( 'thumbsize-small' )->text() => array_search( $sizes[ 0 ], $limits ),
+			$l10n->msg( 'thumbsize-regular' )->text() => array_search( $sizes[ 1 ], $limits ),
+			$l10n->msg( 'thumbsize-large' )->text() => array_search( $sizes[ 2 ], $limits ),
+		];
 	}
 
 	/**
@@ -1901,7 +2011,7 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 	/**
 	 * @param User $user
 	 * @param IContextSource $context
-	 * @param string $formClass
+	 * @param class-string<PreferencesFormOOUI> $formClass
 	 * @param array $remove Array of items to remove
 	 * @return HTMLForm
 	 */
@@ -2086,7 +2196,9 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 
 			$urlOptions += $form->getExtraSuccessRedirectParameters();
 
-			$url = $form->getTitle()->getFullURL( $urlOptions );
+			$url = $form->getTitle()->createFragmentTarget(
+				$form->getRequest()->getVal( 'returntoanchor' ) ?? ''
+			)->getFullURL( $urlOptions );
 
 			// Set session data for the success message
 			$context->getRequest()->getSession()->set( 'specialPreferencesSaveSuccess', 1 );
@@ -2097,6 +2209,12 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 		return ( $res === true ? Status::newGood() : $res );
 	}
 
+	/**
+	 * @param User $user
+	 * @param IContextSource $context
+	 * @param array|null $options
+	 * @return string[]
+	 */
 	public function getResetKinds(
 		User $user, IContextSource $context, $options = null
 	): array {
@@ -2118,7 +2236,7 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 		foreach ( $prefs as $name => $info ) {
 			if ( ( isset( $info['type'] ) && $info['type'] == 'multiselect' ) ||
 				// Checking old alias for compatibility with unchanged extensions
-				( isset( $info['class'] ) && $info['class'] === \HTMLMultiSelectField::class ) ||
+				( isset( $info['class'] ) && $info['class'] === 'HTMLMultiSelectField' ) ||
 				( isset( $info['class'] ) && $info['class'] === HTMLMultiSelectField::class )
 			) {
 				$opts = HTMLFormField::flattenOptions( $info['options'] ?? $info['options-messages'] );
@@ -2135,7 +2253,7 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 		foreach ( $prefs as $name => $info ) {
 			if ( ( isset( $info['type'] ) && $info['type'] == 'checkmatrix' ) ||
 				// Checking old alias for compatibility with unchanged extensions
-				( isset( $info['class'] ) && $info['class'] === \HTMLCheckMatrix::class ) ||
+				( isset( $info['class'] ) && $info['class'] === 'HTMLCheckMatrix' ) ||
 				( isset( $info['class'] ) && $info['class'] === HTMLCheckMatrix::class )
 			) {
 				$columns = HTMLFormField::flattenOptions( $info['columns'] );
@@ -2164,7 +2282,7 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 				$mapping[$key] = 'special';
 			} elseif ( str_starts_with( $key, 'userjs-' ) ) {
 				$mapping[$key] = 'userjs';
-			} elseif ( str_starts_with( $key, UserOptionsLookup::LOCAL_EXCEPTION_SUFFIX ) ) {
+			} elseif ( str_ends_with( $key, UserOptionsLookup::LOCAL_EXCEPTION_SUFFIX ) ) {
 				$mapping[$key] = 'local-exception';
 			} else {
 				$mapping[$key] = 'unused';
@@ -2174,17 +2292,24 @@ class DefaultPreferencesFactory implements PreferencesFactory {
 		return $mapping;
 	}
 
-	public function listResetKinds() {
+	public function listResetKinds(): array {
 		return [
 			'registered',
 			'registered-multiselect',
 			'registered-checkmatrix',
-			'userjs',
 			'special',
+			'userjs',
+			'local-exception',
 			'unused'
 		];
 	}
 
+	/**
+	 * @param User $user
+	 * @param IContextSource $context
+	 * @param string|string[] $kinds
+	 * @return string[]
+	 */
 	public function getOptionNamesForReset( User $user, IContextSource $context, $kinds ) {
 		$oldOptions = $this->userOptionsManager->loadUserOptions( $user, IDBAccessObject::READ_LATEST );
 

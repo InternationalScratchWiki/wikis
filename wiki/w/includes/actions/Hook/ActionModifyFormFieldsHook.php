@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Actions\Hook;
 
-use Article;
+use MediaWiki\Page\Article;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -25,3 +25,6 @@ interface ActionModifyFormFieldsHook {
 	 */
 	public function onActionModifyFormFields( $name, &$fields, $article );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ActionModifyFormFieldsHook::class, 'MediaWiki\\Hook\\ActionModifyFormFieldsHook' );

@@ -1,55 +1,43 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use ChangesList;
-use ChangesListBooleanFilterGroup;
-use ChangesListStringOptionsFilterGroup;
-use EnhancedChangesList;
-use LogPage;
-use MediaWiki\ChangeTags\ChangeTagsStore;
-use MediaWiki\Context\IContextSource;
+use MediaWiki\Exception\UserNotLoggedIn;
 use MediaWiki\Html\FormOptions;
 use MediaWiki\Html\Html;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\PageReferenceValue;
+use MediaWiki\Permissions\PermissionManager;
+use MediaWiki\RecentChanges\ChangesList;
+use MediaWiki\RecentChanges\ChangesListBooleanFilterGroup;
+use MediaWiki\RecentChanges\ChangesListQuery\ChangesListQuery;
+use MediaWiki\RecentChanges\ChangesListQuery\ChangesListQueryFactory;
+use MediaWiki\RecentChanges\ChangesListStringOptionsFilterGroup;
+use MediaWiki\RecentChanges\EnhancedChangesList;
+use MediaWiki\RecentChanges\RecentChange;
+use MediaWiki\RecentChanges\RecentChangeFactory;
 use MediaWiki\Request\DerivativeRequest;
+use MediaWiki\Request\WebRequest;
 use MediaWiki\SpecialPage\ChangesListSpecialPage;
 use MediaWiki\SpecialPage\SpecialPage;
-use MediaWiki\Title\TitleValue;
+use MediaWiki\Title\Title;
 use MediaWiki\User\Options\UserOptionsLookup;
 use MediaWiki\User\TempUser\TempUserConfig;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityUtils;
 use MediaWiki\Watchlist\WatchedItem;
 use MediaWiki\Watchlist\WatchedItemStoreInterface;
+use MediaWiki\Watchlist\WatchlistLabelStore;
 use MediaWiki\Watchlist\WatchlistManager;
-use MediaWiki\Xml\Xml;
+use MediaWiki\Watchlist\WatchlistSpecialPage;
 use MediaWiki\Xml\XmlSelect;
-use RecentChange;
-use UserNotLoggedIn;
-use Wikimedia\Rdbms\IReadableDatabase;
+use Wikimedia\Message\MessageValue;
 use Wikimedia\Rdbms\IResultWrapper;
-use Wikimedia\Rdbms\RawSQLExpression;
-use Wikimedia\Rdbms\RawSQLValue;
 
 /**
  * @defgroup Watchlist Users watchlist handling
@@ -64,50 +52,47 @@ use Wikimedia\Rdbms\RawSQLValue;
  */
 class SpecialWatchlist extends ChangesListSpecialPage {
 
+	use WatchlistSpecialPage;
+
+	// @todo Move this to WatchlistSpecialPage trait.
 	public const WATCHLIST_TAB_PATHS = [
 		'Special:Watchlist',
 		'Special:EditWatchlist',
+		'Special:WatchlistLabels',
 		'Special:EditWatchlist/raw',
 		'Special:EditWatchlist/clear'
 	];
 
-	private WatchedItemStoreInterface $watchedItemStore;
-	private WatchlistManager $watchlistManager;
-	private UserOptionsLookup $userOptionsLookup;
+	public const WATCHLIST_LABEL_CSS_CLASS_PREFIX = 'mw-changeslist-label-';
 
-	/**
-	 * @var int|false where the value is one of the SpecialEditWatchlist:EDIT_ prefixed
-	 * constants (e.g. EDIT_NORMAL)
-	 */
-	private $currentMode;
-	private ChangeTagsStore $changeTagsStore;
+	private array $watchlistLabelsForCurrentUser;
 
-	/**
-	 * @param WatchedItemStoreInterface $watchedItemStore
-	 * @param WatchlistManager $watchlistManager
-	 * @param UserOptionsLookup $userOptionsLookup
-	 */
 	public function __construct(
-		WatchedItemStoreInterface $watchedItemStore,
-		WatchlistManager $watchlistManager,
-		UserOptionsLookup $userOptionsLookup,
-		ChangeTagsStore $changeTagsStore,
+		private readonly WatchedItemStoreInterface $watchedItemStore,
+		private readonly WatchlistManager $watchlistManager,
+		private UserOptionsLookup $userOptionsLookup,
 		UserIdentityUtils $userIdentityUtils,
-		TempUserConfig $tempUserConfig
+		TempUserConfig $tempUserConfig,
+		RecentChangeFactory $recentChangeFactory,
+		ChangesListQueryFactory $changesListQueryFactory,
+		private readonly WatchlistLabelStore $watchlistLabelStore,
+		private PermissionManager $permissionManager
 	) {
 		parent::__construct(
 			'Watchlist',
-			'viewmywatchlist',
 			$userIdentityUtils,
-			$tempUserConfig
+			$tempUserConfig,
+			$recentChangeFactory,
+			$changesListQueryFactory,
 		);
-
-		$this->watchedItemStore = $watchedItemStore;
-		$this->watchlistManager = $watchlistManager;
-		$this->userOptionsLookup = $userOptionsLookup;
-		$this->changeTagsStore = $changeTagsStore;
 	}
 
+	/** @inheritDoc */
+	public function getRestriction(): string {
+		return 'viewmywatchlist';
+	}
+
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
@@ -130,24 +115,13 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 
 		$output = $this->getOutput();
 		$request = $this->getRequest();
-		$this->addHelpLink( 'Help:Watching pages' );
+		$this->addHelpLink( 'Help:Watchlist' );
 		$output->addModuleStyles( [ 'mediawiki.special' ] );
 		$output->addModules( [ 'mediawiki.special.watchlist' ] );
 
-		$mode = SpecialEditWatchlist::getMode( $request, $subpage );
-		$this->currentMode = $mode;
-
-		if ( $mode !== false ) {
-			if ( $mode === SpecialEditWatchlist::EDIT_RAW ) {
-				$title = SpecialPage::getTitleFor( 'EditWatchlist', 'raw' );
-			} elseif ( $mode === SpecialEditWatchlist::EDIT_CLEAR ) {
-				$title = SpecialPage::getTitleFor( 'EditWatchlist', 'clear' );
-			} else {
-				$title = SpecialPage::getTitleFor( 'EditWatchlist' );
-			}
-
+		$title = $this->getRedirect( $request, $subpage );
+		if ( $title ) {
 			$output->redirect( $title->getLocalURL() );
-
 			return;
 		}
 
@@ -168,11 +142,62 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 			return;
 		}
 
+		if ( $config->get( MainConfigNames::EnableWatchlistLabels ) ) {
+			$this->watchlistLabelsForCurrentUser = $this->watchlistLabelStore->loadAllForUser( $user );
+		}
+
 		parent::execute( $subpage );
 
 		if ( $this->isStructuredFilterUiEnabled() ) {
 			$output->addModuleStyles( [ 'mediawiki.rcfilters.highlightCircles.seenunseen.styles' ] );
 		}
+
+		if ( $this->getConfig()->get( MainConfigNames::EnableWatchlistLabels ) ) {
+			$output->addJsConfigVars( [
+				'enableWatchlistLabels' => true,
+				'watchlistLabels' => $this->getWatchlistLabelsForFiltering(),
+				'SpecialWatchlistLabelsUrl' => SpecialPage::getTitleFor( 'WatchlistLabels' )->getLinkURL(),
+				'SpecialEditWatchlistUrl' => SpecialPage::getTitleFor( 'EditWatchlist' )->getLinkURL(),
+			] );
+		}
+	}
+
+	/**
+	 * Handle legacy urls
+	 *
+	 * @param WebRequest $request
+	 * @param string|null $subpage
+	 * @return Title|null
+	 */
+	private function getRedirect( WebRequest $request, ?string $subpage ): ?Title {
+		$title = null;
+		$mode = SpecialEditWatchlist::getMode( $request, $subpage );
+		$this->currentMode = $mode;
+		if ( $mode !== false ) {
+			if ( $mode === SpecialEditWatchlist::EDIT_RAW ) {
+				$title = SpecialPage::getTitleFor( 'EditWatchlist', 'raw' );
+			} elseif ( $mode === SpecialEditWatchlist::EDIT_CLEAR ) {
+				$title = SpecialPage::getTitleFor( 'EditWatchlist', 'clear' );
+			} else {
+				$title = SpecialPage::getTitleFor( 'EditWatchlist' );
+			}
+		}
+		return $title;
+	}
+
+	/**
+	 * @return array
+	 */
+	private function getWatchlistLabelsForFiltering(): array {
+		$idAndNames = [];
+		foreach ( $this->watchlistLabelsForCurrentUser as $label ) {
+			$idAndNames[] = [
+				'name' => (string)$label->getId(),
+				'label' => $label->getName(),
+				'cssClass' => self::WATCHLIST_LABEL_CSS_CLASS_PREFIX . $label->getId(),
+			];
+		}
+		return $idAndNames;
 	}
 
 	/**
@@ -198,157 +223,104 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 		];
 	}
 
-	/**
-	 * @inheritDoc
-	 */
-	protected function transformFilterDefinition( array $filterDefinition ) {
-		if ( isset( $filterDefinition['showHideSuffix'] ) ) {
-			$filterDefinition['showHide'] = 'wl' . $filterDefinition['showHideSuffix'];
-		}
-
-		return $filterDefinition;
+	protected function getExtraFilterFactoryConfig(): array {
+		return [
+			'showHidePrefix' => 'wl',
+		];
 	}
 
-	/**
-	 * @inheritDoc
-	 * @suppress PhanUndeclaredMethod
-	 */
-	protected function registerFilters() {
-		parent::registerFilters();
-
-		// legacy 'extended' filter
-		$this->registerFilterGroup( new ChangesListBooleanFilterGroup( [
-			'name' => 'extended-group',
-			'filters' => [
-				[
-					'name' => 'extended',
-					'isReplacedInStructuredUi' => true,
-					'activeValue' => false,
-					'default' => $this->userOptionsLookup->getBoolOption( $this->getUser(), 'extendwatchlist' ),
-					'queryCallable' => function ( string $specialClassName, IContextSource $ctx,
-						IReadableDatabase $dbr, &$tables, &$fields, &$conds, &$query_options, &$join_conds
-					) {
-						$nonRevisionTypes = [ RC_LOG ];
-						$this->getHookRunner()->onSpecialWatchlistGetNonRevisionTypes( $nonRevisionTypes );
-						if ( $nonRevisionTypes ) {
-							$conds[] = $dbr->expr( 'rc_this_oldid', '=', new RawSQLValue( 'page_latest' ) )
-								->or( 'rc_type', '=', $nonRevisionTypes );
-						}
-					},
-				]
-			],
-
-		] ) );
-
-		if ( $this->isStructuredFilterUiEnabled() ) {
-			$this->getFilterGroup( 'lastRevision' )
-				->getFilter( 'hidepreviousrevisions' )
-				->setDefault( !$this->userOptionsLookup->getBoolOption( $this->getUser(), 'extendwatchlist' ) );
-		}
-
-		$this->registerFilterGroup( new ChangesListStringOptionsFilterGroup( [
-			'name' => 'watchlistactivity',
-			'title' => 'rcfilters-filtergroup-watchlistactivity',
-			'class' => ChangesListStringOptionsFilterGroup::class,
-			'priority' => 3,
-			'isFullCoverage' => true,
-			'filters' => [
-				[
-					'name' => 'unseen',
-					'label' => 'rcfilters-filter-watchlistactivity-unseen-label',
-					'description' => 'rcfilters-filter-watchlistactivity-unseen-description',
-					'cssClassSuffix' => 'watchedunseen',
-					'isRowApplicableCallable' => function ( IContextSource $ctx, RecentChange $rc ) {
-						return !$this->isChangeEffectivelySeen( $rc );
-					},
-				],
-				[
-					'name' => 'seen',
-					'label' => 'rcfilters-filter-watchlistactivity-seen-label',
-					'description' => 'rcfilters-filter-watchlistactivity-seen-description',
-					'cssClassSuffix' => 'watchedseen',
-					'isRowApplicableCallable' => function ( IContextSource $ctx, RecentChange $rc ) {
-						return $this->isChangeEffectivelySeen( $rc );
-					}
+	protected function getExtraFilterGroupDefinitions(): array {
+		return [
+			// legacy 'extended' filter
+			[
+				'name' => 'extended-group',
+				'class' => ChangesListBooleanFilterGroup::class,
+				'filters' => [
+					[
+						'name' => 'extended',
+						'isReplacedInStructuredUi' => true,
+						'activeValue' => false,
+						'default' => $this->userOptionsLookup->getBoolOption( $this->getUser(), 'extendwatchlist' ),
+						'action' => [
+							[ 'require', 'revisionType', 'latest' ],
+							[ 'require', 'revisionType', 'none' ]
+						],
+					]
 				],
 			],
-			'default' => ChangesListStringOptionsFilterGroup::NONE,
-			'queryCallable' => static function (
-				string $specialPageClassName,
-				IContextSource $context,
-				IReadableDatabase $dbr,
-				&$tables,
-				&$fields,
-				&$conds,
-				&$query_options,
-				&$join_conds,
-				$selectedValues
-			) {
-				if ( $selectedValues === [ 'seen' ] ) {
-					$conds[] = $dbr->expr( 'wl_notificationtimestamp', '=', null )
-						->orExpr( new RawSQLExpression( 'rc_timestamp < wl_notificationtimestamp' ) );
-				} elseif ( $selectedValues === [ 'unseen' ] ) {
-					$conds[] = $dbr->expr( 'wl_notificationtimestamp', '!=', null )
-						->andExpr( new RawSQLExpression( 'rc_timestamp >= wl_notificationtimestamp' ) );
-				}
-			}
-		] ) );
+			[
+				'name' => 'watchlistactivity',
+				'title' => 'rcfilters-filtergroup-watchlistactivity',
+				'class' => ChangesListStringOptionsFilterGroup::class,
+				'priority' => 3,
+				'isFullCoverage' => true,
+				'filters' => [
+					[
+						'name' => 'unseen',
+						'label' => 'rcfilters-filter-watchlistactivity-unseen-label',
+						'description' => 'rcfilters-filter-watchlistactivity-unseen-description',
+						'cssClassSuffix' => 'watchedunseen',
+						'action' => [ 'require', 'seen', false ],
+					],
+					[
+						'name' => 'seen',
+						'label' => 'rcfilters-filter-watchlistactivity-seen-label',
+						'description' => 'rcfilters-filter-watchlistactivity-seen-description',
+						'cssClassSuffix' => 'watchedseen',
+						'action' => [ 'require', 'seen', true ],
+					],
+				],
+				'default' => ChangesListStringOptionsFilterGroup::NONE,
+			]
+		];
+	}
 
-		$user = $this->getUser();
-
-		$significance = $this->getFilterGroup( 'significance' );
-		$hideMinor = $significance->getFilter( 'hideminor' );
-		$hideMinor->setDefault( $this->userOptionsLookup->getBoolOption( $user, 'watchlisthideminor' ) );
-
-		$automated = $this->getFilterGroup( 'automated' );
-		$hideBots = $automated->getFilter( 'hidebots' );
-		$hideBots->setDefault( $this->userOptionsLookup->getBoolOption( $user, 'watchlisthidebots' ) );
-
-		$registration = $this->getFilterGroup( 'registration' );
-		$hideAnons = $registration->getFilter( 'hideanons' );
-		$hideAnons->setDefault( $this->userOptionsLookup->getBoolOption( $user, 'watchlisthideanons' ) );
-		$hideLiu = $registration->getFilter( 'hideliu' );
-		$hideLiu->setDefault( $this->userOptionsLookup->getBoolOption( $user, 'watchlisthideliu' ) );
+	protected function getFilterDefaultOverrides(): array {
+		$opt = fn ( $optName ) =>
+			$this->userOptionsLookup->getBoolOption( $this->getUser(), $optName );
+		$defaults = [
+			'lastRevision' => [
+				'hidepreviousrevisions' => !$opt( 'extendwatchlist' )
+			],
+			'significance' => [
+				'hideminor' => $opt( 'watchlisthideminor' )
+			],
+			'automated' => [
+				'hidebots' => $opt( 'watchlisthidebots' )
+			],
+			'registration' => [
+				'hideanons' => $opt( 'watchlisthideanons' ),
+				'hideliu' => $opt( 'watchlisthideliu' )
+			]
+		];
 
 		// Selecting both hideanons and hideliu on watchlist preferences
 		// gives mutually exclusive filters, so those are ignored
-		if ( $this->userOptionsLookup->getBoolOption( $user, 'watchlisthideanons' ) &&
-			!$this->userOptionsLookup->getBoolOption( $user, 'watchlisthideliu' )
-		) {
-			$this->getFilterGroup( 'userExpLevel' )
-				->setDefault( 'registered' );
+		if ( $opt( 'watchlisthideanons' ) && !$opt( 'watchlisthideliu' ) ) {
+			$defaults['userExpLevel'] = 'registered';
 		}
 
-		if ( $this->userOptionsLookup->getBoolOption( $user, 'watchlisthideliu' ) &&
-			!$this->userOptionsLookup->getBoolOption( $user, 'watchlisthideanons' )
-		) {
-			$this->getFilterGroup( 'userExpLevel' )
-				->setDefault( 'unregistered' );
+		if ( $opt( 'watchlisthideliu' ) && !$opt( 'watchlisthideanons' ) ) {
+			$defaults['userExpLevel'] = 'unregistered';
 		}
 
-		$reviewStatus = $this->getFilterGroup( 'reviewStatus' );
-		if ( $reviewStatus !== null ) {
-			// Conditional on feature being available and rights
-			if ( $this->userOptionsLookup->getBoolOption( $user, 'watchlisthidepatrolled' ) ) {
-				$reviewStatus->setDefault( 'unpatrolled' );
-				$legacyReviewStatus = $this->getFilterGroup( 'legacyReviewStatus' );
-				$legacyHidePatrolled = $legacyReviewStatus->getFilter( 'hidepatrolled' );
-				$legacyHidePatrolled->setDefault( true );
-			}
+		if ( $opt( 'watchlisthidepatrolled' ) ) {
+			$defaults['reviewStatus'] = 'unpatrolled';
+			$defaults['legacyReviewStatus']['hidepatrolled'] = true;
 		}
 
-		$authorship = $this->getFilterGroup( 'authorship' );
-		$hideMyself = $authorship->getFilter( 'hidemyself' );
-		$hideMyself->setDefault( $this->userOptionsLookup->getBoolOption( $user, 'watchlisthideown' ) );
+		$defaults['authorship']['hidemyself'] = $opt( 'watchlisthideown' );
+		$defaults['changeType']['hidecategorization'] = $opt( 'watchlisthidecategorization' );
 
-		$changeType = $this->getFilterGroup( 'changeType' );
-		$hideCategorization = $changeType->getFilter( 'hidecategorization' );
-		if ( $hideCategorization !== null ) {
-			// Conditional on feature being available
-			$hideCategorization->setDefault(
-				$this->userOptionsLookup->getBoolOption( $user, 'watchlisthidecategorization' )
-			);
-		}
+		return $defaults;
+	}
+
+	/** @inheritDoc */
+	public function getDefaultOptions() {
+		$opts = parent::getDefaultOptions();
+		$opts->add( 'wllabel', '' );
+		$opts->add( 'invertwllabels', false );
+		return $opts;
 	}
 
 	/**
@@ -387,7 +359,7 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 
 			// This is how we handle the fact that HTML forms don't submit
 			// unchecked boxes.
-			foreach ( $this->getLegacyShowHideFilters() as $filter ) {
+			foreach ( $this->filterGroups->getLegacyShowHideFilters() as $filter ) {
 				$allBooleansFalse[ $filter->getName() ] = false;
 			}
 
@@ -405,103 +377,33 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 	/**
 	 * @inheritDoc
 	 */
-	protected function doMainQuery( $tables, $fields, $conds, $query_options,
-		$join_conds, FormOptions $opts
-	) {
-		$dbr = $this->getDB();
-		$user = $this->getUser();
-
-		$rcQuery = RecentChange::getQueryInfo();
-		$tables = array_merge( $rcQuery['tables'], $tables, [ 'watchlist' ] );
-		$fields = array_merge( $rcQuery['fields'], $fields );
-
-		$join_conds = array_merge(
-			[
-				'watchlist' => [
-					'JOIN',
-					[
-						'wl_user' => $user->getId(),
-						'wl_namespace=rc_namespace',
-						'wl_title=rc_title'
-					],
-				],
-			],
-			$rcQuery['joins'],
-			$join_conds
-		);
-
-		if ( $this->getConfig()->get( MainConfigNames::WatchlistExpiry ) ) {
-			$tables[] = 'watchlist_expiry';
-			$fields[] = 'we_expiry';
-			$join_conds['watchlist_expiry'] = [ 'LEFT JOIN', 'wl_id = we_item' ];
-			$conds[] = $dbr->expr( 'we_expiry', '=', null )->or( 'we_expiry', '>', $dbr->timestamp() );
+	protected function modifyQuery( ChangesListQuery $query, FormOptions $opts ) {
+		if ( !$this->getUser()->isRegistered() ) {
+			// Broken but reachable from tests
+			$query->forceEmptySet();
+			return;
 		}
+		$query->requireWatched()
+			->watchlistFields( [ 'wl_notificationtimestamp', 'we_expiry' ] );
 
-		$tables[] = 'page';
-		$fields[] = 'page_latest';
-		$join_conds['page'] = [ 'LEFT JOIN', 'rc_cur_id=page_id' ];
-
-		$fields[] = 'wl_notificationtimestamp';
-
-		// Log entries with DELETED_ACTION must not show up unless the user has
-		// the necessary rights.
-		$authority = $this->getAuthority();
-		if ( !$authority->isAllowed( 'deletedhistory' ) ) {
-			$bitmask = LogPage::DELETED_ACTION;
-		} elseif ( !$authority->isAllowedAny( 'suppressrevision', 'viewsuppressed' ) ) {
-			$bitmask = LogPage::DELETED_ACTION | LogPage::DELETED_RESTRICTED;
-		} else {
-			$bitmask = 0;
+		if ( $this->getConfig()->get( MainConfigNames::EnableWatchlistLabels ) ) {
+			$query->addWatchlistLabelSummaryField();
+			if ( $opts['wllabel'] ) {
+				$ids = [];
+				foreach ( explode( ';', $opts['wllabel'] ) as $id ) {
+					if ( preg_match( '/^[0-9]+$/', $id ) ) {
+						$ids[] = (int)$id;
+					}
+				}
+				if ( $ids ) {
+					if ( $opts['invertwllabels'] ) {
+						$query->excludeWatchlistLabelIds( $ids );
+					} else {
+						$query->requireWatchlistLabelIds( $ids );
+					}
+				}
+			}
 		}
-		if ( $bitmask ) {
-			$conds[] = $dbr->expr( 'rc_type', '!=', RC_LOG )
-				->orExpr( new RawSQLExpression( $dbr->bitAnd( 'rc_deleted', $bitmask ) . " != $bitmask" ) );
-		}
-
-		$tagFilter = $opts['tagfilter'] !== '' ? explode( '|', $opts['tagfilter'] ) : [];
-		$this->changeTagsStore->modifyDisplayQuery(
-			$tables,
-			$fields,
-			$conds,
-			$join_conds,
-			$query_options,
-			$tagFilter,
-			$opts['inverttags']
-		);
-
-		$this->runMainQueryHook( $tables, $fields, $conds, $query_options, $join_conds, $opts );
-
-		if ( $this->areFiltersInConflict() ) {
-			return false;
-		}
-
-		$orderByAndLimit = [
-			'ORDER BY' => 'rc_timestamp DESC',
-			'LIMIT' => $opts['limit']
-		];
-		if ( in_array( 'DISTINCT', $query_options ) ) {
-			// ChangeTagsStore::modifyDisplayQuery() adds DISTINCT when filtering on multiple tags.
-			// In order to prevent DISTINCT from causing query performance problems,
-			// we have to GROUP BY the primary key. This in turn requires us to add
-			// the primary key to the end of the ORDER BY, and the old ORDER BY to the
-			// start of the GROUP BY
-			$orderByAndLimit['ORDER BY'] = 'rc_timestamp DESC, rc_id DESC';
-			$orderByAndLimit['GROUP BY'] = 'rc_timestamp, rc_id';
-		}
-		// array_merge() is used intentionally here so that hooks can, should
-		// they so desire, override the ORDER BY / LIMIT condition(s)
-		$query_options = array_merge( $orderByAndLimit, $query_options );
-		$query_options['MAX_EXECUTION_TIME'] =
-			$this->getConfig()->get( MainConfigNames::MaxExecutionTimeForExpensiveQueries );
-		$queryBuilder = $dbr->newSelectQueryBuilder()
-			->tables( $tables )
-			->conds( $conds )
-			->fields( $fields )
-			->options( $query_options )
-			->joinConds( $join_conds )
-			->caller( __METHOD__ );
-
-		return $queryBuilder->fetchResultSet();
 	}
 
 	public function outputFeedLinks() {
@@ -535,30 +437,30 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 		}
 
 		// If there are no rows to display, show message before trying to render the list
-		if ( $rows->numRows() == 0 ) {
+		if ( iterator_count( $rows ) == 0 ) {
 			$output->wrapWikiMsg(
 				"<div class='mw-changeslist-empty'>\n$1\n</div>", 'recentchanges-noresult'
 			);
 			return;
 		}
 
-		$rows->seek( 0 );
-
 		$list = ChangesList::newFromContext( $this->getContext(), $this->filterGroups );
 		$list->setWatchlistDivs();
 		$list->initChangesListRows( $rows );
+		if ( $this->getConfig()->get( MainConfigNames::EnableWatchlistLabels ) ) {
+			$list->setUserLabels( $this->watchlistLabelsForCurrentUser );
+		}
 
 		if ( $this->userOptionsLookup->getBoolOption( $user, 'watchlistunwatchlinks' ) ) {
 			$list->setChangeLinePrefixer( function ( RecentChange $rc, ChangesList $cl, $grouped ) {
 				$unwatch = $this->msg( 'watchlist-unwatch' )->text();
 				// Don't show unwatch link if the line is a grouped log entry using EnhancedChangesList,
 				// since EnhancedChangesList groups log entries by performer rather than by target article
-				if ( $rc->mAttribs['rc_type'] == RC_LOG && $cl instanceof EnhancedChangesList &&
+				if ( $rc->getAttribute( 'rc_source' ) == RecentChange::SRC_LOG && $cl instanceof EnhancedChangesList &&
 					$grouped ) {
 					return "<span style='visibility:hidden'>$unwatch</span>\u{00A0}";
 				} else {
 					$unwatchTooltipMessage = 'tooltip-ca-unwatch';
-					$diffInDays = null;
 					// Check if the watchlist expiry flag is enabled to show new tooltip message
 					if ( $this->getConfig()->get( MainConfigNames::WatchlistExpiry ) ) {
 						$watchedItem = $this->watchedItemStore->getWatchedItem( $this->getUser(), $rc->getTitle() );
@@ -566,7 +468,8 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 							$diffInDays = $watchedItem->getExpiryInDays();
 
 							if ( $diffInDays > 0 ) {
-								$unwatchTooltipMessage = 'tooltip-ca-unwatch-expiring';
+								$unwatchTooltipMessage = MessageValue::new( 'tooltip-ca-unwatch-expiring' )
+									->numParams( $diffInDays );
 							} else {
 								$unwatchTooltipMessage = 'tooltip-ca-unwatch-expiring-hours';
 							}
@@ -577,13 +480,11 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 							->makeKnownLink( $rc->getTitle(),
 								$unwatch, [
 									'class' => 'mw-unwatch-link',
-									'title' => $this->msg( $unwatchTooltipMessage, [ $diffInDays ] )->text()
+									'title' => $this->msg( $unwatchTooltipMessage )->text()
 								], [ 'action' => 'unwatch' ] ) . "\u{00A0}";
 				}
 			} );
 		}
-		$rows->seek( 0 );
-
 		$s = $list->beginRecentChangesList();
 
 		if ( $this->isStructuredFilterUiEnabled() ) {
@@ -591,14 +492,15 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 		}
 
 		$userShowHiddenCats = $this->userOptionsLookup->getBoolOption( $user, 'showhiddencats' );
+
 		$counter = 1;
 		foreach ( $rows as $obj ) {
 			// Make RC entry
-			$rc = RecentChange::newFromRow( $obj );
+			$rc = $this->newRecentChangeFromRow( $obj );
 
 			// Skip CatWatch entries for hidden cats based on user preference
 			if (
-				$rc->getAttribute( 'rc_type' ) == RC_CATEGORIZE &&
+				$rc->getAttribute( 'rc_source' ) == RecentChange::SRC_CATEGORIZE &&
 				!$userShowHiddenCats &&
 				$rc->getParam( 'hidden-cat' )
 			) {
@@ -616,8 +518,8 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 			if ( $this->getConfig()->get( MainConfigNames::RCShowWatchingUsers )
 				&& $this->userOptionsLookup->getBoolOption( $user, 'shownumberswatching' )
 			) {
-				$rcTitleValue = new TitleValue( (int)$obj->rc_namespace, $obj->rc_title );
-				$rc->numberofWatchingusers = $this->watchedItemStore->countWatchers( $rcTitleValue );
+				$rcPageRef = PageReferenceValue::localReference( (int)$obj->rc_namespace, $obj->rc_title );
+				$rc->numberofWatchingusers = $this->watchedItemStore->countWatchers( $rcPageRef );
 			} else {
 				$rc->numberofWatchingusers = 0;
 			}
@@ -636,40 +538,6 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 	}
 
 	/**
-	 * @inheritDoc
-	 */
-	public function getAssociatedNavigationLinks() {
-		return self::WATCHLIST_TAB_PATHS;
-	}
-
-	/**
-	 * @param SpecialPage $specialPage
-	 * @param string $path
-	 * @return string
-	 */
-	public static function getShortDescriptionHelper( SpecialPage $specialPage, string $path = '' ): string {
-		switch ( $path ) {
-			case 'Watchlist':
-				return $specialPage->msg( 'watchlisttools-view' )->text();
-			case 'EditWatchlist':
-				return $specialPage->msg( 'watchlisttools-edit' )->text();
-			case 'EditWatchlist/raw':
-				return $specialPage->msg( 'watchlisttools-raw' )->text();
-			case 'EditWatchlist/clear':
-				return $specialPage->msg( 'watchlisttools-clear' )->text();
-			default:
-				return $path;
-		}
-	}
-
-	/**
-	 * @inheritDoc
-	 */
-	public function getShortDescription( string $path = '' ): string {
-		return self::getShortDescriptionHelper( $this, $path );
-	}
-
-	/**
 	 * Set the text to be displayed above the changes
 	 *
 	 * @param FormOptions $opts
@@ -678,46 +546,25 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 	public function doHeader( $opts, $numRows ) {
 		$user = $this->getUser();
 		$out = $this->getOutput();
-		$skin = $this->getSkin();
-		// For legacy skins render the tabs in the subtitle
-		$subpageSubtitle = $skin->supportsMenu( 'associated-pages' ) ? '' :
-			' ' .
-			SpecialEditWatchlist::buildTools(
-					null,
-					$this->getLinkRenderer(),
-					$this->currentMode
-				);
 
-		$out->addSubtitle(
-			Html::element(
-				'span',
-				[
-					'class' => 'mw-watchlist-owner'
-				],
-				// Previously the watchlistfor2 message took 2 parameters.
-				// It now only takes 1 so empty string is passed.
-				// Empty string parameter can be removed when all messages
-				// are updated to not use $2
-				$this->msg( 'watchlistfor2', $this->getUser()->getName(), '' )->text()
-			) . $subpageSubtitle
-		);
+		$this->outputSubtitle();
 
 		$this->setTopText( $opts );
 
 		$form = '';
 
-		$form .= Xml::openElement( 'form', [
+		$form .= Html::openElement( 'form', [
 			'method' => 'get',
 			'action' => wfScript(),
 			'id' => 'mw-watchlist-form'
 		] );
 		$form .= Html::hidden( 'title', $this->getPageTitle()->getPrefixedText() );
-		$form .= Xml::openElement(
+		$form .= Html::openElement(
 			'fieldset',
 			[ 'id' => 'mw-watchlist-options', 'class' => 'cloptions' ]
 		);
-		$form .= Xml::element(
-			'legend', null, $this->msg( 'watchlist-options' )->text()
+		$form .= Html::element(
+			'legend', [], $this->msg( 'watchlist-options' )->text()
 		);
 
 		if ( !$this->isStructuredFilterUiEnabled() ) {
@@ -741,14 +588,18 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 		$nondefaults = $opts->getChangedValues();
 		$cutofflinks = Html::rawElement(
 			'span',
-			[ 'class' => 'cldays cloption' ],
+			[ 'class' => [ 'cldays', 'cloption' ] ],
 			$this->msg( 'wlshowtime' ) . ' ' . $this->cutoffselector( $opts )
 		);
 
 		// Spit out some control panel links
 		$links = [];
 		$namesOfDisplayedFilters = [];
-		foreach ( $this->getLegacyShowHideFilters() as $filterName => $filter ) {
+		foreach ( $this->filterGroups->getLegacyShowHideFilters() as $filterName => $filter ) {
+			if ( !$this->permissionManager->isEveryoneAllowed( "edit" ) &&
+				( $filter->getName() == "hideliu" || $filter->getName() == "hideanons" ) ) {
+				continue;
+			}
 			$namesOfDisplayedFilters[] = $filterName;
 			$links[] = $this->showHideCheck(
 				$nondefaults,
@@ -805,19 +656,19 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 		] ) . '&nbsp;' . $this->msg( 'namespace_association' )->escaped() ) . "\n";
 		$form .= Html::rawElement(
 			'span',
-			[ 'class' => 'namespaceForm cloption' ],
+			[ 'class' => [ 'namespaceForm', 'cloption' ] ],
 			$namespaceForm
 		);
 
-		$form .= Xml::submitButton(
+		$form .= Html::submitButton(
 			$this->msg( 'watchlist-submit' )->text(),
 			[ 'class' => 'cloption-submit' ]
 		) . "\n";
 		foreach ( $hiddenFields as $key => $value ) {
 			$form .= Html::hidden( $key, $value ) . "\n";
 		}
-		$form .= Xml::closeElement( 'fieldset' ) . "\n";
-		$form .= Xml::closeElement( 'form' ) . "\n";
+		$form .= Html::closeElement( 'fieldset' ) . "\n";
+		$form .= Html::closeElement( 'form' ) . "\n";
 
 		// Insert a placeholder for RCFilters
 		if ( $this->isStructuredFilterUiEnabled() ) {
@@ -853,7 +704,7 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 		$this->setBottomText( $opts );
 	}
 
-	private function cutoffselector( $options ) {
+	private function cutoffselector( FormOptions $options ): string {
 		$selected = (float)$options['days'];
 		$maxDays = $this->getConfig()->get( MainConfigNames::RCMaxAge ) / ( 3600 * 24 );
 		if ( $selected <= 0 ) {
@@ -926,26 +777,34 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 		);
 
 		if ( $numItems > 0 && $showUpdatedMarker ) {
-			$form .= Xml::openElement( 'form', [ 'method' => 'post',
+			$form .= Html::openElement( 'form', [ 'method' => 'post',
 				'action' => $this->getPageTitle()->getLocalURL(),
 				'id' => 'mw-watchlist-resetbutton' ] ) . "\n" .
-			Xml::submitButton( $this->msg( 'enotif_reset' )->text(),
+			Html::submitButton( $this->msg( 'enotif_reset' )->text(),
 				[ 'name' => 'mw-watchlist-reset-submit' ] ) . "\n" .
 			Html::hidden( 'token', $user->getEditToken() ) . "\n" .
 			Html::hidden( 'reset', 'all' ) . "\n";
 			foreach ( $nondefaults as $key => $value ) {
 				$form .= Html::hidden( $key, $value ) . "\n";
 			}
-			$form .= Xml::closeElement( 'form' ) . "\n";
+			$form .= Html::closeElement( 'form' ) . "\n";
 		}
 
 		$this->getOutput()->addHTML( $form );
 	}
 
+	/**
+	 * @param array $options
+	 * @param string $message
+	 * @param string $name
+	 * @param string $value
+	 * @param bool $inStructuredUi
+	 * @return string
+	 */
 	protected function showHideCheck( $options, $message, $name, $value, $inStructuredUi ) {
 		$options[$name] = 1 - (int)$value;
 
-		$attribs = [ 'class' => 'mw-input-with-label clshowhideoption cloption' ];
+		$attribs = [ 'class' => [ 'mw-input-with-label', 'clshowhideoption', 'cloption' ] ];
 		if ( $inStructuredUi ) {
 			$attribs[ 'data-feature-in-structured-ui' ] = true;
 		}
@@ -987,7 +846,7 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 
 	/**
 	 * @param RecentChange $rc
-	 * @return string|null TS_MW timestamp of first unseen revision or null if there isn't one
+	 * @return string|null TS::MW timestamp of first unseen revision or null if there isn't one
 	 */
 	private function getLatestNotificationTimestamp( RecentChange $rc ) {
 		return $this->watchedItemStore->getLatestNotificationTimestamp(
@@ -997,38 +856,28 @@ class SpecialWatchlist extends ChangesListSpecialPage {
 		);
 	}
 
-	/**
-	 * @return string
-	 */
 	protected function getLimitPreferenceName(): string {
 		return 'wllimit';
 	}
 
-	/**
-	 * @return string
-	 */
 	protected function getSavedQueriesPreferenceName(): string {
 		return 'rcfilters-wl-saved-queries';
 	}
 
-	/**
-	 * @return string
-	 */
 	protected function getDefaultDaysPreferenceName(): string {
 		return 'watchlistdays';
 	}
 
-	/**
-	 * @return string
-	 */
 	protected function getCollapsedPreferenceName(): string {
 		return 'rcfilters-wl-collapsed';
 	}
 
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialWatchlist::class, 'SpecialWatchlist' );
+// @codeCoverageIgnoreEnd

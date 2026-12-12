@@ -5,12 +5,12 @@
 			"Derbeth",
 			"Matma Rex",
 			"Msz2001",
+			"PanWor",
 			"Rail",
 			"Railfail536",
 			"Sp5uhe",
 			"Stlmch",
-			"Woytecr",
-			"PanWor"
+			"Woytecr"
 		]
 	},
 	"exif-imagewidth": "Szerokość",
@@ -398,5 +398,26 @@
 	"exif-croppedarealeftpixels": "Lewe przycięcie panoramy",
 	"exif-croppedareatoppixels": "Górne przycięcie panoramy",
 	"exif-initialcameradolly": "Początkowe odsunięcie/dosunięcie kamery",
-	"exif-stitchingsoftware": "Oprogramowanie do łączenia zdjęć"
+	"exif-stitchingsoftware": "Oprogramowanie do łączenia zdjęć",
+	"exif-digitalsourcetype": "Typ źródła cyfrowego",
+	"exif-digitalsourcetype-digitalcapture": "Cyfrowy aparat fotograficzny lub rejestrator",
+	"exif-digitalsourcetype-computationalcapture": "Cyfrowy aparat fotograficzny lub rejestrator (połączenie wielu klatek)",
+	"exif-digitalsourcetype-negativefilm": "Zdygitalizowano z przezroczystego negatywu",
+	"exif-digitalsourcetype-positivefilm": "Zdygitalizowano z przezroczystego pozytywu",
+	"exif-digitalsourcetype-print": "Zdygitalizowano z nośnika nieprzezroczystego",
+	"exif-digitalsourcetype-minorhumanedits": "Oryginalny materiał z niewielkimi modyfikacjami człowieka",
+	"exif-digitalsourcetype-humanedits": "Materiał modyfikowany przez człowieka",
+	"exif-digitalsourcetype-compositewithtrainedalgorithmicmedia": "Edytowano przy użyciu generatywnej sztucznej inteligencji (SI)",
+	"exif-digitalsourcetype-algorithmicallyenhanced": "Materiał zmodyfikowany algorytmicznie",
+	"exif-digitalsourcetype-softwareimage": "Stworzone przez oprogramowanie",
+	"exif-digitalsourcetype-digitalart": "Stworzone przez człowieka przy użyciu narzędzi cyfrowych",
+	"exif-digitalsourcetype-digitalcreation": "Materiał stworzony przez człowieka bez użycia narzędzi sztucznej inteligencji (SI)",
+	"exif-digitalsourcetype-datadrivenmedia": "Cyfrowa reprezentacja danych poprzez ludzkie programowanie lub kreatywność",
+	"exif-digitalsourcetype-trainedalgorithmicmedia": "Stworzone przy użyciu generatywnej sztucznej inteligencji (SI)",
+	"exif-digitalsourcetype-algorithmicmedia": "Materiał stworzony wyłącznie przez algorytm bez użycia sztucznej inteligencji (SI)",
+	"exif-digitalsourcetype-screencapture": "Zrzut ekranu",
+	"exif-digitalsourcetype-virtualrecording": "Rejestracja na żywo wirtualnego wydarzenia opartego na generatywnej sztucznej inteligencji (SI) i/lub elementach przechwyconych",
+	"exif-digitalsourcetype-composite": "Kompozycja wielu elementów, z których dowolne mogą, ale nie muszą pochodzić z generatywnej sztucznej inteligencji (SI)",
+	"exif-digitalsourcetype-compositecapture": "Kompozycja wielu elementów będących wyłącznie rejestracją rzeczywistości",
+	"exif-digitalsourcetype-compositesynthetic": "Kompozycja wielu elementów, z których co najmniej jeden pochodzi z generatywnej sztucznej inteligencji (SI)"
 }

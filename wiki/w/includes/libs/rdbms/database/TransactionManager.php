@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms;
@@ -108,11 +94,6 @@ class TransactionManager {
 	 * @phan-var array<array{0:callable,1:string,2:AtomicSectionIdentifier|null}>
 	 */
 	private $trxEndCallbacks = [];
-	/**
-	 * @var array[] Pending cancel callbacks; list of (callable, method name, atomic section id)
-	 * @phan-var array<array{0:callable,1:string,2:AtomicSectionIdentifier|null}>
-	 */
-	private $trxSectionCancelCallbacks = [];
 	/** @var callable[] Listener callbacks; map of (name => callable) */
 	private $trxRecurringCallbacks = [];
 	/** @var bool Whether to suppress triggering of transaction end callbacks */
@@ -123,12 +104,12 @@ class TransactionManager {
 	/** @var TransactionProfiler */
 	private $profiler;
 
-	public function __construct( ?LoggerInterface $logger = null, $profiler = null ) {
+	public function __construct( ?LoggerInterface $logger = null, ?TransactionProfiler $profiler = null ) {
 		$this->logger = $logger ?? new NullLogger();
 		$this->profiler = $profiler ?? new TransactionProfiler();
 	}
 
-	public function trxLevel() {
+	public function trxLevel(): int {
 		return $this->trxId ? 1 : 0;
 	}
 
@@ -176,6 +157,11 @@ class TransactionManager {
 		$this->trxStatusIgnoredCause = null;
 	}
 
+	/**
+	 * @param IDatabase $db
+	 * @param callable $deprecationLogger
+	 * @param string $fname
+	 */
 	public function assertTransactionStatus( IDatabase $db, $deprecationLogger, $fname ) {
 		if ( $this->trxStatus === self::STATUS_TRX_ERROR ) {
 			throw new DBTransactionStateError(
@@ -186,7 +172,7 @@ class TransactionManager {
 			);
 		} elseif ( $this->trxStatus === self::STATUS_TRX_OK && $this->trxStatusIgnoredCause ) {
 			[ $iLastError, $iLastErrno, $iFname ] = $this->trxStatusIgnoredCause;
-			call_user_func( $deprecationLogger,
+			$deprecationLogger(
 				"Caller from $fname ignored an error originally raised from $iFname: " .
 				"[$iLastErrno] $iLastError"
 			);
@@ -194,7 +180,7 @@ class TransactionManager {
 		}
 	}
 
-	public function assertSessionStatus( IDatabase $db, $fname ) {
+	public function assertSessionStatus( IDatabase $db, string $fname ) {
 		if ( $this->sessionError ) {
 			throw new DBSessionStateError(
 				$db,
@@ -207,8 +193,6 @@ class TransactionManager {
 
 	/**
 	 * Mark the transaction as requiring rollback (STATUS_TRX_ERROR) due to an error
-	 *
-	 * @param Throwable $trxError
 	 */
 	public function setTransactionError( Throwable $trxError ) {
 		if ( $this->trxStatus !== self::STATUS_TRX_ERROR ) {
@@ -217,9 +201,6 @@ class TransactionManager {
 		}
 	}
 
-	/**
-	 * @param array|null $trxStatusIgnoredCause
-	 */
 	public function setTrxStatusIgnoredCause( ?array $trxStatusIgnoredCause ): void {
 		$this->trxStatusIgnoredCause = $trxStatusIgnoredCause;
 	}
@@ -236,8 +217,6 @@ class TransactionManager {
 
 	/**
 	 * Flag the session as needing a reset due to an error, if not already flagged
-	 *
-	 * @param Throwable $sessionError
 	 */
 	public function setSessionError( Throwable $sessionError ) {
 		$this->sessionError ??= $sessionError;
@@ -264,7 +243,7 @@ class TransactionManager {
 		return $applyTime;
 	}
 
-	public function pendingWriteCallers() {
+	public function pendingWriteCallers(): array {
 		return $this->trxLevel() ? $this->trxWriteCallers : [];
 	}
 
@@ -294,17 +273,17 @@ class TransactionManager {
 		}
 
 		$this->trxWriteDuration += $runtime;
-		$this->trxWriteQueryCount += 1;
+		$this->trxWriteQueryCount++;
 		$this->trxWriteAffectedRows += $affected;
 		if ( $indicativeOfReplicaRuntime ) {
 			$this->trxWriteAdjDuration += $runtime;
-			$this->trxWriteAdjQueryCount += 1;
+			$this->trxWriteAdjQueryCount++;
 		}
 
 		$this->trxWriteCallers[] = $fname;
 	}
 
-	public function pendingWriteQueryDuration( $type = IDatabase::ESTIMATE_TOTAL ) {
+	public function pendingWriteQueryDuration( string $type = IDatabase::ESTIMATE_TOTAL ): float|false {
 		if ( !$this->trxLevel() ) {
 			return false;
 		} elseif ( !$this->trxWriteCallers ) {
@@ -332,11 +311,11 @@ class TransactionManager {
 		$this->trxAtomicCounter = 0;
 	}
 
-	public function explicitTrxActive() {
+	public function explicitTrxActive(): bool {
 		return $this->trxLevel() && ( $this->trxAtomicLevels || !$this->trxAutomatic );
 	}
 
-	public function trxCheckBeforeClose( IDatabaseForOwner $db, $fname ) {
+	public function trxCheckBeforeClose( IDatabaseForOwner $db, string $fname ): ?string {
 		$error = null;
 		if ( $this->trxAtomicLevels ) {
 			// Cannot let incomplete atomic sections be committed
@@ -362,14 +341,7 @@ class TransactionManager {
 		return $error;
 	}
 
-	public function onAtomicSectionCancel( IDatabase $db, $callback, $fname ): void {
-		if ( !$this->trxLevel() || !$this->trxAtomicLevels ) {
-			throw new DBUnexpectedError( $db, "No atomic section is open (got $fname)" );
-		}
-		$this->trxSectionCancelCallbacks[] = [ $callback, $fname, $this->currentAtomicSectionId() ];
-	}
-
-	public function onCancelAtomicBeforeCriticalSection( IDatabase $db, $fname ): void {
+	public function onCancelAtomicBeforeCriticalSection( IDatabase $db, string $fname ): void {
 		if ( !$this->trxLevel() || !$this->trxAtomicLevels ) {
 			throw new DBUnexpectedError( $db, "No atomic section is open (got $fname)" );
 		}
@@ -388,13 +360,13 @@ class TransactionManager {
 		return null;
 	}
 
-	public function addToAtomicLevels( $fname, AtomicSectionIdentifier $sectionId, $savepointId ) {
+	public function addToAtomicLevels( string $fname, AtomicSectionIdentifier $sectionId, ?string $savepointId ) {
 		$this->trxAtomicLevels[] = [ $fname, $sectionId, $savepointId ];
 		$this->logger->debug( 'startAtomic: entering level ' .
 			( count( $this->trxAtomicLevels ) - 1 ) . " ($fname)", [ 'db_log_category' => 'trx' ] );
 	}
 
-	public function onBegin( IDatabase $db, $fname ): void {
+	public function onBegin( IDatabase $db, string $fname ): void {
 		// Protect against mismatched atomic section, transaction nesting, and snapshot loss
 		if ( $this->trxLevel() ) {
 			if ( $this->trxAtomicLevels ) {
@@ -455,7 +427,7 @@ class TransactionManager {
 		return true;
 	}
 
-	public function onEndAtomic( IDatabase $db, $fname ): array {
+	public function onEndAtomic( IDatabase $db, string $fname ): array {
 		if ( !$this->trxLevel() || !$this->trxAtomicLevels ) {
 			throw new DBUnexpectedError( $db, "No atomic section is open (got $fname)" );
 		}
@@ -490,7 +462,7 @@ class TransactionManager {
 		return $pos;
 	}
 
-	public function cancelAtomic( $pos ) {
+	public function cancelAtomic( ?int $pos ): array {
 		$excisedIds = [];
 		$excisedFnames = [];
 		$newTopSection = $this->currentAtomicSectionId();
@@ -532,7 +504,7 @@ class TransactionManager {
 		return !$this->trxAtomicLevels && $this->trxAutomaticAtomic;
 	}
 
-	public function setAutomaticAtomic( $value ) {
+	public function setAutomaticAtomic( bool $value ) {
 		$this->trxAutomaticAtomic = $value;
 	}
 
@@ -540,7 +512,7 @@ class TransactionManager {
 		$this->trxAutomatic = true;
 	}
 
-	public function nextSavePointId( IDatabase $db, $fname ) {
+	public function nextSavePointId( IDatabase $db, string $fname ): string {
 		$savepointId = self::SAVEPOINT_PREFIX . ++$this->trxAtomicCounter;
 		if ( strlen( $savepointId ) > 30 ) {
 			// 30 == Oracle's identifier length limit (pre 12c)
@@ -555,7 +527,7 @@ class TransactionManager {
 		return $savepointId;
 	}
 
-	public function writesPending() {
+	public function writesPending(): bool {
 		return $this->trxLevel() && $this->trxWriteCallers;
 	}
 
@@ -565,7 +537,7 @@ class TransactionManager {
 		}
 	}
 
-	public function transactionWritingIn( $serverName, $domainId, float $startTime ) {
+	public function transactionWritingIn( string $serverName, ?string $domainId, float $startTime ) {
 		if ( !$this->trxWriteCallers ) {
 			$this->profiler->transactionWritingIn(
 				$serverName,
@@ -576,7 +548,7 @@ class TransactionManager {
 		}
 	}
 
-	public function transactionWritingOut( IDatabase $db, $oldId ) {
+	public function transactionWritingOut( IDatabase $db, string $oldId ) {
 		if ( $this->trxWriteCallers ) {
 			$this->profiler->transactionWritingOut(
 				$db->getServerName(),
@@ -588,25 +560,34 @@ class TransactionManager {
 		}
 	}
 
-	public function recordQueryCompletion( $sql, $startTime, $isPermWrite, $rowCount, $serverName ) {
+	/**
+	 * @param string|GeneralizedSql $sql
+	 * @param float $startTime
+	 * @param bool $isPermWrite
+	 * @param int|null $rowCount
+	 * @param string|null $serverName
+	 * @param string|null $fname
+	 */
+	public function recordQueryCompletion( $sql, $startTime, $isPermWrite, $rowCount, $serverName, $fname ) {
 		$this->profiler->recordQueryCompletion(
 			$sql,
 			$startTime,
 			$isPermWrite,
 			$rowCount,
 			(string)$this->trxId,
-			$serverName
+			$serverName,
+			$fname
 		);
 	}
 
-	public function onTransactionResolution( IDatabase $db, callable $callback, $fname ) {
+	public function onTransactionResolution( IDatabase $db, callable $callback, string $fname ) {
 		if ( !$this->trxLevel() ) {
 			throw new DBUnexpectedError( $db, "No transaction is active" );
 		}
 		$this->trxEndCallbacks[] = [ $callback, $fname, $this->currentAtomicSectionId() ];
 	}
 
-	public function addPostCommitOrIdleCallback( callable $callback, $fname ) {
+	public function addPostCommitOrIdleCallback( callable $callback, string $fname ) {
 		$this->trxPostCommitOrIdleCallbacks[] = [
 			$callback,
 			$fname,
@@ -614,7 +595,7 @@ class TransactionManager {
 		];
 	}
 
-	final public function addPreCommitOrIdleCallback( callable $callback, $fname ) {
+	final public function addPreCommitOrIdleCallback( callable $callback, string $fname ) {
 		$this->trxPreCommitOrIdleCallbacks[] = [
 			$callback,
 			$fname,
@@ -622,7 +603,7 @@ class TransactionManager {
 		];
 	}
 
-	public function setTransactionListener( $name, ?callable $callback = null ) {
+	public function setTransactionListener( string $name, ?callable $callback = null ) {
 		if ( $callback ) {
 			$this->trxRecurringCallbacks[$name] = $callback;
 		} else {
@@ -661,11 +642,6 @@ class TransactionManager {
 		foreach ( $this->trxEndCallbacks as $key => $info ) {
 			if ( $info[2] === $old ) {
 				$this->trxEndCallbacks[$key][2] = $new;
-			}
-		}
-		foreach ( $this->trxSectionCancelCallbacks as $key => $info ) {
-			if ( $info[2] === $old ) {
-				$this->trxSectionCancelCallbacks[$key][2] = $new;
 			}
 		}
 	}
@@ -710,76 +686,33 @@ class TransactionManager {
 		foreach ( $this->trxEndCallbacks as $key => $entry ) {
 			if ( in_array( $entry[2], $excisedSectionsId, true ) ) {
 				$callback = $entry[0];
-				$this->trxEndCallbacks[$key][0] = static function ( $t, $db ) use ( $callback ) {
-					return $callback( IDatabase::TRIGGER_ROLLBACK, $db );
+				$this->trxEndCallbacks[$key][0] = static function () use ( $callback ) {
+					return $callback( IDatabase::TRIGGER_ROLLBACK );
 				};
 				// This "on resolution" callback no longer belongs to a section.
 				$this->trxEndCallbacks[$key][2] = null;
 			}
 		}
-		// Hoist callback ownership for section cancel callbacks to the new top section
-		foreach ( $this->trxSectionCancelCallbacks as $key => $entry ) {
-			if ( in_array( $entry[2], $excisedSectionsId, true ) ) {
-				$this->trxSectionCancelCallbacks[$key][2] = $newSectionId;
-			}
-		}
 	}
 
-	public function consumeEndCallbacks( $trigger ): array {
+	public function consumeEndCallbacks(): array {
 		$callbackEntries = array_merge(
 			$this->trxPostCommitOrIdleCallbacks,
-			$this->trxEndCallbacks,
-			( $trigger === IDatabase::TRIGGER_ROLLBACK )
-				? $this->trxSectionCancelCallbacks
-				: [] // just consume them
+			$this->trxEndCallbacks
 		);
 		$this->trxPostCommitOrIdleCallbacks = []; // consumed (and recursion guard)
 		$this->trxEndCallbacks = []; // consumed (recursion guard)
-		$this->trxSectionCancelCallbacks = []; // consumed (recursion guard)
 
 		return $callbackEntries;
 	}
 
 	/**
-	 * Consume and run any relevant "on atomic section cancel" callbacks for the active transaction
-	 *
-	 * @param IDatabase $db
-	 * @param int $trigger IDatabase::TRIGGER_* constant
-	 * @param AtomicSectionIdentifier[] $sectionIds IDs of the sections that where just cancelled
-	 * @throws Throwable Any exception thrown by a callback
-	 */
-	public function runOnAtomicSectionCancelCallbacks( IDatabase $db, int $trigger, array $sectionIds ) {
-		// Drain the queue of matching "atomic section cancel" callbacks until there are none
-		$unrelatedCallbackEntries = [];
-		do {
-			$callbackEntries = $this->trxSectionCancelCallbacks;
-			$this->trxSectionCancelCallbacks = []; // consumed (recursion guard)
-			foreach ( $callbackEntries as $entry ) {
-				if ( in_array( $entry[2], $sectionIds, true ) ) {
-					try {
-						$entry[0]( $trigger, $db );
-					} catch ( Throwable $trxError ) {
-						$this->setTransactionError( $trxError );
-						throw $trxError;
-					}
-				} else {
-					$unrelatedCallbackEntries[] = $entry;
-				}
-			}
-			// @phan-suppress-next-line PhanImpossibleConditionInLoop
-		} while ( $this->trxSectionCancelCallbacks );
-
-		$this->trxSectionCancelCallbacks = $unrelatedCallbackEntries;
-	}
-
-	/**
 	 * Consume and run any "on transaction pre-commit" callbacks
 	 *
-	 * @param IDatabase $db
 	 * @return int Number of callbacks attempted
 	 * @throws Throwable Any exception thrown by a callback
 	 */
-	public function runOnTransactionPreCommitCallbacks( IDatabase $db ): int {
+	public function runOnTransactionPreCommitCallbacks(): int {
 		$count = 0;
 
 		// Drain the queues of transaction "precommit" callbacks until it is empty
@@ -789,7 +722,7 @@ class TransactionManager {
 			$count += count( $callbackEntries );
 			foreach ( $callbackEntries as $entry ) {
 				try {
-					$entry[0]( $db );
+					$entry[0]();
 				} catch ( Throwable $trxError ) {
 					$this->setTransactionError( $trxError );
 					throw $trxError;
@@ -808,7 +741,6 @@ class TransactionManager {
 
 	public function clearEndCallbacks() {
 		$this->trxEndCallbacks = []; // don't copy
-		$this->trxSectionCancelCallbacks = []; // don't copy
 	}
 
 	public function writesOrCallbacksPending(): bool {
@@ -816,8 +748,7 @@ class TransactionManager {
 				$this->trxWriteCallers ||
 				$this->trxPostCommitOrIdleCallbacks ||
 				$this->trxPreCommitOrIdleCallbacks ||
-				$this->trxEndCallbacks ||
-				$this->trxSectionCancelCallbacks
+				$this->trxEndCallbacks
 			);
 	}
 
@@ -831,8 +762,7 @@ class TransactionManager {
 		foreach ( [
 			$this->trxPostCommitOrIdleCallbacks,
 			$this->trxPreCommitOrIdleCallbacks,
-			$this->trxEndCallbacks,
-			$this->trxSectionCancelCallbacks
+			$this->trxEndCallbacks
 		] as $callbacks ) {
 			foreach ( $callbacks as $callback ) {
 				$fnames[] = $callback[1];
@@ -860,11 +790,11 @@ class TransactionManager {
 		return $this->trxEndCallbacksSuppressed;
 	}
 
-	public function getRecurringCallbacks() {
+	public function getRecurringCallbacks(): array {
 		return $this->trxRecurringCallbacks;
 	}
 
-	public function countPostCommitOrIdleCallbacks() {
+	public function countPostCommitOrIdleCallbacks(): int {
 		return count( $this->trxPostCommitOrIdleCallbacks );
 	}
 
@@ -902,7 +832,7 @@ class TransactionManager {
 		$this->transactionWritingOut( $db, (string)$oldTrxId );
 	}
 
-	public function onCommitInCriticalSection( IDatabase $db ) {
+	public function onCommitInCriticalSection( IDatabase $db ): ?float {
 		$lastWriteTime = null;
 
 		$oldTrxId = $this->consumeTrxId();
@@ -921,7 +851,7 @@ class TransactionManager {
 		$this->transactionWritingOut( $db, (string)$oldTrxId );
 	}
 
-	public function onEndAtomicInCriticalSection( $sectionId ) {
+	public function onEndAtomicInCriticalSection( AtomicSectionIdentifier $sectionId ) {
 		// Hoist callback ownership for callbacks in the section that just ended;
 		// all callbacks should have an owner that is present in trxAtomicLevels.
 		$currentSectionId = $this->currentAtomicSectionId();
@@ -930,7 +860,7 @@ class TransactionManager {
 		}
 	}
 
-	public function onFlushSnapshot( IDatabase $db, $fname, $flush, $trxRoundId ) {
+	public function onFlushSnapshot( IDatabase $db, string $fname, string $flush, ?string $trxRoundFname ) {
 		if ( $this->explicitTrxActive() ) {
 			// Committing this transaction would break callers that assume it is still open
 			throw new DBUnexpectedError(
@@ -948,13 +878,13 @@ class TransactionManager {
 			);
 		} elseif (
 			$this->trxLevel() &&
-			$trxRoundId &&
+			$trxRoundFname !== null &&
 			$flush !== IDatabase::FLUSHING_INTERNAL &&
 			$flush !== IDatabase::FLUSHING_ALL_PEERS
 		) {
 			$this->logger->warning(
 				"$fname: Expected mass snapshot flush of all peer transactions " .
-				"in the explicit transactions round '{$trxRoundId}'",
+				"in the explicit transactions round '{$trxRoundFname}'",
 				[
 					'exception' => new RuntimeException(),
 					'db_log_category' => 'trx'
@@ -963,7 +893,7 @@ class TransactionManager {
 		}
 	}
 
-	public function onGetScopedLockAndFlush( IDatabase $db, $fname ) {
+	public function onGetScopedLockAndFlush( IDatabase $db, string $fname ) {
 		if ( $this->writesOrCallbacksPending() ) {
 			// This only flushes transactions to clear snapshots, not to write data
 			$fnames = implode( ', ', $this->pendingWriteAndCallbackCallers() );

@@ -1,31 +1,21 @@
 <?php
+
+// @phan-file-suppress PhanUndeclaredMethod Undeclared methods in IApiMessage
+
 /**
  * This file contains the ApiErrorFormatter definition, plus implementations of
  * specific formatters.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use ILocalizedException;
+use MediaWiki\Exception\ILocalizedException;
 use MediaWiki\Language\Language;
 use MediaWiki\Language\RawMessage;
+use MediaWiki\Linker\Linker;
 use MediaWiki\Message\Message;
 use MediaWiki\Page\PageReference;
 use MediaWiki\Page\PageReferenceValue;
@@ -39,23 +29,13 @@ use Wikimedia\Message\MessageSpecifier;
  * ApiResult.
  * @since 1.25
  * @ingroup API
- * @phan-file-suppress PhanUndeclaredMethod Undeclared methods in IApiMessage
  */
 class ApiErrorFormatter {
 	/** @var PageReference Dummy title to silence warnings from MessageCache::parse() */
 	private static $dummyTitle = null;
 
-	/** @var ApiResult */
-	protected $result;
-
-	/** @var Language */
-	protected $lang;
 	/** @var PageReference|null page used for rendering error messages, or null to use the dummy title */
 	private $title = null;
-	/** @var bool */
-	protected $useDB = false;
-	/** @var string */
-	protected $format = 'none';
 
 	/**
 	 * @param ApiResult $result Into which data will be added
@@ -69,11 +49,12 @@ class ApiErrorFormatter {
 	 *  - none: Code and data only, no human-readable text
 	 * @param bool $useDB Whether to use local translations for errors and warnings.
 	 */
-	public function __construct( ApiResult $result, Language $lang, $format, $useDB = false ) {
-		$this->result = $result;
-		$this->lang = $lang;
-		$this->useDB = $useDB;
-		$this->format = $format;
+	public function __construct(
+		protected readonly ApiResult $result,
+		protected readonly Language $lang,
+		protected readonly string $format = 'none',
+		protected readonly bool $useDB = false,
+	) {
 	}
 
 	/**
@@ -101,7 +82,7 @@ class ApiErrorFormatter {
 	 *
 	 * @since 1.32
 	 * @param string $format New format.
-	 * @return ApiErrorFormatter
+	 * @return self
 	 */
 	public function newWithFormat( $format ) {
 		return new self( $this->result, $this->lang, $format, $this->useDB );
@@ -127,7 +108,6 @@ class ApiErrorFormatter {
 
 	/**
 	 * Fetch a dummy title to set on Messages
-	 * @return PageReference
 	 */
 	protected function getDummyTitle(): PageReference {
 		if ( self::$dummyTitle === null ) {
@@ -299,7 +279,7 @@ class ApiErrorFormatter {
 		}
 
 		$result = new ApiResult( 1_000_000 );
-		$formatter = new ApiErrorFormatter(
+		$formatter = new self(
 			$result, $this->lang, $format ?: $this->format, $this->useDB
 		);
 		$formatter->addMessagesFromStatus( null, $status, [ $type ] );
@@ -372,7 +352,7 @@ class ApiErrorFormatter {
 
 			case 'html':
 				$value += [
-					'html' => $msg->parse(),
+					'html' => Linker::expandLocalLinks( $msg->parse() ),
 					ApiResult::META_CONTENT => 'html',
 				];
 				break;
@@ -386,9 +366,8 @@ class ApiErrorFormatter {
 		}
 		$data = $msg->getApiData();
 		if ( $data ) {
-			$value['data'] = $msg->getApiData() + [
-				ApiResult::META_TYPE => 'assoc',
-			];
+			ApiResult::setArrayType( $data, 'assoc' );
+			$value['data'] = $data;
 		}
 		return $value;
 	}

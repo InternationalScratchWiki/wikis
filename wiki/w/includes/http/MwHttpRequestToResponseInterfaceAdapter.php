@@ -5,7 +5,6 @@ namespace MediaWiki\Http;
 
 use GuzzleHttp\Psr7\Utils;
 use LogicException;
-use MWHttpRequest;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\StreamInterface;
 
@@ -18,19 +17,16 @@ use Psr\Http\Message\StreamInterface;
 class MwHttpRequestToResponseInterfaceAdapter implements ResponseInterface {
 
 	/**
-	 * @var MWHttpRequest
-	 */
-	private $mwHttpRequest;
-
-	/**
 	 * @param MWHttpRequest $mwHttpRequest the MWHttpRequest must contain response information, i.e. must have been
 	 *                                     `execute`d
 	 */
-	public function __construct( MWHttpRequest $mwHttpRequest ) {
+	public function __construct(
+		private readonly MWHttpRequest $mwHttpRequest,
+	) {
 		$this->validateHasResponse( $mwHttpRequest );
-		$this->mwHttpRequest = $mwHttpRequest;
 	}
 
+	/** @inheritDoc */
 	public function getProtocolVersion(): string {
 		// @phan-suppress-previous-line PhanPluginNeverReturnMethod
 		// This is not accessible via MWHttpRequest, but it is set in its protected `respVersion` property.
@@ -38,53 +34,64 @@ class MwHttpRequestToResponseInterfaceAdapter implements ResponseInterface {
 		throw new LogicException( __METHOD__ . ' is not implemented' );
 	}
 
-	public function withProtocolVersion( $version ): self {
+	/** @inheritDoc */
+	public function withProtocolVersion( $version ): never {
 		$this->throwExceptionForBuilderMethod( __METHOD__ );
 	}
 
+	/** @inheritDoc */
 	public function getHeaders(): array {
 		return $this->mwHttpRequest->getResponseHeaders();
 	}
 
+	/** @inheritDoc */
 	public function hasHeader( $name ): bool {
 		return isset( $this->mwHttpRequest->getResponseHeaders()[$name] );
 	}
 
+	/** @inheritDoc */
 	public function getHeader( $name ): array {
 		return $this->hasHeader( $name ) ? $this->mwHttpRequest->getResponseHeaders()[$name] : [];
 	}
 
+	/** @inheritDoc */
 	public function getHeaderLine( $name ): string {
 		return $this->hasHeader( $name )
 			? implode( ',', $this->mwHttpRequest->getResponseHeaders()[$name] )
 			: '';
 	}
 
-	public function withHeader( $name, $value ): self {
+	/** @inheritDoc */
+	public function withHeader( $name, $value ): never {
 		$this->throwExceptionForBuilderMethod( __METHOD__ );
 	}
 
-	public function withAddedHeader( $name, $value ): self {
+	/** @inheritDoc */
+	public function withAddedHeader( $name, $value ): never {
 		$this->throwExceptionForBuilderMethod( __METHOD__ );
 	}
 
-	public function withoutHeader( $name ): self {
+	/** @inheritDoc */
+	public function withoutHeader( $name ): never {
 		$this->throwExceptionForBuilderMethod( __METHOD__ );
 	}
 
+	/** @inheritDoc */
 	public function getBody(): StreamInterface {
 		return Utils::streamFor( $this->mwHttpRequest->getContent() );
 	}
 
-	public function withBody( StreamInterface $body ): self {
+	public function withBody( StreamInterface $body ): never {
 		$this->throwExceptionForBuilderMethod( __METHOD__ );
 	}
 
+	/** @inheritDoc */
 	public function getStatusCode(): int {
 		return $this->mwHttpRequest->getStatus();
 	}
 
-	public function withStatus( $code, $reasonPhrase = '' ): self {
+	/** @inheritDoc */
+	public function withStatus( $code, $reasonPhrase = '' ): never {
 		$this->throwExceptionForBuilderMethod( __METHOD__ );
 	}
 
@@ -96,7 +103,7 @@ class MwHttpRequestToResponseInterfaceAdapter implements ResponseInterface {
 	 * @param string $method
 	 * @return never
 	 */
-	private function throwExceptionForBuilderMethod( string $method ): void {
+	private function throwExceptionForBuilderMethod( string $method ): never {
 		throw new LogicException( "Builder method $method is not supported." );
 	}
 

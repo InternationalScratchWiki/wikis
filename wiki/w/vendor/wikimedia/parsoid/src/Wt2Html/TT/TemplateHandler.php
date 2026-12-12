@@ -5,14 +5,26 @@ namespace Wikimedia\Parsoid\Wt2Html\TT;
 
 use Wikimedia\Assert\Assert;
 use Wikimedia\Assert\UnreachableException;
+use Wikimedia\Parsoid\Config\PageContent;
+use Wikimedia\Parsoid\Core\DomSourceRange;
+use Wikimedia\Parsoid\Core\SourceRange;
+use Wikimedia\Parsoid\Ext\AsyncResult;
+use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
+use Wikimedia\Parsoid\Fragments\WikitextPFragment;
+use Wikimedia\Parsoid\Mocks\MockPageContent;
+use Wikimedia\Parsoid\NodeData\TempData;
 use Wikimedia\Parsoid\Tokens\CommentTk;
+use Wikimedia\Parsoid\Tokens\EmptyLineTk;
 use Wikimedia\Parsoid\Tokens\EndTagTk;
 use Wikimedia\Parsoid\Tokens\KV;
 use Wikimedia\Parsoid\Tokens\NlTk;
+use Wikimedia\Parsoid\Tokens\PreprocAngleTk;
+use Wikimedia\Parsoid\Tokens\PreprocTk;
+use Wikimedia\Parsoid\Tokens\PreprocType;
 use Wikimedia\Parsoid\Tokens\SelfclosingTagTk;
-use Wikimedia\Parsoid\Tokens\SourceRange;
 use Wikimedia\Parsoid\Tokens\TagTk;
 use Wikimedia\Parsoid\Tokens\Token;
+use Wikimedia\Parsoid\Tokens\XMLTagTk;
 use Wikimedia\Parsoid\Utils\PHPUtils;
 use Wikimedia\Parsoid\Utils\PipelineUtils;
 use Wikimedia\Parsoid\Utils\Title;
@@ -20,13 +32,15 @@ use Wikimedia\Parsoid\Utils\TitleException;
 use Wikimedia\Parsoid\Utils\TokenUtils;
 use Wikimedia\Parsoid\Utils\WTUtils;
 use Wikimedia\Parsoid\Wikitext\Wikitext;
+use Wikimedia\Parsoid\Wt2Html\Frame;
 use Wikimedia\Parsoid\Wt2Html\Params;
-use Wikimedia\Parsoid\Wt2Html\TokenTransformManager;
+use Wikimedia\Parsoid\Wt2Html\PegTokenizer;
+use Wikimedia\Parsoid\Wt2Html\TokenHandlerPipeline;
 
 /**
  * Template and template argument handling.
  */
-class TemplateHandler extends TokenHandler {
+class TemplateHandler extends XMLTagBasedHandler {
 	/**
 	 * @var bool Should we wrap template tokens with template meta tags?
 	 */
@@ -53,13 +67,13 @@ class TemplateHandler extends TokenHandler {
 	 private $safeSubstRegex;
 
 	/**
-	 * @param TokenTransformManager $manager
+	 * @param TokenHandlerPipeline $manager
 	 * @param array $options
 	 *  - ?bool inTemplate Is this being invoked while processing a template?
 	 *  - ?bool expandTemplates Should we expand templates encountered here?
 	 *  - ?string extTag The name of the extension tag, if any, which is being expanded.
 	 */
-	public function __construct( TokenTransformManager $manager, array $options ) {
+	public function __construct( TokenHandlerPipeline $manager, array $options ) {
 		parent::__construct( $manager, $options );
 		$this->parserFunctions = new ParserFunctions( $this->env );
 		$this->ae = new AttributeExpander( $this->manager, [
@@ -75,15 +89,15 @@ class TemplateHandler extends TokenHandler {
 		// return" below.
 		$this->atMaxArticleSize = !$this->env->compareWt2HtmlLimit(
 			'wikitextSize',
-			strlen( $this->env->topFrame->getSrcText() )
+			strlen( $this->env->topFrame->getSource()->getSrcText() )
 		);
 	}
 
 	/**
 	 * Parser functions also need template wrapping.
 	 *
-	 * @param array $tokens
-	 * @return array
+	 * @param array<string|Token> $tokens
+	 * @return array<string|Token>
 	 */
 	private function parserFunctionsWrapper( array $tokens ): array {
 		$chunkToks = [];
@@ -111,43 +125,6 @@ class TemplateHandler extends TokenHandler {
 	}
 
 	/**
-	 * Strip include tags, and the contents of includeonly tags as well.
-	 * @param (Token|string)[] $tokens
-	 * @return (Token|string)[]
-	 */
-	private function stripIncludeTokens( array $tokens ): array {
-		$toks = [];
-		$includeOnly = false;
-		foreach ( $tokens as $tok ) {
-			if ( is_string( $tok ) ) {
-				if ( !$includeOnly ) {
-					$toks[] = $tok;
-				}
-				continue;
-			}
-
-			switch ( get_class( $tok ) ) {
-				case TagTk::class:
-				case EndTagTk::class:
-				case SelfclosingTagTk::class:
-					$tokName = $tok->getName();
-					if ( $tokName === 'noinclude' || $tokName === 'onlyinclude' ) {
-						break;
-					} elseif ( $tokName === 'includeonly' ) {
-						$includeOnly = $tok instanceof TagTk;
-						break;
-					}
-					// Fall through
-				default:
-					if ( !$includeOnly ) {
-						$toks[] = $tok;
-					}
-			}
-		}
-		return $toks;
-	}
-
-	/**
 	 * Take output of tokensToString and further postprocess it.
 	 * - If it can be processed to a string which would be a valid template transclusion target,
 	 *   the return value will be [ $the_string_value, null ]
@@ -157,10 +134,13 @@ class TemplateHandler extends TokenHandler {
 	 * Ex: With "{{uc:foo [[foo]] {{1x|foo}} bar}}", we return
 	 *     [ "uc:foo ", [ wikilink-token, " ", template-token, " bar" ] ]
 	 *
-	 * @param array $tokens
-	 * @return array first element is always a string
+	 * @param array<string|Token> $tokens
+	 * @return list{string, ?array<Token|string>} first element is always a string
 	 */
 	private function processToString( array $tokens ): array {
+		// Handle preprocessed input: strip comments and annotations
+		$tokens = $this->processPreprocToString( $tokens );
+		// Now convert the other tokens to string form
 		$maybeTarget = TokenUtils::tokensToString( $tokens, true, [ 'retainNLs' => true ] );
 		if ( !is_array( $maybeTarget ) ) {
 			return [ $maybeTarget, null ];
@@ -186,7 +166,7 @@ class TemplateHandler extends TokenHandler {
 						if ( $ntt->getName() === 'mw-quote' ) {
 							$buf .= $ntt->getAttributeV( 'value' );
 						} elseif (
-							!TokenUtils::isEmptyLineMetaToken( $ntt ) &&
+							!( $ntt instanceof EmptyLineTk ) &&
 							$ntt->getName() !== 'template' &&
 							$ntt->getName() !== 'templatearg' &&
 							// Ignore annotations in template targets
@@ -195,6 +175,13 @@ class TemplateHandler extends TokenHandler {
 							!(
 								$ntt->getName() === 'meta' &&
 								TokenUtils::matchTypeOf( $ntt, WTUtils::ANNOTATION_META_TYPE_REGEXP )
+							) &&
+							// Note that OnlyInclude only converts to metas during TT
+							// in inTemplate context, but we shouldn't find ourselves
+							// here in that case.
+							!(
+								$ntt->getName() === 'meta' &&
+								TokenUtils::matchTypeOf( $ntt, '#^mw:Includes/#' )
 							)
 						) {
 							// We are okay with empty (comment-only) lines,
@@ -257,6 +244,50 @@ class TemplateHandler extends TokenHandler {
 		return [ $preNlContent . $buf, null ];
 	}
 
+	private function processPreprocToString( array $tokens, ?array &$result = null ): array {
+		$result ??= [];
+		foreach ( $tokens as $t ) {
+			$includeContents = false;
+			$skip = false;
+			if ( $t instanceof PreprocAngleTk ) {
+				$name = $t->name();
+				switch ( $name ) {
+					case 'onlyinclude':
+						$includeContents = true;
+						break;
+					case 'noinclude':
+						if ( $this->options['inTemplate'] ) {
+							$skip = true;
+						} else {
+							$includeContents = true;
+						}
+						break;
+					case 'includeonly':
+						if ( $this->options['inTemplate'] ) {
+							$includeContents = true;
+						} else {
+							$skip = true;
+						}
+						break;
+					default:
+						if ( WTUtils::isAnnotationTag( $this->env, $name ) ) {
+							// Ignore annotations in template targets (T295834)
+							$includeContents = true;
+						}
+						break;
+				}
+			} elseif ( $t instanceof PreprocTk && $t->type === PreprocType::COMMENT ) {
+				$skip = true;
+			}
+			if ( $includeContents ) {
+				$this->processPreprocToString( $t->getContents(), $result );
+			} elseif ( !$skip ) {
+				$result[] = $t;
+			}
+		}
+		return $result;
+	}
+
 	/**
 	 * Is the prefix "safesubst"
 	 * @param string $prefix
@@ -273,7 +304,8 @@ class TemplateHandler extends TokenHandler {
 	 * @param TemplateEncapsulator $state
 	 * @param string|Token|array $targetToks
 	 * @param SourceRange $srcOffsets
-	 * @return array|null
+	 * @phpcs:ignore Generic.Files.LineLength.TooLong
+	 * @return ?array{magicWordType: '!'|null, name: string, title: Title, isVariable?: true, pfArg?: string|list<string|Token>, srcOffsets?: SourceRange, isParserFunction?: true, localName?: string, haveColon?: ?non-empty-string, handler?: \Wikimedia\Parsoid\Ext\PFragmentHandler, handlerOptions?: array}
 	 */
 	private function resolveTemplateTarget(
 		TemplateEncapsulator $state, $targetToks, $srcOffsets
@@ -283,24 +315,25 @@ class TemplateHandler extends TokenHandler {
 			$target = $targetToks;
 		} else {
 			$toks = !is_array( $targetToks ) ? [ $targetToks ] : $targetToks;
-			$toks = $this->processToString( $this->stripIncludeTokens( $toks ) );
-			[ $target, $additionalToks ] = $toks;
+			[ $target, $additionalToks ] = $this->processToString( $toks );
 		}
 
 		$target = trim( $target );
-		$pieces = explode( ':', $target );
+		$pieces = preg_split( '/[:：]/u', $target );
 		$untrimmedPrefix = $pieces[0];
 		$prefix = trim( $pieces[0] );
 
 		// Parser function names usually (not always) start with a hash
-		$hasHash = substr( $target, 0, 1 ) === '#';
+		$hasHash = str_starts_with( $target, '#' ) ||
+			// Japanese uses double-wide hash (T415405)
+			str_starts_with( $target, '＃' );
 		// String found after the colon will be the parser function arg
 		$haveColon = count( $pieces ) > 1;
 
 		// safesubst found in content should be treated as if no modifier were
 		// present. See https://en.wikipedia.org/wiki/Help:Substitution#The_safesubst:_modifier
 		if ( $haveColon && $this->isSafeSubst( $prefix ) ) {
-			$target = substr( $target, strlen( $untrimmedPrefix ) + 1 );
+			$target = mb_substr( $target, mb_strlen( $untrimmedPrefix ) + 1 );
 			array_shift( $pieces );
 			$untrimmedPrefix = $pieces[0];
 			$prefix = trim( $pieces[0] );
@@ -316,18 +349,33 @@ class TemplateHandler extends TokenHandler {
 		}
 
 		$pfArg = '';
+		$colon = '';
 		if ( $haveColon ) {
-			$pfArg = substr( $target, strlen( $untrimmedPrefix ) + 1 );
+			$colon = mb_substr( $target, mb_strlen( $untrimmedPrefix ), 1 );
+			$pfArg = mb_substr( $target, mb_strlen( $untrimmedPrefix ) + 1 );
 			if ( $additionalToks ) {
 				$pfArg = [ $pfArg ];
 				PHPUtils::pushArray( $pfArg, $additionalToks );
 			}
 		}
 
-		// Check if we have a magic-word variable.
-		$magicWordVar = $siteConfig->getMagicWordForVariable( $prefix ) ??
-			$siteConfig->getMagicWordForVariable( mb_strtolower( $prefix ) );
-		if ( $magicWordVar ) {
+		// Check if we have a magic variable implemented by the legacy parser
+		$magicWordVar = $siteConfig->getMagicWordForVariable( $prefix );
+		[ 'key' => $canonicalFunctionName, 'isNative' => $isNative ] =
+			  $siteConfig->getMagicWordForParserFunction( $prefix );
+		if ( $canonicalFunctionName !== null && !$isNative ) {
+			// Parsoid's PFragmentHandler handles both magic variables (T391063)
+			// and zero-argument parser functions, but in the legacy
+			// parser "nohash" parser functions without a colon must
+			// be magic variables; they won't be invoked as parser
+			// functions.
+			if ( ( !$hasHash ) && ( !$haveColon ) ) {
+				$canonicalFunctionName = null;
+			}
+		}
+		// Ensure that magic words registered by parsoid PFragment handlers
+		// aren't confused for magic variables implemented by the legacy parser
+		if ( $magicWordVar && $canonicalFunctionName === null ) {
 			$state->variableName = $magicWordVar;
 			return [
 				'isVariable' => true,
@@ -336,22 +384,22 @@ class TemplateHandler extends TokenHandler {
 				// FIXME: Some made up synthetic title
 				'title' => $env->makeTitleFromURLDecodedStr( "Special:Variable/$magicWordVar" ),
 				'pfArg' => $pfArg,
+				'haveColon' => $colon,
 				'srcOffsets' => new SourceRange(
-					$srcOffsets->start + strlen( $untrimmedPrefix ) + 1,
-					$srcOffsets->end ),
+					$srcOffsets->start + strlen( $untrimmedPrefix ) + strlen( $colon ),
+					$srcOffsets->end,
+					$srcOffsets->source ),
 			];
 		}
 
 		// FIXME: Checks for msgnw, msg, raw are missing at this point
 
-		$canonicalFunctionName = null;
-		if ( $haveColon ) {
-			$canonicalFunctionName = $siteConfig->getMagicWordForFunctionHook( $prefix );
-		}
+		$broken = false;
 		if ( $canonicalFunctionName === null && $hasHash ) {
 			// If the target starts with a '#' it can't possibly be a template
 			// so this must be a "broken" parser function invocation
-			$canonicalFunctionName = substr( $prefix, 1 );
+			$canonicalFunctionName = mb_substr( $prefix, 1 );
+			$broken = true;
 			// @todo: Flag this as an author error somehow (T314524)
 		}
 		if ( $canonicalFunctionName !== null ) {
@@ -370,16 +418,33 @@ class TemplateHandler extends TokenHandler {
 					'Special:ParserFunction/unknown'
 				);
 			}
-			return [
+			$ret = [
 				'isParserFunction' => true,
 				'magicWordType' => null,
 				'name' => $canonicalFunctionName,
+				'localName' => $prefix,
 				'title' => $syntheticTitle, // FIXME: Some made up synthetic title
 				'pfArg' => $pfArg,
+				'haveColon' => $colon, // FIXME: T391063
 				'srcOffsets' => new SourceRange(
-					$srcOffsets->start + strlen( $untrimmedPrefix ) + 1,
-					$srcOffsets->end ),
+					$srcOffsets->start + strlen( $untrimmedPrefix ) + strlen( $colon ),
+					$srcOffsets->end,
+					$srcOffsets->source ),
 			];
+
+			// Check if we have a Parsoid PFragment handler for this parser func
+			// ($canonicalFunctionName is invalid/not localized if this is
+			// $broken)
+			$pFragmentHandler = ( $broken || !$isNative ) ? null :
+				$siteConfig->getPFragmentHandlerImpl( $canonicalFunctionName );
+			if ( $pFragmentHandler ) {
+				$ret['handler'] = $pFragmentHandler;
+				$ret['handlerOptions'] = $siteConfig->getPFragmentHandlerConfig(
+					$canonicalFunctionName
+				)['options'] ?? [];
+				$state->isOldParserFunction = false;
+			}
+			return $ret;
 		}
 
 		// We've exhausted the parser-function scenarios, and we still have additional tokens.
@@ -387,21 +452,22 @@ class TemplateHandler extends TokenHandler {
 			return null;
 		}
 
-		// `resolveTitle()` adds the namespace prefix when it resolves fragments
-		// and relative titles, and a leading colon should resolve to a template
-		// from the main namespace, hence we omit a default when making a title
-		$namespaceId = strspn( $target, ':#/.' ) ?
-			null : $siteConfig->canonicalNamespaceId( 'template' );
-
 		// Resolve a possibly relative link and
 		// normalize the target before template processing.
-		$title = null;
 		try {
 			$title = $env->resolveTitle( $target );
-		} catch ( TitleException $e ) {
+		} catch ( TitleException ) {
 			// Invalid template target!
 			return null;
 		}
+
+		// `resolveTitle()` adds the namespace prefix when it resolves fragments
+		// and relative titles, and a leading colon should resolve to a template
+		// from the main namespace, hence we omit a default when making a title.
+		// In addition, [[../Foo]] resolves relative to the current title and
+		// hence doesn't belong to the Template: namespace either.
+		$namespaceId = strspn( $target, ':#/' ) > 0 || str_starts_with( $target, "../" ) ?
+			null : $siteConfig->canonicalNamespaceId( 'template' );
 
 		// Entities in transclusions aren't decoded in the PHP parser
 		// So, treat the title as a url-decoded string!
@@ -412,7 +478,7 @@ class TemplateHandler extends TokenHandler {
 		}
 
 		// data-mw.target.href should be a url
-		$state->resolvedTemplateTarget = $env->makeLink( $title );
+		$state->templateTarget = $env->makeLink( $title );
 
 		return [
 			'magicWordType' => null,
@@ -422,54 +488,18 @@ class TemplateHandler extends TokenHandler {
 	}
 
 	/**
-	 * Flatten
-	 * @param (Token|string)[] $tokens
-	 * @param ?string $prefix
-	 * @param Token|string|(Token|string)[] $t
-	 * @return array
-	 */
-	private function flattenAndAppendToks(
-		array $tokens, ?string $prefix, $t
-	): array {
-		if ( is_array( $t ) ) {
-			$len = count( $t );
-			if ( $len > 0 ) {
-				if ( $prefix !== null && $prefix !== '' ) {
-					$tokens[] = $prefix;
-				}
-				PHPUtils::pushArray( $tokens, $t );
-			}
-		} elseif ( is_string( $t ) ) {
-			$len = strlen( $t );
-			if ( $len > 0 ) {
-				if ( $prefix !== null && $prefix !== '' ) {
-					$tokens[] = $prefix;
-				}
-				$tokens[] = $t;
-			}
-		} else {
-			if ( $prefix !== null && $prefix !== '' ) {
-				$tokens[] = $prefix;
-			}
-			$tokens[] = $t;
-		}
-
-		return $tokens;
-	}
-
-	/**
 	 * By default, don't attempt to expand any templates in the wikitext that will be reprocessed.
 	 *
-	 * @param Token $token
+	 * @param XMLTagTk $token
 	 * @param bool $expandTemplates
 	 * @return TemplateExpansionResult
 	 */
-	private function convertToString( Token $token, bool $expandTemplates = false ): TemplateExpansionResult {
+	private function convertToString( XMLTagTk $token, bool $expandTemplates = false ): TemplateExpansionResult {
 		$frame = $this->manager->getFrame();
 		$tsr = $token->dataParsoid->tsr;
-		$src = substr( $token->dataParsoid->src, 1, -1 );
-		$startOffset = $tsr->start + 1;
-		$srcOffsets = new SourceRange( $startOffset, $startOffset + strlen( $src ) );
+		$src = substr( $token->dataParsoid->src, 2, -2 );
+		$startOffset = $tsr->start + 2;
+		$srcOffsets = new SourceRange( $startOffset, $startOffset + strlen( $src ), $tsr->source );
 
 		$toks = PipelineUtils::processContentInPipeline(
 			$this->env, $frame, $src, [
@@ -479,11 +509,13 @@ class TemplateHandler extends TokenHandler {
 					'expandTemplates' => $expandTemplates && $this->options['expandTemplates'],
 				],
 				'sol' => false,
+				// FIXME: Set toplevel when bailing
+				// 'toplevel' => $this->atTopLevel,
 				'srcOffsets' => $srcOffsets,
 			]
 		);
-		TokenUtils::stripEOFTkfromTokens( $toks );
-		return new TemplateExpansionResult( array_merge( [ '{' ], $toks, [ '}' ] ), true );
+		TokenUtils::stripEOFTkFromTokens( $toks );
+		return new TemplateExpansionResult( array_merge( [ '{{' ], $toks, [ '}}' ] ), true );
 	}
 
 	/**
@@ -493,7 +525,8 @@ class TemplateHandler extends TokenHandler {
 	 * @param mixed $target
 	 * @param Title $title
 	 * @param bool $ignoreLoop
-	 * @return ?array
+	 *
+	 * @return ?list<string|Token>
 	 */
 	private function enforceTemplateConstraints( $target, Title $title, bool $ignoreLoop ): ?array {
 		$error = $this->manager->getFrame()->loopAndDepthCheck(
@@ -555,7 +588,7 @@ class TemplateHandler extends TokenHandler {
 				$resolvedTgt['srcOffsets']->expandTsrK()
 			);
 			$env->log( 'debug', 'entering prefix', $target, $state->token );
-			$res = call_user_func( [ $this->parserFunctions, $target ],
+			$res = $this->parserFunctions->$target(
 				$state->token, $this->manager->getFrame(), $pfAttribs );
 			if ( $this->wrapTemplates ) {
 				$res = $this->parserFunctionsWrapper( $res );
@@ -571,28 +604,37 @@ class TemplateHandler extends TokenHandler {
 			return new TemplateExpansionResult( $error, false, $encap );
 		}
 
-		// XXX: notes from brion's mediawiki.parser.environment
+		// XXX: notes from brooke's mediawiki.parser.environment
 		// resolve template name
 		// load template w/ canonical name
 		// load template w/ variant names (language variants)
 
 		// Fetch template source and expand it
-		$src = $this->fetchTemplateAndTitle( $target, $attribs );
-		if ( $src !== null ) {
+		$pageContent = $this->fetchTemplateAndTitle( $target, $attribs );
+		if ( $pageContent !== null ) {
+			$state->resolvedTemplateTitle = $env->makeLink(
+				Title::newFromLinkTarget(
+					$pageContent->getLinkTarget(), $env->getSiteConfig()
+				)
+			);
+			$state->resolvedTemplateRevision = $pageContent->getRevisionId();
 			$toks = $this->processTemplateSource(
+				$this->manager->getFrame(),
 				$state->token,
 				[
 					'name' => $target,
 					'title' => $resolvedTgt['title'],
 					'attribs' => array_slice( $attribs, 1 ), // strip template target
 				],
-				$src
+				// FIXME: Hard-coded 'main' role
+				$pageContent->getContent( 'main' ),
+				$this->options
 			);
 			return new TemplateExpansionResult( $toks, true, $encap );
 		} else {
 			// Convert to a wikilink (which will become a redlink after the redlinks pass).
 			$toks = [ new SelfclosingTagTk( 'wikilink' ) ];
-			$hrefSrc = $resolvedTgt['name'];
+			$hrefSrc = ':' . strtr( $resolvedTgt['name'], '_', ' ' );
 			$toks[0]->attribs[] = new KV( 'href', $hrefSrc, null, null, $hrefSrc );
 			return new TemplateExpansionResult( $toks, false, $encap );
 		}
@@ -601,174 +643,27 @@ class TemplateHandler extends TokenHandler {
 	/**
 	 * Process a fetched template source to a token stream.
 	 *
-	 * @param Token $token
-	 * @param array $tplArgs
-	 * @param string $src
-	 * @return array
+	 * @return list<string|Token>
 	 */
-	private function processTemplateSource( Token $token, array $tplArgs, string $src ): array {
-		$env = $this->env;
-		$frame = $this->manager->getFrame();
-		if ( $env->hasDumpFlag( 'tplsrc' ) ) {
-			$dump = str_repeat( '=', 28 ) . " template source " .
-				str_repeat( '=', 28 ) . "\n";
-			$dump .= 'TEMPLATE:' . $tplArgs['name'] . 'TRANSCLUSION:' .
-				PHPUtils::jsonEncode( $token->dataParsoid->src ) . "\n";
-			$dump .= str_repeat( '-', 80 ) . "\n";
-			$dump .= $src . "\n";
-			$dump .= str_repeat( '-', 80 ) . "\n";
-			$env->writeDump( $dump );
+	private function processTemplateSource(
+		Frame $frame, Token $token, array $tplArgs, string $src,
+		array $options = []
+	): array {
+		if ( $this->env->hasDumpFlag( 'tplsrc' ) ) {
+			PipelineUtils::dumpTplSrc(
+				$this->env, $token, $tplArgs['name'], $src, false
+			);
 		}
-
-		if ( $src === '' ) {
-			return [];
-		}
-
-		$env->log( 'debug', 'TemplateHandler.processTemplateSource',
+		$this->env->log( 'debug', 'TemplateHandler.processTemplateSource',
 			$tplArgs['name'], $tplArgs['attribs'] );
-
-		// Get a nested transformation pipeline for the wikitext that takes
-		// us through stages 1-2, with the appropriate pipeline options set.
-		//
-		// Simply returning the tokenized source here (which may be correct
-		// when using the legacy preprocessor because we don't expect to
-		// tokenize any templates or include directives so skipping those
-		// handlers should be ok) won't work since the options for the pipeline
-		// we're in probably aren't what we want.
-		$toks = PipelineUtils::processContentInPipeline(
-			$env,
+		$toks = PipelineUtils::processTemplateSource(
+			$this->env,
 			$frame,
+			$token,
+			$tplArgs,
 			$src,
-			[
-				'pipelineType' => 'wikitext-to-expanded-tokens',
-				'pipelineOpts' => [
-					'inTemplate' => true,
-					'isInclude' => true,
-					// FIXME: In reality, this is broken for parser tests where
-					// we expand templates natively. We do want all nested templates
-					// to be expanded. But, setting this to !usePHPPreProcessor seems
-					// to break a number of tests. Not pursuing this line of enquiry
-					// for now since this parserTests vs production distinction will
-					// disappear with parser integration. We'll just bear the stench
-					// till that time.
-					//
-					// NOTE: No expansion required for nested templates.
-					'expandTemplates' => false,
-					'extTag' => $this->options['extTag'] ?? null
-				],
-				'srcText' => $src,
-				'srcOffsets' => new SourceRange( 0, strlen( $src ) ),
-				'tplArgs' => $tplArgs,
-				// HEADS UP: You might be wondering why we are forcing "sol" => true without
-				// using information about whether the transclusion is used in a SOL context.
-				//
-				// Ex: "foo {{1x|*bar}}"  Here, "*bar" is not in SOL context relative to the
-				// top-level page and so, should it be actually be parsed as a list item?
-				//
-				// So, there is a use-case where one could argue that the sol value here
-				// should be conditioned on the page-level context where "{{1x|*bar}}" showed
-				// up. So, in this example "foo {{1x|*bar}}, sol would be false and in this
-				// example "foo\n{{1x|*bar}}", sol would be true. That is effectively how
-				// the legacy parser behaves. (Ignore T2529 for the moment.)
-				//
-				// But, Parsoid is a different beast. Since the Parsoid/JS days, templates
-				// have been processed asynchronously. So, {{1x|*bar}} would be expanded and
-				// tokenized before even its preceding context might have been processed.
-				// From the start, Parsoid has aimed to decouple the processing of fragment
-				// generators (be it templates, extensions, or something else) from the
-				// processing of the page they are embedded in. This has been the
-				// starting point of many a wikitext 2.0 proposal on mediawiki.org;
-				// see also [[mw:Parsing/Notes/Wikitext_2.0#Implications_of_this_model]].
-				//
-				// The main performance implication is that you can process a transclusion
-				// concurrently *and* cache the output of {{1x|*bar}} since its output is
-				// the same no matter where on the page it appears. Without this decoupled
-				// model, if you got "{{mystery-template-that-takes-30-secs}}{{1x|*bar}}"
-				// you have to wait 30 secs before you get to expand {{1x|*bar}}
-				// because you have to wait and see whether the mystery template will
-				// leave you in SOL state or non-SOL state.
-				//
-				// In a stroke of good luck, wikitext editors seem to have agreed
-				// that it is better for all templates to be expanded in a
-				// consistent SOL state and not be dependent on their context;
-				// turn now to phab task T2529 which (via a fragile hack) tried
-				// to ensure that every template which started with
-				// start-of-line-sensitive markup was evaluated in a
-				// start-of-line context (by hackily inserting a newline).  Not
-				// everyone was satisfied with this hack (see T14974), but it's
-				// been the way things work for over a decade now (as evidenced
-				// by T14974 never having been "fixed").
-				//
-				// So, while we've established we would prefer *not* to use page
-				// context to set the initial SOL value for tokenizing the
-				// template, what *should* the initial SOL value be?
-				//
-				// * Treat every transclusion as a fresh document starting in SOL
-				//   state, ie set "sol" => true always.  This is supported by
-				//   most current wiki use, and is the intent behind the original
-				//   T2529 hack (although that hack left a number of edge cases,
-				//   described below).
-				//
-				// * Use `"sol" => false` for templates -- this was the solution
-				//   rejected by the original T2529 as being contrary to editor
-				//   expectations.
-				//
-				// * In the future, one might allow the template itself to
-				//   specify that its initial SOL state should be, using a
-				//   mechanism similar to what might be necessary for typed
-				//   templates.  This could also address T14974.  This is not
-				//   excluded by Parsoid at this point; but it would probably be
-				//   signaled by a template "return type" which is *not* DOM
-				//   therefore the template wouldn't get parsed "as wikitext"
-				//   (ie, T14974 wants an "attribute-value" return type which is
-				//   a plain string, and some of the wikitext 2.0 proposals
-				//   anticipate a "attribute name/value" dictionary as a possible
-				//   return type).
-				//
-				// In support of using sol=>true as the default initial state,
-				// let's examine the sol-sensitive wikitext constructs, and
-				// implicitly the corner cases left open by the T2529 hack.  (For
-				// non-sol-sensitive constructs, the initial SOL state is
-				// irrelevant.)
-				//
-				//   - SOL-sensitive contructs include lists, headings, indent-pre,
-				//     and table syntax.
-				//   - Of these, only lists, headings, and table syntax are actually handled in
-				//     the PEG tokenizer and are impacted by SOL state.
-				//   - Indent-Pre has its own handler that operates in a full page token context
-				//     and isn't impacted.
-				//   - T2529 effectively means for *#:; (lists) and {| (table start), newlines
-				//     are added which means no matter what value we set here, they will get
-				//     processed in sol state.
-				//   - This leaves us with headings (=), table heading (!), table row (|), and
-				//     table close (|}) syntax that would be impacted by what we set here.
-				//   - Given that table row/heading/close templates are very very common on wikis
-				//     and used for constructing complex tables, sol => true will let us handle
-				//     those without hacks. We aren't fully off the hook there -- see the code
-				//     in TokenStreamPatcher, AttributeExpander, TableFixups that all exist to
-				//     to work around the fact that decoupled processing isn't the wikitext
-				//     default. But, without sol => true, we'll likely be in deeper trouble.
-				//   - But, this can cause some occasional bad parses where "=|!" aren't meant
-				//     to be processed as a sol-wikitext construct.
-				//   - Note also that the workaround for T14974 (ie, the T2529 hack applying
-				//     where sol=false is actually desired) has traditionally been to add an
-				//     initial <nowiki/> which ensures that the "T2529 characters" are not
-				//     initial.  There are a number of alternative mechanisms to accomplish
-				//     this (ie, HTML-encode the first character).
-				//
-				// To honor the spirit of T2529 it seems plausible to try to lint
-				// away the remaining corner cases where T2529 does *not* result
-				// in start-of-line state for template expansion, and to use the
-				// various workarounds for compatibility in the meantime.
-				//
-				// We should also pick *one* of the workarounds for T14974
-				// (probably `<nowiki/>` at the first position in the template),
-				// support that (until a better mechanism exists), and (if
-				// possible) lint away any others.
-				'sol' => true
-			]
+			$options
 		);
-
 		return $this->processTemplateTokens( $toks );
 	}
 
@@ -776,8 +671,8 @@ class TemplateHandler extends TokenHandler {
 	 * Process the main template element, including the arguments.
 	 *
 	 * @param TemplateEncapsulator $state
-	 * @param array $tokens
-	 * @return array
+	 * @param array<string|Token> $tokens
+	 * @return array<string|Token>
 	 */
 	private function encapTokens( TemplateEncapsulator $state, array $tokens ): array {
 		// Template encapsulation normally wouldn't happen in nested context,
@@ -802,11 +697,11 @@ class TemplateHandler extends TokenHandler {
 	/**
 	 * Handle chunk emitted from the input pipeline after feeding it a template.
 	 *
-	 * @param array $chunk
-	 * @return array
+	 * @param array<string|Token> $chunk
+	 * @return array<string|Token>
 	 */
 	private function processTemplateTokens( array $chunk ): array {
-		TokenUtils::stripEOFTkfromTokens( $chunk );
+		TokenUtils::stripEOFTkFromTokens( $chunk );
 
 		foreach ( $chunk as $i => $t ) {
 			if ( !$t ) {
@@ -850,43 +745,31 @@ class TemplateHandler extends TokenHandler {
 	 *
 	 * @param string $templateName
 	 * @param array $attribs
-	 * @return ?string
+	 * @return ?PageContent
 	 */
-	private function fetchTemplateAndTitle( string $templateName, array $attribs ): ?string {
+	private function fetchTemplateAndTitle( string $templateName, array $attribs ): ?PageContent {
 		$env = $this->env;
+		$title = Title::newFromText( $templateName, $env->getSiteConfig() );
 		if ( isset( $env->pageCache[$templateName] ) ) {
-			return $env->pageCache[$templateName];
+			return new MockPageContent(
+				[ 'main' => $env->pageCache[$templateName] ],
+				$title,
+				1234
+			);
 		}
 
-		$start = microtime( true );
+		$start = hrtime( true );
 		$pageContent = $env->getDataAccess()->fetchTemplateSource(
 			$env->getPageConfig(),
-			Title::newFromText( $templateName, $env->getSiteConfig() )
+			$title
 		);
 		if ( $env->profiling() ) {
 			$profile = $env->getCurrentProfile();
-			$profile->bumpMWTime( "TemplateFetch", 1000 * ( microtime( true ) - $start ), "api" );
+			$profile->bumpMWTime( "TemplateFetch", hrtime( true ) - $start, "api" );
 			$profile->bumpCount( "TemplateFetch" );
 		}
 
-		// FIXME:
-		// 1. Hard-coded 'main' role
-		return $pageContent ? $pageContent->getContent( 'main' ) : null;
-	}
-
-	/**
-	 * @param mixed $tokens
-	 * @return bool
-	 */
-	private static function hasTemplateToken( $tokens ): bool {
-		if ( is_array( $tokens ) ) {
-			foreach ( $tokens as $t ) {
-				if ( TokenUtils::isTemplateToken( $t ) ) {
-					return true;
-				}
-			}
-		}
-		return false;
+		return $pageContent;
 	}
 
 	/**
@@ -894,17 +777,13 @@ class TemplateHandler extends TokenHandler {
 	 * ```
 	 * magicWordType === '!' => {{!}} is the magic word
 	 * ```
-	 * @param bool $atTopLevel
 	 * @param TemplateEncapsulator $state
 	 * @param array $resolvedTgt
 	 * @return TemplateExpansionResult
 	 */
 	private function processSpecialMagicWord(
-		bool $atTopLevel, TemplateEncapsulator $state, array $resolvedTgt
+		TemplateEncapsulator $state, array $resolvedTgt
 	): TemplateExpansionResult {
-		$env = $this->env;
-		$tplToken = $state->token;
-
 		// Special case for {{!}} magic word.
 		//
 		// If we tokenized as a magic word, we meant for it to expand to a
@@ -918,8 +797,11 @@ class TemplateHandler extends TokenHandler {
 			// as template but the recursive call to fetch its content returns a
 			// single | in an ambiguous context which will again be tokenized as td.
 			// In any case, this should only be relevant for parserTests.
-			if ( empty( $atTopLevel ) ) {
-				$toks = [ new TagTk( 'td' ) ];
+			if ( $this->options['inTemplate'] ) {
+				$td = new TagTk( 'td' );
+				$td->dataParsoid->getTemp()->attrSrc = '';
+				$td->dataParsoid->setTempFlag( TempData::AT_SRC_START );
+				$toks = [ $td ];
 			} else {
 				$toks = [ '|' ];
 			}
@@ -935,16 +817,20 @@ class TemplateHandler extends TokenHandler {
 		$env = $this->env;
 		$token = $state->token;
 		$expandTemplates = $this->options['expandTemplates'];
+		$isTemplate3 = ( $token->getName() === 'template3' );
 
 		// Since AttributeExpander runs later in the pipeline than TemplateHandler,
 		// if the template name is templated, use our copy of AttributeExpander
 		// to process the first attribute to tokens, and force reprocessing of this
 		// template token since we will then know the actual template target.
-		if ( $expandTemplates && self::hasTemplateToken( $token->attribs[0]->k ) ) {
+		// FIXME: we should eventually make this work for template3 tokens,
+		// which would require tokenizing $token->attribs[0]->k and then
+		// converting the result to a string and preprocessing it.
+		if ( $expandTemplates && TokenUtils::hasTemplateToken( $token->attribs[0]->k ) && !$isTemplate3 ) {
 			$ret = $this->ae->expandFirstAttribute( $token );
-			$toks = $ret->tokens ?? null;
-			Assert::invariant( $toks && count( $toks ) === 1 && $toks[0] === $token,
+			Assert::invariant( $ret === [ $token ],
 				"Expected only the input token as the return value." );
+			// $token is modified in place and $ret is unused after this.
 		}
 
 		if ( $this->atMaxArticleSize ) {
@@ -967,7 +853,6 @@ class TemplateHandler extends TokenHandler {
 			return $this->convertToString( $token );
 		}
 
-		$toks = null;
 		$text = $token->dataParsoid->src ?? '';
 
 		$tgt = $this->resolveTemplateTarget(
@@ -980,18 +865,131 @@ class TemplateHandler extends TokenHandler {
 			return $this->convertToString( $token, true );
 		}
 
+		if (
+			$env->linting( 'pre-expansion' ) &&
+			( $this->options['inTemplate'] ?? false ) &&
+			( $this->options['extTag'] ?? '' ) === 'pre'
+		) {
+			// T353697: Temporarily lint template expansion in wikitext format
+			// pre extension tags to migrate escape mechanisms
+			$name = PHPUtils::stripPrefix( $env->makeLink(
+				$this->manager->getFrame()->getTitle() ), './'
+			);
+			$lint = [
+				'dsr' => new DomSourceRange( 0, 0, null, null, source: null ),
+				'templateInfo' => [ 'name' => $name ],
+			];
+			$env->recordLint( 'pre-expansion', $lint );
+		}
+
 		if ( isset( $tgt['magicWordType'] ) ) {
-			return $this->processSpecialMagicWord( $this->atTopLevel, $state, $tgt );
+			return $this->processSpecialMagicWord( $state, $tgt );
 		}
 
 		$frame = $this->manager->getFrame();
+		if ( isset( $tgt['handler'] ) ) {
+			$handler = $tgt['handler'];
+			$extApi = new ParsoidExtensionAPI( $env, [
+				'wt2html' => [
+					'frame' => $frame,
+					'parseOpts' => $this->options,
+				],
+			] );
+			if ( !$isTemplate3 ) {
+				// Retokenize!
+				$tokenizer = new PegTokenizer( $env );
+				$origToken = $token;
+				$token = $tokenizer->tokenizeTemplate3(
+					$token->dataParsoid->src, $token->dataParsoid->tsr
+				);
+				if ( $token === false ) {
+					return $this->convertToString( $origToken );
+				}
+				$state->token = $token;
+			}
+			$args = $token->attribs;
+			if ( isset( $tgt['isVariable'] ) || isset( $tgt['isParserFunction'] ) ) {
+				$hasColon = null;
+				$args = TemplateEncapsulator::adjustParserFunctionArg0( $args, $hasColon );
+				if ( $hasColon !== null ) {
+					$token->dataParsoid->colon = $hasColon;
+				}
+			}
+			// discard the target
+			array_shift( $args );
+			$arguments = new TemplateHandlerArguments(
+				$args, DomSourceRange::fromTsr( $token->dataParsoid->tsr )
+			);
+			$hasAsyncContent = $tgt['handlerOptions']['hasAsyncContent'] ?? false;
+			if ( $hasAsyncContent ) {
+				// The HAS_ASYNC_CONTENT flag needs to be set by the fragment
+				// handler if this handler can *ever* return async content,
+				// regardless of whether this particular fragment was ready.
+				$env->getMetadata()->setOutputFlag( 'has-async-content' );
+			}
+			$fragment = $handler->sourceToFragment(
+				$extApi,
+				$arguments,
+				tagSyntax: false /* this is using {{ ... }} syntax */
+			);
+			if ( $fragment instanceof AsyncResult ) {
+				Assert::invariant(
+					$hasAsyncContent,
+					"returning async result without declaration"
+				);
+				$fragment = PipelineUtils::handleAsyncResult(
+					$extApi, $fragment,
+					DomSourceRange::fromTsr( $token->dataParsoid->tsr )
+				);
+			}
+			// Map fragment to parsoid wikitext + embedded markers
+			[
+				'wikitext' => $wikitext,
+			] = PipelineUtils::preparePFragment(
+				$env,
+				$this->manager->getFrame(),
+				$fragment,
+				[
+					// options
+				]
+			);
+			$tplToks = $this->processTemplateSource(
+				$this->manager->getFrame(),
+				$token,
+				[
+					'name' => $tgt['name'],
+					'title' => $tgt['title'],
+					'attribs' => [],
+				],
+				$wikitext,
+				[
+					// PFragmentHandlers are expressly allowed to request
+					// template expansion.  This supports the lazy
+					// evaluation of arguments and other fun features.
+					'expandTemplates' => true,
+				] + $this->options
+			);
+			return new TemplateExpansionResult(
+				$tplToks, true, $this->wrapTemplates
+			);
+		}
 
 		if ( $env->nativeTemplateExpansionEnabled() ) {
+			if ( $isTemplate3 ) {
+				// Retokenize for compatibility
+				$tokenizer = new PegTokenizer( $env );
+				$token = $tokenizer->tokenizeTemplate(
+					$token->dataParsoid->src, $token->dataParsoid->tsr
+				);
+				Assert::invariant( $token !== false, "Failed to retokenize" );
+				$state->token = $token;
+			}
 			// Expand argument keys
-			$atm = new AttributeTransformManager( $frame,
-				[ 'expandTemplates' => false, 'inTemplate' => true ]
-			);
-			$newAttribs = $atm->process( $token->attribs );
+			$newAttribs = AttributeTransformManager::process(
+				$frame,
+				[ 'expandTemplates' => false, 'inTemplate' => true ],
+				$token->attribs
+			) ?? $token->attribs;
 			$target = $newAttribs[0]->k;
 			if ( !$target ) {
 				$env->log( 'debug', 'No template target! ', $newAttribs );
@@ -1021,6 +1019,9 @@ class TemplateHandler extends TokenHandler {
 			/* If $tgt is not null, target will be present. */
 			$templateName = $tgt['name'];
 			$templateTitle = $tgt['title'];
+			if ( $tgt['haveColon'] ?? false ) {
+				$token->dataParsoid->colon = $tgt['haveColon'];
+			}
 			// FIXME: This is a source of a lot of issues since templateargs
 			// get looked up from the Frame and yield these tokens which then enter
 			// the token stream. See T301948 and others from wmf.22
@@ -1037,52 +1038,60 @@ class TemplateHandler extends TokenHandler {
 				return new TemplateExpansionResult( $error );
 			}
 
-			// Check if we have an expansion for this template in the cache already
-			$cachedTransclusion = $env->transclusionCache[$text] ?? null;
-			if ( $cachedTransclusion ) {
-				// cache hit: reuse the expansion DOM
-				// FIXME(SSS): How does this work again for
-				// templates like {{start table}} and {[end table}}??
+			// Fetch and process the template expansion
+			$error = false;
+			$fragment = Wikitext::preprocessFragment(
+				$env, WikitextPFragment::newFromWt( $text, null ), $error
+			);
+			if ( $error ) {
 				return new TemplateExpansionResult(
-					PipelineUtils::encapsulateExpansionHTML(
-						$env, $token, $cachedTransclusion, [ 'fromCache' => true ]
-					)
+					[ $fragment->killMarkers() ], false, $this->wrapTemplates
 				);
 			} else {
 				if (
-					!isset( $tgt['isParserFunction'] ) &&
-					!isset( $tgt['isVariable'] ) &&
-					!$templateTitle->isExternal() &&
-					$templateTitle->isSpecialPage()
+					$fragment instanceof WikitextPFragment &&
+					!$fragment->containsMarker() &&
+					$fragment->getSrcOffsets() !== null
 				) {
-					$domFragment = PipelineUtils::fetchHTML( $env, $text );
-					$toks = $domFragment
-						? PipelineUtils::tunnelDOMThroughTokens( $env, $token, $domFragment, [] )
-						: [];
-					$toks = $this->processTemplateTokens( $toks );
-					return new TemplateExpansionResult( $toks, true, $this->wrapTemplates );
-				}
-
-				// Fetch and process the template expansion
-				$expansion = Wikitext::preprocess( $env, $text );
-				if ( $expansion['error'] ) {
-					return new TemplateExpansionResult(
-						[ $expansion['src'] ], false, $this->wrapTemplates
-					);
+					// Optimize simple case
+					$wikitext = $fragment->killMarkers();
+					$srcOffsets = $fragment->getSrcOffsets();
 				} else {
-					$tplToks = $this->processTemplateSource(
-						$token,
+					// This is a mixed expansion which contains wikitext and
+					// atomic PFragments.  Process this to tokens.
+					// (Contrast with the processing of {{#parsoid-fragment}}
+					// above, which represents an atomic PFragment.)
+					[
+						'wikitext' => $wikitext,
+						'srcOffsets' => $srcOffsets,
+					] = PipelineUtils::preparePFragment(
+						$env,
+						$this->manager->getFrame(),
+						$fragment,
 						[
-							'name' => $templateName,
-							'title' => $templateTitle,
-							'attribs' => $attribs
-						],
-						$expansion['src']
-					);
-					return new TemplateExpansionResult(
-						$tplToks, true, $this->wrapTemplates
+							// options
+						]
 					);
 				}
+				$tplToks = $this->processTemplateSource(
+					$this->manager->getFrame(),
+					$token,
+					[
+						'name' => $templateName,
+						'title' => $templateTitle,
+						'attribs' => $attribs
+					],
+					$wikitext,
+					[
+						// Template like content returned from the
+						// preprocessor should not be further expanded
+						'expandTemplates' => false,
+						'srcOffsets' => $srcOffsets,
+					] + $this->options
+				);
+				return new TemplateExpansionResult(
+					$tplToks, true, $this->wrapTemplates
+				);
 			}
 		} else {
 			// We don't perform recursive template expansion- something
@@ -1099,16 +1108,15 @@ class TemplateHandler extends TokenHandler {
 	 * Expands target and arguments (both keys and values) and either directly
 	 * calls or sets up the callback to expandTemplate, which then fetches and
 	 * processes the template.
-	 *
-	 * @param Token $token
-	 * @return TokenHandlerResult
+	 * @return array<string|Token>
 	 */
-	private function onTemplate( Token $token ): TokenHandlerResult {
+	private function onTemplate( XMLTagTk $token ): array {
 		$state = new TemplateEncapsulator(
 			$this->env, $this->manager->getFrame(), $token, 'mw:Transclusion'
 		);
 		$res = $this->expandTemplate( $state );
 		$toks = $res->tokens;
+
 		if ( $res->encap ) {
 			$toks = $this->encapTokens( $state, $toks );
 		}
@@ -1117,15 +1125,14 @@ class TemplateHandler extends TokenHandler {
 			// rest of the handlers in the current pipeline in the pipeline above.
 			$toks = $this->manager->shuttleTokensToEndOfStage( $toks );
 		}
-		return new TokenHandlerResult( $toks );
+		return $toks;
 	}
 
 	/**
 	 * Expand template arguments with tokens from the containing frame.
-	 * @param Token $token
-	 * @return TokenHandlerResult
+	 * @return array<string|Token>
 	 */
-	private function onTemplateArg( Token $token ): TokenHandlerResult {
+	private function onTemplateArg( XMLTagTk $token ): array {
 		$toks = $this->manager->getFrame()->expandTemplateArg( $token );
 
 		if ( $this->wrapTemplates && $this->options['expandTemplates'] ) {
@@ -1142,17 +1149,15 @@ class TemplateHandler extends TokenHandler {
 		// rest of the handlers in the current pipeline in the pipeline above.
 		$toks = $this->manager->shuttleTokensToEndOfStage( $toks );
 
-		return new TokenHandlerResult( $toks );
+		return $toks;
 	}
 
-	public function onTag( Token $token ): ?TokenHandlerResult {
-		switch ( $token->getName() ) {
-			case "template":
-				return $this->onTemplate( $token );
-			case "templatearg":
-				return $this->onTemplateArg( $token );
-			default:
-				return null;
-		}
+	/** @inheritDoc */
+	public function onTag( XMLTagTk $token ): ?array {
+		return match ( $token->getName() ) {
+			'template', 'template3' => $this->onTemplate( $token ),
+			'templatearg' => $this->onTemplateArg( $token ),
+			default => null
+		};
 	}
 }

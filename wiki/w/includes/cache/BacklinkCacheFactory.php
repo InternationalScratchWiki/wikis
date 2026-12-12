@@ -2,21 +2,7 @@
 /**
  * Remember the page that was previously loaded.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Cache
  */
@@ -27,6 +13,7 @@ use MediaWiki\Config\ServiceOptions;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\Linker\LinksMigration;
 use MediaWiki\Page\PageReference;
+use MediaWiki\Permissions\RestrictionStore;
 use Psr\Log\LoggerInterface;
 use Wikimedia\ObjectCache\WANObjectCache;
 use Wikimedia\Rdbms\IConnectionProvider;
@@ -47,6 +34,7 @@ class BacklinkCacheFactory {
 	private IConnectionProvider $dbProvider;
 	private ServiceOptions $options;
 	private LinksMigration $linksMigration;
+	private RestrictionStore $restrictionStore;
 	private LoggerInterface $logger;
 
 	public function __construct(
@@ -55,6 +43,7 @@ class BacklinkCacheFactory {
 		WANObjectCache $wanCache,
 		HookContainer $hookContainer,
 		IConnectionProvider $dbProvider,
+		RestrictionStore $restrictionStore,
 		LoggerInterface $logger
 	) {
 		$this->options = $options;
@@ -62,6 +51,7 @@ class BacklinkCacheFactory {
 		$this->wanCache = $wanCache;
 		$this->hookContainer = $hookContainer;
 		$this->dbProvider = $dbProvider;
+		$this->restrictionStore = $restrictionStore;
 		$this->logger = $logger;
 	}
 
@@ -83,6 +73,7 @@ class BacklinkCacheFactory {
 				$this->wanCache,
 				$this->hookContainer,
 				$this->dbProvider,
+				$this->restrictionStore,
 				$this->logger,
 				$page
 			);

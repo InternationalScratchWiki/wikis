@@ -2,28 +2,13 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @defgroup API API
  */
 
 namespace MediaWiki\Api;
 
-use ILocalizedException;
 use LogicException;
 use MediaWiki;
 use MediaWiki\Api\Validator\ApiParamValidator;
@@ -31,33 +16,36 @@ use MediaWiki\Context\DerivativeContext;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\Debug\MWDebug;
+use MediaWiki\Exception\ILocalizedException;
+use MediaWiki\Exception\MWExceptionHandler;
+use MediaWiki\Exception\MWExceptionRenderer;
 use MediaWiki\Html\Html;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
 use MediaWiki\ParamValidator\TypeDef\UserDef;
+use MediaWiki\Parser\Sanitizer;
+use MediaWiki\Profiler\Profiler;
 use MediaWiki\Profiler\ProfilingContext;
 use MediaWiki\Request\FauxRequest;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\Request\WebRequestUpload;
 use MediaWiki\Rest\HeaderParser\Origin;
-use MediaWiki\Session\SessionManager;
-use MediaWiki\StubObject\StubGlobalUser;
 use MediaWiki\User\UserRigorOptions;
-use MediaWiki\Utils\MWTimestamp;
 use MediaWiki\WikiMap\WikiMap;
-use MWExceptionHandler;
-use MWExceptionRenderer;
-use Profiler;
 use Throwable;
 use UnexpectedValueException;
-use Wikimedia\AtEase\AtEase;
+use Wikimedia\Message\ListType;
 use Wikimedia\Message\MessageSpecifier;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
+use Wikimedia\Parsoid\Core\SectionMetadata;
+use Wikimedia\ScopedCallback;
 use Wikimedia\Stats\StatsFactory;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
 use Wikimedia\Timestamp\TimestampException;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * This is the main API class, used for both external and internal processing.
@@ -94,6 +82,7 @@ class ApiMain extends ApiBase {
 			'class' => ApiLogin::class,
 			'services' => [
 				'AuthManager',
+				'UserIdentityUtils'
 			],
 		],
 		'clientlogin' => [
@@ -105,6 +94,9 @@ class ApiMain extends ApiBase {
 		],
 		'logout' => [
 			'class' => ApiLogout::class,
+			'services' => [
+				'SessionManager',
+			],
 		],
 		'createaccount' => [
 			'class' => ApiAMCreateAccount::class,
@@ -124,18 +116,21 @@ class ApiMain extends ApiBase {
 			'class' => ApiRemoveAuthenticationData::class,
 			'services' => [
 				'AuthManager',
+				'SessionManager',
 			],
 		],
 		'changeauthenticationdata' => [
 			'class' => ApiChangeAuthenticationData::class,
 			'services' => [
 				'AuthManager',
+				'SessionManager',
 			],
 		],
 		'removeauthenticationdata' => [
 			'class' => ApiRemoveAuthenticationData::class,
 			'services' => [
 				'AuthManager',
+				'SessionManager',
 			],
 		],
 		'resetpassword' => [
@@ -261,9 +256,6 @@ class ApiMain extends ApiBase {
 		],
 		'cspreport' => [
 			'class' => ApiCSPReport::class,
-			'services' => [
-				'UrlUtils',
-			]
 		],
 		'validatepassword' => [
 			'class' => ApiValidatePassword::class,
@@ -296,6 +288,7 @@ class ApiMain extends ApiBase {
 			'services' => [
 				'RollbackPageFactory',
 				'WatchlistManager',
+				'WatchedItemStore',
 				'UserOptionsLookup',
 			]
 		],
@@ -304,6 +297,7 @@ class ApiMain extends ApiBase {
 			'services' => [
 				'RepoGroup',
 				'WatchlistManager',
+				'WatchedItemStore',
 				'UserOptionsLookup',
 				'DeletePageFactory',
 			]
@@ -312,6 +306,7 @@ class ApiMain extends ApiBase {
 			'class' => ApiUndelete::class,
 			'services' => [
 				'WatchlistManager',
+				'WatchedItemStore',
 				'UserOptionsLookup',
 				'UndeletePageFactory',
 				'WikiPageFactory',
@@ -321,6 +316,7 @@ class ApiMain extends ApiBase {
 			'class' => ApiProtect::class,
 			'services' => [
 				'WatchlistManager',
+				'WatchedItemStore',
 				'UserOptionsLookup',
 				'RestrictionStore',
 			]
@@ -330,11 +326,11 @@ class ApiMain extends ApiBase {
 			'services' => [
 				'BlockPermissionCheckerFactory',
 				'BlockUserFactory',
-				'TitleFactory',
 				'UserIdentityLookup',
 				'WatchedItemStore',
-				'BlockUtils',
+				'BlockTargetFactory',
 				'BlockActionInfo',
+				'DatabaseBlockStore',
 				'WatchlistManager',
 				'UserOptionsLookup',
 			]
@@ -348,6 +344,8 @@ class ApiMain extends ApiBase {
 				'WatchedItemStore',
 				'WatchlistManager',
 				'UserOptionsLookup',
+				'DatabaseBlockStore',
+				'BlockTargetFactory',
 			]
 		],
 		'move' => [
@@ -356,6 +354,7 @@ class ApiMain extends ApiBase {
 				'MovePageFactory',
 				'RepoGroup',
 				'WatchlistManager',
+				'WatchedItemStore',
 				'UserOptionsLookup',
 			]
 		],
@@ -371,6 +370,7 @@ class ApiMain extends ApiBase {
 				'RedirectLookup',
 				'TempUserCreator',
 				'UserFactory',
+				'ShadowPageLoader',
 			]
 		],
 		'upload' => [
@@ -378,7 +378,9 @@ class ApiMain extends ApiBase {
 			'services' => [
 				'JobQueueGroup',
 				'WatchlistManager',
+				'WatchedItemStore',
 				'UserOptionsLookup',
+				'RepoGroup',
 			]
 		],
 		'filerevert' => [
@@ -399,18 +401,24 @@ class ApiMain extends ApiBase {
 			'services' => [
 				'WatchlistManager',
 				'TitleFormatter',
+				'WatchlistLabelStore',
+				'WatchedItemStore',
+				'NamespaceInfo',
 			]
 		],
 		'patrol' => [
 			'class' => ApiPatrol::class,
 			'services' => [
 				'RevisionStore',
+				'PatrolManager',
+				'RecentChangeLookup',
 			]
 		],
 		'import' => [
 			'class' => ApiImport::class,
 			'services' => [
 				'WikiImporterFactory',
+				'PermissionManager',
 			]
 		],
 		'clearhasmsg' => [
@@ -426,6 +434,8 @@ class ApiMain extends ApiBase {
 				'WatchedItemStore',
 				'WatchlistManager',
 				'UserOptionsLookup',
+				'UserGroupAssignmentService',
+				'MultiFormatUserIdentityLookup',
 			]
 		],
 		'options' => [
@@ -455,6 +465,7 @@ class ApiMain extends ApiBase {
 				'DBLoadBalancerFactory',
 				'RevisionStore',
 				'ChangeTagsStore',
+				'RecentChangeLookup',
 			]
 		],
 		'mergehistory' => [
@@ -483,6 +494,12 @@ class ApiMain extends ApiBase {
 				'TempUserCreator',
 			]
 		],
+		'languagesearch' => [
+			'class' => ApiLanguageSearch::class,
+			'services' => [
+				'LanguageNameSearch',
+			],
+		],
 	];
 
 	/**
@@ -494,12 +511,6 @@ class ApiMain extends ApiBase {
 		],
 		'jsonfm' => [
 			'class' => ApiFormatJson::class,
-		],
-		'php' => [
-			'class' => ApiFormatPhp::class,
-		],
-		'phpfm' => [
-			'class' => ApiFormatPhp::class,
 		],
 		'xml' => [
 			'class' => ApiFormatXml::class,
@@ -513,19 +524,6 @@ class ApiMain extends ApiBase {
 		'none' => [
 			'class' => ApiFormatNone::class,
 		],
-	];
-
-	/**
-	 * List of user roles that are specifically relevant to the API.
-	 * [ 'right' => [ 'msg'    => 'Some message with a $1',
-	 *                'params' => [ $someVarToSubst ] ],
-	 * ];
-	 */
-	private const RIGHTS_MAP = [
-		'apihighlimits' => [
-			'msg' => 'api-help-right-apihighlimits',
-			'params' => [ ApiBase::LIMIT_SML2, ApiBase::LIMIT_BIG2 ]
-		]
 	];
 
 	/** @var ApiFormatBase|null */
@@ -620,7 +618,6 @@ class ApiMain extends ApiBase {
 			if ( $this->lacksSameOriginSecurity() ) {
 				wfDebug( "API: stripping user credentials when the same-origin policy is not applied" );
 				$user = $services->getUserFactory()->newAnonymous();
-				StubGlobalUser::setUser( $user );
 				$derivativeContext->setUser( $user );
 				$request->response()->header( 'MediaWiki-Login-Suppressed: true' );
 			}
@@ -645,16 +642,17 @@ class ApiMain extends ApiBase {
 			// for uselang=user (see T85635).
 		} else {
 			if ( $uselang === 'content' ) {
-				$uselang = $services->getContentLanguage()->getCode();
+				$uselang = $services->getContentLanguageCode()->toString();
 			}
 			$code = RequestContext::sanitizeLangCode( $uselang );
 			$derivativeContext->setLanguage( $code );
 			if ( !$this->mInternalMode ) {
 				// phpcs:disable MediaWiki.Usage.ExtendClassUsage.FunctionVarUsage
+				// phpcs:ignore MediaWiki.Usage.DeprecatedGlobalVariables.Deprecated$wgLang
 				global $wgLang;
 				$wgLang = $derivativeContext->getLanguage();
 				RequestContext::getMain()->setLanguage( $wgLang );
-				// phpcs:enable MediaWiki.Usage.ExtendClassUsage.FunctionVarUsage
+				// phpcs:enable
 			}
 		}
 
@@ -730,10 +728,15 @@ class ApiMain extends ApiBase {
 		// JSONP mode
 		if ( $request->getCheck( 'callback' ) ||
 			// Anonymous CORS
-			$request->getVal( 'origin' ) === '*' ||
+			$request->getRawVal( 'origin' ) === '*' ||
 			// Header to be used from XMLHTTPRequest when the request might
 			// otherwise be used for XSS.
-			$request->getHeader( 'Treat-as-Untrusted' ) !== false
+			$request->getHeader( 'Treat-as-Untrusted' ) !== false ||
+			(
+				// Authenticated CORS with unsupported session provider (including preflight request)
+				$request->getCheck( 'crossorigin' ) &&
+				!$request->getSession()->getProvider()->safeAgainstCsrf()
+			)
 		) {
 			$this->lacksSameOriginSecurity = true;
 			return true;
@@ -773,21 +776,26 @@ class ApiMain extends ApiBase {
 		$this->mContinuationManager = $manager;
 	}
 
-	/**
-	 * Get the parameter validator
-	 * @return ApiParamValidator
-	 */
 	public function getParamValidator(): ApiParamValidator {
 		return $this->mParamValidator;
 	}
 
 	/**
-	 * Get the API module object. Only works after executeAction()
+	 * Get the API module object. Only works after initModule().
 	 *
 	 * @return ApiBase
 	 */
 	public function getModule() {
 		return $this->mModule;
+	}
+
+	/**
+	 * Get the stats factory.
+	 *
+	 * @return StatsFactory
+	 */
+	public function getStatsFactory() {
+		return $this->getMain()->statsFactory;
 	}
 
 	/**
@@ -815,26 +823,26 @@ class ApiMain extends ApiBase {
 	 * Set the type of caching headers which will be sent.
 	 *
 	 * @param string $mode One of:
-	 *    - 'public':     Cache this object in public caches, if the maxage or smaxage
-	 *         parameter is set, or if setCacheMaxAge() was called. If a maximum age is
-	 *         not provided by any of these means, the object will be private.
-	 *    - 'private':    Cache this object only in private client-side caches.
-	 *    - 'anon-public-user-private': Make this object cacheable for logged-out
-	 *         users, but private for logged-in users. IMPORTANT: If this is set, it must be
-	 *         set consistently for a given URL, it cannot be set differently depending on
-	 *         things like the contents of the database, or whether the user is logged in.
+	 *  - 'public':     Cache this object in public caches, if the maxage or smaxage
+	 *    parameter is set, or if setCacheMaxAge() was called. If a maximum age is
+	 *    not provided by any of these means, the object will be private.
+	 *  - 'private':    Cache this object only in private client-side caches.
+	 *  - 'anon-public-user-private': Make this object cacheable for logged-out
+	 *    users, but private for logged-in users. IMPORTANT: If this is set, it must be
+	 *    set consistently for a given URL, it cannot be set differently depending on
+	 *    things like the contents of the database, or whether the user is logged in.
 	 *
-	 *  If the wiki does not allow anonymous users to read it, the mode set here
-	 *  will be ignored, and private caching headers will always be sent. In other words,
-	 *  the "public" mode is equivalent to saying that the data sent is as public as a page
-	 *  view.
+	 * If the wiki does not allow anonymous users to read it, the mode set here
+	 * will be ignored, and private caching headers will always be sent. In other words,
+	 * the "public" mode is equivalent to saying that the data sent is as public as a page
+	 * view.
 	 *
-	 *  For user-dependent data, the private mode should generally be used. The
-	 *  anon-public-user-private mode should only be used where there is a particularly
-	 *  good performance reason for caching the anonymous response, but where the
-	 *  response to logged-in users may differ, or may contain private data.
+	 * For user-dependent data, the private mode should generally be used. The
+	 * anon-public-user-private mode should only be used where there is a particularly
+	 * good performance reason for caching the anonymous response, but where the
+	 * response to logged-in users may differ, or may contain private data.
 	 *
-	 *  If this function is never called, then the default will be the private mode.
+	 * If this function is never called, then the default will be the private mode.
 	 */
 	public function setCacheMode( $mode ) {
 		if ( !in_array( $mode, [ 'private', 'public', 'anon-public-user-private' ] ) ) {
@@ -867,6 +875,7 @@ class ApiMain extends ApiBase {
 		$this->mCacheMode = $mode;
 	}
 
+	/** @return string */
 	public function getCacheMode() {
 		return $this->mCacheMode;
 	}
@@ -937,20 +946,26 @@ class ApiMain extends ApiBase {
 		$obLevel = ob_get_level();
 		ob_start();
 
-		$t = microtime( true );
+		$t = ConvertibleTimestamp::hrtime();
 		$isError = false;
 		try {
 			$this->executeAction();
-			$runTime = microtime( true ) - $t;
+			$runTime = ( ConvertibleTimestamp::hrtime() - $t ) / 1e9;
 			$this->logRequest( $runTime );
 
 			$this->statsFactory->getTiming( 'api_executeTiming_seconds' )
 				->setLabel( 'module', $this->mModule->getModuleName() )
-				->copyToStatsdAt( 'api.' . $this->mModule->getModuleName() . '.executeTiming' )
-				->observe( 1000 * $runTime );
+				->observeSeconds( $runTime );
+
+			if ( !$this->mModule || $this->mModule->getModuleName() !== 'query' ) {
+				// Skip query module metrics; we will record them in the query module itself.
+				$this->recordUnifiedMetrics();
+			}
 		} catch ( Throwable $e ) {
-			$this->handleException( $e );
-			$this->logRequest( microtime( true ) - $t, $e );
+			// If executeAction threw before the time was set, reset it
+			$runTime ??= ( ConvertibleTimestamp::hrtime() - $t ) / 1e9;
+			$this->handleException( $e, $runTime );
+			$this->logRequest( ( ConvertibleTimestamp::hrtime() - $t ) / 1e9, $e );
 			$isError = true;
 		}
 
@@ -960,7 +975,7 @@ class ApiMain extends ApiBase {
 			$this->mCacheMode === 'private'
 			|| (
 				$this->mCacheMode === 'anon-public-user-private'
-				&& SessionManager::getGlobalSession()->isPersistent()
+				&& $this->getRequest()->getSession()->isPersistent()
 			)
 		) {
 			$this->getContext()->getOutput()->disableClientCache();
@@ -986,8 +1001,18 @@ class ApiMain extends ApiBase {
 	 *
 	 * @since 1.23
 	 * @param Throwable $e
+	 * @param float $latency Optional value for process runtime, in microseconds, for metrics
 	 */
-	protected function handleException( Throwable $e ) {
+	protected function handleException( Throwable $e, $latency = 0 ) {
+		$statsModuleName = $this->mModule ? $this->mModule->getModuleName() : 'main';
+
+		// Collect stats on errors (T396613).
+		// NOTE: We only count fatal errors, a mere call to addError() or
+		// addWarning() does not count towards these states. That could
+		// be added in the future, but should use a different stats key.
+		$stats = $this->statsFactory->getCounter( 'api_errors' )
+			->setLabel( 'module', $statsModuleName );
+
 		// T65145: Rollback any open database transactions
 		if ( !$e instanceof ApiUsageException ) {
 			// ApiUsageExceptions are intentional, so don't rollback if that's the case
@@ -995,6 +1020,9 @@ class ApiMain extends ApiBase {
 				$e,
 				MWExceptionHandler::CAUGHT_BY_ENTRYPOINT
 			);
+			$stats->setLabel( 'exception_cause', 'server-error' );
+		} else {
+			$stats->setLabel( 'exception_cause', 'client-error' );
 		}
 
 		// Allow extra cleanup and logging
@@ -1005,6 +1033,7 @@ class ApiMain extends ApiBase {
 		// handler will process and log it.
 
 		$errCodes = $this->substituteResultWithError( $e );
+		sort( $errCodes );
 
 		// Error results should not be cached
 		$this->setCacheMode( 'private' );
@@ -1018,6 +1047,20 @@ class ApiMain extends ApiBase {
 
 		// Printer may not be initialized if the extractRequestParams() fails for the main module
 		$this->createErrorPrinter();
+
+		$stats->setLabel( 'error_code', implode( '_', $errCodes ) );
+		$stats->increment();
+
+		// Unified metrics
+		if ( !$this->mModule || $this->mModule->getModuleName() !== 'query' ) {
+			// Skip query module metrics; we will record them in the query module itself.
+			$this->recordUnifiedMetrics(
+				[
+					'status' => implode( '_', $errCodes ), // Failure codes
+				]
+			);
+
+		}
 
 		// Get desired HTTP code from an ApiUsageException. Don't use codes from other
 		// exception types, as they are unlikely to be intended as an HTTP code.
@@ -1034,7 +1077,7 @@ class ApiMain extends ApiBase {
 			foreach ( $ex->getStatusValue()->getMessages() as $error ) {
 				try {
 					$this->mPrinter->addWarning( $error );
-				} catch ( Throwable $ex2 ) {
+				} catch ( Throwable ) {
 					// WTF?
 					$this->addWarning( $error );
 				}
@@ -1069,7 +1112,7 @@ class ApiMain extends ApiBase {
 			$main = new self( RequestContext::getMain(), false );
 			$main->handleException( $e );
 			$main->logRequest( 0, $e );
-		} catch ( Throwable $e2 ) {
+		} catch ( Throwable ) {
 			// Nope, even that didn't work. Punt.
 			throw $e;
 		}
@@ -1081,9 +1124,11 @@ class ApiMain extends ApiBase {
 	}
 
 	/**
-	 * Check the &origin= query parameter against the Origin: HTTP header and respond appropriately.
+	 * Check the &origin= and/or &crossorigin= query parameters and respond appropriately.
 	 *
-	 * If no origin parameter is present, nothing happens.
+	 * If no origin or crossorigin parameter is present, nothing happens.
+	 * If both are present, a 403 status code is set and false is returned.
+	 *
 	 * If an origin parameter is present but doesn't match the Origin header, a 403 status code
 	 * is set and false is returned.
 	 * If the parameter and the header do match, the header is checked against $wgCrossSiteAJAXdomains
@@ -1092,23 +1137,50 @@ class ApiMain extends ApiBase {
 	 * https://www.w3.org/TR/cors/#resource-requests
 	 * https://www.w3.org/TR/cors/#resource-preflight-requests
 	 *
+	 * If the crossorigin parameter is set, but the current session provider is not safe against CSRF,
+	 * a 403 status code is set and false is returned.
+	 * If it is set and the session is safe, then the appropriate CORS headers are set.
+	 *
 	 * @return bool False if the caller should abort (403 case), true otherwise (all other cases)
+	 * @internal For use in SessionProvider
 	 */
-	protected function handleCORS() {
+	public function handleCORS() {
 		$originParam = $this->getParameter( 'origin' ); // defaults to null
-		if ( $originParam === null ) {
-			// No origin parameter, nothing to do
+		$crossOriginParam = $this->getParameter( 'crossorigin' ); // defaults to false
+		if ( $originParam === null && !$crossOriginParam ) {
+			// No origin/crossorigin parameter, nothing to do
 			return true;
 		}
 
 		$request = $this->getRequest();
 		$response = $request->response();
+		$requestedMethod = $request->getHeader( 'Access-Control-Request-Method' );
+		$preflight = $request->getMethod() === 'OPTIONS' && $requestedMethod !== false;
 
 		$allowTiming = false;
 		$varyOrigin = true;
 
-		if ( $originParam === '*' ) {
-			// Request for anonymous CORS
+		if ( $originParam !== null && $crossOriginParam ) {
+			$response->statusHeader( 403 );
+			$response->header( 'Cache-control: no-cache' );
+			echo "'origin' and 'crossorigin' parameters cannot be used together\n";
+
+			return false;
+		}
+		if ( $crossOriginParam && !$request->getSession()->getProvider()->safeAgainstCsrf() && !$preflight ) {
+			$response->statusHeader( 403 );
+			$response->header( 'Cache-control: no-cache' );
+			$language = MediaWikiServices::getInstance()->getLanguageFactory()->getLanguage( 'en' );
+			$described = $request->getSession()->getProvider()->describe( $language );
+			echo "'crossorigin' cannot be used with $described\n";
+
+			return false;
+		}
+
+		if ( $originParam === '*' || $crossOriginParam ) {
+			// Request for CORS without browser-supplied credentials (e.g. cookies):
+			// may be anonymous (origin=*) or authenticated with request-supplied
+			// credentials (crossorigin=1 + Authorization header).
 			// Technically we should check for the presence of an Origin header
 			// and not process it as CORS if it's not set, but that would
 			// require us to vary on Origin for all 'origin=*' requests which
@@ -1152,8 +1224,6 @@ class ApiMain extends ApiBase {
 		}
 
 		if ( $matchedOrigin ) {
-			$requestedMethod = $request->getHeader( 'Access-Control-Request-Method' );
-			$preflight = $request->getMethod() === 'OPTIONS' && $requestedMethod !== false;
 			if ( $preflight ) {
 				// We allow the actual request to send the following headers
 				$requestedHeaders = $request->getHeader( 'Access-Control-Request-Headers' );
@@ -1249,7 +1319,7 @@ class ApiMain extends ApiBase {
 			}
 			$lastMod = $this->mModule->getConditionalRequestData( 'last-modified' );
 			if ( $lastMod !== null ) {
-				$response->header( 'Last-Modified: ' . wfTimestamp( TS_RFC2822, $lastMod ) );
+				$response->header( 'Last-Modified: ' . wfTimestamp( TS::RFC2822, $lastMod ) );
 			}
 		}
 
@@ -1277,7 +1347,7 @@ class ApiMain extends ApiBase {
 		if ( $this->mCacheMode == 'anon-public-user-private' ) {
 			$out->addVaryHeader( 'Cookie' );
 			$response->header( $out->getVaryHeader() );
-			if ( SessionManager::getGlobalSession()->isPersistent() ) {
+			if ( $this->getRequest()->getSession()->isPersistent() ) {
 				// Logged in or otherwise has session (e.g. anonymous users who have edited)
 				// Mark request private
 				$response->header( "Cache-Control: $privateCache" );
@@ -1311,7 +1381,7 @@ class ApiMain extends ApiBase {
 		// Send an Expires header
 		$maxAge = min( $this->mCacheControl['s-maxage'], $this->mCacheControl['max-age'] );
 		$expiryUnixTime = ( $maxAge == 0 ? 1 : time() + $maxAge );
-		$response->header( 'Expires: ' . wfTimestamp( TS_RFC2822, $expiryUnixTime ) );
+		$response->header( 'Expires: ' . wfTimestamp( TS::RFC2822, $expiryUnixTime ) );
 
 		// Construct the Cache-Control header
 		$ccHeader = '';
@@ -1335,7 +1405,7 @@ class ApiMain extends ApiBase {
 	 * Create the printer for error output
 	 */
 	private function createErrorPrinter() {
-		if ( !isset( $this->mPrinter ) ) {
+		if ( !$this->mPrinter ) {
 			$value = $this->getRequest()->getVal( 'format', self::API_DEFAULT_FORMAT );
 			if ( !$this->mModuleMgr->isDefined( $value, 'format' ) ) {
 				$value = self::API_DEFAULT_FORMAT;
@@ -1501,7 +1571,7 @@ class ApiMain extends ApiBase {
 		}
 
 		if ( $this->getParameter( 'curtimestamp' ) ) {
-			$result->addValue( null, 'curtimestamp', wfTimestamp( TS_ISO_8601 ), ApiResult::NO_SIZE_CHECK );
+			$result->addValue( null, 'curtimestamp', wfTimestamp( TS::ISO_8601 ), ApiResult::NO_SIZE_CHECK );
 		}
 
 		if ( $this->getParameter( 'responselanginfo' ) ) {
@@ -1528,20 +1598,46 @@ class ApiMain extends ApiBase {
 		$this->addRequestedFields();
 
 		$params = $this->extractRequestParams();
-		$this->mAction = $params['action'];
+		$action = $params['action'];
+
+		if ( $this->mAction !== null && $this->mAction !== $action ) {
+			throw new UnexpectedValueException(
+				"Params specify action module $action, but already initialized module $this->mAction"
+			);
+		}
+
+		$this->mAction = $action;
 
 		return $params;
 	}
 
 	/**
-	 * Set up the module for response
-	 * @return ApiBase The module that will handle this action
+	 * Create the module to be executed.
+	 * Calls to this method with the same $action are idempotent.
+	 * Calling this method with different values for $action will fail.
+	 *
+	 * @internal for use by API frameworks
+	 *
+	 * @param string $action The name of the module to create
+	 *
+	 * @return ApiBase
 	 * @throws ApiUsageException
 	 */
-	protected function setupModule() {
-		// Instantiate the module requested by the user
-		$module = $this->mModuleMgr->getModule( $this->mAction, 'action' );
-		if ( $module === null ) {
+	public function initModule( string $action ): ApiBase {
+		if ( $this->mAction !== null && $this->mAction !== $action ) {
+			throw new UnexpectedValueException(
+				"Trying to initialize action module $action, but already initialized module $this->mAction"
+			);
+		}
+
+		if ( $this->mModule !== null ) {
+			return $this->mModule;
+		}
+
+		$this->mAction = $action;
+
+		$this->mModule = $this->mModuleMgr->getModule( $this->mAction, 'action' );
+		if ( $this->mModule === null ) {
 			// Probably can't happen
 			// @codeCoverageIgnoreStart
 			$this->dieWithError(
@@ -1550,6 +1646,18 @@ class ApiMain extends ApiBase {
 			);
 			// @codeCoverageIgnoreEnd
 		}
+
+		return $this->mModule;
+	}
+
+	/**
+	 * Set up the module for response.
+	 * Only works after setupExecuteAction().
+	 * @return ApiBase The module that will handle this action
+	 * @throws ApiUsageException
+	 */
+	protected function setupModule() {
+		$module = $this->initModule( $this->mAction );
 		$moduleParams = $module->extractRequestParams();
 
 		// Check token, if necessary
@@ -1580,7 +1688,6 @@ class ApiMain extends ApiBase {
 			}
 		}
 
-		// @phan-suppress-next-line PhanTypeMismatchReturnNullable T240141
 		return $module;
 	}
 
@@ -1715,10 +1822,10 @@ class ApiMain extends ApiBase {
 
 			if ( $value !== '' ) {
 				try {
-					$ts = new MWTimestamp( $value );
+					$ts = new ConvertibleTimestamp( $value );
 					if (
 						// RFC 7231 IMF-fixdate
-						$ts->getTimestamp( TS_RFC2822 ) === $value ||
+						$ts->getTimestamp( TS::RFC2822 ) === $value ||
 						// RFC 850
 						$ts->format( 'l, d-M-y H:i:s' ) . ' GMT' === $value ||
 						// asctime (with and without space-padded day)
@@ -1738,15 +1845,15 @@ class ApiMain extends ApiBase {
 							if ( $config->get( MainConfigNames::UseCdn ) ) {
 								// T46570: the core page itself may not change, but resources might
 								$modifiedTimes['sepoch'] = wfTimestamp(
-									TS_MW, time() - $config->get( MainConfigNames::CdnMaxAge )
+									TS::MW, time() - $config->get( MainConfigNames::CdnMaxAge )
 								);
 							}
 							$this->getHookRunner()->onOutputPageCheckLastModified( $modifiedTimes, $this->getOutput() );
 							$lastMod = max( $modifiedTimes );
-							$return304 = wfTimestamp( TS_MW, $lastMod ) <= $ts->getTimestamp( TS_MW );
+							$return304 = wfTimestamp( TS::MW, $lastMod ) <= $ts->getTimestamp( TS::MW );
 						}
 					}
-				} catch ( TimestampException $e ) {
+				} catch ( TimestampException ) {
 					// Invalid timestamp, ignore it
 				}
 			}
@@ -1756,9 +1863,8 @@ class ApiMain extends ApiBase {
 			$this->getRequest()->response()->statusHeader( 304 );
 
 			// Avoid outputting the compressed representation of a zero-length body
-			AtEase::suppressWarnings();
-			ini_set( 'zlib.output_compression', 0 );
-			AtEase::restoreWarnings();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			@ini_set( 'zlib.output_compression', 0 );
 			wfResetOutputBuffers( false );
 
 			return false;
@@ -1922,6 +2028,13 @@ class ApiMain extends ApiBase {
 					null, null, 413
 				);
 			}
+			if ( array_intersect_key(
+				array_diff_assoc( $request->getPostValues(), $request->getQueryValuesOnly() ),
+					$request->getQueryValuesOnly() ) ) {
+				$this->dieWithError(
+					[ 'apierror-invalidpostparams' ], null, null, 400
+				);
+			}
 		}
 
 		// See if custom printer is used
@@ -1972,7 +2085,12 @@ class ApiMain extends ApiBase {
 			$this->setupExternalResponse( $module, $params );
 		}
 
+		$scope = LoggerFactory::getContext()->addScoped( [
+			'context.api_module_name' => $module->getModuleName(),
+			'context.api_client_useragent' => $this->getUserAgent(),
+		] );
 		$module->execute();
+		ScopedCallback::consume( $scope );
 		$this->getHookRunner()->onAPIAfterExecute( $module );
 
 		$this->reportUnusedParams();
@@ -1986,7 +2104,6 @@ class ApiMain extends ApiBase {
 
 	/**
 	 * Set database connection, query, and write expectations given this module request
-	 * @param ApiBase $module
 	 */
 	protected function setRequestExpectations( ApiBase $module ) {
 		$request = $this->getRequest();
@@ -2027,7 +2144,6 @@ class ApiMain extends ApiBase {
 				'request_id' => WebRequest::getRequestId(),
 				'id' => MediaWikiServices::getInstance()
 					->getGlobalIdGenerator()->newUUIDv4(),
-				'dt' => wfTimestamp( TS_ISO_8601 ),
 				'domain' => $this->getConfig()->get( MainConfigNames::ServerName ),
 				// If using the EventBus extension (as intended) with this log channel,
 				// this stream name will map to a Kafka topic.
@@ -2043,7 +2159,7 @@ class ApiMain extends ApiBase {
 		];
 
 		// If set, these headers will be logged in http.request_headers.
-		$httpRequestHeadersToLog = [ 'accept-language', 'referer', 'user-agent' ];
+		$httpRequestHeadersToLog = [ 'accept-language', 'referer', 'user-agent', 'api-user-agent', 'content-type' ];
 		foreach ( $httpRequestHeadersToLog as $header ) {
 			if ( $request->getHeader( $header ) ) {
 				// Set the header in http.request_headers
@@ -2214,7 +2330,7 @@ class ApiMain extends ApiBase {
 		if ( count( $unusedParams ) ) {
 			$this->addWarning( [
 				'apierror-unrecognizedparams',
-				Message::listParam( array_map( 'wfEscapeWikiText', $unusedParams ), 'comma' ),
+				Message::listParam( array_map( wfEscapeWikiText( ... ), $unusedParams ), ListType::COMMA ),
 				count( $unusedParams )
 			] );
 		}
@@ -2286,6 +2402,7 @@ class ApiMain extends ApiBase {
 			'curtimestamp' => false,
 			'responselanginfo' => false,
 			'origin' => null,
+			'crossorigin' => false,
 			'uselang' => [
 				ParamValidator::PARAM_DEFAULT => self::API_DEFAULT_USELANG,
 			],
@@ -2309,7 +2426,7 @@ class ApiMain extends ApiBase {
 		return [
 			'action=help'
 				=> 'apihelp-help-example-main',
-			'action=help&recursivesubmodules=1'
+			'action=help&recursivesubmodules=1&toc'
 				=> 'apihelp-help-example-recursive',
 		];
 	}
@@ -2319,128 +2436,188 @@ class ApiMain extends ApiBase {
 	 * @phan-param array{nolead?:bool,headerlevel?:int,tocnumber?:int[]} $options
 	 */
 	public function modifyHelp( array &$help, array $options, array &$tocData ) {
-		// Wish PHP had an "array_insert_before". Instead, we have to manually
-		// reindex the array to get 'permissions' in the right place.
-		$oldHelp = $help;
-		$help = [];
-		foreach ( $oldHelp as $k => $v ) {
-			if ( $k === 'submodules' ) {
-				$help['permissions'] = '';
-			}
-			$help[$k] = $v;
+		if ( !empty( $options['nolead'] ) ) {
+			return;
 		}
-		$help['datatypes'] = '';
-		$help['templatedparams'] = '';
-		$help['credits'] = '';
 
-		// Fill 'permissions'
-		$help['permissions'] .= Html::openElement( 'div',
-			[ 'class' => [ 'apihelp-block', 'apihelp-permissions' ] ] );
-		$m = $this->msg( 'api-help-permissions' );
-		if ( !$m->isDisabled() ) {
-			$help['permissions'] .= Html::rawElement( 'div', [ 'class' => 'apihelp-block-head' ],
-				$m->numParams( count( self::RIGHTS_MAP ) )->parse()
+		$helpBefore = [];
+		$helpAfter = [];
+		$tocDataBefore = [];
+
+		// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Must set when nolead is not set
+		$level = $options['headerlevel'];
+		// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Must set when nolead is not set
+		$tocnumber = &$options['tocnumber'];
+		$tocnumberBefore = 0;
+
+		$header = $this->msg( 'api-help-general-header' )->parse();
+		$headline = Html::rawElement(
+			'h' . min( 6, $level - 1 ),
+			[ 'class' => 'apihelp-header', 'id' => 'main/general' ],
+			$header
+		);
+		$helpBefore['general'] = $headline;
+		$helpBefore['general'] .= $this->msg( 'api-help-general' )->parseAsBlock();
+		if ( !isset( $tocData['main/general'] ) ) {
+			$anchor = 'main/general';
+			$tocDataBefore['main/general'] = new SectionMetadata(
+				tocLevel: count( $tocnumber ) - 1,
+				hLevel: $level - 1,
+				line: $header,
+				number: '0',
+				index: '',
+				anchor: $anchor,
+				linkAnchor: Sanitizer::escapeIdForLink( $anchor ),
+			);
+			// FIXME: I don't love numbering the sections from 0, but counting is hard.
+			// Someone should rewrite this code so that the numbers are assigned automatically.
+		}
+		$header = $this->msg( 'api-help-methods-header' )->parse();
+		$headline = Html::rawElement(
+			'h' . min( 6, $level ),
+			[ 'class' => 'apihelp-header', 'id' => 'main/methods' ],
+			$header
+		);
+		$helpBefore['methods'] = $headline;
+		$helpBefore['methods'] .= $this->msg( 'api-help-methods' )->parseAsBlock();
+		if ( !isset( $tocData['main/methods'] ) ) {
+			$tocnumberBefore++;
+			$anchor = 'main/methods';
+			$tocDataBefore['main/methods'] = new SectionMetadata(
+				tocLevel: count( $tocnumber ),
+				hLevel: $level,
+				line: $header,
+				number: '0.' . $tocnumberBefore,
+				index: '',
+				anchor: $anchor,
+				linkAnchor: Sanitizer::escapeIdForLink( $anchor ),
 			);
 		}
-		$help['permissions'] .= Html::openElement( 'dl' );
+
+		$header = $this->msg( 'api-help-datatypes-header' )->parse();
+		$headline = Html::rawElement(
+			'h' . min( 6, $level ),
+			[ 'class' => 'apihelp-header', 'id' => 'main/datatypes' ],
+			$header
+		);
+		$helpBefore['datatypes'] = $headline;
+		$helpBefore['datatypes'] .= $this->msg( 'api-help-datatypes-top' )->parseAsBlock();
+		$helpBefore['datatypes'] .= '<dl>';
+		foreach ( $this->getParamValidator()->knownTypes() as $type ) {
+			$m = $this->msg( "api-help-datatype-$type" );
+			if ( !$m->isDisabled() ) {
+				$helpBefore['datatypes'] .= Html::element( 'dt', [ 'id' => "main/datatype/$type" ], $type );
+				$helpBefore['datatypes'] .= Html::rawElement( 'dd', [], $m->parseAsBlock() );
+			}
+		}
+		$helpBefore['datatypes'] .= '</dl>';
+		if ( !isset( $tocData['main/datatypes'] ) ) {
+			$tocnumberBefore++;
+			$anchor = 'main/datatypes';
+			$tocDataBefore['main/datatypes'] = new SectionMetadata(
+				tocLevel: count( $tocnumber ),
+				hLevel: $level,
+				line: $header,
+				number: '0.' . $tocnumberBefore,
+				index: '',
+				anchor: $anchor,
+				linkAnchor: Sanitizer::escapeIdForLink( $anchor ),
+			);
+		}
+
+		$header = $this->msg( 'api-help-limits-header' )->parse();
+		$headline = Html::rawElement(
+			'h' . min( 6, $level ),
+			[ 'class' => 'apihelp-header', 'id' => 'main/limits' ],
+			$header
+		);
+		$helpBefore['limits'] = $headline;
+		$helpBefore['limits'] .= $this->msg( 'api-help-limits' )
+			->numParams( ApiBase::LIMIT_SML1, ApiBase::LIMIT_BIG1, ApiBase::LIMIT_SML1 )
+			->parseAsBlock();
+
 		// TODO inject stuff, see T265644
 		$groupPermissionsLookup = MediaWikiServices::getInstance()->getGroupPermissionsLookup();
-		foreach ( self::RIGHTS_MAP as $right => $rightMsg ) {
-			$help['permissions'] .= Html::element( 'dt', [], $right );
 
-			$rightMsg = $this->msg( $rightMsg['msg'], $rightMsg['params'] )->parse();
-			$help['permissions'] .= Html::rawElement( 'dd', [], $rightMsg );
+		$groups = $groupPermissionsLookup->getGroupsWithPermission( 'apihighlimits' );
+		if ( $groups ) {
+			$groupDescs = array_map( $this->getLanguage()->getGroupName( ... ), $groups );
 
-			$groups = array_map( static function ( $group ) {
-				return $group == '*' ? 'all' : $group;
-			}, $groupPermissionsLookup->getGroupsWithPermission( $right ) );
+			$helpBefore['limits'] .= $this->msg( 'api-help-limits-apihighlimits' )
+				->numParams( ApiBase::LIMIT_SML2, ApiBase::LIMIT_BIG2, ApiBase::LIMIT_SML2 )
+				->params( Message::listParam( $groupDescs ) )->parseAsBlock();
+		}
 
-			$help['permissions'] .= Html::rawElement( 'dd', [],
-				$this->msg( 'api-help-permissions-granted-to' )
-					->numParams( count( $groups ) )
-					->params( Message::listParam( $groups ) )
-					->parse()
+		if ( !isset( $tocData['main/limits'] ) ) {
+			$tocnumberBefore++;
+			$anchor = 'main/limits';
+			$tocDataBefore['main/limits'] = new SectionMetadata(
+				tocLevel: count( $tocnumber ),
+				hLevel: $level,
+				line: $header,
+				number: '0.' . $tocnumberBefore,
+				index: '',
+				anchor: $anchor,
+				linkAnchor: Sanitizer::escapeIdForLink( $anchor ),
 			);
 		}
-		$help['permissions'] .= Html::closeElement( 'dl' );
-		$help['permissions'] .= Html::closeElement( 'div' );
 
-		// Fill 'datatypes', 'templatedparams', and 'credits', if applicable
-		if ( empty( $options['nolead'] ) ) {
-			// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Must set when nolead is not set
-			$level = $options['headerlevel'];
-			// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Must set when nolead is not set
-			$tocnumber = &$options['tocnumber'];
-
-			$header = $this->msg( 'api-help-datatypes-header' )->parse();
-			$headline = Html::rawElement(
-				'h' . min( 6, $level ),
-				[ 'class' => 'apihelp-header', 'id' => 'main/datatypes' ],
-				$header
+		$header = $this->msg( 'api-help-templatedparams-header' )->parse();
+		$headline = Html::rawElement(
+			'h' . min( 6, $level ),
+			[ 'class' => 'apihelp-header', 'id' => 'main/templatedparams' ],
+			$header
+		);
+		$helpBefore['templatedparams'] = $headline;
+		$helpBefore['templatedparams'] .= $this->msg( 'api-help-templatedparams' )->parseAsBlock();
+		if ( !isset( $tocData['main/templatedparams'] ) ) {
+			$tocnumberBefore++;
+			$anchor = 'main/templatedparams';
+			$tocDataBefore['main/templatedparams'] = new SectionMetadata(
+				tocLevel: count( $tocnumber ),
+				hLevel: $level,
+				line: $header,
+				number: '0.' . $tocnumberBefore,
+				index: '',
+				anchor: $anchor,
+				linkAnchor: Sanitizer::escapeIdForLink( $anchor ),
 			);
-			$help['datatypes'] .= $headline;
-			$help['datatypes'] .= $this->msg( 'api-help-datatypes-top' )->parseAsBlock();
-			$help['datatypes'] .= '<dl>';
-			foreach ( $this->getParamValidator()->knownTypes() as $type ) {
-				$m = $this->msg( "api-help-datatype-$type" );
-				if ( !$m->isDisabled() ) {
-					$help['datatypes'] .= Html::element( 'dt', [ 'id' => "main/datatype/$type" ], $type );
-					$help['datatypes'] .= Html::rawElement( 'dd', [], $m->parseAsBlock() );
-				}
-			}
-			$help['datatypes'] .= '</dl>';
-			if ( !isset( $tocData['main/datatypes'] ) ) {
-				$tocnumber[$level]++;
-				$tocData['main/datatypes'] = [
-					'toclevel' => count( $tocnumber ),
-					'level' => $level,
-					'anchor' => 'main/datatypes',
-					'line' => $header,
-					'number' => implode( '.', $tocnumber ),
-					'index' => '',
-				];
-			}
-
-			$header = $this->msg( 'api-help-templatedparams-header' )->parse();
-			$headline = Html::rawElement(
-				'h' . min( 6, $level ),
-				[ 'class' => 'apihelp-header', 'id' => 'main/templatedparams' ],
-				$header
-			);
-			$help['templatedparams'] .= $headline;
-			$help['templatedparams'] .= $this->msg( 'api-help-templatedparams' )->parseAsBlock();
-			if ( !isset( $tocData['main/templatedparams'] ) ) {
-				$tocnumber[$level]++;
-				$tocData['main/templatedparams'] = [
-					'toclevel' => count( $tocnumber ),
-					'level' => $level,
-					'anchor' => 'main/templatedparams',
-					'line' => $header,
-					'number' => implode( '.', $tocnumber ),
-					'index' => '',
-				];
-			}
-
-			$header = $this->msg( 'api-credits-header' )->parse();
-			$headline = Html::rawElement(
-				'h' . min( 6, $level ),
-				[ 'class' => 'apihelp-header', 'id' => 'main/credits' ],
-				$header
-			);
-			$help['credits'] .= $headline;
-			$help['credits'] .= $this->msg( 'api-credits' )->useDatabase( false )->parseAsBlock();
-			if ( !isset( $tocData['main/credits'] ) ) {
-				$tocnumber[$level]++;
-				$tocData['main/credits'] = [
-					'toclevel' => count( $tocnumber ),
-					'level' => $level,
-					'anchor' => 'main/credits',
-					'line' => $header,
-					'number' => implode( '.', $tocnumber ),
-					'index' => '',
-				];
-			}
 		}
+
+		$header = $this->msg( 'api-credits-header' )->parse();
+		$headline = Html::rawElement(
+			'h' . min( 6, $level - 1 ),
+			[ 'class' => 'apihelp-header', 'id' => 'main/credits' ],
+			$header
+		);
+		$helpAfter['credits'] = $headline;
+		$helpAfter['credits'] .= $this->msg( 'api-credits' )->useDatabase( false )->parseAsBlock();
+		if ( !isset( $tocData['main/credits'] ) ) {
+			$tocnumber[$level - 1]++;
+			$tocnumber[$level] = 0;
+			$anchor = 'main/credits';
+			$tocData['main/credits'] = new SectionMetadata(
+				tocLevel: count( $tocnumber ) - 1,
+				hLevel: $level - 1,
+				line: $header,
+				number: implode( '.', array_slice( $tocnumber, 0, -1 ) ),
+				index: '',
+				anchor: $anchor,
+				linkAnchor: Sanitizer::escapeIdForLink( $anchor ),
+			);
+			// FIXME: The number of the next TOC item after "Credits" will be off by one.
+			// Since "Credits" is usually the last section, we don't really mind.
+			// Someone should rewrite this code so that the numbers are assigned automatically.
+		}
+
+		$help = [
+			Html::openElement( 'div', [ 'class' => 'apihelp-general' ] ),
+			...$helpBefore,
+			Html::closeElement( 'div' ),
+			...$help,
+			...$helpAfter,
+		];
+		$tocData = [ ...$tocDataBefore, ...$tocData ];
 	}
 
 	/** @var bool|null */
@@ -2451,7 +2628,7 @@ class ApiMain extends ApiBase {
 	 * @return bool
 	 */
 	public function canApiHighLimits() {
-		if ( !isset( $this->mCanApiHighLimits ) ) {
+		if ( $this->mCanApiHighLimits === null ) {
 			$this->mCanApiHighLimits = $this->getAuthority()->isAllowed( 'apihighlimits' );
 		}
 

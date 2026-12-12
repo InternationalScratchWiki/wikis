@@ -7,26 +7,14 @@
  * Deliberately not using MWExceptions to avoid external dependencies, encouraging
  * redistribution.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
 
-use Wikimedia\AtEase\AtEase;
+namespace MediaWiki\Media;
+
+use InvalidArgumentException;
 
 /**
  * GIF frame counter.
@@ -34,15 +22,6 @@ use Wikimedia\AtEase\AtEase;
  * @ingroup Media
  */
 class GIFMetadataExtractor {
-	/** @var string */
-	private static $gifFrameSep;
-
-	/** @var string */
-	private static $gifExtensionSep;
-
-	/** @var string */
-	private static $gifTerm;
-
 	public const VERSION = 1;
 
 	// Each sub-block is less than or equal to 255 bytes.
@@ -51,15 +30,11 @@ class GIFMetadataExtractor {
 	private const MAX_SUBBLOCKS = 262144; // 5 MiB divided by 20.
 
 	/**
-	 * @throws Exception
+	 * @throws \Exception
 	 * @param string $filename
 	 * @return array
 	 */
 	public static function getMetadata( $filename ) {
-		self::$gifFrameSep = pack( "C", ord( "," ) ); // 2C
-		self::$gifExtensionSep = pack( "C", ord( "!" ) ); // 21
-		self::$gifTerm = pack( "C", ord( ";" ) ); // 3B
-
 		$frameCount = 0;
 		$duration = 0.0;
 		$isLooped = false;
@@ -113,7 +88,8 @@ class GIFMetadataExtractor {
 		while ( !feof( $fh ) ) {
 			$buf = fread( $fh, 1 );
 
-			if ( $buf === self::$gifFrameSep ) {
+			// 2C = Start of a image Descriptor (character , in ascii)
+			if ( $buf === "\x2C" ) {
 				// Found a frame
 				$frameCount++;
 
@@ -132,7 +108,8 @@ class GIFMetadataExtractor {
 				// @phan-suppress-next-line PhanPluginUseReturnValueInternalKnown
 				fread( $fh, 1 );
 				self::skipBlock( $fh );
-			} elseif ( $buf === self::$gifExtensionSep ) {
+			} elseif ( $buf === "\x21" ) {
+				// 21 = Start of Extension (character ! in ascii)
 				$buf = fread( $fh, 1 );
 				if ( strlen( $buf ) < 1 ) {
 					throw new InvalidArgumentException(
@@ -175,17 +152,16 @@ class GIFMetadataExtractor {
 						throw new InvalidArgumentException( 'Read error, zero-length comment block' );
 					}
 
-					// The standard says this should be ASCII, however its unclear if
-					// thats true in practise. Check to see if its valid utf-8, if so
-					// assume its that, otherwise assume its windows-1252 (iso-8859-1)
+					// The standard says this should be ASCII, however it's unclear if
+					// that's true in practice. Check to see if it's valid utf-8, if so
+					// assume it's that, otherwise assume it's windows-1252 (iso-8859-1)
 					$dataCopy = $data;
 					// quickIsNFCVerify has the side effect of replacing any invalid characters
-					UtfNormal\Validator::quickIsNFCVerify( $dataCopy );
+					\UtfNormal\Validator::quickIsNFCVerify( $dataCopy );
 
 					if ( $dataCopy !== $data ) {
-						AtEase::suppressWarnings();
-						$data = iconv( 'windows-1252', 'UTF-8', $data );
-						AtEase::restoreWarnings();
+						// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+						$data = @iconv( 'windows-1252', 'UTF-8', $data );
 					}
 
 					$commentCount = count( $comment );
@@ -259,7 +235,8 @@ class GIFMetadataExtractor {
 				} else {
 					self::skipBlock( $fh );
 				}
-			} elseif ( $buf === self::$gifTerm ) {
+			} elseif ( $buf === "\x3B" ) {
+				// 3B = Trailer (character ; in ascii)
 				break;
 			} else {
 				if ( strlen( $buf ) < 1 ) {
@@ -297,7 +274,7 @@ class GIFMetadataExtractor {
 
 	/**
 	 * @param string $data
-	 * @throws Exception
+	 * @throws \Exception
 	 * @return array [ int bits per channel, bool have GCT ]
 	 */
 	private static function decodeBPP( $data ) {
@@ -315,7 +292,7 @@ class GIFMetadataExtractor {
 
 	/**
 	 * @param resource $fh
-	 * @throws Exception
+	 * @throws \Exception
 	 */
 	private static function skipBlock( $fh ) {
 		while ( !feof( $fh ) ) {
@@ -343,7 +320,7 @@ class GIFMetadataExtractor {
 	 *  sub-blocks in the returned value. Normally this is false,
 	 *  except XMP is weird and does a hack where you need to keep
 	 *  these length bytes.
-	 * @throws Exception
+	 * @throws \Exception
 	 * @return string The data.
 	 */
 	private static function readBlock( $fh, $includeLengths = false ) {
@@ -370,3 +347,6 @@ class GIFMetadataExtractor {
 		return $data;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( GIFMetadataExtractor::class, 'GIFMetadataExtractor' );

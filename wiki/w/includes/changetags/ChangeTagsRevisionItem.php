@@ -1,27 +1,16 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\ChangeTags;
 
 use MediaWiki\Html\Html;
 use MediaWiki\Linker\Linker;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\RevisionList\RevisionItem;
+use MediaWiki\RevisionList\RevisionListBase;
 
 /**
  * Item class for a live revision table row with its associated change tags.
@@ -30,6 +19,16 @@ use MediaWiki\RevisionList\RevisionItem;
  * @ingroup ChangeTags
  */
 class ChangeTagsRevisionItem extends RevisionItem {
+
+	/** @inheritDoc */
+	public function __construct(
+		RevisionListBase $list,
+		$row,
+		private readonly ChangeTagsFormatter $changeTagsFormatter,
+	) {
+		parent::__construct( $list, $row );
+	}
+
 	/**
 	 * @return string Comma-separated list of tags
 	 */
@@ -57,14 +56,17 @@ class ChangeTagsRevisionItem extends RevisionItem {
 		$attribs = [];
 		$tags = $this->getTags();
 		if ( $tags ) {
-			[ $tagSummary, $classes ] = ChangeTags::formatSummaryRow(
+			[ $tagSummary, $classes ] = $this->changeTagsFormatter->formatTagsAsSummaryList(
 				$tags,
-				'edittags',
-				$this->list->getContext()
+				$this->list->getContext(),
+				$this->list->getAuthority()
 			);
 			$content .= " $tagSummary";
-			$attribs['class'] = implode( ' ', $classes );
+			$attribs['class'] = $classes;
 		}
 		return Html::rawElement( 'li', $attribs, $content );
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ChangeTagsRevisionItem::class, 'ChangeTagsRevisionItem' );

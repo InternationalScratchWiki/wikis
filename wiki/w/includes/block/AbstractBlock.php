@@ -1,33 +1,22 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Block;
 
 use InvalidArgumentException;
+use LogicException;
 use MediaWiki\CommentStore\CommentStoreComment;
 use MediaWiki\DAO\WikiAwareEntityTrait;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
+use MediaWiki\Page\PageIdentity;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserIdentity;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * @note Extensions should not subclass this, as MediaWiki currently does not
@@ -58,30 +47,25 @@ abstract class AbstractBlock implements Block {
 	/** @var bool */
 	protected $hideName = false;
 
+	protected bool $hideBlock = false;
+
 	/** @var bool */
 	protected $isHardblock;
 
-	/** @var UserIdentity|string|null */
+	/** @var BlockTarget|null */
 	protected $target;
-
-	/**
-	 * @var int|null AbstractBlock::TYPE_ constant. After the block has been loaded
-	 * from the database, this can only be USER, IP or RANGE.
-	 */
-	protected $type;
 
 	/** @var bool */
 	protected $isSitewide = true;
 
-	/** @var string|false */
-	protected $wikiId;
+	protected string|false $wikiId;
 
 	/**
 	 * Create a new block with specified parameters on a user, IP or IP range.
 	 *
 	 * @param array $options Parameters of the block, with supported options:
-	 *  - address: (string|UserIdentity) Target user name, user identity object,
-	 *    IP address or IP range
+	 *  - target: (BlockTarget) The target object (since 1.44)
+	 *  - address: (string|UserIdentity) Deprecated since 1.45, use 'target'.
 	 *  - wiki: (string|false) The wiki the block has been issued in,
 	 *    self::LOCAL for the local wiki (since 1.38)
 	 *  - reason: (string|Message|CommentStoreComment) Reason for the block
@@ -89,31 +73,45 @@ abstract class AbstractBlock implements Block {
 	 *    in any format supported by wfTimestamp()
 	 *  - decodedTimestamp: (string) The timestamp in MW 14-character format
 	 *  - hideName: (bool) Hide the target user name
+	 *  - hideBlock: (bool) Hide the block (since 1.47)
 	 *  - anonOnly: (bool) Used if the target is an IP address. The block only
 	 *    applies to anon and temporary users using this IP address, and not to
 	 *    logged-in users.
 	 */
 	public function __construct( array $options = [] ) {
 		$defaults = [
-			'address'         => '',
 			'wiki'            => self::LOCAL,
 			'reason'          => '',
 			'timestamp'       => '',
 			'hideName'        => false,
+			'hideBlock'       => false,
 			'anonOnly'        => false,
 		];
 
 		$options += $defaults;
 
 		$this->wikiId = $options['wiki'];
-		$this->setTarget( $options['address'] );
+		if ( isset( $options['target'] ) ) {
+			if ( !( $options['target'] instanceof BlockTarget ) ) {
+				throw new InvalidArgumentException( 'Invalid block target' );
+			}
+			$this->setTarget( $options['target'] );
+		} elseif ( isset( $options['address'] ) ) {
+			wfDeprecatedMsg(
+				'The address parameter to AbstractBlock::__construct is deprecated since 1.45',
+				'1.45' );
+			$this->setTarget( $options['address'] );
+		} else {
+			$this->setTarget( null );
+		}
 		$this->setReason( $options['reason'] );
 		if ( isset( $options['decodedTimestamp'] ) ) {
 			$this->setTimestamp( $options['decodedTimestamp'] );
 		} else {
-			$this->setTimestamp( wfTimestamp( TS_MW, $options['timestamp'] ) );
+			$this->setTimestamp( wfTimestamp( TS::MW, $options['timestamp'] ) );
 		}
 		$this->setHideName( (bool)$options['hideName'] );
+		$this->setHideBlock( (bool)$options['hideBlock'] );
 		$this->isHardblock( !$options['anonOnly'] );
 	}
 
@@ -171,13 +169,34 @@ abstract class AbstractBlock implements Block {
 	}
 
 	/**
-	 * Set whether the block hides the target's username
+	 * Set whether the block hides the target's username.
+	 * If you only want to hide the block, then use {@link self::setHideBlock} instead.
 	 *
 	 * @since 1.33
 	 * @param bool $hideName The block hides the username
 	 */
 	public function setHideName( $hideName ) {
 		$this->hideName = $hideName;
+	}
+
+	/**
+	 * Set whether the block is hidden. This is different to
+	 * {@link self::setHideName} which hides the target of the block everywhere.
+	 *
+	 * @since 1.46
+	 */
+	public function setHideBlock( bool $hideBlock ): void {
+		$this->hideBlock = $hideBlock;
+	}
+
+	/**
+	 * Get whether the block is hidden. This always returns true
+	 * if {@link self::getHideName} returns `true`.
+	 *
+	 * @since 1.46
+	 */
+	public function getHideBlock(): bool {
+		return $this->hideBlock || $this->hideName;
 	}
 
 	/**
@@ -215,7 +234,7 @@ abstract class AbstractBlock implements Block {
 	 * @param null|bool $x Value to set (if null, just get the property value)
 	 * @return bool Value of the property
 	 */
-	public function isEmailBlocked( $x = null ) {
+	public function isEmailBlocked( $x = null ): bool {
 		return wfSetVar( $this->blockEmail, $x );
 	}
 
@@ -297,12 +316,30 @@ abstract class AbstractBlock implements Block {
 		return $res;
 	}
 
+	public function getTarget(): ?BlockTarget {
+		return $this->target;
+	}
+
+	public function getRedactedTarget(): ?BlockTarget {
+		$target = $this->getTarget();
+		if ( $this->getType() === Block::TYPE_AUTO
+			&& !( $target instanceof AutoBlockTarget )
+		) {
+			$id = $this->getId( $this->wikiId );
+			if ( $id === null ) {
+				throw new LogicException( 'no ID available for autoblock redaction' );
+			}
+			$target = new AutoBlockTarget( $id, $this->wikiId );
+		}
+		return $target;
+	}
+
 	/**
 	 * Get the type of target for this particular block.
-	 * @return int|null AbstractBlock::TYPE_ constant, will never be TYPE_ID
+	 * @return int|null AbstractBlock::TYPE_ constant
 	 */
 	public function getType(): ?int {
-		return $this->type;
+		return $this->target ? $this->target->getType() : null;
 	}
 
 	/**
@@ -310,7 +347,8 @@ abstract class AbstractBlock implements Block {
 	 * @return ?UserIdentity
 	 */
 	public function getTargetUserIdentity(): ?UserIdentity {
-		return $this->target instanceof UserIdentity ? $this->target : null;
+		return $this->target instanceof BlockTargetWithUserIdentity
+			? $this->target->getUserIdentity() : null;
 	}
 
 	/**
@@ -318,13 +356,11 @@ abstract class AbstractBlock implements Block {
 	 * @return string
 	 */
 	public function getTargetName(): string {
-		return $this->target instanceof UserIdentity
-			? $this->target->getName()
-			: (string)$this->target;
+		return (string)$this->target;
 	}
 
 	/**
-	 * @param UserIdentity|string $target
+	 * @param BlockTarget|UserIdentity|string $target
 	 *
 	 * @return bool
 	 * @since 1.37
@@ -345,6 +381,11 @@ abstract class AbstractBlock implements Block {
 	 */
 	public function getExpiry(): string {
 		return $this->expiry;
+	}
+
+	/** @inheritDoc */
+	public function isIndefinite(): bool {
+		return wfIsInfinity( $this->getExpiry() );
 	}
 
 	/**
@@ -380,22 +421,27 @@ abstract class AbstractBlock implements Block {
 	}
 
 	/**
-	 * Set the target for this block, and update $this->type accordingly
-	 * @param string|UserIdentity|null $target
+	 * Set the target for this block
+	 * @param BlockTarget|string|UserIdentity|null $target Passing UserIdentity|string is deprecated
+	 *   since 1.45. Set the target by passing BlockTarget|null.
 	 */
 	public function setTarget( $target ) {
 		// Small optimization to make this code testable, this is what would happen anyway
-		if ( $target === '' ) {
+		if ( $target === '' || $target === null ) {
 			$this->target = null;
-			$this->type = null;
+		} elseif ( $target instanceof BlockTarget ) {
+			$this->assertWiki( $target->getWikiId() );
+			$this->target = $target;
 		} else {
-			[ $parsedTarget, $this->type ] = MediaWikiServices::getInstance()
-				->getBlockUtilsFactory()
-				->getBlockUtils( $this->wikiId )
-				->parseBlockTarget( $target );
-			if ( $parsedTarget !== null ) {
-				$this->assertWiki( is_string( $parsedTarget ) ? self::LOCAL : $parsedTarget->getWikiId() );
-			}
+			wfDeprecatedMsg(
+				'Passing UserIdentity|string to AbstractBlock::setTarget is deprecated since 1.45',
+				'1.45'
+			);
+			$parsedTarget = MediaWikiServices::getInstance()
+				->getCrossWikiBlockTargetFactory()
+				->getFactory( $this->wikiId )
+				->newFromLegacyUnion( $target );
+			$this->assertWiki( $parsedTarget->getWikiId() );
 			$this->target = $parsedTarget;
 		}
 	}
@@ -431,16 +477,16 @@ abstract class AbstractBlock implements Block {
 	 * talk page (if they are logged in).
 	 *
 	 * @since 1.33
-	 * @param Title|null $usertalk The user's user talk page. If null,
+	 * @param PageIdentity|null $usertalk The user's user talk page. If null,
 	 *  and if the target is a User, the target's userpage is used
 	 * @return bool The user can edit their talk page
 	 */
-	public function appliesToUsertalk( ?Title $usertalk = null ) {
+	public function appliesToUsertalk( ?PageIdentity $usertalk = null ): bool {
 		if ( !$usertalk ) {
-			if ( $this->target instanceof UserIdentity ) {
+			if ( $this->target instanceof BlockTargetWithUserPage ) {
 				$usertalk = Title::makeTitle(
 					NS_USER_TALK,
-					$this->target->getName()
+					$this->target->getUserPage()->getDBkey()
 				);
 			} else {
 				throw new InvalidArgumentException(
@@ -456,7 +502,7 @@ abstract class AbstractBlock implements Block {
 		}
 
 		if ( !$this->isSitewide() ) {
-			if ( $this->appliesToPage( $usertalk->getArticleID() ) ) {
+			if ( $this->appliesToPage( $usertalk->getId() ) ) {
 				return true;
 			}
 			if ( !$this->appliesToNamespace( NS_USER_TALK ) ) {
@@ -516,6 +562,15 @@ abstract class AbstractBlock implements Block {
 	 */
 	public function appliesToPage( $pageId ) {
 		return $this->isSitewide();
+	}
+
+	/**
+	 * Checks if a block applies to creating pages in a particular namespace.
+	 *
+	 * @since 1.47
+	 */
+	public function appliesToCreatePageInNamespace( int $ns ): bool {
+		return $this->appliesToNamespace( $ns );
 	}
 
 	/**

@@ -1,24 +1,7 @@
 <?php
 /**
- * MediaWiki session
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Session
  */
 
 namespace MediaWiki\Session;
@@ -29,7 +12,8 @@ use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\User\User;
-use MWRestrictions;
+use MediaWiki\Utils\MWCryptRand;
+use MediaWiki\Utils\MWRestrictions;
 use Psr\Log\LoggerInterface;
 use RuntimeException;
 
@@ -48,21 +32,23 @@ use RuntimeException;
  * The Session object also serves as a replacement for PHP's $_SESSION,
  * managing access to per-session data.
  *
- * @ingroup Session
  * @since 1.27
+ * @ingroup Session
  */
 class Session implements \Countable, \Iterator, \ArrayAccess {
 	/** @var null|string[] Encryption algorithm to use */
 	private static $encryptionAlgorithm = null;
 
-	/** @var SessionBackend Session backend */
+	/** @var SessionBackend Session backend (can't be type-hinted, see DummySessionBackend in tests) */
 	private $backend;
 
 	/** @var int Session index */
 	private $index;
 
-	/** @var LoggerInterface */
-	private $logger;
+	/** @var array<string,string> Token secrets that were created during current request */
+	private array $newTokenSecrets = [];
+
+	private LoggerInterface $logger;
 
 	/**
 	 * @param SessionBackend $backend
@@ -76,7 +62,7 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	}
 
 	public function __destruct() {
-		$this->backend->deregisterSession( $this->index );
+		$this->backend?->deregisterSession( $this->index );
 	}
 
 	/**
@@ -164,7 +150,8 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	}
 
 	/**
-	 * Returns the request associated with this session
+	 * Return the request associated with this session
+	 *
 	 * @return WebRequest
 	 */
 	public function getRequest() {
@@ -172,15 +159,14 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	}
 
 	/**
-	 * Returns the authenticated user for this session
-	 * @return User
+	 * Return the authenticated user for this session
 	 */
 	public function getUser(): User {
 		return $this->backend->getUser();
 	}
 
 	/**
-	 * Fetch the rights allowed the user when this session is active.
+	 * @see SessionProvider::getAllowedUserRights
 	 * @return null|string[] Allowed user rights, or null to allow all.
 	 */
 	public function getAllowedUserRights() {
@@ -188,8 +174,7 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	}
 
 	/**
-	 * Fetch any restrictions imposed on logins or actions when this
-	 * session is active.
+	 * @see SessionProvider::getRestrictions
 	 * @return MWRestrictions|null
 	 */
 	public function getRestrictions(): ?MWRestrictions {
@@ -205,18 +190,30 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	}
 
 	/**
+	 * Whether security-sensitive operations should be allowed at all
+	 *
+	 * @see SessionProvider::allowSecuritySensitiveOperationIfCannotReauthenticate()
+	 * @return bool
+	 */
+	public function allowSecuritySensitiveOperationIfCannotReauthenticate() {
+		return $this->backend->allowSecuritySensitiveOperationIfCannotReauthenticate( $this->index );
+	}
+
+	/**
 	 * Set a new user for this session
+	 *
 	 * @note This should only be called when the user has been authenticated
+	 *
+	 * TODO: Consider changing this to a "UserIdentity" instead.
+	 *
 	 * @param User $user User to set on the session.
-	 *   This may become a "UserValue" in the future, or User may be refactored
-	 *   into such.
 	 */
 	public function setUser( $user ) {
 		$this->backend->setUser( $user );
 	}
 
 	/**
-	 * Get a suggested username for the login form
+	 * @see SessionProvider::suggestLoginUsername
 	 * @return string|null
 	 */
 	public function suggestLoginUsername() {
@@ -224,9 +221,10 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	}
 
 	/**
-	 * Get the expected value of the forceHTTPS cookie. This reflects whether
-	 * session cookies were sent with the Secure attribute. If $wgForceHTTPS
-	 * is true, the forceHTTPS cookie is not sent and this value is ignored.
+	 * Get the expected value of the forceHTTPS cookie.
+	 *
+	 * This reflects whether session cookies were sent with the Secure attribute.
+	 * If $wgForceHTTPS is true, the 'forceHTTPS' cookie is not sent and this value is ignored.
 	 *
 	 * @return bool
 	 */
@@ -235,9 +233,10 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	}
 
 	/**
-	 * Set the value of the forceHTTPS cookie. This reflects whether session
-	 * cookies were sent with the Secure attribute. If $wgForceHTTPS is true,
-	 * the forceHTTPS cookie is not sent, and this value is ignored.
+	 * Set the value of the forceHTTPS cookie.
+	 *
+	 * This reflects whether session cookies were sent with the Secure attribute.
+	 * If $wgForceHTTPS is true, the forceHTTPS cookie is not sent, and this value is ignored.
 	 *
 	 * @param bool $force
 	 */
@@ -247,6 +246,7 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 
 	/**
 	 * Fetch the "logged out" timestamp
+	 *
 	 * @return int
 	 */
 	public function getLoggedOutTimestamp() {
@@ -262,7 +262,9 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 
 	/**
 	 * Fetch provider metadata
+	 *
 	 * @note For use by SessionProvider subclasses only
+	 *
 	 * @return mixed
 	 */
 	public function getProviderMetadata() {
@@ -285,8 +287,7 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	}
 
 	/**
-	 * Resets the TTL in the backend store if the session is near expiring, and
-	 * re-persists the session to any active WebRequests if persistent.
+	 * @see SessionBackend::renew
 	 */
 	public function renew() {
 		$this->backend->renew();
@@ -299,7 +300,7 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	 *
 	 * @param WebRequest $request Any existing session associated with this
 	 *  WebRequest object will be overwritten.
-	 * @return Session
+	 * @return self
 	 */
 	public function sessionWithRequest( WebRequest $request ) {
 		$request->setSessionId( $this->backend->getSessionId() );
@@ -308,8 +309,9 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 
 	/**
 	 * Fetch a value from the session
+	 *
 	 * @param string|int $key
-	 * @param mixed|null $default Returned if $this->exists( $key ) would be false
+	 * @param mixed|null $default Returned if `$this->exists( $key )` would be false
 	 * @return mixed
 	 */
 	public function get( $key, $default = null ) {
@@ -319,7 +321,9 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 
 	/**
 	 * Test if a value exists in the session
+	 *
 	 * @note Unlike isset(), null values are considered to exist.
+	 *
 	 * @param string|int $key
 	 * @return bool
 	 */
@@ -329,7 +333,6 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	}
 
 	/**
-	 * Set a value in the session
 	 * @param string|int $key
 	 * @param mixed $value
 	 */
@@ -342,7 +345,6 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	}
 
 	/**
-	 * Remove a value from the session
 	 * @param string|int $key
 	 */
 	public function remove( $key ) {
@@ -379,17 +381,18 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	 * @return Token
 	 */
 	public function getToken( $salt = '', $key = 'default' ) {
-		$new = false;
 		$secrets = $this->get( 'wsTokenSecrets' );
 		if ( !is_array( $secrets ) ) {
 			$secrets = [];
 		}
 		if ( isset( $secrets[$key] ) && is_string( $secrets[$key] ) ) {
 			$secret = $secrets[$key];
+			$new = ( $this->newTokenSecrets[$key] ?? null ) === $secret;
 		} else {
-			$secret = \MWCryptRand::generateHex( 32 );
+			$secret = MWCryptRand::generateHex( 32 );
 			$secrets[$key] = $secret;
 			$this->set( 'wsTokenSecrets', $secrets );
+			$this->newTokenSecrets[$key] = $secret;
 			$new = true;
 		}
 		if ( is_array( $salt ) ) {
@@ -406,6 +409,7 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	 * @param string $key Token key
 	 */
 	public function resetToken( $key = 'default' ) {
+		unset( $this->newTokenSecrets[$key] );
 		$secrets = $this->get( 'wsTokenSecrets' );
 		if ( is_array( $secrets ) && isset( $secrets[$key] ) ) {
 			unset( $secrets[$key] );
@@ -417,6 +421,7 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	 * Remove all CSRF tokens from the session
 	 */
 	public function resetAllTokens() {
+		$this->newTokenSecrets = [];
 		$this->remove( 'wsTokenSecrets' );
 	}
 
@@ -426,18 +431,16 @@ class Session implements \Countable, \Iterator, \ArrayAccess {
 	 */
 	private function getSecretKeys() {
 		$mainConfig = MediaWikiServices::getInstance()->getMainConfig();
-		$sessionSecret = $mainConfig->get( MainConfigNames::SessionSecret );
-		$secretKey = $mainConfig->get( MainConfigNames::SecretKey );
-		$sessionPbkdf2Iterations = $mainConfig->get( MainConfigNames::SessionPbkdf2Iterations );
-		$wikiSecret = $sessionSecret ?: $secretKey;
+		$wikiSecret = $mainConfig->get( MainConfigNames::SessionSecret )
+			?: $mainConfig->get( MainConfigNames::SecretKey );
 		$userSecret = $this->get( 'wsSessionSecret', null );
 		if ( $userSecret === null ) {
-			$userSecret = \MWCryptRand::generateHex( 32 );
+			$userSecret = MWCryptRand::generateHex( 32 );
 			$this->set( 'wsSessionSecret', $userSecret );
 		}
 		$iterations = $this->get( 'wsSessionPbkdf2Iterations', null );
 		if ( $iterations === null ) {
-			$iterations = $sessionPbkdf2Iterations;
+			$iterations = $mainConfig->get( MainConfigNames::SessionPbkdf2Iterations );
 			$this->set( 'wsSessionPbkdf2Iterations', $iterations );
 		}
 

@@ -1,5 +1,7 @@
 <?php
 
+namespace MediaWiki\Search;
+
 use MediaWiki\Config\Config;
 use MediaWiki\Config\ServiceOptions;
 use MediaWiki\HookContainer\HookContainer;
@@ -29,13 +31,6 @@ class SearchEngineConfig {
 	 * @var Config
 	 */
 	private $config;
-	private ServiceOptions $options;
-
-	/**
-	 * Current language
-	 * @var Language
-	 */
-	private $language;
 
 	/**
 	 * Search Engine Mappings
@@ -47,42 +42,30 @@ class SearchEngineConfig {
 	 */
 	private $engineMappings;
 
-	/**
-	 * @var HookRunner
-	 */
-	private $hookRunner;
+	private ServiceOptions $options;
+	private Language $language;
+	private HookRunner $hookRunner;
+	private UserOptionsLookup $userOptionsLookup;
 
-	/**
-	 * @var UserOptionsLookup
-	 */
-	private $userOptionsLookup;
-
-	/**
-	 * @param ServiceOptions $options
-	 * @param Language $lang
-	 * @param HookContainer $hookContainer
-	 * @param array $mappings
-	 * @param UserOptionsLookup $userOptionsLookup
-	 */
 	public function __construct(
 		ServiceOptions $options,
-		Language $lang,
+		Language $language,
 		HookContainer $hookContainer,
-		array $mappings,
+		array $engineMappings,
 		UserOptionsLookup $userOptionsLookup
 	) {
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
 		$this->options = $options;
-		$this->language = $lang;
-		$this->engineMappings = $mappings;
+		$this->language = $language;
+		$this->engineMappings = $engineMappings;
 		$this->hookRunner = new HookRunner( $hookContainer );
 		$this->userOptionsLookup = $userOptionsLookup;
 	}
 
 	/**
 	 * Retrieve original config.
-	 * @deprecated since 1.43, use ServiceOptions instead with DI.
 	 * @return Config
+	 * @deprecated since 1.43, use ServiceOptions instead with DI.
 	 */
 	public function getConfig() {
 		wfDeprecated( __METHOD__, '1.43' );
@@ -90,9 +73,13 @@ class SearchEngineConfig {
 	}
 
 	/**
-	 * Make a list of searchable namespaces and their localized names.
-	 * @return string[] Namespace ID => name
-	 * @phan-return array<int,string>
+	 * List searchable namespaces and their localized names (with underscores, without considering
+	 * language variants).
+	 *
+	 * NOTE: This is not suitable for UI text, as language variants of namespace names defined via
+	 * system messages are ignored. Use {@see LanguageConverter::convertNamespace} instead.
+	 *
+	 * @return array<int,string> Numeric namespace id => localized name (without language variants)
 	 */
 	public function searchableNamespaces() {
 		$arr = [];
@@ -115,7 +102,7 @@ class SearchEngineConfig {
 	 */
 	public function userNamespaces( $user ) {
 		$arr = [];
-		foreach ( $this->searchableNamespaces() as $ns => $name ) {
+		foreach ( $this->searchableNamespaces() as $ns => $_ ) {
 			if ( $this->userOptionsLookup->getOption( $user, 'searchNs' . $ns ) ) {
 				$arr[] = $ns;
 			}
@@ -169,12 +156,12 @@ class SearchEngineConfig {
 	 * @par extension.json Example:
 	 * @code
 	 * "SearchMappings": {
-	 * 	"foobarsearch": { "class": "MediaWiki\\Extension\\FoobarSearch\\FoobarSearch" }
+	 *    "foobarsearch": { "class": "MediaWiki\\Extension\\FoobarSearch\\FoobarSearch" }
 	 * }
 	 * @endcode
 	 *
-	 * @since 1.35
 	 * @return array
+	 * @since 1.35
 	 */
 	public function getSearchMappings() {
 		return $this->engineMappings;
@@ -188,7 +175,7 @@ class SearchEngineConfig {
 	 * @return string[] List of names
 	 */
 	public function namespacesAsText( $namespaces ) {
-		$formatted = array_map( [ $this->language, 'getFormattedNsText' ], $namespaces );
+		$formatted = array_map( $this->language->getFormattedNsText( ... ), $namespaces );
 		foreach ( $formatted as $key => $ns ) {
 			if ( !$ns ) {
 				$formatted[$key] = wfMessage( 'blanknamespace' )->text();
@@ -197,3 +184,6 @@ class SearchEngineConfig {
 		return $formatted;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( SearchEngineConfig::class, 'SearchEngineConfig' );

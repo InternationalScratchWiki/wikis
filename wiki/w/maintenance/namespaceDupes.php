@@ -5,21 +5,7 @@
  * Copyright © 2005-2007 Brooke Vibber <bvibber@wikimedia.org>
  * https://www.mediawiki.org/
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Maintenance
  */
@@ -29,11 +15,19 @@ require_once __DIR__ . '/Maintenance.php';
 // @codeCoverageIgnoreEnd
 
 use MediaWiki\Deferred\DeferredUpdates;
+use MediaWiki\Deferred\LinksUpdate\ImageLinksTable;
 use MediaWiki\Deferred\LinksUpdate\LinksDeletionUpdate;
+use MediaWiki\Deferred\LinksUpdate\PageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\TemplateLinksTable;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Maintenance\Maintenance;
+use MediaWiki\Page\PageIdentity;
+use MediaWiki\Revision\SlotRecord;
+use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleValue;
+use MediaWiki\User\User;
 use Wikimedia\Rdbms\IDBAccessObject;
 use Wikimedia\Rdbms\IExpression;
 use Wikimedia\Rdbms\IResultWrapper;
@@ -48,7 +42,7 @@ use Wikimedia\Rdbms\LikeValue;
 class NamespaceDupes extends Maintenance {
 
 	/**
-	 * Total number of pages that need fixing that are automatically resolveable
+	 * Total number of pages that need fixing that are automatically resolvable
 	 * @var int
 	 */
 	private $resolvablePages = 0;
@@ -60,7 +54,7 @@ class NamespaceDupes extends Maintenance {
 	private $totalPages = 0;
 
 	/**
-	 * Total number of links that need fixing that are automatically resolveable
+	 * Total number of links that need fixing that are automatically resolvable
 	 * @var int
 	 */
 	private $resolvableLinks = 0;
@@ -72,7 +66,7 @@ class NamespaceDupes extends Maintenance {
 	private $totalLinks = 0;
 
 	/**
-	 * Total number of links deleted because they weren't automatically resolveable due to the
+	 * Total number of links deleted because they weren't automatically resolvable due to the
 	 * target already existing
 	 * @var int
 	 */
@@ -94,9 +88,6 @@ class NamespaceDupes extends Maintenance {
 			false, true );
 		$this->addOption( 'dest-namespace', "In combination with --source-pseudo-namespace, " .
 			"specify the namespace ID of the destination.", false, true );
-		$this->addOption( 'move-talk', "If this is specified, pages in the Talk namespace that " .
-			"begin with a conflicting prefix will be renamed, for example " .
-			"Talk:File:Foo -> File_Talk:Foo" );
 	}
 
 	public function execute() {
@@ -105,7 +96,6 @@ class NamespaceDupes extends Maintenance {
 			'merge' => $this->hasOption( 'merge' ),
 			'add-suffix' => $this->getOption( 'add-suffix', '' ),
 			'add-prefix' => $this->getOption( 'add-prefix', '' ),
-			'move-talk' => $this->hasOption( 'move-talk' ),
 			'source-pseudo-namespace' => $this->getOption( 'source-pseudo-namespace', '' ),
 			'dest-namespace' => intval( $this->getOption( 'dest-namespace', 0 ) )
 		];
@@ -132,13 +122,12 @@ class NamespaceDupes extends Maintenance {
 	 */
 	private function checkAll( $options ) {
 		$contLang = $this->getServiceContainer()->getContentLanguage();
+		$interwikis = [];
 		$spaces = [];
 
-		// List interwikis first, so they'll be overridden
-		// by any conflicting local namespaces.
 		foreach ( $this->getInterwikiList() as $prefix ) {
 			$name = $contLang->ucfirst( $prefix );
-			$spaces[$name] = 0;
+			$interwikis[$name] = 0;
 		}
 
 		// Now pull in all canonical and alias namespaces...
@@ -164,13 +153,14 @@ class NamespaceDupes extends Maintenance {
 		// since we're doing case-sensitive searches in the db.
 		$capitalLinks = $this->getConfig()->get( MainConfigNames::CapitalLinks );
 		foreach ( $spaces as $name => $ns ) {
-			$moreNames = [];
-			$moreNames[] = $contLang->uc( $name );
-			$moreNames[] = $contLang->ucfirst( $contLang->lc( $name ) );
-			$moreNames[] = $contLang->ucwords( $name );
-			$moreNames[] = $contLang->ucwords( $contLang->lc( $name ) );
-			$moreNames[] = $contLang->ucwordbreaks( $name );
-			$moreNames[] = $contLang->ucwordbreaks( $contLang->lc( $name ) );
+			$moreNames = [
+				$contLang->uc( $name ),
+				$contLang->ucfirst( $contLang->lc( $name ) ),
+				$contLang->ucwords( $name ),
+				$contLang->ucwords( $contLang->lc( $name ) ),
+				$contLang->ucwordbreaks( $name ),
+				$contLang->ucwordbreaks( $contLang->lc( $name ) ),
+			];
 			if ( !$capitalLinks ) {
 				foreach ( $moreNames as $altName ) {
 					$moreNames[] = $contLang->lcfirst( $altName );
@@ -183,6 +173,9 @@ class NamespaceDupes extends Maintenance {
 				}
 			}
 		}
+
+		// Add interwikis after all namespaces are set up to make sure namespaces overwrite interwikis
+		$spaces += $interwikis;
 
 		// Sort by namespace index, and if there are two with the same index,
 		// break the tie by sorting by name
@@ -250,6 +243,31 @@ class NamespaceDupes extends Maintenance {
 		return array_column( $result, 'iw_prefix' );
 	}
 
+	private function isSingleRevRedirectTo( Title $oldTitle, Title $newTitle ): bool {
+		if ( !$oldTitle->isSingleRevRedirect() ) {
+			return false;
+		}
+		$revStore = $this->getServiceContainer()->getRevisionStore();
+		$rev = $revStore->getRevisionByTitle( $oldTitle, 0, IDBAccessObject::READ_LATEST );
+		if ( !$rev ) {
+			return false;
+		}
+		$content = $rev->getContent( SlotRecord::MAIN );
+		if ( !$content ) {
+			return false;
+		}
+		$target = $content->getRedirectTarget();
+		return $target && $target->equals( $newTitle );
+	}
+
+	private function deletePage( Title $pageToDelete, string $reason ): Status {
+		$services = $this->getServiceContainer();
+		$page = $services->getWikiPageFactory()->newFromTitle( $pageToDelete );
+		$user = User::newSystemUser( "Maintenance script" );
+		$deletePage = $services->getDeletePageFactory()->newDeletePage( $page, $user );
+		return $deletePage->deleteUnsafe( $reason );
+	}
+
 	/**
 	 * Check a given prefix and try to move it into the given destination namespace
 	 *
@@ -259,7 +277,7 @@ class NamespaceDupes extends Maintenance {
 	 * @return bool
 	 */
 	private function checkNamespace( $ns, $name, $options ) {
-		$targets = $this->getTargetList( $ns, $name, $options );
+		$targets = $this->getTargetList( $ns, $name );
 		$count = $targets->numRows();
 		$this->totalPages += $count;
 		if ( $count == 0 ) {
@@ -275,6 +293,9 @@ class NamespaceDupes extends Maintenance {
 			$newTitle = $this->getDestinationTitle(
 				$ns, $name, $row->page_namespace, $row->page_title );
 			$logStatus = false;
+			// $oldTitle is not a valid title by definition but the methods I use here
+			// shouldn't care
+			$oldTitle = Title::makeTitle( $row->page_namespace, $row->page_title );
 			if ( !$newTitle ) {
 				if ( $options['add-prefix'] == '' && $options['add-suffix'] == '' ) {
 					$logStatus = 'invalid title and --add-prefix not specified';
@@ -283,7 +304,12 @@ class NamespaceDupes extends Maintenance {
 					$action = 'alternate';
 				}
 			} elseif ( $newTitle->exists( IDBAccessObject::READ_LATEST ) ) {
-				if ( $options['merge'] ) {
+				if ( $this->isSingleRevRedirectTo( $newTitle, $newTitle ) ) {
+					// Conceptually this is the new title redirecting to the old title
+					// except that the redirect target is parsed as wikitext so is actually
+					// appears to redirect to itself
+					$action = 'delete-new';
+				} elseif ( $options['merge'] ) {
 					if ( $this->canMerge( $row->page_id, $newTitle, $logStatus ) ) {
 						$action = 'merge';
 					} else {
@@ -302,16 +328,20 @@ class NamespaceDupes extends Maintenance {
 			if ( $action === 'alternate' ) {
 				[ $ns, $dbk ] = $this->getDestination( $ns, $name, $row->page_namespace,
 					$row->page_title );
-				$newTitle = $this->getAlternateTitle( $ns, $dbk, $options );
-				if ( !$newTitle ) {
+				$altTitle = $this->getAlternateTitle( $ns, $dbk, $options );
+				if ( !$altTitle ) {
 					$action = 'abort';
 					$logStatus = 'alternate title is invalid';
-				} elseif ( $newTitle->exists() ) {
+				} elseif ( $altTitle->exists() ) {
 					$action = 'abort';
 					$logStatus = 'alternate title conflicts';
+				} elseif ( $this->isSingleRevRedirectTo( $oldTitle, $newTitle ) ) {
+					$action = 'delete-old';
+					$newTitle = $altTitle;
 				} else {
 					$action = 'move';
 					$logStatus = 'alternate';
+					$newTitle = $altTitle;
 				}
 			}
 
@@ -321,6 +351,37 @@ class NamespaceDupes extends Maintenance {
 			$pageOK = true;
 
 			switch ( $action ) {
+				case 'delete-old':
+					$this->output( "$logTitle move to " . $newTitle->getPrefixedDBKey() .
+						" then delete as single-revision redirect to new home$dryRunNote\n" );
+					if ( $options['fix'] ) {
+						// First move the page so the delete command gets a valid title
+						$pageOK = $this->movePage( $row->page_id, $newTitle );
+						if ( $pageOK ) {
+							$status = $this->deletePage(
+								$newTitle,
+								"Non-normalized title already redirects to new form"
+							);
+							if ( !$status->isOK() ) {
+								$this->error( $status );
+								$pageOK = false;
+							}
+						}
+					}
+					break;
+				case "delete-new":
+					$this->output( "$logTitle -> " .
+					$newTitle->getPrefixedDBkey() . " delete existing page $dryRunNote\n" );
+					if ( $options['fix'] ) {
+						$status = $this->deletePage( $newTitle, "Delete circular redirect to make way for move" );
+						$pageOK = $status->isOK();
+						if ( $pageOK ) {
+							$pageOK = $this->movePage( $row->page_id, $newTitle );
+						} else {
+							$this->error( $status );
+						}
+					}
+					break;
 				case 'abort':
 					$this->output( "$logTitle *** $logStatus\n" );
 					$pageOK = false;
@@ -365,7 +426,17 @@ class NamespaceDupes extends Maintenance {
 	private function checkLinkTable( $table, $fieldPrefix, $ns, $name, $options,
 		$extraConds = []
 	) {
-		$dbw = $this->getPrimaryDB();
+		$domainMap = [
+			'templatelinks' => TemplateLinksTable::VIRTUAL_DOMAIN,
+			'imagelinks' => ImageLinksTable::VIRTUAL_DOMAIN,
+			'pagelinks' => PageLinksTable::VIRTUAL_DOMAIN,
+		];
+
+		if ( isset( $domainMap[$table] ) ) {
+			$dbw = $this->getServiceContainer()->getConnectionProvider()->getPrimaryDatabase( $domainMap[$table] );
+		} else {
+			$dbw = $this->getPrimaryDB();
+		}
 
 		$batchConds = [];
 		$fromField = "{$fieldPrefix}_from";
@@ -379,9 +450,6 @@ class NamespaceDupes extends Maintenance {
 		if ( isset( $linksMigration::$mapping[$table] ) ) {
 			$sqb->queryInfo( $linksMigration->getQueryInfo( $table ) );
 			[ $namespaceField, $titleField ] = $linksMigration->getTitleFields( $table );
-			$schemaMigrationStage = $linksMigration::$mapping[$table]['config'] === -1
-				? MIGRATION_NEW
-				: $this->getConfig()->get( $linksMigration::$mapping[$table]['config'] );
 			$linkTargetLookup = $this->getServiceContainer()->getLinkTargetLookup();
 			$targetIdField = $linksMigration::$mapping[$table]['target_id'];
 		} else {
@@ -390,7 +458,6 @@ class NamespaceDupes extends Maintenance {
 			$titleField = "{$fieldPrefix}_title";
 			$sqb->fields( [ $namespaceField, $titleField ] );
 			// Variables only used for links migration, init only
-			$schemaMigrationStage = -1;
 			$linkTargetLookup = null;
 			$targetIdField = '';
 		}
@@ -430,14 +497,9 @@ class NamespaceDupes extends Maintenance {
 				}
 
 				if ( isset( $linksMigration::$mapping[$table] ) ) {
-					$setValue = [];
-					if ( $schemaMigrationStage & SCHEMA_COMPAT_WRITE_NEW ) {
-						$setValue[$targetIdField] = $linkTargetLookup->acquireLinkTargetId( $destTitle, $dbw );
-					}
-					if ( $schemaMigrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
-						$setValue["{$fieldPrefix}_namespace"] = $destTitle->getNamespace();
-						$setValue["{$fieldPrefix}_title"] = $destTitle->getDBkey();
-					}
+					$setValue = [
+						$targetIdField => $linkTargetLookup->acquireLinkTargetId( $destTitle, $dbw )
+					];
 					$whereCondition = $linksMigration->getLinksConditions(
 						$table,
 						new TitleValue( 0, $row->$titleField )
@@ -531,15 +593,13 @@ class NamespaceDupes extends Maintenance {
 	 *
 	 * @param int $ns Destination namespace id
 	 * @param string $name Prefix that is being made a namespace
-	 * @param array $options Associative array of validated command-line options
 	 *
 	 * @return IResultWrapper
 	 */
-	private function getTargetList( $ns, $name, $options ) {
+	private function getTargetList( $ns, $name ) {
 		$dbw = $this->getPrimaryDB();
 
 		if (
-			$options['move-talk'] &&
 			$this->getServiceContainer()->getNamespaceInfo()->isSubject( $ns )
 		) {
 			$checkNamespaces = [ NS_MAIN, NS_TALK ];
@@ -576,7 +636,7 @@ class NamespaceDupes extends Maintenance {
 		$destNS = $ns;
 		$nsInfo = $this->getServiceContainer()->getNamespaceInfo();
 		if ( $sourceNs == NS_TALK && $nsInfo->isSubject( $ns ) ) {
-			// This is an associated talk page moved with the --move-talk feature.
+			// This is an associated talk page
 			$destNS = $nsInfo->getTalk( $destNS );
 		}
 		return [ $destNS, $dbk ];
@@ -628,7 +688,7 @@ class NamespaceDupes extends Maintenance {
 	private function movePage( $id, LinkTarget $newLinkTarget ) {
 		$dbw = $this->getPrimaryDB();
 
-		$dbw->newUpdateQueryBuilder()
+		$update = $dbw->newUpdateQueryBuilder()
 			->update( 'page' )
 			->set( [
 				"page_namespace" => $newLinkTarget->getNamespace(),
@@ -637,21 +697,28 @@ class NamespaceDupes extends Maintenance {
 			->where( [
 				"page_id" => $id,
 			] )
-			->caller( __METHOD__ )
-			->execute();
+			->caller( __METHOD__ );
+		$update->execute();
+		$this->getServiceContainer()->getLinkWriteDuplicator()->duplicate( $update );
 
 		// Update *_from_namespace in links tables
 		$fromNamespaceTables = [
 			[ 'templatelinks', 'tl', [ 'tl_target_id' ] ],
-			[ 'imagelinks', 'il', [ 'il_to' ] ]
+			[ 'pagelinks', 'pl', [ 'pl_target_id' ] ],
+			[ 'imagelinks', 'il', [ 'il_target_id' ] ],
 		];
-		if ( $this->getConfig()->get( MainConfigNames::PageLinksSchemaMigrationStage ) & SCHEMA_COMPAT_WRITE_OLD ) {
-			$fromNamespaceTables[] = [ 'pagelinks', 'pl', [ 'pl_namespace', 'pl_title' ] ];
-		} else {
-			$fromNamespaceTables[] = [ 'pagelinks', 'pl', [ 'pl_target_id' ] ];
-		}
+
 		$updateRowsPerQuery = $this->getConfig()->get( MainConfigNames::UpdateRowsPerQuery );
+
 		foreach ( $fromNamespaceTables as [ $table, $fieldPrefix, $additionalPrimaryKeyFields ] ) {
+			$domainMap = [
+				'templatelinks' => TemplateLinksTable::VIRTUAL_DOMAIN,
+				'imagelinks' => ImageLinksTable::VIRTUAL_DOMAIN,
+				'pagelinks' => PageLinksTable::VIRTUAL_DOMAIN,
+			];
+
+			$dbw = $this->getServiceContainer()->getConnectionProvider()->getPrimaryDatabase( $domainMap[$table] );
+
 			$fromField = "{$fieldPrefix}_from";
 			$fromNamespaceField = "{$fieldPrefix}_from_namespace";
 
@@ -672,15 +739,14 @@ class NamespaceDupes extends Maintenance {
 			}
 			$updateBatches = array_chunk( $updateConds, $updateRowsPerQuery );
 			foreach ( $updateBatches as $updateBatch ) {
+				$this->beginTransactionRound( __METHOD__ );
 				$dbw->newUpdateQueryBuilder()
 					->update( $table )
 					->set( [ $fromNamespaceField => $newLinkTarget->getNamespace() ] )
 					->where( $dbw->factorConds( $updateBatch ) )
 					->caller( __METHOD__ )
 					->execute();
-				if ( count( $updateBatches ) > 1 ) {
-					$this->waitForReplication();
-				}
+				$this->commitTransactionRound( __METHOD__ );
 			}
 		}
 
@@ -695,13 +761,13 @@ class NamespaceDupes extends Maintenance {
 	 * recentchanges review, etc.
 	 *
 	 * @param int $id The page_id
-	 * @param LinkTarget $linkTarget The new link target
+	 * @param PageIdentity $page
 	 * @param string &$logStatus This is set to the log status message on failure @phan-output-reference
 	 * @return bool
 	 */
-	private function canMerge( $id, LinkTarget $linkTarget, &$logStatus ) {
+	private function canMerge( $id, PageIdentity $page, &$logStatus ) {
 		$revisionLookup = $this->getServiceContainer()->getRevisionLookup();
-		$latestDest = $revisionLookup->getRevisionByTitle( $linkTarget, 0,
+		$latestDest = $revisionLookup->getRevisionByTitle( $page, 0,
 			IDBAccessObject::READ_LATEST );
 		$latestSource = $revisionLookup->getRevisionByPageId( $id, 0,
 			IDBAccessObject::READ_LATEST );
@@ -721,7 +787,6 @@ class NamespaceDupes extends Maintenance {
 	 * @return bool
 	 */
 	private function mergePage( $row, Title $newTitle ) {
-		$dbw = $this->getPrimaryDB();
 		$updateRowsPerQuery = $this->getConfig()->get( MainConfigNames::UpdateRowsPerQuery );
 
 		$id = $row->page_id;
@@ -733,9 +798,10 @@ class NamespaceDupes extends Maintenance {
 		$sourceTitle->resetArticleID( $id );
 		$wikiPage = $this->getServiceContainer()->getWikiPageFactory()->newFromTitle( $sourceTitle );
 		$wikiPage->loadPageData( IDBAccessObject::READ_LATEST );
-
 		$destId = $newTitle->getArticleID();
-		$this->beginTransaction( $dbw, __METHOD__ );
+
+		$dbw = $this->getPrimaryDB();
+		$this->beginTransactionRound( __METHOD__ );
 		$revIds = $dbw->newSelectQueryBuilder()
 			->select( 'rev_id' )
 			->from( 'revision' )
@@ -751,17 +817,18 @@ class NamespaceDupes extends Maintenance {
 				->caller( __METHOD__ )
 				->execute();
 			if ( count( $updateBatches ) > 1 ) {
-				$this->waitForReplication();
+				$this->commitTransactionRound( __METHOD__ );
+				$this->beginTransactionRound( __METHOD__ );
 			}
 		}
 
-		$dbw->newDeleteQueryBuilder()
+		$delete = $dbw->newDeleteQueryBuilder()
 			->deleteFrom( 'page' )
 			->where( [ 'page_id' => $id ] )
-			->caller( __METHOD__ )
-			->execute();
-
-		$this->commitTransaction( $dbw, __METHOD__ );
+			->caller( __METHOD__ );
+		$delete->execute();
+		$this->getServiceContainer()->getLinkWriteDuplicator()->duplicate( $delete );
+		$this->commitTransactionRound( __METHOD__ );
 
 		/* Call LinksDeletionUpdate to delete outgoing links from the old title,
 		 * and update category counts.

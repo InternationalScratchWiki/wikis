@@ -2,28 +2,16 @@
 /**
  * Media-handling base classes and generic functionality.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
 
+namespace MediaWiki\Media;
+
+use MediaWiki\FileRepo\File\File;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
-use Wikimedia\AtEase\AtEase;
 
 /**
  * Media handler abstract base class for images
@@ -46,7 +34,7 @@ abstract class ImageHandler extends MediaHandler {
 	/**
 	 * @inheritDoc
 	 * @stable to override
-	 * @return string[]
+	 * @return array<string,string>
 	 */
 	public function getParamMap() {
 		return [ 'img_width' => 'width' ];
@@ -57,7 +45,7 @@ abstract class ImageHandler extends MediaHandler {
 	 * @stable to override
 	 */
 	public function validateParam( $name, $value ) {
-		return in_array( $name, [ 'width', 'height' ] ) && $value > 0;
+		return in_array( $name, [ 'width', 'height' ] ) && (int)$value > 0;
 	}
 
 	/**
@@ -139,7 +127,6 @@ abstract class ImageHandler extends MediaHandler {
 
 		if ( !isset( $params['physicalWidth'] ) ) {
 			# Passed all validations, so set the physicalWidth
-			// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive, checked above
 			$params['physicalWidth'] = $params['width'];
 		}
 
@@ -165,7 +152,7 @@ abstract class ImageHandler extends MediaHandler {
 
 	/**
 	 * Adjust the thumbnail size to fit the width steps defined in config via
-	 * $wgThumbnailSteps, according to whether $wgThumbnailStepsRatio is set.
+	 * $wgThumbnailSteps.
 	 *
 	 * This logic is duplicated client-side in mw.util.adjustThumbWidthForSteps.
 	 *
@@ -177,23 +164,9 @@ abstract class ImageHandler extends MediaHandler {
 	): int {
 		$mainConfig = MediaWikiServices::getInstance()->getMainConfig();
 		$thumbnailSteps = $mainConfig->get( MainConfigNames::ThumbnailSteps );
-		$thumbnailStepsRatio = $mainConfig->get( MainConfigNames::ThumbnailStepsRatio );
 
-		if ( !$thumbnailSteps || !$thumbnailStepsRatio ) {
+		if ( !$thumbnailSteps ) {
 			return $requestWidth;
-		}
-
-		if ( $thumbnailStepsRatio < 1 ) {
-			// If thumbnail ratio is below 100%, build a random number
-			// out of the file name and decide whether to apply adjustments
-			// based on that. This way, we get a good uniformity while not going
-			// back and forth between old and new in different requests.
-			// Also this way, ramping up (e.g. from 0.1 to 0.2) would also
-			// cover the previous values too which would reduce the scale of changes.
-			$hash = hexdec( substr( md5( $image->getName() ), 0, 8 ) ) & 0x7fffffff;
-			if ( ( $hash % 1000 ) > ( $thumbnailStepsRatio * 1000 ) ) {
-				return $requestWidth;
-			}
 		}
 
 		$prevStep = $thumbnailSteps[0];
@@ -277,16 +250,16 @@ abstract class ImageHandler extends MediaHandler {
 		if ( $image->mustRender() || $params['width'] < $image->getWidth() ) {
 			return new ThumbnailImage( $image, $url, false, $params );
 		}
+		return false;
 	}
 
+	/** @inheritDoc */
 	public function getImageSize( $image, $path ) {
-		AtEase::suppressWarnings();
-		$gis = getimagesize( $path );
-		AtEase::restoreWarnings();
-
-		return $gis;
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		return @getimagesize( $path );
 	}
 
+	/** @inheritDoc */
 	public function getSizeAndMetadata( $state, $path ) {
 		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
 		$gis = @getimagesize( $path );
@@ -325,10 +298,12 @@ abstract class ImageHandler extends MediaHandler {
 	 * @return string
 	 */
 	public function getShortDesc( $file ) {
-		global $wgLang;
-		$nbytes = htmlspecialchars( $wgLang->formatSize( $file->getSize() ) );
+		$lang = $this->getLanguage();
+		$nbytes = htmlspecialchars( $lang->formatSize( $file->getSize() ), ENT_QUOTES );
 		$widthheight = wfMessage( 'widthheight' )
-			->numParams( $file->getWidth(), $file->getHeight() )->escaped();
+			->numParams( $file->getWidth(), $file->getHeight() )
+			->inLanguage( $lang )
+			->escaped();
 
 		return "$widthheight ($nbytes)";
 	}
@@ -342,13 +317,19 @@ abstract class ImageHandler extends MediaHandler {
 	public function getLongDesc( $file ) {
 		$pages = $file->pageCount();
 		if ( $pages === false || $pages <= 1 ) {
-			$msg = wfMessage( 'file-info-size' )->numParams( $file->getWidth(),
-				$file->getHeight() )->sizeParams( $file->getSize() )->params(
-					'<span class="mime-type">' . $file->getMimeType() . '</span>' )->parse();
+			$msg = wfMessage( 'file-info-size' )
+				->numParams( $file->getWidth(), $file->getHeight() )
+				->sizeParams( $file->getSize() )
+				->params( '<span class="mime-type">' . $file->getMimeType() . '</span>' )
+				->inLanguage( $this->getLanguage() )
+				->parse();
 		} else {
-			$msg = wfMessage( 'file-info-size-pages' )->numParams( $file->getWidth(),
-				$file->getHeight() )->sizeParams( $file->getSize() )->params(
-					'<span class="mime-type">' . $file->getMimeType() . '</span>' )->numParams( $pages )->parse();
+			$msg = wfMessage( 'file-info-size-pages' )
+				->numParams( $file->getWidth(), $file->getHeight() )
+				->sizeParams( $file->getSize() )
+				->params( '<span class="mime-type">' . $file->getMimeType() . '</span>' )->numParams( $pages )
+				->inLanguage( $this->getLanguage() )
+				->parse();
 		}
 
 		return $msg;
@@ -362,12 +343,14 @@ abstract class ImageHandler extends MediaHandler {
 	 */
 	public function getDimensionsString( $file ) {
 		$pages = $file->pageCount();
+		$lang = $this->getLanguage();
 		if ( $pages > 1 ) {
 			return wfMessage( 'widthheightpage' )
-				->numParams( $file->getWidth(), $file->getHeight(), $pages )->text();
+				->numParams( $file->getWidth(), $file->getHeight(), $pages )
+				->inLanguage( $lang )->text();
 		}
 		return wfMessage( 'widthheight' )
-			->numParams( $file->getWidth(), $file->getHeight() )->text();
+			->numParams( $file->getWidth(), $file->getHeight() )->inLanguage( $lang )->text();
 	}
 
 	/**
@@ -385,3 +368,6 @@ abstract class ImageHandler extends MediaHandler {
 		return $params;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ImageHandler::class, 'ImageHandler' );

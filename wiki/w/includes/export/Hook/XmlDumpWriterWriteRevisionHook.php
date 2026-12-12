@@ -1,10 +1,10 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Export\Hook;
 
+use MediaWiki\Export\XmlDumpWriter;
 use MediaWiki\Revision\RevisionRecord;
 use stdClass;
-use XmlDumpWriter;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -28,3 +28,6 @@ interface XmlDumpWriterWriteRevisionHook {
 	 */
 	public function onXmlDumpWriterWriteRevision( $obj, &$out, $row, $text, $rev );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( XmlDumpWriterWriteRevisionHook::class, 'MediaWiki\\Hook\\XmlDumpWriterWriteRevisionHook' );

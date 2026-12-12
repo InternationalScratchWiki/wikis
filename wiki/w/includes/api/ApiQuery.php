@@ -2,37 +2,25 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use DumpStringOutput;
+use MediaWiki\Export\DumpStringOutput;
+use MediaWiki\Export\WikiExporter;
 use MediaWiki\Export\WikiExporterFactory;
+use MediaWiki\Export\XmlDumpWriter;
+use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleFactory;
 use MediaWiki\Title\TitleFormatter;
-use WikiExporter;
 use Wikimedia\ObjectFactory\ObjectFactory;
 use Wikimedia\ParamValidator\ParamValidator;
-use XmlDumpWriter;
+use Wikimedia\ScopedCallback;
 
 /**
  * This is the main query class. It behaves similar to ApiMain: based on the
@@ -75,6 +63,7 @@ class ApiQuery extends ApiBase {
 				'ParserFactory',
 				'SlotRoleRegistry',
 				'ChangeTagDefStore',
+				'ChangeTagsStore',
 				'LinkBatchFactory',
 				'ContentRenderer',
 				'ContentTransformer',
@@ -104,6 +93,9 @@ class ApiQuery extends ApiBase {
 		],
 		'images' => [
 			'class' => ApiQueryImages::class,
+			'services' => [
+				'LinksMigration',
+			]
 		],
 		'imageinfo' => [
 			'class' => ApiQueryImageInfo::class,
@@ -132,6 +124,7 @@ class ApiQuery extends ApiBase {
 				'PreloadedContentBuilder',
 				'RevisionLookup',
 				'UrlUtils',
+				'LinkRenderer',
 			],
 		],
 		'links' => [
@@ -184,6 +177,7 @@ class ApiQuery extends ApiBase {
 				'ParserFactory',
 				'SlotRoleRegistry',
 				'ChangeTagDefStore',
+				'ChangeTagsStore',
 				'ActorMigration',
 				'ContentRenderer',
 				'ContentTransformer',
@@ -234,6 +228,7 @@ class ApiQuery extends ApiBase {
 				'ParserFactory',
 				'SlotRoleRegistry',
 				'ChangeTagDefStore',
+				'ChangeTagsStore',
 				'NamespaceInfo',
 				'ContentRenderer',
 				'ContentTransformer',
@@ -293,6 +288,7 @@ class ApiQuery extends ApiBase {
 				'SlotRoleRegistry',
 				'ActorMigration',
 				'NamespaceInfo',
+				'ChangeTagsStore',
 				'ContentRenderer',
 				'ContentTransformer',
 				'CommentFormatter',
@@ -320,6 +316,8 @@ class ApiQuery extends ApiBase {
 				'GroupPermissionsLookup',
 				'ContentLanguage',
 				'TempUserConfig',
+				'RecentChangeLookup',
+				'TempUserDetailsLookup',
 			]
 		],
 		'backlinks' => [
@@ -336,6 +334,7 @@ class ApiQuery extends ApiBase {
 				'BlockRestrictionStore',
 				'CommentStore',
 				'HideUserUtils',
+				'CommentFormatter',
 			],
 		],
 		'categorymembers' => [
@@ -344,6 +343,9 @@ class ApiQuery extends ApiBase {
 				'CollationFactory',
 			]
 		],
+		'codexicons' => [
+			'class' => ApiQueryCodexIcons::class,
+		],
 		'deletedrevs' => [
 			'class' => ApiQueryDeletedrevs::class,
 			'services' => [
@@ -351,6 +353,7 @@ class ApiQuery extends ApiBase {
 				'RowCommentFormatter',
 				'RevisionStore',
 				'ChangeTagDefStore',
+				'ChangeTagsStore',
 				'LinkBatchFactory',
 			],
 		],
@@ -391,6 +394,7 @@ class ApiQuery extends ApiBase {
 				'CommentStore',
 				'RowCommentFormatter',
 				'ChangeTagDefStore',
+				'ChangeTagsStore',
 				'UserNameUtils',
 				'LogFormatterFactory',
 			],
@@ -423,18 +427,20 @@ class ApiQuery extends ApiBase {
 		],
 		'random' => [
 			'class' => ApiQueryRandom::class,
+			'services' => [
+				'ContentHandlerFactory'
+			]
 		],
 		'recentchanges' => [
 			'class' => ApiQueryRecentChanges::class,
 			'services' => [
 				'CommentStore',
 				'RowCommentFormatter',
-				'ChangeTagDefStore',
-				'SlotRoleStore',
 				'SlotRoleRegistry',
 				'UserNameUtils',
-				'TempUserConfig',
 				'LogFormatterFactory',
+				'ChangesListQueryFactory',
+				'RecentChangeLookup',
 			],
 		],
 		'search' => [
@@ -449,6 +455,13 @@ class ApiQuery extends ApiBase {
 			'class' => ApiQueryTags::class,
 			'services' => [
 				'ChangeTagsStore',
+				'ChangeTagsFormatter',
+			]
+		],
+		'trackingcategories' => [
+			'class' => ApiQueryTrackingCategories::class,
+			'services' => [
+				'TrackingCategories',
 			]
 		],
 		'usercontribs' => [
@@ -459,6 +472,7 @@ class ApiQuery extends ApiBase {
 				'UserNameUtils',
 				'RevisionStore',
 				'ChangeTagDefStore',
+				'ChangeTagsStore',
 				'ActorMigration',
 				'CommentFormatter',
 			],
@@ -471,19 +485,21 @@ class ApiQuery extends ApiBase {
 				'UserGroupManager',
 				'GenderCache',
 				'AuthManager',
+				'TempUserConfig',
+				'TempUserDetailsLookup',
 			],
 		],
 		'watchlist' => [
 			'class' => ApiQueryWatchlist::class,
 			'services' => [
 				'CommentStore',
-				'WatchedItemQueryService',
-				'ContentLanguage',
-				'NamespaceInfo',
-				'GenderCache',
-				'CommentFormatter',
+				'ChangesListQueryFactory',
+				'RowCommentFormatter',
 				'TempUserConfig',
 				'LogFormatterFactory',
+				'RecentChangeLookup',
+				'TitleFormatter',
+				'WatchlistLabelStore',
 			],
 		],
 		'watchlistraw' => [
@@ -522,6 +538,7 @@ class ApiQuery extends ApiBase {
 			'services' => [
 				'UserOptionsLookup',
 				'UserGroupManager',
+				'HookContainer',
 				'LanguageConverterFactory',
 				'LanguageFactory',
 				'LanguageNameUtils',
@@ -535,7 +552,10 @@ class ApiQuery extends ApiBase {
 				'DBLoadBalancer',
 				'ReadOnlyMode',
 				'UrlUtils',
-				'TempUserConfig'
+				'TempUserConfig',
+				'GroupPermissionsLookup',
+				'SBOMGenerator',
+				'UserIdentityUtils',
 			]
 		],
 		'userinfo' => [
@@ -546,6 +566,7 @@ class ApiQuery extends ApiBase {
 				'UserEditTracker',
 				'UserOptionsLookup',
 				'UserGroupManager',
+				'WatchlistLabelStore',
 			]
 		],
 		'filerepoinfo' => [
@@ -575,20 +596,16 @@ class ApiQuery extends ApiBase {
 
 	/** @var array */
 	private $mParams;
-	/** @var ApiModuleManager */
-	private $mModuleMgr;
 
-	private WikiExporterFactory $wikiExporterFactory;
-	private TitleFormatter $titleFormatter;
-	private TitleFactory $titleFactory;
+	private ApiModuleManager $mModuleMgr;
 
 	public function __construct(
 		ApiMain $main,
 		string $action,
 		ObjectFactory $objectFactory,
-		WikiExporterFactory $wikiExporterFactory,
-		TitleFormatter $titleFormatter,
-		TitleFactory $titleFactory
+		private readonly WikiExporterFactory $wikiExporterFactory,
+		private readonly TitleFormatter $titleFormatter,
+		private readonly TitleFactory $titleFactory,
 	) {
 		parent::__construct( $main, $action );
 
@@ -610,9 +627,6 @@ class ApiQuery extends ApiBase {
 
 		// Create PageSet that will process titles/pageids/revids/generator
 		$this->mPageSet = new ApiPageSet( $this );
-		$this->wikiExporterFactory = $wikiExporterFactory;
-		$this->titleFormatter = $titleFormatter;
-		$this->titleFactory = $titleFactory;
 	}
 
 	/**
@@ -673,6 +687,12 @@ class ApiQuery extends ApiBase {
 		$modules = $continuationManager->getRunModules();
 		'@phan-var ApiQueryBase[] $modules';
 
+		// Allow extensions to stop execution for arbitrary reasons.
+		$message = 'hookaborted';
+		if ( !$this->getHookRunner()->onApiQueryCheckCanExecute( $modules, $this->getUser(), $message ) ) {
+			$this->dieWithError( $message );
+		}
+
 		$statsFactory = MediaWikiServices::getInstance()->getStatsFactory();
 
 		if ( !$continuationManager->isGeneratorDone() ) {
@@ -682,8 +702,7 @@ class ApiQuery extends ApiBase {
 				// Augment api-query.$module.executeTiming metric with timings for requestExtraData()
 				$timer = $statsFactory->getTiming( 'api_query_extraDataTiming_seconds' )
 					->setLabel( 'module', $module->getModuleName() )
-					->copyToStatsdAt( 'api-query.' . $module->getModuleName() . '.extraDataTiming' );
-				$timer->start();
+					->start();
 				$module->requestExtraData( $this->mPageSet );
 				$timer->stop();
 			}
@@ -702,13 +721,30 @@ class ApiQuery extends ApiBase {
 			// Break down of the api.query.executeTiming metric by query module.
 			$timer = $statsFactory->getTiming( 'api_query_executeTiming_seconds' )
 				->setLabel( 'module', $module->getModuleName() )
-				->copyToStatsdAt( 'api-query.' . $module->getModuleName() . '.executeTiming' );
-			$timer->start();
+				->start();
 
 			$params = $module->extractRequestParams();
 			$cacheMode = $this->mergeCacheMode(
 				$cacheMode, $module->getCacheMode( $params ) );
-			$module->execute();
+			$scope = LoggerFactory::getContext()->addScoped( [
+				'context.api_query_module_name' => $module->getModuleName(),
+			] );
+
+			// Wrap the execution in a try/catch to record metrics for success and errors
+			try {
+				$module->execute();
+				$module->recordUnifiedMetrics();
+			} catch ( \Throwable $e ) {
+				// Unified metrics for errors
+				$module->recordUnifiedMetrics(
+					[
+						'status' => 'error_' . $e->getCode(), // Failure codes
+					]
+				);
+				// Re-throw the exception so it's bubbled up
+				throw $e;
+			}
+			ScopedCallback::consume( $scope );
 
 			$timer->stop();
 
@@ -824,10 +860,11 @@ class ApiQuery extends ApiBase {
 
 		// Report any missing titles
 		foreach ( $pageSet->getMissingPages() as $fakeId => $page ) {
-			$vals = [];
-			$vals['ns'] = $page->getNamespace();
-			$vals['title'] = $this->titleFormatter->getPrefixedText( $page );
-			$vals['missing'] = true;
+			$vals = [
+				'ns' => $page->getNamespace(),
+				'title' => $this->titleFormatter->getPrefixedText( $page ),
+				'missing' => true,
+			];
 			$title = $this->titleFactory->newFromPageIdentity( $page );
 			if ( $title->isKnown() ) {
 				$vals['known'] = true;
@@ -848,10 +885,11 @@ class ApiQuery extends ApiBase {
 		// Report special pages
 		/** @var \MediaWiki\Page\PageReference $page */
 		foreach ( $pageSet->getSpecialPages() as $fakeId => $page ) {
-			$vals = [];
-			$vals['ns'] = $page->getNamespace();
-			$vals['title'] = $this->titleFormatter->getPrefixedText( $page );
-			$vals['special'] = true;
+			$vals = [
+				'ns' => $page->getNamespace(),
+				'title' => $this->titleFormatter->getPrefixedText( $page ),
+				'special' => true,
+			];
 			$title = $this->titleFactory->newFromPageReference( $page );
 			if ( !$title->isKnown() ) {
 				$vals['missing'] = true;
@@ -861,11 +899,11 @@ class ApiQuery extends ApiBase {
 
 		// Output general page information for found titles
 		foreach ( $pageSet->getGoodPages() as $pageid => $page ) {
-			$vals = [];
-			$vals['pageid'] = $pageid;
-			$vals['ns'] = $page->getNamespace();
-			$vals['title'] = $this->titleFormatter->getPrefixedText( $page );
-			$pages[$pageid] = $vals;
+			$pages[$pageid] = [
+				'pageid' => $pageid,
+				'ns' => $page->getNamespace(),
+				'title' => $this->titleFormatter->getPrefixedText( $page ),
+			];
 		}
 
 		if ( count( $pages ) ) {
@@ -934,6 +972,7 @@ class ApiQuery extends ApiBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams( $flags = 0 ) {
 		$result = [
 			'prop' => [
@@ -968,6 +1007,7 @@ class ApiQuery extends ApiBase {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	public function isReadMode() {
 		// We need to make an exception for certain meta modules that should be
 		// accessible even without the 'read' right. Restrict the exception as
@@ -998,6 +1038,7 @@ class ApiQuery extends ApiBase {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function isWriteMode() {
 		// Ask each module if it requires write mode. If any require write mode this returns true.
 		$modules = [];
@@ -1014,6 +1055,7 @@ class ApiQuery extends ApiBase {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		$title = Title::newMainPage()->getPrefixedText();
 		$mp = rawurlencode( $title );
@@ -1027,6 +1069,7 @@ class ApiQuery extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return [
 			'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Query',

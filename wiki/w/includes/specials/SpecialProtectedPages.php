@@ -1,26 +1,11 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use MediaWiki\Cache\LinkBatchFactory;
 use MediaWiki\CommentFormatter\RowCommentFormatter;
 use MediaWiki\CommentStore\CommentStore;
 use MediaWiki\HTMLForm\Field\HTMLMultiSelectField;
@@ -28,9 +13,11 @@ use MediaWiki\HTMLForm\Field\HTMLSelectNamespace;
 use MediaWiki\HTMLForm\Field\HTMLSizeFilterField;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\MainConfigNames;
-use MediaWiki\Pager\ProtectedPagesPager;
+use MediaWiki\Page\LinkBatchFactory;
+use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Permissions\RestrictionStore;
 use MediaWiki\SpecialPage\SpecialPage;
+use MediaWiki\Specials\Pager\ProtectedPagesPager;
 use Wikimedia\Rdbms\IConnectionProvider;
 
 /**
@@ -39,34 +26,17 @@ use Wikimedia\Rdbms\IConnectionProvider;
  * @ingroup SpecialPage
  */
 class SpecialProtectedPages extends SpecialPage {
-	private LinkBatchFactory $linkBatchFactory;
-	private IConnectionProvider $dbProvider;
-	private CommentStore $commentStore;
-	private RowCommentFormatter $rowCommentFormatter;
-	private RestrictionStore $restrictionStore;
-
-	/**
-	 * @param LinkBatchFactory $linkBatchFactory
-	 * @param IConnectionProvider $dbProvider
-	 * @param CommentStore $commentStore
-	 * @param RowCommentFormatter $rowCommentFormatter
-	 * @param RestrictionStore $restrictionStore
-	 */
 	public function __construct(
-		LinkBatchFactory $linkBatchFactory,
-		IConnectionProvider $dbProvider,
-		CommentStore $commentStore,
-		RowCommentFormatter $rowCommentFormatter,
-		RestrictionStore $restrictionStore
+		private readonly LinkBatchFactory $linkBatchFactory,
+		private readonly IConnectionProvider $dbProvider,
+		private readonly CommentStore $commentStore,
+		private readonly RowCommentFormatter $rowCommentFormatter,
+		private readonly RestrictionStore $restrictionStore,
 	) {
 		parent::__construct( 'Protectedpages' );
-		$this->linkBatchFactory = $linkBatchFactory;
-		$this->dbProvider = $dbProvider;
-		$this->commentStore = $commentStore;
-		$this->rowCommentFormatter = $rowCommentFormatter;
-		$this->restrictionStore = $restrictionStore;
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$this->setHeaders();
 		$this->outputHeader();
@@ -110,7 +80,10 @@ class SpecialProtectedPages extends SpecialPage {
 
 		if ( $pager->getNumRows() ) {
 			$this->getOutput()->addModuleStyles( 'mediawiki.interface.helpers.styles' );
-			$this->getOutput()->addParserOutputContent( $pager->getFullOutput() );
+			$this->getOutput()->addParserOutputContent(
+				$pager->getFullOutput(),
+				ParserOptions::newFromContext( $this->getContext() )
+			);
 		} else {
 			$this->getOutput()->addWikiMsg( 'protectedpagesempty' );
 		}
@@ -214,13 +187,16 @@ class SpecialProtectedPages extends SpecialPage {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'maintenance';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialProtectedPages::class, 'SpecialProtectedpages' );
+// @codeCoverageIgnoreEnd

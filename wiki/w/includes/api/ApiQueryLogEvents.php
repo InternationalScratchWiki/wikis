@@ -2,35 +2,20 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use DatabaseLogEntry;
-use LogEventsList;
-use LogFormatterFactory;
-use LogPage;
-use MediaWiki\CommentFormatter\CommentFormatter;
+use MediaWiki\ChangeTags\ChangeTagsStore;
 use MediaWiki\CommentFormatter\RowCommentFormatter;
 use MediaWiki\CommentStore\CommentStore;
+use MediaWiki\Logging\DatabaseLogEntry;
+use MediaWiki\Logging\LogEventsList;
+use MediaWiki\Logging\LogFormatterFactory;
+use MediaWiki\Logging\LogPage;
 use MediaWiki\MainConfigNames;
-use MediaWiki\MediaWikiServices;
 use MediaWiki\ParamValidator\TypeDef\NamespaceDef;
 use MediaWiki\ParamValidator\TypeDef\UserDef;
 use MediaWiki\Storage\NameTableAccessException;
@@ -41,6 +26,7 @@ use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
 use Wikimedia\Rdbms\IExpression;
 use Wikimedia\Rdbms\LikeValue;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Query action to List the log events, with optional filtering by various parameters.
@@ -49,30 +35,20 @@ use Wikimedia\Rdbms\LikeValue;
  */
 class ApiQueryLogEvents extends ApiQueryBase {
 
-	private CommentStore $commentStore;
-	private CommentFormatter $commentFormatter;
-	private NameTableStore $changeTagDefStore;
-	private UserNameUtils $userNameUtils;
-	private LogFormatterFactory $logFormatterFactory;
-
 	/** @var string[]|null */
 	private $formattedComments;
 
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
-		CommentStore $commentStore,
-		RowCommentFormatter $commentFormatter,
-		NameTableStore $changeTagDefStore,
-		UserNameUtils $userNameUtils,
-		LogFormatterFactory $logFormatterFactory
+		private readonly CommentStore $commentStore,
+		private readonly RowCommentFormatter $commentFormatter,
+		private readonly NameTableStore $changeTagDefStore,
+		private readonly ChangeTagsStore $changeTagsStore,
+		private readonly UserNameUtils $userNameUtils,
+		private readonly LogFormatterFactory $logFormatterFactory,
 	) {
 		parent::__construct( $query, $moduleName, 'le' );
-		$this->commentStore = $commentStore;
-		$this->commentFormatter = $commentFormatter;
-		$this->changeTagDefStore = $changeTagDefStore;
-		$this->userNameUtils = $userNameUtils;
-		$this->logFormatterFactory = $logFormatterFactory;
 	}
 
 	private bool $fld_ids = false;
@@ -119,6 +95,10 @@ class ApiQueryLogEvents extends ApiQueryBase {
 			'log_deleted',
 		] );
 
+		if ( $params['ids'] ) {
+			$this->addWhereIDsFld( 'logging', 'log_id', $params['ids'] );
+		}
+
 		$user = $params['user'];
 		if ( $this->fld_user || $this->fld_userid || $user !== null ) {
 			$this->addTables( 'actor' );
@@ -159,18 +139,21 @@ class ApiQueryLogEvents extends ApiQueryBase {
 
 		if ( $this->fld_tags ) {
 			$this->addFields( [
-				'ts_tags' => MediaWikiServices::getInstance()->getChangeTagsStore()
-					->makeTagSummarySubquery( 'logging' )
+				'ts_tags' => $this->changeTagsStore->makeTagSummarySubquery( 'logging', $this->getAuthority() )
 			] );
 		}
 
 		if ( $params['tag'] !== null ) {
+			if ( !$this->changeTagsStore->canViewTag( $params['tag'], $this->getAuthority() ) ) {
+				$this->addWhere( '1=0' );
+			}
+
 			$this->addTables( 'change_tag' );
 			$this->addJoinConds( [ 'change_tag' => [ 'JOIN',
 				[ 'log_id=ct_log_id' ] ] ] );
 			try {
 				$this->addWhereFld( 'ct_tag_id', $this->changeTagDefStore->getId( $params['tag'] ) );
-			} catch ( NameTableAccessException $exception ) {
+			} catch ( NameTableAccessException ) {
 				// Return nothing.
 				$this->addWhere( '1=0' );
 			}
@@ -197,9 +180,9 @@ class ApiQueryLogEvents extends ApiQueryBase {
 				);
 			}
 
-			// @phan-suppress-next-line PhanTypeMismatchArgumentNullable,PhanPossiblyUndeclaredVariable T240141
+			// @phan-suppress-next-line PhanPossiblyUndeclaredVariable
 			$this->addWhereFld( 'log_type', $type );
-			// @phan-suppress-next-line PhanTypeMismatchArgumentNullable,PhanPossiblyUndeclaredVariable T240141
+			// @phan-suppress-next-line PhanPossiblyUndeclaredVariable
 			$this->addWhereFld( 'log_action', $action );
 		} elseif ( $params['type'] !== null ) {
 			$this->addWhereFld( 'log_type', $params['type'] );
@@ -326,11 +309,10 @@ class ApiQueryLogEvents extends ApiQueryBase {
 		$result->addIndexedTagName( [ 'query', $this->getModuleName() ], 'item' );
 	}
 
-	private function extractRowInfo( $row ) {
+	private function extractRowInfo( \stdClass $row ): array {
 		$logEntry = DatabaseLogEntry::newFromRow( $row );
-		$vals = [
-			ApiResult::META_TYPE => 'assoc',
-		];
+		$vals = [];
+		ApiResult::setArrayType( $vals, 'assoc' );
 		$anyHidden = false;
 
 		if ( $this->fld_ids ) {
@@ -349,7 +331,7 @@ class ApiQueryLogEvents extends ApiQueryBase {
 			}
 			if ( LogEventsList::userCan( $row, LogPage::DELETED_ACTION, $authority ) ) {
 				if ( $this->fld_title ) {
-					// @phan-suppress-next-next-line PhanTypeMismatchArgumentNullable,PhanPossiblyUndeclaredVariable
+					// @phan-suppress-next-next-line PhanPossiblyUndeclaredVariable
 					// title is set when used
 					ApiQueryBase::addTitleInfo( $vals, $title );
 				}
@@ -395,7 +377,7 @@ class ApiQueryLogEvents extends ApiQueryBase {
 			}
 		}
 		if ( $this->fld_timestamp ) {
-			$vals['timestamp'] = wfTimestamp( TS_ISO_8601, $row->log_timestamp );
+			$vals['timestamp'] = wfTimestamp( TS::ISO_8601, $row->log_timestamp );
 		}
 
 		if ( $this->fld_comment || $this->fld_parsedcomment ) {
@@ -443,22 +425,15 @@ class ApiQueryLogEvents extends ApiQueryBase {
 		) );
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		if ( $this->userCanSeeRevDel() ) {
 			return 'private';
 		}
-		if ( $params['prop'] !== null && in_array( 'parsedcomment', $params['prop'] ) ) {
-			// MediaWiki\CommentFormatter\CommentFormatter::formatItems() calls wfMessage() among other things
-			return 'anon-public-user-private';
-		} elseif ( LogEventsList::getExcludeClause( $this->getDB(), 'user', $this->getAuthority() )
-			=== LogEventsList::getExcludeClause( $this->getDB(), 'public' )
-		) { // Output can only contain public data.
-			return 'public';
-		} else {
-			return 'anon-public-user-private';
-		}
+		return 'anon-public-user-private';
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams( $flags = 0 ) {
 		$config = $this->getConfig();
 		if ( $flags & ApiBase::GET_VALUES_FOR_HELP ) {
@@ -510,6 +485,10 @@ class ApiQueryLogEvents extends ApiQueryBase {
 					'older' => 'api-help-paramvalue-direction-older',
 				],
 			],
+			'ids' => [
+				ParamValidator::PARAM_TYPE => 'integer',
+				ParamValidator::PARAM_ISMULTI => true
+			],
 			'user' => [
 				ParamValidator::PARAM_TYPE => 'user',
 				UserDef::PARAM_ALLOWED_USER_TYPES => [ 'name', 'ip', 'temp', 'id', 'interwiki' ],
@@ -540,6 +519,7 @@ class ApiQueryLogEvents extends ApiQueryBase {
 		return $ret;
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&list=logevents'
@@ -547,6 +527,7 @@ class ApiQueryLogEvents extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Logevents';
 	}

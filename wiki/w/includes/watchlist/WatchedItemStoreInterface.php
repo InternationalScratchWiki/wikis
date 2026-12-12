@@ -1,28 +1,13 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Watchlist
  */
 
 namespace MediaWiki\Watchlist;
 
-use MediaWiki\Linker\LinkTarget;
-use MediaWiki\Page\PageIdentity;
+use MediaWiki\Page\PageReference;
 use MediaWiki\User\UserIdentity;
 
 /**
@@ -56,28 +41,28 @@ interface WatchedItemStoreInterface {
 	/**
 	 * @since 1.31
 	 *
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 *
 	 * @return int
 	 */
-	public function countWatchers( $target );
+	public function countWatchers( PageReference $target );
 
 	/**
 	 * Number of page watchers who also visited a "recent" edit
 	 *
 	 * @since 1.31
 	 *
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 * @param mixed $threshold timestamp accepted by wfTimestamp
 	 *
 	 * @return int
 	 */
-	public function countVisitingWatchers( $target, $threshold );
+	public function countVisitingWatchers( PageReference $target, $threshold );
 
 	/**
 	 * @since 1.31
 	 *
-	 * @param LinkTarget[]|PageIdentity[] $targets deprecated passing LinkTarget[] since 1.36
+	 * @param PageReference[] $targets
 	 * @param array $options Allowed keys:
 	 *        'minimumWatchers' => int
 	 *
@@ -92,21 +77,18 @@ interface WatchedItemStoreInterface {
 	 *
 	 * @since 1.31
 	 *
-	 * @param array $targetsWithVisitThresholds array of pairs (LinkTarget|PageIdentity $target,
-	 *     mixed $threshold),
-	 *        $threshold is:
-	 *        - a timestamp of the recent edit if $target exists (format accepted by wfTimestamp)
-	 *        - null if $target doesn't exist
-	 *      deprecated passing LinkTarget since 1.36
+	 * @param array $targetsWithVisitThresholds array of pairs `(PageReference $target, mixed
+	 *   $threshold)`, where `$threshold` is:
+	 *   - a timestamp of the recent edit if $target exists (format accepted by wfTimestamp)
+	 *   - null if $target doesn't exist
 	 * @param int|null $minimumWatchers
 	 *
-	 * @return array multi-dimensional like $return[$namespaceId][$titleString] = $watchers,
-	 *         where $watchers is an int:
-	 *         - if the page exists, number of users watching who have visited the page recently
-	 *         - if the page doesn't exist, number of users that have the page on their watchlist
-	 *         - 0 means there are no visiting watchers or their number is below the
-	 *     minimumWatchers
-	 *         option (if passed).
+	 * @return array multi-dimensional like `$return[$namespaceId][$titleString] = $watchers`,
+	 *   where $watchers is an int:
+	 *   - if the page exists, number of users watching who have visited the page recently
+	 *   - if the page doesn't exist, number of users that have the page on their watchlist
+	 *   - 0 means there are no visiting watchers or their number is below the `minimumWatchers`
+	 *     option (if passed).
 	 */
 	public function countVisitingWatchersMultiple(
 		array $targetsWithVisitThresholds,
@@ -119,11 +101,11 @@ interface WatchedItemStoreInterface {
 	 * @since 1.31
 	 *
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 *
 	 * @return WatchedItem|false
 	 */
-	public function getWatchedItem( UserIdentity $user, $target );
+	public function getWatchedItem( UserIdentity $user, PageReference $target );
 
 	/**
 	 * Loads an item from the db
@@ -131,11 +113,11 @@ interface WatchedItemStoreInterface {
 	 * @since 1.31
 	 *
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 *
 	 * @return WatchedItem|false
 	 */
-	public function loadWatchedItem( UserIdentity $user, $target );
+	public function loadWatchedItem( UserIdentity $user, PageReference $target );
 
 	/**
 	 * Loads a set of WatchedItems from the db.
@@ -143,23 +125,22 @@ interface WatchedItemStoreInterface {
 	 * @since 1.36
 	 *
 	 * @param UserIdentity $user
-	 * @param LinkTarget[]|PageIdentity[] $targets deprecated passing LinkTarget[] since 1.36
+	 * @param PageReference[] $targets
 	 *
-	 * @return WatchedItem[]|false
+	 * @return WatchedItem[]
 	 */
 	public function loadWatchedItemsBatch( UserIdentity $user, array $targets );
 
 	/**
 	 * @since 1.31 Method Added
-	 * @since 1.35 Allows 'sortByExpiry' as a key in $options
 	 *
 	 * @param UserIdentity $user
 	 * @param array $options Allowed keys:
-	 *        'forWrite' => bool defaults to false
-	 *        'sort' => string optional sorting by namespace ID and title
-	 *                     one of the self::SORT_* constants
-	 *        'sortByExpiry' => bool optional sorts by expiration date, with the titles
-	 *                     that will expire soonest at the top.
+	 *  - 'forWrite': bool optional whether to use the primary database instead of a replica (defaults to false)
+	 *  - 'sort': string optional self::SORT_ASC or self:SORT_DESC (defaults to SORT_ASC)
+	 *  - 'offsetConds': optional array SQL conditions that the watched items must match
+	 *  - 'namespaces': array
+	 *  - 'limit': int max number of watched items to return
 	 *
 	 * @return WatchedItem[]
 	 */
@@ -171,11 +152,11 @@ interface WatchedItemStoreInterface {
 	 * @since 1.31
 	 *
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 *
 	 * @return bool
 	 */
-	public function isWatched( UserIdentity $user, $target );
+	public function isWatched( UserIdentity $user, PageReference $target );
 
 	/**
 	 * Whether the page is only being watched temporarily (has expiry).
@@ -184,22 +165,22 @@ interface WatchedItemStoreInterface {
 	 * @since 1.35
 	 *
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 *
 	 * @return bool
 	 */
-	public function isTempWatched( UserIdentity $user, $target ): bool;
+	public function isTempWatched( UserIdentity $user, PageReference $target ): bool;
 
 	/**
 	 * @since 1.31
 	 *
 	 * @param UserIdentity $user
-	 * @param LinkTarget[]|PageIdentity[] $targets deprecated passing LinkTarget[] since 1.36
+	 * @param PageReference[] $targets
 	 *
-	 * @return array multi-dimensional like $return[$namespaceId][$titleString] = $timestamp,
-	 *         where $timestamp is:
-	 *         - string|null value of wl_notificationtimestamp,
-	 *         - false if $target is not watched by $user.
+	 * @return array multi-dimensional like `$return[$namespaceId][$titleString] = $timestamp`,
+	 *   where $timestamp is:
+	 *   - string|null value of wl_notificationtimestamp,
+	 *   - false if $target is not watched by $user.
 	 */
 	public function getNotificationTimestampsBatch( UserIdentity $user, array $targets );
 
@@ -210,18 +191,18 @@ interface WatchedItemStoreInterface {
 	 * @since 1.35 Accepts $expiry parameter.
 	 *
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 * @param string|null $expiry Optional expiry timestamp in any format acceptable to wfTimestamp().
 	 *   null will not create an expiry, or leave it unchanged should one already exist.
 	 */
-	public function addWatch( UserIdentity $user, $target, ?string $expiry = null );
+	public function addWatch( UserIdentity $user, PageReference $target, ?string $expiry = null );
 
 	/**
 	 * @since 1.31 Method added.
 	 * @since 1.35 Accepts $expiry parameter.
 	 *
 	 * @param UserIdentity $user
-	 * @param LinkTarget[]|PageIdentity[] $targets deprecated passing LinkTarget[] since 1.36
+	 * @param PageReference[] $targets
 	 * @param string|null $expiry Optional expiry timestamp in any format acceptable to wfTimestamp(),
 	 *   null will not create expiries, or leave them unchanged should they already exist.
 	 *
@@ -230,25 +211,24 @@ interface WatchedItemStoreInterface {
 	public function addWatchBatchForUser( UserIdentity $user, array $targets, ?string $expiry = null );
 
 	/**
-	 * Removes an entry for the UserIdentity watching the target (LinkTarget or PageIdentity)
+	 * Removes an entry for the UserIdentity watching the target
 	 * Must be called separately for Subject & Talk namespaces
 	 *
 	 * @since 1.31
 	 *
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 *
 	 * @return bool success
 	 */
-	public function removeWatch( UserIdentity $user, $target );
+	public function removeWatch( UserIdentity $user, PageReference $target );
 
 	/**
 	 * @since 1.31
 	 *
 	 * @param UserIdentity $user The user to set the timestamps for
 	 * @param string|null $timestamp Set the update timestamp to this value
-	 * @param LinkTarget[]|PageIdentity[] $targets List of targets to update. Default to all targets.
-	 *        deprecated passing LinkTarget[] since 1.36
+	 * @param PageReference[] $targets List of targets to update. Default to all targets.
 	 *
 	 * @return bool success
 	 */
@@ -273,14 +253,13 @@ interface WatchedItemStoreInterface {
 	 *
 	 * @param UserIdentity $editor The editor that triggered the update. Their notification
 	 *  timestamp will not be updated(they have already seen it)
-	 * @param LinkTarget|PageIdentity $target The target to update timestamps for
-	 *        deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target The target to update timestamps for
 	 * @param string $timestamp Set the update (first unseen revision) timestamp to this value
 	 *
 	 * @return int[] Array of user IDs the timestamp has been updated for
 	 */
 	public function updateNotificationTimestamp(
-		UserIdentity $editor, $target, $timestamp );
+		UserIdentity $editor, PageReference $target, $timestamp );
 
 	/**
 	 * Reset the notification timestamp of this entry
@@ -288,7 +267,7 @@ interface WatchedItemStoreInterface {
 	 * @since 1.31
 	 *
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $title deprecated passing LinkTarget since 1.36
+	 * @param PageReference $title
 	 * @param string $force Whether to force the write query to be executed even if the
 	 *    page is not watched or the notification timestamp is already NULL.
 	 *    'force' in order to force
@@ -298,7 +277,7 @@ interface WatchedItemStoreInterface {
 	 * @return bool success Whether a job was enqueued
 	 */
 	public function resetNotificationTimestamp(
-		UserIdentity $user, $title, $force = '', $oldid = 0 );
+		UserIdentity $user, PageReference $title, $force = '', $oldid = 0 );
 
 	/**
 	 * @since 1.31
@@ -319,10 +298,10 @@ interface WatchedItemStoreInterface {
 	 *
 	 * @since 1.31
 	 *
-	 * @param LinkTarget|PageIdentity $oldTarget deprecated passing LinkTarget since 1.36
-	 * @param LinkTarget|PageIdentity $newTarget deprecated passing LinkTarget since 1.36
+	 * @param PageReference $oldTarget
+	 * @param PageReference $newTarget
 	 */
-	public function duplicateAllAssociatedEntries( $oldTarget, $newTarget );
+	public function duplicateAllAssociatedEntries( PageReference $oldTarget, PageReference $newTarget );
 
 	/**
 	 * Check if the given title already is watched by the user, and if so
@@ -333,10 +312,10 @@ interface WatchedItemStoreInterface {
 	 *
 	 * @since 1.31
 	 *
-	 * @param LinkTarget|PageIdentity $oldTarget deprecated passing LinkTarget since 1.36
-	 * @param LinkTarget|PageIdentity $newTarget deprecated passing LinkTarget since 1.36
+	 * @param PageReference $oldTarget
+	 * @param PageReference $newTarget
 	 */
-	public function duplicateEntry( $oldTarget, $newTarget );
+	public function duplicateEntry( PageReference $oldTarget, PageReference $newTarget );
 
 	/**
 	 * Synchronously clear the users watchlist.
@@ -381,14 +360,14 @@ interface WatchedItemStoreInterface {
 	 * @since 1.32
 	 *
 	 * @param UserIdentity $user
-	 * @param LinkTarget[]|PageIdentity[] $targets deprecated passing LinkTarget[] since 1.36
+	 * @param PageReference[] $targets
 	 *
-	 * @return bool success
+	 * @return bool Whether any watched items were removed
 	 */
 	public function removeWatchBatchForUser( UserIdentity $user, array $targets );
 
 	/**
-	 * Convert $timestamp to TS_MW or return null if the page was visited since then by $user
+	 * Convert $timestamp to TS::MW or return null if the page was visited since then by $user
 	 *
 	 * Use this only on single-user methods (having higher read-after-write expectations)
 	 * and not in places involving arbitrary batches of different users
@@ -397,11 +376,11 @@ interface WatchedItemStoreInterface {
 	 *
 	 * @param string|null $timestamp Value of wl_notificationtimestamp from the DB
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
-	 * @return string|null TS_MW timestamp of first unseen revision or null if there isn't one
+	 * @param PageReference $target
+	 * @return string|null TS::MW timestamp of first unseen revision or null if there isn't one
 	 */
 	public function getLatestNotificationTimestamp(
-		$timestamp, UserIdentity $user, $target );
+		$timestamp, UserIdentity $user, PageReference $target );
 
 	/**
 	 * Get the number of watchlist items that expire before the current time.
@@ -423,6 +402,28 @@ interface WatchedItemStoreInterface {
 	 * two extra queries, so is only done from the purgeExpiredWatchlistItems.php maintenance script.
 	 */
 	public function removeExpired( int $limit, bool $deleteOrphans = false ): void;
+
+	/**
+	 * Add a labels to a set of watchlist items. The same labels are applied to
+	 * each item. Ignore existing labels.
+	 *
+	 * @since 1.46
+	 * @param UserIdentity $user
+	 * @param PageReference[] $targets
+	 * @param (WatchlistLabel|int)[] $labels The label objects or IDs
+	 */
+	public function addLabels( UserIdentity $user, array $targets, array $labels ): void;
+
+	/**
+	 * Remove labels from a set of watchlist items. The same labels are removed
+	 * from each item. Ignore missing label members.
+	 *
+	 * @since 1.46
+	 * @param UserIdentity $user
+	 * @param PageReference[] $targets
+	 * @param (WatchlistLabel|int)[] $labels
+	 */
+	public function removeLabels( UserIdentity $user, array $targets, array $labels ): void;
 }
 /** @deprecated class alias since 1.43 */
 class_alias( WatchedItemStoreInterface::class, 'WatchedItemStoreInterface' );

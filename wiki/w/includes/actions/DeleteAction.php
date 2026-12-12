@@ -1,46 +1,50 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Actions
  */
 
+namespace MediaWiki\Actions;
+
+use Exception;
+use InvalidArgumentException;
 use MediaWiki\Cache\BacklinkCacheFactory;
 use MediaWiki\CommentStore\CommentStore;
 use MediaWiki\Context\IContextSource;
+use MediaWiki\EditPage\DataStashTrait;
+use MediaWiki\Exception\MWExceptionHandler;
+use MediaWiki\Exception\PermissionsError;
+use MediaWiki\Exception\ReadOnlyError;
+use MediaWiki\Exception\UserBlockedError;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\Linker\LinkRenderer;
+use MediaWiki\Logging\LogEventsList;
+use MediaWiki\Logging\LogPage;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
+use MediaWiki\Page\Article;
 use MediaWiki\Page\DeletePage;
 use MediaWiki\Page\DeletePageFactory;
+use MediaWiki\Permissions\PermissionManager;
+use MediaWiki\Permissions\PermissionStatus;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Session\CsrfTokenSet;
-use MediaWiki\Status\Status;
 use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\TitleFactory;
 use MediaWiki\Title\TitleFormatter;
 use MediaWiki\User\Options\UserOptionsLookup;
+use MediaWiki\User\User;
+use MediaWiki\Watchlist\WatchedItemStoreInterface;
 use MediaWiki\Watchlist\WatchlistManager;
+use Wikimedia\ParamValidator\TypeDef\ExpiryDef;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDBAccessObject;
 use Wikimedia\Rdbms\ReadOnlyMode;
 use Wikimedia\RequestTimeout\TimeoutException;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Handle page deletion
@@ -48,6 +52,7 @@ use Wikimedia\RequestTimeout\TimeoutException;
  * @ingroup Actions
  */
 class DeleteAction extends FormAction {
+	use DataStashTrait;
 
 	/**
 	 * Constants used to localize form fields
@@ -62,18 +67,24 @@ class DeleteAction extends FormAction {
 	protected const MSG_EDIT_REASONS = 'edit-reasons';
 	protected const MSG_EDIT_REASONS_SUPPRESS = 'edit-reasons-suppress';
 
-	protected WatchlistManager $watchlistManager;
-	protected LinkRenderer $linkRenderer;
-	private BacklinkCacheFactory $backlinkCacheFactory;
-	protected ReadOnlyMode $readOnlyMode;
-	protected UserOptionsLookup $userOptionsLookup;
-	private DeletePageFactory $deletePageFactory;
-	private int $deleteRevisionsLimit;
-	private NamespaceInfo $namespaceInfo;
-	private TitleFormatter $titleFormatter;
-	private TitleFactory $titleFactory;
+	protected readonly WatchlistManager $watchlistManager;
+	private readonly WatchedItemStoreInterface $watchedItemStore;
+	protected readonly LinkRenderer $linkRenderer;
+	private readonly BacklinkCacheFactory $backlinkCacheFactory;
+	protected readonly ReadOnlyMode $readOnlyMode;
+	protected readonly UserOptionsLookup $userOptionsLookup;
+	private readonly DeletePageFactory $deletePageFactory;
+	private readonly int $deleteRevisionsLimit;
+	private readonly NamespaceInfo $namespaceInfo;
+	private readonly TitleFormatter $titleFormatter;
+	private readonly TitleFactory $titleFactory;
+	private readonly IConnectionProvider $dbProvider;
 
-	private IConnectionProvider $dbProvider;
+	private bool $reauthInProgress = false;
+
+	private ?array $stashedData = null;
+
+	private ?string $reauthOperation = null;
 
 	/**
 	 * @inheritDoc
@@ -82,6 +93,7 @@ class DeleteAction extends FormAction {
 		parent::__construct( $article, $context );
 		$services = MediaWikiServices::getInstance();
 		$this->watchlistManager = $services->getWatchlistManager();
+		$this->watchedItemStore = $services->getWatchedItemStore();
 		$this->linkRenderer = $services->getLinkRenderer();
 		$this->backlinkCacheFactory = $services->getBacklinkCacheFactory();
 		$this->readOnlyMode = $services->getReadOnlyMode();
@@ -94,27 +106,83 @@ class DeleteAction extends FormAction {
 		$this->dbProvider = $services->getConnectionProvider();
 	}
 
+	/** @inheritDoc */
 	public function getName() {
 		return 'delete';
 	}
 
+	private function getStashKeyForTitle(): string {
+		return $this->getName() . ':' . $this->getTitle()->getPrefixedDBkey();
+	}
+
+	protected function handleRetrievedData( array $data ): void {
+		$this->stashedData = $data;
+	}
+
+	/**
+	 * Override the base implementation to run the up-front permission check at
+	 * RIGOR_FULL instead of the default RIGOR_SECURE to ensure a redirects= to the
+	 * reauth flow via DataStashTrait.
+	 */
+	protected function checkCanExecute( User $user ) {
+		$permissionManager = MediaWikiServices::getInstance()->getPermissionManager();
+		$right = $this->getRestriction();
+		if ( $right !== null ) {
+			$status = $permissionManager->getPermissionStatus(
+				$right, $user, $this->getTitle(), PermissionManager::RIGOR_FULL
+			);
+			if ( $status->hasMessagesExcept() ) {
+				throw new PermissionsError( $right, $status );
+			}
+			$this->reauthOperation = $status->getReauthOperation();
+		}
+
+		// Block and read-only checks are unchanged from the parent.
+		$checkReplica = !$this->getRequest()->wasPosted();
+		if (
+			$this->requiresUnblock() &&
+			$permissionManager->isBlockedFrom( $user, $this->getTitle(), $checkReplica )
+		) {
+			$block = $user->getBlock();
+			if ( $block ) {
+				throw new UserBlockedError(
+					$block,
+					$user,
+					$this->getLanguage(),
+					$this->getRequest()->getIP()
+				);
+			}
+			throw new PermissionsError( $this->getName(), [ 'badaccess-group0' ] );
+		}
+
+		$readOnlyMode = MediaWikiServices::getInstance()->getReadOnlyMode();
+		if ( $this->requiresWrite() && $readOnlyMode->isReadOnly() ) {
+			throw new ReadOnlyError();
+		}
+	}
+
+	/** @inheritDoc */
 	public function onSubmit( $data ) {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function onSuccess() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function usesOOUI() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	protected function getPageTitle() {
 		$title = $this->getTitle();
 		return $this->msg( 'delete-confirm' )->plaintextParams( $title->getPrefixedText() );
 	}
 
+	/** @inheritDoc */
 	public function getRestriction() {
 		return 'delete';
 	}
@@ -138,6 +206,15 @@ class DeleteAction extends FormAction {
 		// This will throw exceptions if there's a problem
 		$this->checkCanExecute( $this->getUser() );
 
+		$this->setStashKey( $this->getStashKeyForTitle() );
+		if ( $this->retrieveStashedData() ) {
+			$this->performDelete( $this->stashedData );
+			if ( !$this->reauthInProgress ) {
+				$this->destroyStashedData();
+			}
+			return;
+		}
+
 		$this->tempDelete();
 	}
 
@@ -145,7 +222,6 @@ class DeleteAction extends FormAction {
 		$article = $this->getArticle();
 		$title = $this->getTitle();
 		$context = $this->getContext();
-		$user = $context->getUser();
 		$request = $context->getRequest();
 		$outputPage = $context->getOutput();
 
@@ -157,9 +233,11 @@ class DeleteAction extends FormAction {
 			$outputPage->setPageTitleMsg(
 				$context->msg( 'cannotdelete-title' )->plaintextParams( $title->getPrefixedText() )
 			);
-			$outputPage->wrapWikiMsg( "<div class=\"error mw-error-cannotdelete\">\n$1\n</div>",
-				[ 'cannotdelete', wfEscapeWikiText( $title->getPrefixedText() ) ]
-			);
+			$outputPage->addHTML( Html::errorBox(
+				$context->msg( 'cannotdelete', wfEscapeWikiText( $title->getPrefixedText() ) )->parse(),
+				'',
+				'mw-error-cannotdelete'
+			) );
 			$this->showLogEntries();
 
 			return;
@@ -178,47 +256,96 @@ class DeleteAction extends FormAction {
 			return;
 		}
 
+		$this->performDelete( $request->getValues() );
+	}
+
+	/**
+	 * Perform the delete using either a fresh submit's request values or a
+	 * stashed set from the reauth return trip.
+	 *
+	 * @param array $values Form-field values (wpConfirmationRevId, wpSuppress,
+	 *   wpDeleteTalk, wpReason, wpDeleteReasonList, wpWatch, wpWatchlistExpiry).
+	 */
+	private function performDelete( array $values ): void {
+		$this->reauthInProgress = false;
+
+		$article = $this->getArticle();
+		$title = $this->getTitle();
+		$context = $this->getContext();
+		$outputPage = $context->getOutput();
+
+		# The page might have been deleted between the original submit and the
+		# reauth return trip; recheck under READ_LATEST.
+		$article->getPage()->loadPageData( IDBAccessObject::READ_LATEST );
+		if ( !$article->getPage()->exists() ) {
+			$outputPage->setPageTitleMsg(
+				$context->msg( 'cannotdelete-title' )->plaintextParams( $title->getPrefixedText() )
+			);
+			$outputPage->addHTML( Html::errorBox(
+				$context->msg( 'cannotdelete', wfEscapeWikiText( $title->getPrefixedText() ) )->parse(),
+				'',
+				'mw-error-cannotdelete'
+			) );
+			$this->showLogEntries();
+			return;
+		}
+
 		# Check to make sure the page has not been edited while the deletion was being confirmed
-		if ( $article->getRevIdFetched() !== $request->getIntOrNull( 'wpConfirmationRevId' ) ) {
+		$confirmationRevId = isset( $values['wpConfirmationRevId'] ) ? (int)$values['wpConfirmationRevId'] : null;
+		if ( $article->getRevIdFetched() !== $confirmationRevId ) {
 			$this->showEditedWarning();
 			$this->tempConfirmDelete();
 			return;
 		}
 
 		# Flag to hide all contents of the archived revisions
-		$suppress = $request->getCheck( 'wpSuppress' ) &&
+		$suppress = !empty( $values['wpSuppress'] ) &&
 			$context->getAuthority()->isAllowed( 'suppressrevision' );
 
-		$context = $this->getContext();
 		$deletePage = $this->deletePageFactory->newDeletePage(
 			$this->getWikiPage(),
 			$context->getAuthority()
 		);
-		$shouldDeleteTalk = $request->getCheck( 'wpDeleteTalk' ) &&
+		$shouldDeleteTalk = !empty( $values['wpDeleteTalk'] ) &&
 			$deletePage->canProbablyDeleteAssociatedTalk()->isGood();
 		$deletePage->setDeleteAssociatedTalk( $shouldDeleteTalk );
 		$status = $deletePage
 			->setSuppress( $suppress )
-			->deleteIfAllowed( $this->getDeleteReason() );
+			->deleteIfAllowed( $this->getDeleteReasonFromValues( $values ) );
 
-		if ( $status->isOK() ) {
+		if ( !$status->isOK() ) {
+			if ( $status instanceof PermissionStatus && $status->getReauthOperation() !== null ) {
+				$this->setStashKey( $this->getStashKeyForTitle() );
+				$queryParams = $this->stashDataOnPost();
+				$this->doReauthRedirect( $status, $queryParams, 'delete' );
+				$this->reauthInProgress = true;
+				return;
+			}
+			$outputPage->setPageTitleMsg(
+				$this->msg( 'cannotdelete-title' )->plaintextParams( $this->getTitle()->getPrefixedText() )
+			);
+
+			foreach ( $status->getMessages() as $msg ) {
+				$outputPage->addHTML( Html::errorBox(
+					$context->msg( $msg )->parse(),
+					'',
+					'mw-error-cannotdelete'
+				) );
+			}
+
+			$this->showLogEntries();
+		} else {
 			$outputPage->setPageTitleMsg( $this->msg( 'actioncomplete' ) );
 			$outputPage->setRobotPolicy( 'noindex,nofollow' );
 
 			if ( !$status->isGood() ) {
 				// If the page (and/or its talk) couldn't be found (e.g. because it was deleted in another request),
 				// let the user know.
-				$outputPage->addHTML(
-					Html::warningBox(
-						$outputPage->parseAsContent(
-							Status::wrap( $status )->getWikiText(
-								false,
-								false,
-								$context->getLanguage()
-							)
-						)
-					)
-				);
+				foreach ( $status->getMessages() as $msg ) {
+					$outputPage->addHTML(
+						Html::warningBox( $context->msg( $msg )->parse() )
+					);
+				}
 			}
 
 			$this->showSuccessMessages(
@@ -229,20 +356,19 @@ class DeleteAction extends FormAction {
 			if ( !$status->isGood() ) {
 				$this->showLogEntries();
 			}
+
+			$expiry = $values['wpWatchlistExpiry'] ?? '';
+			if ( $context->getConfig()->get( MainConfigNames::WatchlistExpiry ) && $expiry !== '' ) {
+				$expiry = ExpiryDef::normalizeExpiry( $expiry, TS::ISO_8601 );
+			} else {
+				$expiry = null;
+			}
+			$this->watchlistManager->setWatch(
+				!empty( $values['wpWatch'] ), $context->getAuthority(), $title, $expiry
+			);
+
 			$outputPage->returnToMain();
-		} else {
-			$outputPage->setPageTitleMsg(
-				$this->msg( 'cannotdelete-title' )->plaintextParams( $this->getTitle()->getPrefixedText() )
-			);
-
-			$outputPage->wrapWikiTextAsInterface(
-				'error mw-error-cannotdelete',
-				Status::wrap( $status )->getWikiText( false, false, $context->getLanguage() )
-			);
-			$this->showLogEntries();
 		}
-
-		$this->watchlistManager->setWatch( $request->getCheck( 'wpWatch' ), $context->getAuthority(), $title );
 	}
 
 	/**
@@ -325,12 +451,11 @@ class DeleteAction extends FormAction {
 		);
 
 		if ( $title->isBigDeletion() ) {
-			$context->getOutput()->wrapWikiMsg( "<div class='error'>\n$1\n</div>\n",
-				[
-					'delete-warning-toobig',
-					$context->getLanguage()->formatNum( $this->deleteRevisionsLimit )
-				]
-			);
+			$context->getOutput()->addHTML( Html::errorBox(
+				$context->msg( 'delete-warning-toobig' )
+					->numParams( $this->deleteRevisionsLimit )
+					->parse()
+			) );
 		}
 	}
 
@@ -434,16 +559,10 @@ class DeleteAction extends FormAction {
 		}
 	}
 
-	/**
-	 * @return bool
-	 */
 	protected function isSuppressionAllowed(): bool {
 		return $this->getAuthority()->isAllowed( 'suppressrevision' );
 	}
 
-	/**
-	 * @return array
-	 */
 	protected function getFormFields(): array {
 		$user = $this->getUser();
 		$title = $this->getTitle();
@@ -503,16 +622,37 @@ class DeleteAction extends FormAction {
 			$fields['Watch'] = [
 				'type' => 'check',
 				'id' => 'wpWatch',
+				'infusable' => true,
 				'tabindex' => 4,
 				'default' => $checkWatch,
 				'label-message' => 'watchthis',
 			];
 		}
+
+		$context = $this->getContext();
+		# Add a dropdown for watchlist expiry times in the form, T261229
+		if ( $context->getConfig()->get( MainConfigNames::WatchlistExpiry ) ) {
+			$expiryOptions = WatchAction::getExpiryOptions(
+				$context,
+				$this->watchedItemStore->getWatchedItem( $user, $title )
+			);
+
+			$fields['WatchlistExpiry'] = [
+					'type' => 'select',
+					'name' => 'wpWatchlistExpiry',
+					'id' => 'wpWatchlistExpiry',
+					'tabindex' => 5,
+					'infusable' => true,
+					'label-message' => 'confirm-watch-label',
+					'options' => $expiryOptions['options'],
+			];
+		}
+
 		if ( $this->isSuppressionAllowed() ) {
 			$fields['Suppress'] = [
 				'type' => 'check',
 				'id' => 'wpSuppress',
-				'tabindex' => 5,
+				'tabindex' => 6,
 				'default' => false,
 				'label-message' => 'revdelete-suppress',
 			];
@@ -521,10 +661,12 @@ class DeleteAction extends FormAction {
 		$fields['ConfirmB'] = [
 			'type' => 'submit',
 			'id' => 'wpConfirmB',
-			'tabindex' => 6,
+			'tabindex' => 7,
 			'buttonlabel' => $this->getFormMsg( self::MSG_SUBMIT )->text(),
 			'flags' => [ 'primary', 'destructive' ],
-		];
+		] + ( $this->reauthOperation !== null
+			? $this->getReauthLockButtonAttribs()
+			: [] );
 
 		$fields['ConfirmationRevId'] = [
 			'type' => 'hidden',
@@ -535,12 +677,13 @@ class DeleteAction extends FormAction {
 		return $fields;
 	}
 
-	/**
-	 * @return string
-	 */
 	protected function getDeleteReason(): string {
-		$deleteReasonList = $this->getRequest()->getText( 'wpDeleteReasonList', 'other' );
-		$deleteReason = $this->getRequest()->getText( 'wpReason' );
+		return $this->getDeleteReasonFromValues( $this->getRequest()->getValues() );
+	}
+
+	private function getDeleteReasonFromValues( array $values ): string {
+		$deleteReasonList = $values['wpDeleteReasonList'] ?? 'other';
+		$deleteReason = $values['wpReason'] ?? '';
 
 		if ( $deleteReasonList === 'other' ) {
 			return $deleteReason;
@@ -554,19 +697,26 @@ class DeleteAction extends FormAction {
 	}
 
 	/**
-	 * Show deletion log fragments pertaining to the current page
+	 * Show deletion and creation log fragments pertaining to the current page
 	 */
 	protected function showLogEntries(): void {
 		$deleteLogPage = new LogPage( 'delete' );
 		$outputPage = $this->getContext()->getOutput();
 		$outputPage->addHTML( Html::element( 'h2', [], $deleteLogPage->getName()->text() ) );
 		LogEventsList::showLogExtract( $outputPage, 'delete', $this->getTitle() );
+
+		$createLogPage = new LogPage( 'create' );
+		$outputPage->addHTML( Html::element( 'h2', [], $createLogPage->getName()->text() ) );
+		LogEventsList::showLogExtract( $outputPage, 'create', $this->getTitle() );
 	}
 
 	protected function prepareOutputForForm(): void {
 		$outputPage = $this->getOutput();
 		$outputPage->addModules( 'mediawiki.misc-authed-ooui' );
-		$outputPage->addModuleStyles( 'mediawiki.action.styles' );
+		$outputPage->addModuleStyles( [
+			'mediawiki.action.styles',
+			'mediawiki.codex.messagebox.styles',
+		] );
 		$outputPage->enableOOUI();
 	}
 
@@ -599,17 +749,12 @@ class DeleteAction extends FormAction {
 		return $this->msg( $messages[$field] );
 	}
 
-	/**
-	 * @return string
-	 */
 	protected function getFormAction(): string {
 		return $this->getTitle()->getLocalURL( 'action=delete' );
 	}
 
 	/**
 	 * Default reason to be used for the deletion form
-	 *
-	 * @return string
 	 */
 	protected function getDefaultReason(): string {
 		$requestReason = $this->getRequest()->getText( 'wpReason' );
@@ -624,8 +769,9 @@ class DeleteAction extends FormAction {
 		} catch ( Exception $e ) {
 			# if a page is horribly broken, we still want to be able to
 			# delete it. So be lenient about errors here.
-			# For example, WMF logs show MWException thrown from
+			# For example, WMF logs show UnexpectedContentModelException thrown from
 			# ContentHandler::checkModelID().
+			# TODO: Make this `catch` narrower if possible
 			MWExceptionHandler::logException( $e );
 			return '';
 		}
@@ -651,3 +797,6 @@ class DeleteAction extends FormAction {
 		return $res > 1;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( DeleteAction::class, 'DeleteAction' );

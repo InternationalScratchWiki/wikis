@@ -1,31 +1,19 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use LoginHelper;
 use MediaWiki\Auth\AuthManager;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\SpecialPage\LoginSignupSpecialPage;
 use MediaWiki\SpecialPage\SpecialPage;
+use MediaWiki\Specials\Helpers\LoginHelper;
+use MediaWiki\User\UserIdentity;
+use MediaWiki\User\UserIdentityUtils;
 use StatusValue;
 
 /**
@@ -48,30 +36,35 @@ class SpecialUserLogin extends LoginSignupSpecialPage {
 		'authform-wrongtoken' => 'sessionfailure',
 	];
 
-	/**
-	 * @param AuthManager $authManager
-	 */
-	public function __construct( AuthManager $authManager ) {
+	public function __construct(
+		AuthManager $authManager,
+		private readonly UserIdentityUtils $identityUtils,
+	) {
 		parent::__construct( 'Userlogin' );
 		$this->setAuthManager( $authManager );
 	}
 
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isListed() {
 		return $this->getAuthManager()->canAuthenticateNow();
 	}
 
+	/** @inheritDoc */
 	protected function getLoginSecurityLevel() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function getDefaultAction( $subPage ) {
 		return AuthManager::ACTION_LOGIN;
 	}
 
+	/** @inheritDoc */
 	public function getDescription() {
 		return $this->msg( 'login' );
 	}
@@ -84,15 +77,17 @@ class SpecialUserLogin extends LoginSignupSpecialPage {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function isSignup() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function beforeExecute( $subPage ) {
 		if ( $subPage === 'signup' || $this->getRequest()->getText( 'type' ) === 'signup' ) {
 			// B/C for old account creation URLs
 			$title = SpecialPage::getTitleFor( 'CreateAccount' );
-			$query = array_diff_key( $this->getRequest()->getValues(),
+			$query = array_diff_key( $this->getRequest()->getQueryValues(),
 				array_fill_keys( [ 'type', 'title' ], true ) );
 			$url = $title->getFullURL( $query, false, PROTO_CURRENT );
 			$this->getOutput()->redirect( $url );
@@ -121,6 +116,7 @@ class SpecialUserLogin extends LoginSignupSpecialPage {
 		$injected_html = '';
 		if ( $direct ) {
 			$user->touch();
+			$user->debouncedDBTouch();
 
 			$this->clearToken();
 
@@ -128,14 +124,6 @@ class SpecialUserLogin extends LoginSignupSpecialPage {
 				$this->mStickHTTPS = true;
 			}
 			$session->setForceHTTPS( $secureLogin && $this->mStickHTTPS );
-
-			// If the user does not have a session cookie at this point, they probably need to
-			// do something to their browser.
-			if ( !$this->hasSessionCookie() ) {
-				$this->mainLoginForm( [ /*?*/ ], $session->getProvider()->whyNoSession() );
-				// TODO something more specific? This used to use nocookieslogin
-				return;
-			}
 
 			# Run any hooks; display injected HTML if any, else redirect
 			$this->getHookRunner()->onUserLoginComplete(
@@ -152,6 +140,7 @@ class SpecialUserLogin extends LoginSignupSpecialPage {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function getToken() {
 		return $this->getRequest()->getSession()->getToken( '', 'login' );
 	}
@@ -160,25 +149,53 @@ class SpecialUserLogin extends LoginSignupSpecialPage {
 		$this->getRequest()->getSession()->resetToken( 'login' );
 	}
 
+	/** @inheritDoc */
 	protected function getTokenName() {
 		return 'wpLoginToken';
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'login';
 	}
 
-	protected function logAuthResult( $success, $status = null ) {
+	/** @inheritDoc */
+	protected function logAuthResult( $success, UserIdentity $performer, $status = null ) {
+		$request = $this->getRequest();
+
+		$authMethod = 'standard';
+		$accountType = $this->identityUtils->getShortUserTypeInternal( $performer );
+		if ( $this->securityLevel ) {
+			$returnToQuery = wfCgiToArray( $request->getText( 'returntoquery' ) );
+			if ( $request->getRawVal( 'display' ) === 'popup' ) {
+				$authMethod = 'authPopup';
+			} elseif ( isset( $returnToQuery['requestUniqueId'] ) ) {
+				$authMethod = 'fallbackDataStash';
+			}
+		}
+
+		LoggerFactory::getInstance( 'authentication' )->info( 'Login attempt', [
+			'event' => 'login',
+			'successful' => $success,
+			'accountType' => $accountType,
+			'reauth' => (bool)$this->securityLevel,
+			'authMethod' => $authMethod,
+			'status' => strval( $status ),
+		] );
+
 		LoggerFactory::getInstance( 'authevents' )->info( 'Login attempt', [
 			'event' => 'login',
 			'successful' => $success,
+			'accountType' => $accountType,
 			'status' => strval( $status ),
 		] );
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialUserLogin::class, 'SpecialUserLogin' );
+// @codeCoverageIgnoreEnd

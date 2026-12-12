@@ -3,21 +3,7 @@
  * Copyright © 2006-2007 Yuri Astrakhan "<Firstname><Lastname>@gmail.com",
  * Daniel Cannon (cannon dot danielc at gmail dot com)
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -29,8 +15,10 @@ use MediaWiki\Auth\AuthManager;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Message\Message;
-use MediaWiki\Session\SessionManager;
 use MediaWiki\User\BotPassword;
+use MediaWiki\User\UserIdentityUtils;
+use Wikimedia\Message\MessageSpecifier;
+use Wikimedia\Message\MessageValue;
 use Wikimedia\ParamValidator\ParamValidator;
 
 /**
@@ -40,17 +28,16 @@ use Wikimedia\ParamValidator\ParamValidator;
  */
 class ApiLogin extends ApiBase {
 
-	private AuthManager $authManager;
-
 	public function __construct(
 		ApiMain $main,
 		string $action,
-		AuthManager $authManager
+		private readonly AuthManager $authManager,
+		private readonly UserIdentityUtils $identityUtils
 	) {
 		parent::__construct( $main, $action, 'lg' );
-		$this->authManager = $authManager;
 	}
 
+	/** @inheritDoc */
 	protected function getExtendedDescription() {
 		if ( $this->getConfig()->get( MainConfigNames::EnableBotPasswords ) ) {
 			return 'apihelp-login-extended-description';
@@ -73,6 +60,20 @@ class ApiLogin extends ApiBase {
 			);
 		} else {
 			return $errorFormatter->formatMessage( $message );
+		}
+	}
+
+	/**
+	 * Obtain an error code from a message, used for internal logs.
+	 * @param Message|string|array $message
+	 * @return string
+	 */
+	private function getErrorCode( $message ) {
+		$message = Message::newFromSpecifier( $message );
+		if ( $message instanceof ApiMessage ) {
+			return $message->getApiCode();
+		} else {
+			return $message->getKey();
 		}
 	}
 
@@ -104,7 +105,7 @@ class ApiLogin extends ApiBase {
 		$result = [];
 
 		// Make sure session is persisted
-		$session = SessionManager::getGlobalSession();
+		$session = $this->getRequest()->getSession();
 		$session->persist();
 
 		// Make sure it's possible to log in
@@ -122,6 +123,7 @@ class ApiLogin extends ApiBase {
 
 		$authRes = false;
 		$loginType = 'N/A';
+		$performer = $this->getUser();
 
 		// Check login token
 		$token = $session->getToken( '', 'login' );
@@ -208,6 +210,7 @@ class ApiLogin extends ApiBase {
 		switch ( $authRes ) {
 			case 'Success':
 				$user = $session->getUser();
+				$user->debouncedDBTouch();
 
 				// Deprecated hook
 				$injected_html = '';
@@ -251,28 +254,38 @@ class ApiLogin extends ApiBase {
 		LoggerFactory::getInstance( 'authevents' )->info( 'Login attempt', [
 			'event' => 'login',
 			'successful' => $authRes === 'Success',
+			'accountType' => $this->identityUtils->getShortUserTypeInternal( $performer ),
 			'loginType' => $loginType,
-			'status' => $authRes,
+			'status' => ( $authRes === 'Failed' && isset( $message ) ) ? $this->getErrorCode( $message ) : $authRes,
+			'full_message' => isset( $message ) ? $this->formatMessage( $message ) : '',
 		] );
 	}
 
-	public function isDeprecated() {
-		return !$this->getConfig()->get( MainConfigNames::EnableBotPasswords );
+	/** @inheritDoc */
+	public function deprecationMsg(): ?MessageSpecifier {
+		if ( $this->getConfig()->get( MainConfigNames::EnableBotPasswords ) ) {
+			return null;
+		}
+		return new MessageValue( 'apiwarn-deprecation-login-nobotpw' );
 	}
 
+	/** @inheritDoc */
 	public function mustBePosted() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isReadMode() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function isWriteMode() {
 		// (T283394) Logging in triggers some database writes, so should be marked appropriately.
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'name' => null,
@@ -289,6 +302,7 @@ class ApiLogin extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=login&lgname=user&lgpassword=password&lgtoken=123ABC'
@@ -296,6 +310,7 @@ class ApiLogin extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Login';
 	}

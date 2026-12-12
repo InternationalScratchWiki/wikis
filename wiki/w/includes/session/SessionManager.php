@@ -1,110 +1,69 @@
 <?php
 /**
- * MediaWiki\Session entry point
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Session
  */
 
 namespace MediaWiki\Session;
 
 use InvalidArgumentException;
-use LogicException;
 use MediaWiki\Config\Config;
 use MediaWiki\Context\RequestContext;
+use MediaWiki\Exception\MWException;
+use MediaWiki\Hook\GetSessionJwtDataHook;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
+use MediaWiki\Json\JwtException;
+use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Request\FauxRequest;
+use MediaWiki\Request\ProxyLookup;
 use MediaWiki\Request\WebRequest;
+use MediaWiki\User\CentralId\CentralIdLookup;
+use MediaWiki\User\CentralId\LocalIdLookup;
 use MediaWiki\User\User;
+use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserNameUtils;
-use MWException;
+use MediaWiki\Utils\MWCryptRand;
+use MediaWiki\Utils\MWTimestamp;
+use MediaWiki\Utils\UrlUtils;
 use Psr\Log\LoggerInterface;
 use Psr\Log\LogLevel;
+use Wikimedia\IPUtils;
 use Wikimedia\ObjectCache\BagOStuff;
-use Wikimedia\ObjectCache\CachedBagOStuff;
+use Wikimedia\ObjectFactory\ObjectFactory;
+use Wikimedia\Rdbms\IDBAccessObject;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * This serves as the entry point to the MediaWiki session handling system.
  *
  * Most methods here are for internal use by session handling code. Other callers
- * should only use getGlobalSession and the methods of SessionManagerInterface;
- * the rest of the functionality is exposed via MediaWiki\Session\Session methods.
+ * should only use the methods of SessionManagerInterface;
+ * the rest of the functionality is exposed via MediaWiki\Session\Session methods,
+ * which can be accessed from WebRequest::getSession().
  *
  * To provide custom session handling, implement a MediaWiki\Session\SessionProvider.
  *
- * @anchor SessionManager-storage-expectations
+ * See [SessionStore Storage expectations](@ref SessionStore-storage-expectations).
  *
- * ## Storage expectations
- *
- * The SessionManager should be configured with a very fast storage system that is
- * optimized for holding key-value pairs. It expects:
- *
- * - Low latencies. Session data is read or written to during nearly all web requests from
- *   people that have contributed to or otherwise engaged with the site, including those not
- *   logged in with a registered account.
- *
- * - Locally writable data. The data must be writable from both primary and secondary
- *   data centres.
- *
- * - Locally latest reads. Writes must by default be immediately consistent within
- *   the local data centre, and visible to other reads from web servers in that data centre.
- *
- * - Replication. The data must be eventually consistent across all data centres. Writes
- *   are either synced to all remote data centres, or locally overwritten by another write
- *   that is.
- *
- * The SessionManager uses `set()` and `delete()` for write operations, which should be
- * synchronous in the local data centre, and replicate asynchronously to any others.
- *
- * @ingroup Session
- * @since 1.27
  * @see https://www.mediawiki.org/wiki/Manual:SessionManager_and_AuthManager
+ * @since 1.27
+ * @ingroup Session
  */
 class SessionManager implements SessionManagerInterface {
-	/** @var SessionManager|null */
-	private static $instance = null;
-
-	/** @var Session|null */
-	private static $globalSession = null;
-
-	/** @var WebRequest|null */
-	private static $globalSessionRequest = null;
-
-	/** @var LoggerInterface */
-	private $logger;
-
-	/** @var HookContainer */
-	private $hookContainer;
-
-	/** @var HookRunner */
-	private $hookRunner;
-
-	/** @var Config */
-	private $config;
-
-	/** @var UserNameUtils */
-	private $userNameUtils;
-
-	/** @var CachedBagOStuff|null */
-	private $store;
+	private LoggerInterface $logger;
+	private HookContainer $hookContainer;
+	private HookRunner $hookRunner;
+	private Config $config;
+	private CentralIdLookup $centralIdLookup;
+	private LocalIdLookup $localIdLookup;
+	private UrlUtils $urlUtils;
+	private UserNameUtils $userNameUtils;
+	private SessionStore $sessionStore;
+	private ObjectFactory $objectFactory;
+	private ProxyLookup $proxyLookup;
 
 	/** @var SessionProvider[] */
 	private $sessionProviders = null;
@@ -115,123 +74,60 @@ class SessionManager implements SessionManagerInterface {
 	/** @var array */
 	private $varyHeaders = null;
 
+	/** @var array<string, array>|null */
+	private $securitySchemes = null;
+
 	/** @var SessionBackend[] */
 	private $allSessionBackends = [];
-
-	/** @var SessionId[] */
-	private $allSessionIds = [];
 
 	/** @var true[] */
 	private $preventUsers = [];
 
+	/** @var string */
+	public const JWT_SUB_ANON = 'anon';
+
 	/**
 	 * Get the global SessionManager
+	 * @deprecated since 1.45 Use MediaWikiServices::getInstance()->getSessionManager() instead
 	 * @return self
+	 * @suppress PhanTypeMismatchReturnSuperType
 	 */
 	public static function singleton() {
-		if ( self::$instance === null ) {
-			self::$instance = new self();
-		}
-		return self::$instance;
+		return MediaWikiServices::getInstance()->getSessionManager();
 	}
 
 	/**
-	 * If PHP's session_id() has been set, returns that session. Otherwise
-	 * returns the session for RequestContext::getMain()->getRequest().
-	 *
-	 * @return Session
+	 * @deprecated since 1.45 Use RequestContext::getMain()->getRequest()->getSession() instead
 	 */
 	public static function getGlobalSession(): Session {
-		if ( !PHPSessionHandler::isEnabled() ) {
-			$id = '';
-		} else {
-			$id = session_id();
-		}
-
-		$request = RequestContext::getMain()->getRequest();
-		if (
-			!self::$globalSession // No global session is set up yet
-			|| self::$globalSessionRequest !== $request // The global WebRequest changed
-			|| ( $id !== '' && self::$globalSession->getId() !== $id ) // Someone messed with session_id()
-		) {
-			self::$globalSessionRequest = $request;
-			if ( $id === '' ) {
-				// session_id() wasn't used, so fetch the Session from the WebRequest.
-				// We use $request->getSession() instead of $singleton->getSessionForRequest()
-				// because doing the latter would require a public
-				// "$request->getSessionId()" method that would confuse end
-				// users by returning SessionId|null where they'd expect it to
-				// be short for $request->getSession()->getId(), and would
-				// wind up being a duplicate of the code in
-				// $request->getSession() anyway.
-				self::$globalSession = $request->getSession();
-			} else {
-				// Someone used session_id(), so we need to follow suit.
-				// Note this overwrites whatever session might already be
-				// associated with $request with the one for $id.
-				self::$globalSession = self::singleton()->getSessionById( $id, true, $request )
-					?: $request->getSession();
-			}
-		}
-		return self::$globalSession;
+		return RequestContext::getMain()->getRequest()->getSession();
 	}
 
-	/**
-	 * @param array $options
-	 *  - config: Config to fetch configuration from. Defaults to the default 'main' config.
-	 *  - logger: LoggerInterface to use for logging. Defaults to the 'session' channel.
-	 *  - store: BagOStuff to store session data in.
-	 */
-	public function __construct( $options = [] ) {
-		$services = MediaWikiServices::getInstance();
-		if ( isset( $options['config'] ) ) {
-			$this->config = $options['config'];
-			if ( !$this->config instanceof Config ) {
-				throw new InvalidArgumentException(
-					'$options[\'config\'] must be an instance of Config'
-				);
-			}
-		} else {
-			$this->config = $services->getMainConfig();
-		}
-
-		if ( isset( $options['logger'] ) ) {
-			if ( !$options['logger'] instanceof LoggerInterface ) {
-				throw new InvalidArgumentException(
-					'$options[\'logger\'] must be an instance of LoggerInterface'
-				);
-			}
-			$this->setLogger( $options['logger'] );
-		} else {
-			$this->setLogger( \MediaWiki\Logger\LoggerFactory::getInstance( 'session' ) );
-		}
-
-		if ( isset( $options['hookContainer'] ) ) {
-			$this->setHookContainer( $options['hookContainer'] );
-		} else {
-			$this->setHookContainer( $services->getHookContainer() );
-		}
-
-		if ( isset( $options['store'] ) ) {
-			if ( !$options['store'] instanceof BagOStuff ) {
-				throw new InvalidArgumentException(
-					'$options[\'store\'] must be an instance of BagOStuff'
-				);
-			}
-			$store = $options['store'];
-		} else {
-			$store = $services->getObjectCacheFactory()
-				->getInstance( $this->config->get( MainConfigNames::SessionCacheType ) );
-		}
-
-		$this->logger->debug( 'SessionManager using store ' . get_class( $store ) );
-		$this->store = $store instanceof CachedBagOStuff ? $store : new CachedBagOStuff( $store );
-		$this->userNameUtils = $services->getUserNameUtils();
-
-		register_shutdown_function( [ $this, 'shutdown' ] );
+	public function __construct(
+		Config $config,
+		LoggerInterface $logger,
+		CentralIdLookup $centralIdLookup,
+		LocalIdLookup $localIdLookup,
+		HookContainer $hookContainer,
+		ObjectFactory $objectFactory,
+		ProxyLookup $proxyLookup,
+		UrlUtils $urlUtils,
+		UserNameUtils $userNameUtils,
+		SessionStore $sessionStore
+	) {
+		$this->config = $config;
+		$this->setLogger( $logger );
+		$this->centralIdLookup = $centralIdLookup;
+		$this->localIdLookup = $localIdLookup;
+		$this->setHookContainer( $hookContainer );
+		$this->objectFactory = $objectFactory;
+		$this->sessionStore = $sessionStore;
+		$this->proxyLookup = $proxyLookup;
+		$this->urlUtils = $urlUtils;
+		$this->userNameUtils = $userNameUtils;
 	}
 
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
 	}
 
@@ -244,6 +140,7 @@ class SessionManager implements SessionManagerInterface {
 		$this->hookRunner = new HookRunner( $hookContainer );
 	}
 
+	/** @inheritDoc */
 	public function getSessionForRequest( WebRequest $request ) {
 		$info = $this->getSessionInfoForRequest( $request );
 
@@ -251,10 +148,12 @@ class SessionManager implements SessionManagerInterface {
 			$session = $this->getInitialSession( $request );
 		} else {
 			$session = $this->getSessionFromInfo( $info, $request );
+			$info->getProvider()?->sessionWasAttachedToRequest( $info, $request );
 		}
 		return $session;
 	}
 
+	/** @inheritDoc */
 	public function getSessionById( $id, $create = false, ?WebRequest $request = null ) {
 		if ( !self::validateSessionId( $id ) ) {
 			throw new InvalidArgumentException( 'Invalid session ID' );
@@ -272,8 +171,7 @@ class SessionManager implements SessionManagerInterface {
 		}
 
 		// Test if the session is in storage, and if so try to load it.
-		$key = $this->store->makeKey( 'MWSession', $id );
-		if ( is_array( $this->store->get( $key ) ) ) {
+		if ( is_array( $this->sessionStore->get( $info ) ) ) {
 			$create = false; // If loading fails, don't bother creating because it probably will fail too.
 			if ( $this->loadSessionInfoFromStore( $info, $request ) ) {
 				$session = $this->getSessionFromInfo( $info, $request );
@@ -296,6 +194,7 @@ class SessionManager implements SessionManagerInterface {
 		return $session;
 	}
 
+	/** @inheritDoc */
 	public function getEmptySession( ?WebRequest $request = null ) {
 		return $this->getEmptySessionInternal( $request );
 	}
@@ -312,8 +211,15 @@ class SessionManager implements SessionManagerInterface {
 				throw new InvalidArgumentException( 'Invalid session ID' );
 			}
 
-			$key = $this->store->makeKey( 'MWSession', $id );
-			if ( is_array( $this->store->get( $key ) ) ) {
+			$info = new SessionInfo(
+				SessionInfo::MIN_PRIORITY,
+				[
+					'id' => $id,
+					'idIsSafe' => true,
+					'userInfo' => UserInfo::newAnonymous(),
+				]
+			);
+			if ( is_array( $this->sessionStore->get( $info ) ) ) {
 				throw new InvalidArgumentException( 'Session ID already exists' );
 			}
 		}
@@ -321,7 +227,7 @@ class SessionManager implements SessionManagerInterface {
 			$request = new FauxRequest;
 		}
 
-		$infos = [];
+		$infosByPriority = [];
 		foreach ( $this->getProviders() as $provider ) {
 			$info = $provider->newSessionInfo( $id );
 			if ( !$info ) {
@@ -343,27 +249,22 @@ class SessionManager implements SessionManagerInterface {
 					"$provider returned empty session info with id flagged unsafe"
 				);
 			}
-			$compare = $infos ? SessionInfo::compare( $infos[0], $info ) : -1;
-			if ( $compare > 0 ) {
-				continue;
-			}
-			if ( $compare === 0 ) {
-				$infos[] = $info;
-			} else {
-				$infos = [ $info ];
-			}
+			$infosByPriority[$info->getPriority()][] = $info;
 		}
 
-		// Make sure there's exactly one
+		if ( !$infosByPriority ) {
+			throw new \UnexpectedValueException( 'No provider could provide an empty session!' );
+		}
+
+		// Pick the highest-priority session info
+		krsort( $infosByPriority );
+		$infos = $infosByPriority[ array_key_first( $infosByPriority ) ];
 		if ( count( $infos ) > 1 ) {
 			throw new \UnexpectedValueException(
 				'Multiple empty sessions tied for top priority: ' . implode( ', ', $infos )
 			);
-		} elseif ( count( $infos ) < 1 ) {
-			throw new \UnexpectedValueException( 'No provider could provide an empty session!' );
 		}
 
-		// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 		return $this->getSessionFromInfo( $infos[0], $request );
 	}
 
@@ -389,6 +290,11 @@ class SessionManager implements SessionManagerInterface {
 		foreach ( $this->getProviders() as $provider ) {
 			$provider->invalidateSessionsForUser( $user );
 		}
+
+		$request = RequestContext::getMain()->getRequest();
+		LoggerFactory::getInstance( 'session' )->info( 'invalidateSessionsForUser called for {user}', [
+			'user' => $user->getName(),
+		] + $request->getSecurityLogContext( $user ) );
 	}
 
 	/**
@@ -412,6 +318,7 @@ class SessionManager implements SessionManagerInterface {
 		return $this->varyHeaders;
 	}
 
+	/** @inheritDoc */
 	public function getVaryCookies() {
 		// @codeCoverageIgnoreStart
 		if ( defined( 'MW_NO_SESSION' ) && MW_NO_SESSION !== 'warn' ) {
@@ -426,6 +333,197 @@ class SessionManager implements SessionManagerInterface {
 			$this->varyCookies = array_values( array_unique( $cookies ) );
 		}
 		return $this->varyCookies;
+	}
+
+	/**
+	 * Gathers the OpenAPI security schemes from all registered SessionProviders.
+	 *
+	 * Iterates through all active session providers (from both Core and Extensions) and
+	 * collects their OpenAPI security scheme definitions. Each scheme key is auto-generated
+	 * from the provider's name (its string representation, which defaults to the fully
+	 * qualified PHP class name, with backslashes replaced by hyphens), followed by a hyphen
+	 * and the scheme-specific suffix returned by the provider. Using the provider's name
+	 * keeps keys unique even if two providers share the same class, matching the uniqueness
+	 * guarantee SessionManager enforces on provider names.
+	 *
+	 * Example: CookieSessionProvider returning [ 'Session' => [...] ] produces the key
+	 * "MediaWiki-Session-CookieSessionProvider-Session" in the returned array.
+	 *
+	 * @since 1.47
+	 * @return array<string, array> An associative array of security schemes for the OpenAPI
+	 *   components.securitySchemes object.
+	 */
+	public function getAllOpenApiSecuritySchemes(): array {
+		if ( $this->securitySchemes === null ) {
+			$securitySchemes = [];
+			foreach ( $this->getProviders() as $provider ) {
+				$schemes = $provider->getOpenApiSecuritySchemes();
+				if ( $schemes ) {
+					$baseName = str_replace( '\\', '-', (string)$provider );
+					foreach ( $schemes as $subKey => $schemeDefinition ) {
+						$schemeName = "{$baseName}-{$subKey}";
+						$securitySchemes[$schemeName] = $schemeDefinition;
+					}
+				}
+			}
+			$this->securitySchemes = $securitySchemes;
+		}
+		return $this->securitySchemes;
+	}
+
+	/**
+	 * Return a string that can be used to identify a user (e.g. in a JWT 'sub' field).
+	 *
+	 * The identifier has the form `mw:<scope>:<id>` for non-anonymous users, where <scope> is the
+	 * result of {@link getScope()} (note that the scope itself contains a `:` sign), and <id> is the
+	 * central ID. For users with no central ID (ie. locally existing but unattached accounts),
+	 * the local ID will be used with the LocalIdLookup scope. Anonymous users will get `mw:anon`.
+	 *
+	 * The identifier is unique for a given CentralIdLookup implementation (the same user always
+	 * yields the same identifier, and different users always yield different identifiers) other
+	 * than for anonymous users.
+	 */
+	public function getSubjectIdentifier( UserIdentity $user ): string {
+		// Use a fake scheme as a namespace, since the JWT spec says 'sub' should be an URI
+		// or a string that cannot be mistaken for an URI, and the first seems less hassle.
+		$scheme = 'mw:';
+		$scope = $this->centralIdLookup->getScope();
+
+		$centralIdOrFallback = null;
+		$userName = $this->userNameUtils->getCanonical( $user->getName() );
+		if ( $userName !== false ) {
+			$nameToId = [ $userName => 0 ];
+			[ $userName => $centralIdOrFallback ] = $this->centralIdLookup->lookupOwnedUserNames( $nameToId,
+				CentralIdLookup::AUDIENCE_RAW );
+			if ( !$centralIdOrFallback ) {
+				// Might be a freshly created account, fall back to primary.
+				[ $userName => $centralIdOrFallback ] = $this->centralIdLookup->lookupOwnedUserNames( $nameToId,
+					CentralIdLookup::AUDIENCE_RAW, IDBAccessObject::READ_LATEST );
+			}
+
+			if ( !$centralIdOrFallback ) {
+				// We passed the getCanonical check so $user is not anonymous; it must be an unattached account.
+				$scope = $this->localIdLookup->getScope();
+				[ $userName => $centralIdOrFallback ] = $this->localIdLookup->lookupOwnedUserNames( $nameToId,
+					CentralIdLookup::AUDIENCE_RAW );
+				if ( !$centralIdOrFallback ) {
+					[ $userName => $centralIdOrFallback ] = $this->localIdLookup->lookupOwnedUserNames( $nameToId,
+						CentralIdLookup::AUDIENCE_RAW, IDBAccessObject::READ_LATEST );
+				}
+			}
+		}
+
+		$userValue = $centralIdOrFallback ? "$scope:$centralIdOrFallback" : self::JWT_SUB_ANON;
+		return $scheme . $userValue;
+	}
+
+	/**
+	 * Return a set of key-value pairs applicable for use as claims in a JSON Web Token.
+	 *
+	 * This can be used to standardize some session credentials as JWTs. It is up to individual
+	 * session providers whether and how to use JWTs, but if they use them, they should make use
+	 * of this mechanism so that infrastructure outside MediaWiki that makes use of such JWTs
+	 * can be standardized.
+	 *
+	 * Providers which call this method are free to extend or replace the values whenever that
+	 * makes sense, but are encouraged to add at least the following fields:
+	 *   - exp: hard expiry (as a UNIX timestamp), requests using this session token should be
+	 *     rejected after this point in time.
+	 *   - sxp: soft expiry (if different from hard expiry), the session token should be ignored
+	 *     and the session treated as anonymous after this point.
+	 *
+	 * @param UserIdentity $user The user who is the subject of the claim.
+	 * @return array A set of JWT claims (key-value pairs) as a JSON array.
+	 *
+	 * @since 1.45
+	 * @see GetSessionJwtDataHook
+	 * @see self::validateJwtSubject()
+	 * @see JwtCodec::create()
+	 */
+	public function getJwtData( UserIdentity $user ): array {
+		$jwtData = [
+			'iss' => $this->urlUtils->getCanonicalServer(),
+			'sub' => $this->getSubjectIdentifier( $user ),
+			// Omit 'exp', it depends on the provider.
+			// Omit 'nbf', no different from 'iat' and RFC 7519 doesn't require it.
+			'iat' => MWTimestamp::time(),
+			'jti' => base64_encode( random_bytes( 16 ) ),
+		];
+
+		$userName = $this->userNameUtils->getCanonical( $user->getName() );
+		if ( $userName === false ) {
+			$user = null;
+		}
+		$this->hookRunner->onGetSessionJwtData( $user, $jwtData );
+
+		return $jwtData;
+	}
+
+	/**
+	 * Partially validate JWT data that's presumed to be generated by getJwtData().
+	 *
+	 * @param array $jwtData Claim data in the JWT (the full set, not just the subject).
+	 *   Callers should obtain it via JwtCodec, this method doesn't duplicate the checks there.
+	 * @param UserIdentity $user Validation will only succeed if this user is the subject.
+	 *   Can be anonymous.
+	 * @throws JwtException on invalid data
+	 *
+	 * @since 1.45
+	 * @see self::getJwtData()
+	 * @see JwtCodec::parse()
+	 */
+	public function validateJwtSubject( array $jwtData, UserIdentity $user ): void {
+		if ( !array_key_exists( 'sub', $jwtData ) ) {
+			throw new JwtException( 'JWT error: missing sub key' );
+		} elseif ( !str_starts_with( $jwtData['sub'], 'mw:' ) ) {
+			throw new JwtException( 'JWT error: wrong schema for sub' );
+		}
+		$subUser = substr( $jwtData['sub'], 3 );
+
+		$isAnon = IPUtils::isValid( $user->getName() );
+		if ( $isAnon && $subUser !== self::JWT_SUB_ANON ) {
+			throw new JwtException( 'JWT error: wrong subject', [
+				'expected_subject' => self::JWT_SUB_ANON,
+				'subject' => $subUser,
+			] );
+		} elseif ( !$isAnon && $subUser === self::JWT_SUB_ANON ) {
+			throw new JwtException( 'JWT error: wrong subject', [
+				'expected_subject' => $user->getName(),
+				'subject' => self::JWT_SUB_ANON,
+			] );
+		}
+
+		if ( $isAnon ) {
+			return;
+		}
+
+		if ( substr_count( $subUser, ':' ) > 2 ) {
+			throw new JwtException( 'JWT error: missing subject scope', [ 'subject' => $subUser ] );
+		}
+		[ $centralIdProviderId, $centralIdProviderInstance, $centralId ] = explode( ':', $subUser, 3 );
+
+		if ( $centralIdProviderId !== $this->centralIdLookup->getProviderId() ) {
+			throw new JwtException( 'JWT error: wrong provider', [
+				'expected_provider_id' => $this->centralIdLookup->getProviderId(),
+				'provider_id' => $centralIdProviderId,
+			] );
+		} elseif ( "$centralIdProviderId:$centralIdProviderInstance" !== $this->centralIdLookup->getScope() ) {
+			throw new JwtException( 'JWT error: wrong scope', [
+				'expected_centralid_scope' => $this->centralIdLookup->getScope(),
+				'centralid_scope' => "$centralIdProviderId:$centralIdProviderInstance",
+			] );
+		}
+
+		$userName = $this->userNameUtils->getCanonical( $user->getName() );
+		$nameToId = [ $userName => 0 ];
+		[ $userName => $userCentralId ] = $this->centralIdLookup->lookupOwnedUserNames( $nameToId,
+			CentralIdLookup::AUDIENCE_RAW );
+		if ( $userCentralId !== (int)$centralId ) {
+			throw new JwtException( 'JWT error: wrong user ID', [
+				'expected_central_id' => (int)$userCentralId,
+				'central_id' => (int)$centralId,
+			] );
+		}
 	}
 
 	/**
@@ -476,10 +574,12 @@ class SessionManager implements SessionManagerInterface {
 	protected function getProviders() {
 		if ( $this->sessionProviders === null ) {
 			$this->sessionProviders = [];
-			$objectFactory = MediaWikiServices::getInstance()->getObjectFactory();
 			foreach ( $this->config->get( MainConfigNames::SessionProviders ) as $spec ) {
 				/** @var SessionProvider $provider */
-				$provider = $objectFactory->createObject( $spec );
+				$provider = $this->objectFactory->createObject(
+					$spec,
+					[ 'assertClass' => SessionProvider::class ]
+				);
 				$provider->init(
 					$this->logger,
 					$this->config,
@@ -488,7 +588,6 @@ class SessionManager implements SessionManagerInterface {
 					$this->userNameUtils
 				);
 				if ( isset( $this->sessionProviders[(string)$provider] ) ) {
-					// @phan-suppress-next-line PhanTypeSuspiciousStringExpression
 					throw new \UnexpectedValueException( "Duplicate provider name \"$provider\"" );
 				}
 				$this->sessionProviders[(string)$provider] = $provider;
@@ -514,16 +613,12 @@ class SessionManager implements SessionManagerInterface {
 
 	/**
 	 * Save all active sessions on shutdown
-	 * @internal For internal use with register_shutdown_function()
+	 *
+	 * @internal For use by Setup.php
 	 */
 	public function shutdown() {
 		if ( $this->allSessionBackends ) {
 			$this->logger->debug( 'Saving all sessions on shutdown' );
-			if ( session_id() !== '' ) {
-				// @codeCoverageIgnoreStart
-				session_write_close();
-			}
-			// @codeCoverageIgnoreEnd
 			foreach ( $this->allSessionBackends as $backend ) {
 				$backend->shutdown();
 			}
@@ -532,12 +627,13 @@ class SessionManager implements SessionManagerInterface {
 
 	/**
 	 * Fetch the SessionInfo(s) for a request
+	 *
 	 * @param WebRequest $request
 	 * @return SessionInfo|null
 	 */
 	private function getSessionInfoForRequest( WebRequest $request ) {
 		// Call all providers to fetch "the" session
-		$infos = [];
+		$infosByPriority = [];
 		foreach ( $this->getProviders() as $provider ) {
 			$info = $provider->provideSessionInfo( $request );
 			if ( !$info ) {
@@ -548,50 +644,42 @@ class SessionManager implements SessionManagerInterface {
 					"$provider returned session info for a different provider: $info"
 				);
 			}
-			$infos[] = $info;
+			$infosByPriority[$info->getPriority()][] = $info;
 		}
 
-		// Sort the SessionInfos. Then find the first one that can be
-		// successfully loaded, and then all the ones after it with the same
-		// priority.
-		usort( $infos, [ SessionInfo::class, 'compare' ] );
-		$retInfos = [];
-		while ( $infos ) {
-			$info = array_pop( $infos );
-			if ( $this->loadSessionInfoFromStore( $info, $request ) ) {
-				$retInfos[] = $info;
-				while ( $infos ) {
-					/** @var SessionInfo $info */
-					$info = array_pop( $infos );
-					if ( SessionInfo::compare( $retInfos[0], $info ) ) {
-						// We hit a lower priority, stop checking.
-						break;
-					}
-					if ( $this->loadSessionInfoFromStore( $info, $request ) ) {
-						// This is going to error out below, but we want to
-						// provide a complete list.
-						$retInfos[] = $info;
-					} else {
-						// Session load failed, so unpersist it from this request
-						$this->logUnpersist( $info, $request );
-						$info->getProvider()->unpersistSession( $request );
-					}
+		// Order by highest priority first
+		krsort( $infosByPriority );
+
+		// Find the highest-priority non-tied session info that can be loaded
+		$loadedInfos = [];
+		foreach ( $infosByPriority as $infos ) {
+			foreach ( $infos as $info ) {
+				if ( $this->loadSessionInfoFromStore( /*&*/$info, $request ) ) {
+					// This is the winner (unless another one with the same priority can also be loaded,
+					// in which case we will error out below).
+					$loadedInfos[] = $info;
+				} else {
+					// Session load failed, so unpersist it from this request.
+					$this->logUnpersist( $info, $request );
+					$info->getProvider()->unpersistSession( $request );
 				}
-			} else {
-				// Session load failed, so unpersist it from this request
-				$this->logUnpersist( $info, $request );
-				$info->getProvider()->unpersistSession( $request );
 			}
+			if ( count( $loadedInfos ) > 0 ) {
+				// We found the winner or a tie.
+				// In this case we don't attempt loading, or unpersist, lower-priority infos.
+				break;
+			}
+			// Otherwise, keep trying lower-priority session infos.
 		}
 
-		if ( count( $retInfos ) > 1 ) {
+		if ( count( $loadedInfos ) > 1 ) {
 			throw new SessionOverflowException(
-				$retInfos,
-				'Multiple sessions for this request tied for top priority: ' . implode( ', ', $retInfos )
+				$loadedInfos,
+				'Multiple sessions for this request tied for top priority: ' . implode( ', ', $loadedInfos )
 			);
 		}
 
-		return $retInfos[0] ?? null;
+		return $loadedInfos[0] ?? null;
 	}
 
 	/**
@@ -602,21 +690,26 @@ class SessionManager implements SessionManagerInterface {
 	 * @return bool Whether the session info matches the stored data (if any)
 	 */
 	private function loadSessionInfoFromStore( SessionInfo &$info, WebRequest $request ) {
-		$key = $this->store->makeKey( 'MWSession', $info->getId() );
-		$blob = $this->store->get( $key );
+		$blob = $this->sessionStore->get( $info );
+		$oldInfo = $info;
 
 		// If we got data from the store and the SessionInfo says to force use,
 		// "fail" means to delete the data from the store and retry. Otherwise,
 		// "fail" is just return false.
 		if ( $info->forceUse() && $blob !== false ) {
-			$failHandler = function () use ( $key, &$info, $request ) {
-				$this->store->delete( $key );
-				return $this->loadSessionInfoFromStore( $info, $request );
+			$failHandler = function () use ( $oldInfo, &$info, $request ) {
+				$this->logSessionWrite( $request, $info, [
+					'type' => 'delete',
+					'reason' => 'loadSessionInfo fail',
+				] );
+				$this->sessionStore->delete( $oldInfo );
+				$loaded = $this->loadSessionInfoFromStore( $oldInfo, $request );
+				$info = $oldInfo;
+
+				return $loaded;
 			};
 		} else {
-			$failHandler = static function () {
-				return false;
-			};
+			$failHandler = static fn () => false;
 		}
 
 		$newParams = [];
@@ -624,10 +717,11 @@ class SessionManager implements SessionManagerInterface {
 		if ( $blob !== false ) {
 			// Double check: blob must be an array, if it's saved at all
 			if ( !is_array( $blob ) ) {
-				$this->logger->warning( 'Session "{session}": Bad data', [
-					'session' => $info->__toString(),
-				] );
-				$this->store->delete( $key );
+				$this->logSessionWrite( $request, $info, [
+					'type' => 'delete',
+					'reason' => 'bad data',
+				], LogLevel::WARNING );
+				$this->sessionStore->delete( $info );
 				return $failHandler();
 			}
 
@@ -635,10 +729,11 @@ class SessionManager implements SessionManagerInterface {
 			if ( !isset( $blob['data'] ) || !is_array( $blob['data'] ) ||
 				!isset( $blob['metadata'] ) || !is_array( $blob['metadata'] )
 			) {
-				$this->logger->warning( 'Session "{session}": Bad data structure', [
-					'session' => $info->__toString(),
-				] );
-				$this->store->delete( $key );
+				$this->logSessionWrite( $request, $info, [
+					'type' => 'delete',
+					'reason' => 'bad data structure',
+				], LogLevel::WARNING );
+				$this->sessionStore->delete( $info );
 				return $failHandler();
 			}
 
@@ -652,10 +747,11 @@ class SessionManager implements SessionManagerInterface {
 				!array_key_exists( 'userToken', $metadata ) ||
 				!array_key_exists( 'provider', $metadata )
 			) {
-				$this->logger->warning( 'Session "{session}": Bad metadata', [
-					'session' => $info->__toString(),
-				] );
-				$this->store->delete( $key );
+				$this->logSessionWrite( $request, $info, [
+					'type' => 'delete',
+					'reason' => 'bad metadata',
+				], LogLevel::WARNING );
+				$this->sessionStore->delete( $info );
 				return $failHandler();
 			}
 
@@ -664,13 +760,12 @@ class SessionManager implements SessionManagerInterface {
 			if ( $provider === null ) {
 				$newParams['provider'] = $provider = $this->getProvider( $metadata['provider'] );
 				if ( !$provider ) {
-					$this->logger->warning(
-						'Session "{session}": Unknown provider ' . $metadata['provider'],
-						[
-							'session' => $info->__toString(),
-						]
-					);
-					$this->store->delete( $key );
+					$this->logSessionWrite( $request, $info, [
+						'type' => 'delete',
+						'reason' => 'unknown provider',
+						'provider' => $metadata['provider'],
+					], LogLevel::WARNING );
+					$this->sessionStore->delete( $info );
 					return $failHandler();
 				}
 			} elseif ( $metadata['provider'] !== (string)$provider ) {
@@ -697,7 +792,7 @@ class SessionManager implements SessionManagerInterface {
 						}
 					} catch ( MetadataMergeException $ex ) {
 						$this->logger->warning(
-							'Session "{session}": Metadata merge failed: {exception}',
+							'Session "{session}": Metadata merge failed: ' . $ex->getMessage(),
 							[
 								'session' => $info->__toString(),
 								'exception' => $ex,
@@ -777,7 +872,7 @@ class SessionManager implements SessionManagerInterface {
 					// user logged out but unsetting the cookies failed?
 					$this->logger->warning(
 						'Session "{session}": the session store entry is for an anonymous user, '
-							. 'but the session metadata indicates a non-anonynmous user',
+							. 'but the session metadata indicates a non-anonymous user',
 						[
 							'session' => $info->__toString(),
 						] );
@@ -895,6 +990,7 @@ class SessionManager implements SessionManagerInterface {
 
 	/**
 	 * Create a Session corresponding to the passed SessionInfo
+	 *
 	 * @internal For use by a SessionProvider that needs to specially create its
 	 *  own Session. Most session providers won't need this.
 	 * @param SessionInfo $info
@@ -920,23 +1016,24 @@ class SessionManager implements SessionManagerInterface {
 		$id = $info->getId();
 
 		if ( !isset( $this->allSessionBackends[$id] ) ) {
-			if ( !isset( $this->allSessionIds[$id] ) ) {
-				$this->allSessionIds[$id] = new SessionId( $id );
-			}
 			$backend = new SessionBackend(
-				$this->allSessionIds[$id],
+				new SessionId( $id ),
 				$info,
-				$this->store,
+				$this->sessionStore,
 				$this->logger,
 				$this->hookContainer,
 				$this->config->get( MainConfigNames::ObjectCacheSessionExpiry )
 			);
 			$this->allSessionBackends[$id] = $backend;
 			$delay = $backend->delaySave();
+			if ( $info->wasPersisted() && $info->needsRefresh() ) {
+				$backend->persist( true );
+			}
 		} else {
 			$backend = $this->allSessionBackends[$id];
 			$delay = $backend->delaySave();
 			if ( $info->wasPersisted() ) {
+				// Ignore $info->needsRefresh() here; we only need to refresh once per (PHP) request.
 				$backend->persist();
 			}
 			if ( $info->wasRemembered() ) {
@@ -956,81 +1053,38 @@ class SessionManager implements SessionManagerInterface {
 	}
 
 	/**
-	 * Deregister a SessionBackend
-	 * @internal For use from \MediaWiki\Session\SessionBackend only
-	 * @param SessionBackend $backend
-	 */
-	public function deregisterSessionBackend( SessionBackend $backend ) {
-		$id = $backend->getId();
-		if ( !isset( $this->allSessionBackends[$id] ) || !isset( $this->allSessionIds[$id] ) ||
-			$this->allSessionBackends[$id] !== $backend ||
-			$this->allSessionIds[$id] !== $backend->getSessionId()
-		) {
-			throw new InvalidArgumentException( 'Backend was not registered with this SessionManager' );
-		}
-
-		unset( $this->allSessionBackends[$id] );
-		// Explicitly do not unset $this->allSessionIds[$id]
-	}
-
-	/**
 	 * Change a SessionBackend's ID
+	 *
 	 * @internal For use from \MediaWiki\Session\SessionBackend only
 	 * @param SessionBackend $backend
 	 */
 	public function changeBackendId( SessionBackend $backend ) {
 		$sessionId = $backend->getSessionId();
 		$oldId = (string)$sessionId;
-		if ( !isset( $this->allSessionBackends[$oldId] ) || !isset( $this->allSessionIds[$oldId] ) ||
-			$this->allSessionBackends[$oldId] !== $backend ||
-			$this->allSessionIds[$oldId] !== $sessionId
+		if ( !isset( $this->allSessionBackends[$oldId] ) ||
+			$this->allSessionBackends[$oldId] !== $backend
 		) {
 			throw new InvalidArgumentException( 'Backend was not registered with this SessionManager' );
 		}
 
 		$newId = $this->generateSessionId();
 
-		unset( $this->allSessionBackends[$oldId], $this->allSessionIds[$oldId] );
+		unset( $this->allSessionBackends[$oldId] );
 		$sessionId->setId( $newId );
 		$this->allSessionBackends[$newId] = $backend;
-		$this->allSessionIds[$newId] = $sessionId;
 	}
 
 	/**
 	 * Generate a new random session ID
+	 *
 	 * @return string
 	 */
 	public function generateSessionId() {
-		$id = \Wikimedia\base_convert( \MWCryptRand::generateHex( 40 ), 16, 32, 32 );
+		$id = \Wikimedia\base_convert( MWCryptRand::generateHex( 40 ), 16, 32, 32 );
 		// Cache non-existence to avoid a later fetch
-		$key = $this->store->makeKey( 'MWSession', $id );
-		$this->store->set( $key, false, 0, BagOStuff::WRITE_CACHE_ONLY );
+		$info = new SessionInfo( SessionInfo::MIN_PRIORITY, [ 'id' => $id, 'idIsSafe' => true ] );
+		$this->sessionStore->set( $info, false, 0, BagOStuff::WRITE_CACHE_ONLY );
 		return $id;
-	}
-
-	/**
-	 * Call setters on a PHPSessionHandler
-	 * @internal Use PhpSessionHandler::install()
-	 * @param PHPSessionHandler $handler
-	 */
-	public function setupPHPSessionHandler( PHPSessionHandler $handler ) {
-		$handler->setManager( $this, $this->store, $this->logger );
-	}
-
-	/**
-	 * Reset the internal caching for unit testing
-	 * @note Unit tests only
-	 * @internal
-	 */
-	public static function resetCache() {
-		if ( !defined( 'MW_PHPUNIT_TEST' ) && !defined( 'MW_PARSER_TEST' ) ) {
-			// @codeCoverageIgnoreStart
-			throw new LogicException( __METHOD__ . ' may only be called from unit tests!' );
-			// @codeCoverageIgnoreEnd
-		}
-
-		self::$globalSession = null;
-		self::$globalSessionRequest = null;
 	}
 
 	private function logUnpersist( SessionInfo $info, WebRequest $request ) {
@@ -1038,6 +1092,7 @@ class SessionManager implements SessionManagerInterface {
 			'id' => $info->getId(),
 			'provider' => get_class( $info->getProvider() ),
 			'user' => '<anon>',
+			'supposedUser' => $info->getUserInfo() ? $info->getUserInfo()->getName() : null,
 			'clientip' => $request->getIP(),
 			'userAgent' => $request->getHeader( 'user-agent' ),
 		];
@@ -1051,18 +1106,21 @@ class SessionManager implements SessionManagerInterface {
 	}
 
 	/**
+	 * Write debug logs if the current request may have experienced session leak bug.
+	 *
 	 * If the same session is suddenly used from a different IP, that's potentially due
-	 * to a session leak, so log it. In the vast majority of cases it is a false positive
-	 * due to a user switching connections, but we are interested in an audit track where
-	 * we can look up a specific username, so a noisy log is fine.
-	 * Also log changes to the mwuser cookie, an analytics cookie set by mediawiki.user.js
-	 * which should be a little less noisy.
-	 * @private For use in Setup.php only
+	 * to a session leak bug, so log it for investigation. In most cases, these are
+	 * false positives simply due to a user switching connections. Noisy logs are fine,
+	 * because we only use this audit trail by looking up a specific username.
+	 *
+	 * This also logs for unexpected changes to the "mwuser" cookie, an analytics cookie
+	 * set from mediawiki.user.js, which should be a little less noisy.
+	 *
+	 * @internal For use in Setup.php only
 	 * @param Session|null $session For testing only
 	 */
 	public function logPotentialSessionLeakage( ?Session $session = null ) {
-		$proxyLookup = MediaWikiServices::getInstance()->getProxyLookup();
-		$session = $session ?: self::getGlobalSession();
+		$session = $session ?: RequestContext::getMain()->getRequest()->getSession();
 		$suspiciousIpExpiry = $this->config->get( MainConfigNames::SuspiciousIpExpiry );
 
 		if ( $suspiciousIpExpiry === false
@@ -1075,14 +1133,14 @@ class SessionManager implements SessionManagerInterface {
 		}
 		try {
 			$ip = $session->getRequest()->getIP();
-		} catch ( MWException $e ) {
+		} catch ( MWException ) {
 			return;
 		}
-		if ( $ip === '127.0.0.1' || $proxyLookup->isConfiguredProxy( $ip ) ) {
+		if ( $ip === '127.0.0.1' || $this->proxyLookup->isConfiguredProxy( $ip ) ) {
 			return;
 		}
 		$mwuser = $session->getRequest()->getCookie( 'mwuser-sessionId' );
-		$now = (int)\MediaWiki\Utils\MWTimestamp::now( TS_UNIX );
+		$now = (int)\MediaWiki\Utils\MWTimestamp::now( TS::UNIX );
 
 		// Record (and possibly log) that the IP is using the current session.
 		// Don't touch the stored data unless we are changing the IP or re-adding an expired one.
@@ -1139,10 +1197,39 @@ class SessionManager implements SessionManagerInterface {
 				'clientip' => $ip,
 				'userAgent' => $session->getRequest()->getHeader( 'user-agent' ),
 			];
-			$logger = \MediaWiki\Logger\LoggerFactory::getInstance( 'session-ip' );
+			$logger = LoggerFactory::getInstance( 'session-ip' );
 			// @phan-suppress-next-line PhanTypeMismatchArgumentNullable message is set when used here
 			$logger->log( $logLevel, $message, $logData );
 		}
+	}
+
+	/**
+	 * @param WebRequest $request
+	 * @param SessionInfo $info
+	 * @param array $data Additional log context. Should have at least the following keys:
+	 *   - type: 'write' or 'delete'.
+	 *   - reason: why the write happened
+	 * @param string $level PSR LogLevel constant (defaults to info)
+	 * @see SessionBackend::logSessionWrite()
+	 */
+	private function logSessionWrite(
+		WebRequest $request,
+		SessionInfo $info,
+		array $data,
+		string $level = LogLevel::INFO
+	): void {
+		$user = ( !$info->getUserInfo() || $info->getUserInfo()->isAnon() )
+			? '<anon>'
+			: $info->getUserInfo()->getName();
+		LoggerFactory::getInstance( 'session-sampled' )->log( $level, 'Session store: {action} for {reason}', $data + [
+				'action' => $data['type'],
+				'reason' => $data['reason'],
+				'id' => $info->getId(),
+				'provider' => $info->getProvider() ? get_class( $info->getProvider() ) : 'null',
+				'user' => $user,
+				'clientip' => $request->getIP(),
+				'userAgent' => $request->getHeader( 'user-agent' ),
+			] );
 	}
 
 	// endregion -- end of Internal methods

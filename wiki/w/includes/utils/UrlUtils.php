@@ -21,6 +21,8 @@ class UrlUtils {
 	public const HTTPS_PORT = 'httpsPort';
 	public const VALID_PROTOCOLS = 'validProtocols';
 
+	public const ALL_PROTOCOLS = 'ALL_PROTOCOLS';
+
 	/** @var ?string */
 	private $server = null;
 
@@ -35,7 +37,7 @@ class UrlUtils {
 	/** @var int */
 	private $httpsPort = 443;
 
-	/** @var array */
+	/** @var array|string */
 	private $validProtocols = MainConfigSchema::UrlProtocols['default'];
 
 	/** @var ?string */
@@ -46,24 +48,28 @@ class UrlUtils {
 
 	/**
 	 * @stable to call
-	 * @param array $options All keys are optional, but if you omit SERVER then calling expand()
-	 *   (and getServer(), expandIRI(), and matchesDomainList()) will throw. Recognized keys:
-	 *     * self::SERVER: The protocol and server portion of the URLs to expand, with no other parts
-	 *       (port, path, etc.). Example: 'https://example.com'. Protocol-relative URLs are
-	 *       allowed.
-	 *     * self::CANONICAL_SERVER: If SERVER is protocol-relative, this can be set to a
-	 *       fully-qualified version for use when PROTO_CANONICAL is passed to expand(). Defaults
-	 *       to SERVER, with 'http:' prepended if SERVER is protocol-relative.
-	 *     * self::INTERNAL_SERVER: An alternative to SERVER that's used when PROTO_INTERNAL is
-	 *       passed to expand(). It's intended for sites that have a different server name exposed
-	 *       to CDNs. Defaults to SERVER.
-	 *     * self::FALLBACK_PROTOCOL: Used by expand() when no $defaultProto parameter is provided.
-	 *       Defaults to 'http'. The instance created by ServiceWiring sets this to 'https' if the
-	 *       current request is detected to be via HTTPS, and 'http' otherwise.
-	 *     * self::HTTPS_PORT: Defaults to 443. Used when a protocol-relative URL is expanded to
-	 *       https.
-	 *     * self::VALID_PROTOCOLS: An array of recognized URL protocols. The default can be found
-	 *       in MainConfigSchema::UrlProtocols['default'].
+	 * @param array $options All keys are optional, but SERVER is required in practice as otherwise
+	 *   expand(), getServer(), expandIRI(), and matchesDomainList() may throw. The optionality is
+	 *   for backwards-compatibile access to UrlUtils::assemble (was ported from static global
+	 *   function to instance method), and to ease stubbing in unit tests.
+	 *
+	 * Recognized keys:
+	 *   * self::SERVER: The protocol and server portion of the URLs to expand, with no other parts
+	 *     (port, path, etc.). Example: 'https://example.com'. Protocol-relative URLs are
+	 *     allowed.
+	 *   * self::CANONICAL_SERVER: If SERVER is protocol-relative, this can be set to a
+	 *     fully-qualified version for use when PROTO_CANONICAL is passed to expand(). Defaults
+	 *     to SERVER, with 'http:' prepended if SERVER is protocol-relative.
+	 *   * self::INTERNAL_SERVER: An alternative to SERVER that's used when PROTO_INTERNAL is
+	 *     passed to expand(). It's intended for sites that have a different server name exposed
+	 *     to CDNs. Defaults to SERVER.
+	 *   * self::FALLBACK_PROTOCOL: Used by expand() when no $defaultProto parameter is provided.
+	 *     Defaults to 'http'. The instance created by ServiceWiring sets this to 'https' if the
+	 *     current request is detected to be via HTTPS, and 'http' otherwise.
+	 *   * self::HTTPS_PORT: Defaults to 443. Used when a protocol-relative URL is expanded to
+	 *     https.
+	 *   * self::VALID_PROTOCOLS: An array of recognized URL protocols, or self::ALL_PROTOCOLS to
+	 *     allow any protocol. The default can be found in MainConfigSchema::UrlProtocols['default'].
 	 */
 	public function __construct( array $options = [] ) {
 		foreach ( $options as $key => $value ) {
@@ -212,7 +218,6 @@ class UrlUtils {
 	/**
 	 * Get the canonical server, i.e. the canonical protocol and host part of
 	 * the wiki's URL.
-	 * @return string
 	 */
 	public function getCanonicalServer(): string {
 		// @phan-suppress-next-line PhanTypeMismatchReturnNullable -- throw if unconfigured
@@ -295,7 +300,7 @@ class UrlUtils {
 				$inputOffset += 3;
 			} elseif ( $inputOffset + 2 === $inputLength && str_ends_with( $urlPath, '/.' ) ) {
 				# Step B, replace leading "/.$" with "/"
-				$inputOffset += 1;
+				$inputOffset++;
 				$urlPath[$inputOffset] = '/';
 			} elseif ( substr_compare( $urlPath, '/./', $inputOffset, 3 ) === 0 ) {
 				# Step B, replace leading "/./" with "/"
@@ -313,7 +318,7 @@ class UrlUtils {
 				$trimOutput = true;
 			} elseif ( $inputOffset + 1 === $inputLength && str_ends_with( $urlPath, '.' ) ) {
 				# Step D, remove "^.$"
-				$inputOffset += 1;
+				$inputOffset++;
 			} elseif ( $inputOffset + 2 === $inputLength && str_ends_with( $urlPath, '..' ) ) {
 				# Step D, remove "^..$"
 				$inputOffset += 2;
@@ -374,6 +379,11 @@ class UrlUtils {
 	 * @return string
 	 */
 	private function validProtocolsInternal( bool $includeProtocolRelative ): string {
+		if ( $this->validProtocols === self::ALL_PROTOCOLS ) {
+			// https://url.spec.whatwg.org/#scheme-start-state
+			// https://url.spec.whatwg.org/#scheme-state
+			return '[a-zA-Z][a-zA-Z0-9.+-]+:';
+		}
 		if ( !is_array( $this->validProtocols ) ) {
 			MWDebug::deprecated( '$wgUrlProtocols that is not an array', '1.39' );
 			return (string)$this->validProtocols;
@@ -445,7 +455,9 @@ class UrlUtils {
 		}
 
 		// most of the protocols are followed by ://, but mailto: and sometimes news: not, check for it
-		if ( in_array( $bits['scheme'] . '://', $this->validProtocols ) ) {
+		if ( $this->validProtocols === self::ALL_PROTOCOLS ) {
+			$bits['delimiter'] = $bits['host'] !== '' ? '://' : ':';
+		} elseif ( in_array( $bits['scheme'] . '://', $this->validProtocols ) ) {
 			$bits['delimiter'] = '://';
 		} elseif ( in_array( $bits['scheme'] . ':', $this->validProtocols ) ) {
 			$bits['delimiter'] = ':';

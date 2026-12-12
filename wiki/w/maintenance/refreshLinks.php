@@ -1,24 +1,17 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 use MediaWiki\Deferred\DeferredUpdates;
+use MediaWiki\Deferred\LinksUpdate\CategoryLinksTable;
+use MediaWiki\Deferred\LinksUpdate\ExternalLinksTable;
+use MediaWiki\Deferred\LinksUpdate\ImageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\InterwikiLinksTable;
+use MediaWiki\Deferred\LinksUpdate\LangLinksTable;
+use MediaWiki\Deferred\LinksUpdate\PageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\TemplateLinksTable;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\Maintenance\Maintenance;
 use MediaWiki\MediaWikiServices;
@@ -75,7 +68,7 @@ class RefreshLinks extends Maintenance {
 			return;
 		}
 
-		$dbr = $this->getDB( DB_REPLICA, [ 'vslow' ] );
+		$dbr = $this->getAnalyticsReplica();
 		$builder = $dbr->newSelectQueryBuilder()
 			->from( 'page' )
 			->where( self::intervalCond( $dbr, 'page_id', $start, $end ) )
@@ -148,7 +141,7 @@ class RefreshLinks extends Maintenance {
 		$selectFields = in_array( 'page_id', $indexFields )
 			? $indexFields : [ 'page_id', ...$indexFields ];
 		$verbose = $this->hasOption( 'verbose' );
-		$dbr = $this->getDB( DB_REPLICA, [ 'vslow' ] );
+		$dbr = $this->getAnalyticsReplica();
 		do {
 			$batchCond = $dbr->buildComparison( '>', $lastIndexes );
 			$res = ( clone $builder )->select( $selectFields )
@@ -211,7 +204,7 @@ class RefreshLinks extends Maintenance {
 			$rt = $content->getRedirectTarget();
 		}
 
-		$dbw = $maint->getDB( DB_PRIMARY );
+		$dbw = $maint->getPrimaryDB();
 		if ( $rt === null ) {
 			// The page is not a redirect
 			// Delete any redirect table entry for it
@@ -221,24 +214,31 @@ class RefreshLinks extends Maintenance {
 				->caller( __METHOD__ )->execute();
 			$fieldValue = 0;
 		} else {
-			$page->insertRedirectEntry( $rt );
+			$maint->getServiceContainer()->getRedirectStore()->updateRedirectTarget( $page, $rt );
 			$fieldValue = 1;
 		}
 
 		// Update the page table to be sure it is an a consistent state
-		$dbw->newUpdateQueryBuilder()
+		$update = $dbw->newUpdateQueryBuilder()
 			->update( 'page' )
 			->set( [ 'page_is_redirect' => $fieldValue ] )
 			->where( [ 'page_id' => $id ] )
-			->caller( __METHOD__ )
-			->execute();
+			->caller( __METHOD__ );
+		$update->execute();
+		$maint->getServiceContainer()->getLinkWriteDuplicator()->duplicate( $update );
 	}
 
 	/**
 	 * Run LinksUpdate for all links on a given page_id
 	 * @param int $id The page_id
+	 * @param string|false|null $freshness forces an update if the
+	 *     last update was before the given timestamp, even if the
+	 *     page and its dependencies didn't change since then.  If `null`
+	 *     (the default) uses the current time.  Set to `false` to update
+	 *     only pages which have changed since their last update.
+	 * @see DerivedPageDataUpdater::doSecondaryDataUpdates()
 	 */
-	public static function fixLinksFromArticle( $id ) {
+	public static function fixLinksFromArticle( $id, $freshness = null ) {
 		$services = MediaWikiServices::getInstance();
 		$page = $services->getWikiPageFactory()->newFromID( $id );
 
@@ -254,6 +254,7 @@ class RefreshLinks extends Maintenance {
 			'defer' => DeferredUpdates::POSTSEND,
 			'causeAction' => 'refresh-links-maintenance',
 			'recursive' => false,
+			'freshness' => $freshness ?? wfTimestampNow(),
 		] );
 		DeferredUpdates::doUpdates();
 	}
@@ -274,7 +275,7 @@ class RefreshLinks extends Maintenance {
 	) {
 		$this->waitForReplication();
 		$this->output( "Deleting illegal entries from the links tables...\n" );
-		$dbr = $this->getDB( DB_REPLICA, [ 'vslow' ] );
+		$dbr = $this->getAnalyticsReplica();
 		do {
 			// Find the start of the next chunk. This is based only
 			// on existent page_ids.
@@ -314,9 +315,6 @@ class RefreshLinks extends Maintenance {
 	 * @param int $batchSize The size of deletion batches
 	 */
 	private function dfnCheckInterval( $start = null, $end = null, $batchSize = 100 ) {
-		$dbw = $this->getPrimaryDB();
-		$dbr = $this->getDB( DB_REPLICA, [ 'vslow' ] );
-
 		$linksTables = [
 			// table name => page_id field
 			'pagelinks' => 'pl_from',
@@ -330,7 +328,21 @@ class RefreshLinks extends Maintenance {
 			'page_props' => 'pp_page',
 		];
 
+		$domains = [
+			'categorylinks' => CategoryLinksTable::VIRTUAL_DOMAIN,
+			'externallinks' => ExternalLinksTable::VIRTUAL_DOMAIN,
+			'imagelinks' => ImageLinksTable::VIRTUAL_DOMAIN,
+			'iwlinks' => InterwikiLinksTable::VIRTUAL_DOMAIN,
+			'langlinks' => LangLinksTable::VIRTUAL_DOMAIN,
+			'pagelinks' => PageLinksTable::VIRTUAL_DOMAIN,
+			'templatelinks' => TemplateLinksTable::VIRTUAL_DOMAIN,
+		];
+
 		foreach ( $linksTables as $table => $field ) {
+			$domain = $domains[$table] ?? false;
+			$dbw = $this->getPrimaryDB( $domain );
+			$dbr = $this->getAnalyticsReplica( $domain );
+
 			$this->output( "    $table: 0" );
 			$tableStart = $start;
 			$counter = 0;
@@ -417,7 +429,8 @@ class RefreshLinks extends Maintenance {
 		$this->output( "Refreshing pages in category '{$category->getText()}'...\n" );
 
 		$builder->join( 'categorylinks', null, 'page_id=cl_from' )
-			->andWhere( [ 'cl_to' => $category->getDBkey() ] );
+			->join( 'linktarget', null, 'lt_id=cl_target_id' )
+			->andWhere( [ 'lt_title' => $category->getDBkey(), 'lt_namespace' => NS_CATEGORY ] );
 		$this->doRefreshLinks( $builder, false, [ 'cl_timestamp', 'cl_from' ] );
 	}
 

@@ -1,23 +1,11 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup RevisionDelete
  */
+
+namespace MediaWiki\RevisionDelete;
 
 use MediaWiki\Api\ApiResult;
 use MediaWiki\RevisionList\RevisionItemBase;
@@ -40,10 +28,8 @@ abstract class RevDelItem extends RevisionItemBase {
 
 	/**
 	 * Get the current deletion bitfield value
-	 *
-	 * @return int
 	 */
-	abstract public function getBits();
+	abstract public function getBits(): int;
 
 	/**
 	 * Set the visibility of the item. This should do any necessary DB queries.
@@ -84,3 +70,6 @@ abstract class RevDelItem extends RevisionItemBase {
 		return Status::newGood();
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( RevDelItem::class, 'RevDelItem' );

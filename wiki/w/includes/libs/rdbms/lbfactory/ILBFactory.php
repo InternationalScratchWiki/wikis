@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms;
@@ -49,7 +35,7 @@ interface ILBFactory extends IConnectionProvider {
 	/** Do not save "session consistency" DB replication positions */
 	public const SHUTDOWN_NO_CHRONPROT = 1;
 
-	/** @var string Default main cluster name (do not change this) */
+	/** Default main cluster name (do not change this) */
 	public const CLUSTER_MAIN_DEFAULT = 'DEFAULT';
 
 	/**
@@ -68,6 +54,14 @@ interface ILBFactory extends IConnectionProvider {
 	 *     database domain is configured for use. The "cluster" key, if provided, specifies the
 	 *     name of the external cluster configured for use, otherwise, the main cluster for the
 	 *     actual database domain will be used.
+	 *  - remoteVirtualDomainsMapping: Map of (wiki ID => virtual domain mapping) [optional].
+	 *     Each wiki ID maps to a virtual domain mapping array with the same structure as
+	 *     virtualDomainsMapping. This is used by {@see ILBFactory::getRemoteDatabase()} to
+	 *     resolve virtual domains for remote wikis. Unlike in virtualDomainsMapping, a "db" of
+	 *     false (or an omitted "db") does NOT mean "the mapped wiki's local database" — it still
+	 *     means "the local database domain of whichever wiki is executing this code", i.e. the
+	 *     caller's own wiki, not the wiki ID this entry is keyed by. Always set "db" explicitly
+	 *     to the actual database name of the remote wiki's database.
 	 *  - chronologyProtector: ChronologyProtector instance [optional]
 	 *  - readOnlyReason: Reason the primary server is read-only (false if not)
 	 *  - srvCache: BagOStuff instance for server cache [optional]
@@ -83,6 +77,7 @@ interface ILBFactory extends IConnectionProvider {
 	 *  - deprecationLogger: Callback to log a deprecation warning [optional]
 	 *  - secret: Secret string to use for HMAC hashing [optional]
 	 *  - criticalSectionProvider: CriticalSectionProvider instance [optional]
+	 *  - statsFactory: StatsFactory instance [optional]
 	 */
 	public function __construct( array $conf );
 
@@ -398,6 +393,7 @@ interface ILBFactory extends IConnectionProvider {
 	 *
 	 * @param string $name Callback name
 	 * @param callable|null $callback Use null to unset a callback
+	 * @deprecated Since 1.44
 	 */
 	public function setWaitForReplicationListener( $name, ?callable $callback = null );
 
@@ -461,20 +457,6 @@ interface ILBFactory extends IConnectionProvider {
 	public function setTableAliases( array $aliases );
 
 	/**
-	 * Convert certain index names to alternative names before querying the DB
-	 *
-	 * Note that this applies to indexes regardless of the table they belong to.
-	 *
-	 * This can be employed when an index was renamed X => Y in code, but the new Y-named
-	 * indexes were not yet built on all DBs. After all the Y-named ones are added by the DBA,
-	 * the aliases can be removed, and then the old X-named indexes dropped.
-	 *
-	 * @param string[] $aliases Map of (index alias => index name)
-	 * @since 1.31
-	 */
-	public function setIndexAliases( array $aliases );
-
-	/**
 	 * Convert certain database domains to alternative ones
 	 *
 	 * This can be used for backwards compatibility logic.
@@ -485,10 +467,69 @@ interface ILBFactory extends IConnectionProvider {
 	public function setDomainAliases( array $aliases );
 
 	/**
+	 * Set the default group name for all load balancers
+	 *
+	 * @param string $defaultGroup
+	 * @since 1.45
+	 */
+	public function setDefaultGroupName( string $defaultGroup ): void;
+
+	/**
 	 * Get the TransactionProfiler used by this instance
 	 *
 	 * @return TransactionProfiler
 	 * @since 1.35
 	 */
 	public function getTransactionProfiler(): TransactionProfiler;
+
+	/**
+	 * Like {@link IConnectionProvider::getPrimaryDatabase()} but with AUTOCOMMIT mode.
+	 *
+	 * This is useful for whether the caller needs to use AUTOCOMMIT (no transaction wrapping)
+	 * or it needs a new connection outside of the current transaction to bypass REPEATABLE READ
+	 * isolation.
+	 *
+	 * This method accepts virtual domains
+	 * ({@see \MediaWiki\MainConfigSchema::VirtualDomainsMapping}).
+	 *
+	 * @since 1.44
+	 * @param string|false $domain Domain ID, or false for the current domain
+	 * @return IDatabase
+	 */
+	public function getAutoCommitPrimaryConnection( $domain = false ): IDatabase;
+
+	/**
+	 * Get a primary database connection for a remote wiki's virtual domain.
+	 *
+	 * This method uses the RemoteVirtualDomainsMapping configuration to resolve
+	 * the virtual domain to an actual cluster and database domain for the specified wiki.
+	 * If no remote mapping is configured for the wiki or virtual domain, it falls back
+	 * to connecting to the external wiki directly using the wiki ID as the domain.
+	 * If $wikiId is false, or is the local wiki's own domain ID, it falls back to the
+	 * local wiki's virtual domain mapping instead.
+	 *
+	 * @since 1.47
+	 * @param string|false $wikiId The wiki ID (e.g., 'enwiki', 'dewiki'), or false for the local wiki
+	 * @param string|false $virtualDomain The virtual domain ID
+	 * @return IDatabase
+	 */
+	public function getRemotePrimaryDatabase( $wikiId, $virtualDomain ): IDatabase;
+
+	/**
+	 * Get a replica database connection for a remote wiki's virtual domain.
+	 *
+	 * This method uses the RemoteVirtualDomainsMapping configuration to resolve
+	 * the virtual domain to an actual cluster and database domain for the specified wiki.
+	 * If no remote mapping is configured for the wiki or virtual domain, it falls back
+	 * to connecting to the external wiki directly using the wiki ID as the domain.
+	 * If $wikiId is false, or is the local wiki's own domain ID, it falls back to the
+	 * local wiki's virtual domain mapping instead.
+	 *
+	 * @since 1.47
+	 * @param string|false $wikiId The wiki ID (e.g., 'enwiki', 'dewiki'), or false for the local wiki
+	 * @param string|false $virtualDomain The virtual domain ID
+	 * @param string|null $group Query group; null for the default group
+	 * @return IReadableDatabase
+	 */
+	public function getRemoteReplicaDatabase( $wikiId, $virtualDomain, $group = null ): IReadableDatabase;
 }

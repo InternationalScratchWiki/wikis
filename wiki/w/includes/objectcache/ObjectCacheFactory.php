@@ -1,26 +1,14 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\ObjectCache;
+
+use InvalidArgumentException;
 use MediaWiki\Config\ServiceOptions;
 use MediaWiki\Deferred\DeferredUpdates;
-use MediaWiki\Http\Telemetry;
 use MediaWiki\Logger\Spi;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
@@ -30,8 +18,8 @@ use Wikimedia\ObjectCache\EmptyBagOStuff;
 use Wikimedia\ObjectCache\HashBagOStuff;
 use Wikimedia\ObjectCache\MemcachedBagOStuff;
 use Wikimedia\ObjectCache\MultiWriteBagOStuff;
-use Wikimedia\ObjectCache\RESTBagOStuff;
 use Wikimedia\Stats\StatsFactory;
+use Wikimedia\Telemetry\TracerInterface;
 
 /**
  * Factory for cache objects as configured in the ObjectCaches setting.
@@ -81,7 +69,6 @@ class ObjectCacheFactory {
 		MainConfigNames::MemCachedServers,
 		MainConfigNames::MemCachedPersistent,
 		MainConfigNames::MemCachedTimeout,
-		MainConfigNames::CachePrefix,
 		MainConfigNames::ObjectCaches,
 		MainConfigNames::MainCacheType,
 		MainConfigNames::MessageCacheType,
@@ -91,6 +78,7 @@ class ObjectCacheFactory {
 	private ServiceOptions $options;
 	private StatsFactory $stats;
 	private Spi $logger;
+	private TracerInterface $telemetry;
 	/** @var BagOStuff[] */
 	private $instances = [];
 	private string $domainId;
@@ -98,7 +86,7 @@ class ObjectCacheFactory {
 	private $dbLoadBalancerFactory;
 	/**
 	 * @internal ObjectCacheFactoryTest only
-	 * @var string
+	 * @var class-string<BagOStuff>
 	 */
 	public static $localServerCacheClass;
 
@@ -107,7 +95,8 @@ class ObjectCacheFactory {
 		StatsFactory $stats,
 		Spi $loggerSpi,
 		callable $dbLoadBalancerFactory,
-		string $domainId
+		string $domainId,
+		TracerInterface $telemetry
 	) {
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
 		$this->options = $options;
@@ -115,24 +104,7 @@ class ObjectCacheFactory {
 		$this->logger = $loggerSpi;
 		$this->dbLoadBalancerFactory = $dbLoadBalancerFactory;
 		$this->domainId = $domainId;
-	}
-
-	/**
-	 * Get the default keyspace for this wiki.
-	 *
-	 * This is either the value of the MainConfigNames::CachePrefix setting
-	 * or (if the former is unset) the MainConfigNames::DBname setting, with
-	 * MainConfigNames::DBprefix (if defined).
-	 *
-	 * @return string
-	 */
-	private function getDefaultKeyspace(): string {
-		$cachePrefix = $this->options->get( MainConfigNames::CachePrefix );
-		if ( is_string( $cachePrefix ) && $cachePrefix !== '' ) {
-			return $cachePrefix;
-		}
-
-		return $this->domainId;
+		$this->telemetry = $telemetry;
 	}
 
 	/**
@@ -153,10 +125,10 @@ class ObjectCacheFactory {
 			} elseif ( $id === CACHE_HASH ) {
 				return new HashBagOStuff();
 			} elseif ( $id === CACHE_ACCEL ) {
-				return self::makeLocalServerCache( $this->getDefaultKeyspace() );
+				return self::makeLocalServerCache( $this->domainId );
 			} elseif ( $id === 'wincache' ) {
 				wfDeprecated( __METHOD__ . ' with cache ID "wincache"', '1.43' );
-				return self::makeLocalServerCache( $this->getDefaultKeyspace() );
+				return self::makeLocalServerCache( $this->domainId );
 			}
 
 			throw new InvalidArgumentException( "Invalid object cache type \"$id\" requested. " .
@@ -187,29 +159,33 @@ class ObjectCacheFactory {
 	 *   is discouraged. Use getInstance() instead and supply the ID
 	 *   of the cache instance to be looked up.
 	 *
-	 * @param array $params Must have 'factory' or 'class' property.
+	 * @template T of BagOStuff
+	 * @param array{factory?:callable,class?:class-string<T>,loggroup?:string} $params
+	 *  Must have 'factory' or 'class' property.
 	 *  - factory: Callback passed $params that returns BagOStuff.
 	 *  - class: BagOStuff subclass constructed with $params.
 	 *  - loggroup: Alias to set 'logger' key with LoggerFactory group.
 	 *  - .. Other parameters passed to factory or class.
 	 *
-	 * @return BagOStuff
+	 * @return T
 	 */
 	public function newFromParams( array $params ): BagOStuff {
 		$logger = $this->logger->getLogger( $params['loggroup'] ?? 'objectcache' );
 		// Apply default parameters and resolve the logger instance
 		$params += [
 			'logger' => $logger,
-			'keyspace' => $this->getDefaultKeyspace(),
+			'keyspace' => $this->domainId,
+			// T415142: Must be serializable and cannot use the ( ... ) syntax!
 			'asyncHandler' => [ DeferredUpdates::class, 'addCallableUpdate' ],
 			'reportDupes' => true,
 			'stats' => $this->stats,
+			'telemetry' => $this->telemetry,
 		];
 
 		if ( isset( $params['factory'] ) ) {
 			$args = $params['args'] ?? [ $params ];
 
-			return call_user_func( $params['factory'], ...$args );
+			return $params['factory']( ...$args );
 		}
 
 		if ( !isset( $params['class'] ) ) {
@@ -233,9 +209,6 @@ class ObjectCacheFactory {
 		// Normalization and DI for MultiWriteBagOStuff
 		if ( is_a( $class, MultiWriteBagOStuff::class, true ) ) {
 			$this->prepareMultiWriteBagOStuffFromParams( $params );
-		}
-		if ( is_a( $class, RESTBagOStuff::class, true ) ) {
-			$this->prepareRESTBagOStuffFromParams( $params );
 		}
 
 		return new $class( $params );
@@ -283,18 +256,13 @@ class ObjectCacheFactory {
 	}
 
 	private function prepareMultiWriteBagOStuffFromParams( array &$params ): void {
-		// Phan warns about foreach with non-array because it
-		// thinks any key can be Closure|IBufferingStatsdDataFactory
+		// Phan warns about foreach with non-array
 		'@phan-var array{caches:array[]} $params';
 		foreach ( $params['caches'] ?? [] as $i => $cacheInfo ) {
 			// Ensure logger, keyspace, asyncHandler, etc are injected just as if
 			// one of these was configured without MultiWriteBagOStuff (T318272)
 			$params['caches'][$i] = $this->newFromParams( $cacheInfo );
 		}
-	}
-
-	private function prepareRESTBagOStuffFromParams( array &$params ): void {
-		$params['telemetry'] = Telemetry::getInstance();
 	}
 
 	/**
@@ -334,7 +302,7 @@ class ObjectCacheFactory {
 
 	/**
 	 * Get the class which will be used for the local server cache
-	 * @return string
+	 * @return class-string<BagOStuff>
 	 */
 	private static function getLocalServerCacheClass() {
 		if ( self::$localServerCacheClass !== null ) {
@@ -344,7 +312,6 @@ class ObjectCacheFactory {
 			// Make sure the APCu methods actually store anything
 			if ( PHP_SAPI !== 'cli' || ini_get( 'apc.enable_cli' ) ) {
 				return APCUBagOStuff::class;
-
 			}
 		}
 
@@ -460,3 +427,6 @@ class ObjectCacheFactory {
 		);
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ObjectCacheFactory::class, 'ObjectCacheFactory' );

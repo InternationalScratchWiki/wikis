@@ -10,6 +10,7 @@
 	"cdx-dialog-close-button-label": "Һап",
 	"cdx-label-optional-flag": "(наадата һуок)",
 	"cdx-message-dismiss-button-label": "Һап",
+	"cdx-popover-close-button-label": "Һап",
 	"cdx-search-input-search-button-label": "Көрдөө",
 	"cdx-table-select-all-label": "Бары устуруокалары тал",
 	"cdx-table-select-row-label": "$2 $1 строканы тал",
@@ -26,5 +27,6 @@
 	"cdx-table-pagination-status-message-indeterminate-long": "$1–$2 түмүктэри көрдөрүү",
 	"cdx-table-pagination-status-message-indeterminate-short": "$1–$2 үгүстэн",
 	"cdx-table-pagination-status-message-indeterminate-final": "Кэнники {{PLURAL:$1|түмүгү}} көрдөрүү",
-	"cdx-table-pagination-status-message-pending": "Түмүктэри тиэйэбит..."
+	"cdx-table-pagination-status-message-pending": "Түмүктэри тиэйэбит...",
+	"cdx-table-no-data-message": "Даннайдар һуоктар."
 }

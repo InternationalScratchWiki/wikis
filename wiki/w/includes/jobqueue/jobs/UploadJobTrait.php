@@ -1,28 +1,19 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @defgroup JobQueue JobQueue
  */
 
-use MediaWiki\Api\ApiUpload;
+namespace MediaWiki\JobQueue\Jobs;
+
+use Exception;
 use MediaWiki\Context\RequestContext;
+use MediaWiki\Exception\MWExceptionHandler;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\Status\Status;
+use MediaWiki\Upload\Exception\UploadStashException;
+use MediaWiki\Upload\UploadBase;
 use MediaWiki\User\User;
 use Wikimedia\ScopedCallback;
 
@@ -58,8 +49,6 @@ trait UploadJobTrait {
 
 	/**
 	 * Do not allow retries on jobs by default.
-	 *
-	 * @return bool
 	 */
 	public function allowRetries(): bool {
 		return false;
@@ -67,8 +56,6 @@ trait UploadJobTrait {
 
 	/**
 	 * Run the job
-	 *
-	 * @return bool
 	 */
 	public function run(): bool {
 		$this->user = $this->getUserFromSession();
@@ -112,7 +99,10 @@ trait UploadJobTrait {
 
 			// Cleanup any temporary local file
 			$this->getUpload()->cleanupTempFile();
-
+		} catch ( UploadStashException $e ) {
+			$this->setStatus( 'publish', 'Failure', Status::newFatal( $e->getMessageObject() ) );
+			$this->setLastError( get_class( $e ) . ": " . $e->getMessage() );
+			return false;
 		} catch ( Exception $e ) {
 			$this->setStatus( 'publish', 'Failure', Status::newFatal( 'api-error-publishfailed' ) );
 			$this->setLastError( get_class( $e ) . ": " . $e->getMessage() );
@@ -162,7 +152,6 @@ trait UploadJobTrait {
 	 * @param string $result
 	 * @param Status|null $status
 	 * @param array $additionalInfo
-	 *
 	 */
 	private function setStatus( $stage, $result = 'Poll', $status = null, $additionalInfo = [] ) {
 		// We're most probably not running in a job.
@@ -182,8 +171,6 @@ trait UploadJobTrait {
 
 	/**
 	 * Ensure we have the file available. A noop here.
-	 *
-	 * @return bool
 	 */
 	protected function fetchFile(): bool {
 		$this->setStatus( 'fetching' );
@@ -202,8 +189,6 @@ trait UploadJobTrait {
 
 	/**
 	 * Verify the upload is ok
-	 *
-	 * @return bool
 	 */
 	private function verifyUpload(): bool {
 		// Check if the local file checks out (this is generally a no-op)
@@ -216,9 +201,9 @@ trait UploadJobTrait {
 			return false;
 		}
 		// Verify title permissions for this user
-		$titleVerification = $this->getUpload()->verifyTitlePermissions( $this->user );
-		if ( $titleVerification !== true ) {
-			$this->setStatus( 'publish', 'Failure', null, $titleVerification );
+		$status = $this->getUpload()->authorizeUpload( $this->user );
+		if ( !$status->isGood() ) {
+			$this->setStatus( 'publish', 'Failure', Status::wrap( $status ) );
 			$this->setLastError( "Could not verify title permissions." );
 			return false;
 		}
@@ -249,8 +234,6 @@ trait UploadJobTrait {
 
 	/**
 	 * Upload the stashed file to a permanent location
-	 *
-	 * @return bool
 	 */
 	private function performUpload(): bool {
 		if ( $this->user === null ) {
@@ -274,18 +257,15 @@ trait UploadJobTrait {
 
 	/**
 	 * Set the status at the end or processing
-	 *
 	 */
 	private function setStatusDone() {
-		// Build the image info array while we have the local reference handy
-		$imageInfo = ApiUpload::getDummyInstance()->getUploadImageInfo( $this->getUpload() );
-
 		// Cache the info so the user doesn't have to wait forever to get the final info
+		$file = $this->getUpload()->getLocalFile();
 		$this->setStatus(
 			'publish',
 			'Success',
 			Status::newGood(),
-			[ 'filename' => $this->getUpload()->getLocalFile()->getName(), 'imageinfo' => $imageInfo ]
+			[ 'filename' => $file->getName(), 'timestamp' => $file->getTimestamp(), ]
 		);
 	}
 
@@ -321,3 +301,6 @@ trait UploadJobTrait {
 	abstract protected function addTeardownCallback( $callback );
 
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( UploadJobTrait::class, 'UploadJobTrait' );

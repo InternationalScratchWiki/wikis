@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author Roan Kattouw
  * @author Trevor Parscal
@@ -23,20 +9,19 @@
 namespace MediaWiki\ResourceLoader;
 
 use Exception;
-use HttpStatus;
 use InvalidArgumentException;
 use Less_Environment;
 use Less_Parser;
-use LogicException;
 use MediaWiki\CommentStore\CommentStore;
 use MediaWiki\Config\Config;
-use MediaWiki\Deferred\DeferredUpdates;
+use MediaWiki\Context\RequestContext;
+use MediaWiki\Exception\MWExceptionHandler;
+use MediaWiki\Exception\MWExceptionRenderer;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\Html\Html;
 use MediaWiki\Html\HtmlJsCode;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
-use MediaWiki\Output\OutputPage;
 use MediaWiki\Profiler\ProfilingContext;
 use MediaWiki\Registration\ExtensionRegistry;
 use MediaWiki\Request\HeaderCallback;
@@ -44,9 +29,6 @@ use MediaWiki\Request\WebRequest;
 use MediaWiki\Title\Title;
 use MediaWiki\User\Options\UserOptionsLookup;
 use MediaWiki\WikiMap\WikiMap;
-use MWExceptionHandler;
-use MWExceptionRenderer;
-use Net_URL2;
 use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -54,8 +36,8 @@ use RuntimeException;
 use stdClass;
 use Throwable;
 use UnexpectedValueException;
-use Wikimedia\DependencyStore\DependencyStore;
-use Wikimedia\DependencyStore\KeyValueDependencyStore;
+use Wikimedia\Http\HttpHeader;
+use Wikimedia\Http\HttpStatus;
 use Wikimedia\Minify\CSSMin;
 use Wikimedia\Minify\IdentityMinifierState;
 use Wikimedia\Minify\IndexMap;
@@ -70,6 +52,7 @@ use Wikimedia\RequestTimeout\TimeoutException;
 use Wikimedia\ScopedCallback;
 use Wikimedia\Stats\StatsFactory;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 use Wikimedia\WrappedString;
 
 /**
@@ -95,13 +78,7 @@ use Wikimedia\WrappedString;
 class ResourceLoader implements LoggerAwareInterface {
 	/** @var int */
 	public const CACHE_VERSION = 9;
-	/** @var string JavaScript / CSS pragma to disable minification. * */
-	public const FILTER_NOMIN = '/*@nomin*/';
 
-	/** @var string */
-	private const RL_DEP_STORE_PREFIX = 'ResourceLoaderModule';
-	/** @var int How long to preserve indirect dependency metadata in our backend store. */
-	private const RL_MODULE_DEP_TTL = BagOStuff::TTL_YEAR;
 	/** @var int */
 	private const MAXAGE_RECOVER = 60;
 
@@ -142,8 +119,6 @@ class ResourceLoader implements LoggerAwareInterface {
 	 * Exposed for testing.
 	 */
 	protected $extraHeaders = [];
-	/** @var array Map of (module-variant => buffered DependencyStore updates) */
-	private $depStoreUpdateBuffer = [];
 	/**
 	 * @var array Styles that are skin-specific and supplement or replace the
 	 * default skinStyles of a FileModule. See $wgResourceModuleSkinStyles.
@@ -180,7 +155,7 @@ class ResourceLoader implements LoggerAwareInterface {
 		$this->maxageUnversioned = $params['maxageUnversioned'] ?? 5 * 60;
 
 		$this->config = $config;
-		$this->logger = $logger ?: new NullLogger();
+		$this->logger = $logger ?? new NullLogger();
 
 		$services = MediaWikiServices::getInstance();
 		$this->hookContainer = $services->getHookContainer();
@@ -198,8 +173,7 @@ class ResourceLoader implements LoggerAwareInterface {
 			new MessageBlobStore( $this, $this->logger, $services->getMainWANObjectCache() )
 		);
 
-		$tracker = $tracker ?: new KeyValueDependencyStore( new HashBagOStuff() );
-		$this->setDependencyStore( $tracker );
+		$this->setDependencyStore( $tracker ?? new DependencyStore( new HashBagOStuff() ) );
 	}
 
 	/**
@@ -213,7 +187,7 @@ class ResourceLoader implements LoggerAwareInterface {
 	 * @since 1.26
 	 * @param LoggerInterface $logger
 	 */
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
 	}
 
@@ -221,7 +195,7 @@ class ResourceLoader implements LoggerAwareInterface {
 	 * @since 1.27
 	 * @return LoggerInterface
 	 */
-	public function getLogger() {
+	public function getLogger(): LoggerInterface {
 		return $this->logger;
 	}
 
@@ -250,6 +224,15 @@ class ResourceLoader implements LoggerAwareInterface {
 	}
 
 	/**
+	 * @internal For use by Module.php
+	 * @since 1.44
+	 * @return DependencyStore
+	 */
+	public function getDependencyStore(): DependencyStore {
+		return $this->depStore;
+	}
+
+	/**
 	 * @internal For use by ServiceWiring.php
 	 * @param array $moduleSkinStyles
 	 */
@@ -274,11 +257,8 @@ class ResourceLoader implements LoggerAwareInterface {
 		foreach ( $registrations as $name => $info ) {
 			// Warn on duplicate registrations
 			if ( isset( $this->moduleInfos[$name] ) ) {
-				// A module has already been registered by this name
-				$this->logger->warning(
-					'ResourceLoader duplicate registration warning. ' .
-					'Another module has already been registered as ' . $name
-				);
+				// (T438387) Add a PHP warning to make CI & production log this in channel:error
+				trigger_error( "ResourceLoader duplicate module registration: \"$name\"", E_USER_WARNING );
 			}
 
 			// Check validity
@@ -303,7 +283,7 @@ class ResourceLoader implements LoggerAwareInterface {
 	 */
 	public function registerTestModules(): void {
 		$extRegistry = ExtensionRegistry::getInstance();
-		$testModules = $extRegistry->getAttribute( 'QUnitTestModules' );
+		$testModules = $extRegistry->getAttribute( 'QUnitTestModule' );
 
 		$testModuleNames = [];
 		foreach ( $testModules as $name => &$module ) {
@@ -409,7 +389,7 @@ class ResourceLoader implements LoggerAwareInterface {
 			$info = $this->moduleInfos[$name];
 			if ( isset( $info['factory'] ) ) {
 				/** @var Module $object */
-				$object = call_user_func( $info['factory'], $info );
+				$object = $info['factory']( $info );
 			} else {
 				$class = $info['class'] ?? FileModule::class;
 				/** @var Module $object */
@@ -419,10 +399,6 @@ class ResourceLoader implements LoggerAwareInterface {
 			$object->setLogger( $this->logger );
 			$object->setHookContainer( $this->hookContainer );
 			$object->setName( $name );
-			$object->setDependencyAccessCallbacks(
-				[ $this, 'loadModuleDependenciesInternal' ],
-				[ $this, 'saveModuleDependenciesInternal' ]
-			);
 			$object->setSkinStylesOverride( $this->moduleSkinStyles );
 			$this->modules[$name] = $object;
 		}
@@ -444,107 +420,36 @@ class ResourceLoader implements LoggerAwareInterface {
 			$entitiesByModule[$moduleName] = "$moduleName|$vary";
 		}
 		$depsByEntity = $this->depStore->retrieveMulti(
-			self::RL_DEP_STORE_PREFIX,
 			$entitiesByModule
 		);
+
+		$modulesWithMessages = [];
+
 		// Inject the indirect file dependencies for all the modules
 		foreach ( $moduleNames as $moduleName ) {
 			$module = $this->getModule( $moduleName );
 			if ( $module ) {
 				$entity = $entitiesByModule[$moduleName];
 				$deps = $depsByEntity[$entity];
-				$paths = Module::expandRelativePaths( $deps['paths'] );
+				$paths = $deps['paths'];
 				$module->setFileDependencies( $context, $paths );
+
+				if ( $module->getMessages() ) {
+					$modulesWithMessages[$moduleName] = $module;
+				}
 			}
 		}
 
 		WikiModule::preloadTitleInfo( $context, $moduleNames );
 
 		// Prime in-object cache for message blobs for modules with messages
-		$modulesWithMessages = [];
-		foreach ( $moduleNames as $moduleName ) {
-			$module = $this->getModule( $moduleName );
-			if ( $module && $module->getMessages() ) {
-				$modulesWithMessages[$moduleName] = $module;
+		if ( $modulesWithMessages ) {
+			$lang = $context->getLanguage();
+			$store = $this->getMessageBlobStore();
+			$blobs = $store->getBlobs( $modulesWithMessages, $lang );
+			foreach ( $blobs as $moduleName => $blob ) {
+				$modulesWithMessages[$moduleName]->setMessageBlob( $blob, $lang );
 			}
-		}
-		// Prime in-object cache for message blobs for modules with messages
-		$lang = $context->getLanguage();
-		$store = $this->getMessageBlobStore();
-		$blobs = $store->getBlobs( $modulesWithMessages, $lang );
-		foreach ( $blobs as $moduleName => $blob ) {
-			$modulesWithMessages[$moduleName]->setMessageBlob( $blob, $lang );
-		}
-	}
-
-	/**
-	 * @internal Exposed for letting getModule() pass the callable to DependencyStore
-	 * @param string $moduleName
-	 * @param string $variant Language/skin variant
-	 * @return string[] List of absolute file paths
-	 */
-	public function loadModuleDependenciesInternal( $moduleName, $variant ) {
-		$deps = $this->depStore->retrieve( self::RL_DEP_STORE_PREFIX, "$moduleName|$variant" );
-
-		return Module::expandRelativePaths( $deps['paths'] );
-	}
-
-	/**
-	 * @internal Exposed for letting getModule() pass the callable to DependencyStore
-	 * @param string $moduleName
-	 * @param string $variant Language/skin variant
-	 * @param string[] $paths List of relative paths referenced during computation
-	 * @param string[] $priorPaths List of relative paths tracked in the dependency store
-	 */
-	public function saveModuleDependenciesInternal( $moduleName, $variant, $paths, $priorPaths ) {
-		$hasPendingUpdate = (bool)$this->depStoreUpdateBuffer;
-		$entity = "$moduleName|$variant";
-
-		if ( array_diff( $paths, $priorPaths ) || array_diff( $priorPaths, $paths ) ) {
-			// Dependency store needs to be updated with the new path list
-			if ( $paths ) {
-				$deps = $this->depStore->newEntityDependencies( $paths, time() );
-				$this->depStoreUpdateBuffer[$entity] = $deps;
-			} else {
-				$this->depStoreUpdateBuffer[$entity] = null;
-			}
-		}
-
-		// If paths were unchanged, leave the dependency store unchanged also.
-		// The entry will eventually expire, after which we will briefly issue an incomplete
-		// version hash for a 5-min startup window, the module then recomputes and rediscovers
-		// the paths and arrive at the same module version hash once again. It will churn
-		// part of the browser cache once, for clients connecting during that window.
-
-		if ( !$hasPendingUpdate ) {
-			DeferredUpdates::addCallableUpdate( function () {
-				$updatesByEntity = $this->depStoreUpdateBuffer;
-				$this->depStoreUpdateBuffer = [];
-				$cache = MediaWikiServices::getInstance()
-					->getObjectCacheFactory()->getLocalClusterInstance();
-
-				$scopeLocks = [];
-				$depsByEntity = [];
-				$entitiesUnreg = [];
-				foreach ( $updatesByEntity as $entity => $update ) {
-					$lockKey = $cache->makeKey( 'rl-deps', $entity );
-					$scopeLocks[$entity] = $cache->getScopedLock( $lockKey, 0 );
-					if ( !$scopeLocks[$entity] ) {
-						// avoid duplicate write request slams (T124649)
-						// the lock must be specific to the current wiki (T247028)
-						continue;
-					}
-					if ( $update === null ) {
-						$entitiesUnreg[] = $entity;
-					} else {
-						$depsByEntity[$entity] = $update;
-					}
-				}
-
-				$ttl = self::RL_MODULE_DEP_TTL;
-				$this->depStore->storeMulti( self::RL_DEP_STORE_PREFIX, $depsByEntity, $ttl );
-				$this->depStore->remove( self::RL_DEP_STORE_PREFIX, $entitiesUnreg );
-			} );
 		}
 	}
 
@@ -738,8 +643,10 @@ class ResourceLoader implements LoggerAwareInterface {
 	 * Output a response to a load request, including the content-type header.
 	 *
 	 * @param Context $context Context in which a response should be formed
+	 * @param string[] $extraHeaders HTTP response headers to send regardless of
+	 * status (200 OK, or 304 Not Modified) and content type (CSS, JS, Image, SourceMap)
 	 */
-	public function respond( Context $context ) {
+	public function respond( Context $context, array $extraHeaders = [] ) {
 		// Buffer output to catch warnings. Normally we'd use ob_clean() on the
 		// top-level output buffer to clear warnings, but that breaks when ob_gzhandler
 		// is used: ob_clean() will clear the GZIP header in that case and it won't come
@@ -750,6 +657,7 @@ class ResourceLoader implements LoggerAwareInterface {
 		ob_start();
 
 		$this->errors = [];
+		$this->extraHeaders = $extraHeaders;
 		$responseTime = $this->measureResponseTime();
 		ProfilingContext::singleton()->init( MW_ENTRY_POINT, 'respond' );
 
@@ -828,12 +736,24 @@ class ResourceLoader implements LoggerAwareInterface {
 		// error list if we're in debug mode.
 		if ( $context->getDebug() ) {
 			$warnings = ob_get_contents();
-			if ( strlen( $warnings ) ) {
+			if ( $warnings !== false && $warnings !== '' ) {
 				$this->errors[] = $warnings;
 			}
 		}
 
-		$this->sendResponseHeaders( $context, $etag, (bool)$this->errors, $this->extraHeaders );
+		// Use an alternate E-Tag so that HTTP caches self-correct after an error (T431583).
+		//
+		// Usually when a module is broken, ResourceLoader sends a partial response with the rest
+		// of the batch. The mw.loader client isolates dependency trees such that errors often go unnoticed.
+		// The combined version hash skips broken modules and so the future response with the fixed
+		// module naturally has different E-Tag and the cache self-corrects. But, if
+		// Module::getVersionHash suceeeds and only Module::getVersionHash fails, then the error
+		// response could be renewed via HTTP 304 after the error is fixed. This prevents that.
+		if ( $this->errors ) {
+			$etag = 'W/"' . $versionHash . '_with_errors"';
+		}
+
+		$this->sendResponseHeaders( $context, $etag, (bool)$this->errors );
 
 		// Remove the output buffer and output the response
 		ob_end_clean();
@@ -857,20 +777,20 @@ class ResourceLoader implements LoggerAwareInterface {
 			}
 		}
 
+		// @phan-suppress-next-line SecurityCheck-XSS
 		echo $response;
 	}
 
 	/**
 	 * Send stats about the time used to build the response
-	 * @return ScopedCallback
 	 */
-	protected function measureResponseTime() {
-		$statStart = $_SERVER['REQUEST_TIME_FLOAT'];
-		return new ScopedCallback( function () use ( $statStart ) {
-			$statTiming = microtime( true ) - $statStart;
+	#[\NoDiscard]
+	protected function measureResponseTime(): ScopedCallback {
+		$requestStart = $_SERVER['REQUEST_TIME_FLOAT'];
+		return new ScopedCallback( function () use ( $requestStart ) {
+			$statTiming = microtime( true ) - $requestStart;
 
 			$this->statsFactory->getTiming( 'resourceloader_response_time_seconds' )
-				->copyToStatsdAt( 'resourceloader.responseTime' )
 				->observe( 1000 * $statTiming );
 		} );
 	}
@@ -883,10 +803,9 @@ class ResourceLoader implements LoggerAwareInterface {
 	 * @param Context $context
 	 * @param string $etag ETag header value
 	 * @param bool $errors Whether there are errors in the response
-	 * @param string[] $extra Array of extra HTTP response headers
 	 */
 	protected function sendResponseHeaders(
-		Context $context, $etag, $errors, array $extra = []
+		Context $context, $etag, $errors
 	): void {
 		HeaderCallback::warnIfHeadersSent();
 
@@ -915,24 +834,24 @@ class ResourceLoader implements LoggerAwareInterface {
 		if ( $context->getImageObj() ) {
 			// Output different headers if we're outputting textual errors.
 			if ( $errors ) {
-				header( 'Content-Type: text/plain; charset=utf-8' );
+				HttpHeader::send( 'Content-Type: text/plain; charset=utf-8' );
 			} else {
 				$context->getImageObj()->sendResponseHeaders( $context );
 			}
 		} elseif ( $context->isSourceMap() ) {
-			header( 'Content-Type: application/json' );
+			HttpHeader::send( 'Content-Type: application/json' );
 		} elseif ( $context->getOnly() === 'styles' ) {
-			header( 'Content-Type: text/css; charset=utf-8' );
-			header( 'Access-Control-Allow-Origin: *' );
+			HttpHeader::send( 'Content-Type: text/css; charset=utf-8' );
+			HttpHeader::send( 'Access-Control-Allow-Origin: *' );
 		} else {
-			header( 'Content-Type: text/javascript; charset=utf-8' );
+			HttpHeader::send( 'Content-Type: text/javascript; charset=utf-8' );
 		}
 		// See RFC 2616 § 14.19 ETag
 		// https://www.w3.org/Protocols/rfc2616/rfc2616-sec14.html#sec14.19
-		header( 'ETag: ' . $etag );
+		HttpHeader::send( 'ETag: ' . $etag );
 		if ( $context->getDebug() ) {
 			// Do not cache debug responses
-			header( 'Cache-Control: private, no-cache, must-revalidate' );
+			HttpHeader::send( 'Cache-Control: private, no-cache, must-revalidate' );
 		} else {
 			// T132418: When a resource expires mid-way a browsing session, prefer to renew it in
 			// the background instead of blocking the next page load (eg. startup module, or CSS).
@@ -940,11 +859,12 @@ class ResourceLoader implements LoggerAwareInterface {
 				? ", stale-while-revalidate=" . min( 60, intval( $maxage / 2 ) )
 				: ''
 			);
-			header( "Cache-Control: public, max-age=$maxage, s-maxage=$maxage" . $staleDirective );
-			header( 'Expires: ' . ConvertibleTimestamp::convert( TS_RFC2822, time() + $maxage ) );
+			HttpHeader::send( "Cache-Control: public, max-age=$maxage, s-maxage=$maxage" . $staleDirective );
+			HttpHeader::send( 'Expires: ' . ConvertibleTimestamp::convert( TS::RFC2822, time() + $maxage ) );
 		}
-		foreach ( $extra as $header ) {
-			header( $header );
+
+		foreach ( $this->extraHeaders as $header ) {
+			HttpHeader::send( $header );
 		}
 	}
 
@@ -976,7 +896,6 @@ class ResourceLoader implements LoggerAwareInterface {
 			wfResetOutputBuffers( /* $resetGzipEncoding = */ true );
 
 			HttpStatus::header( 304 );
-
 			$this->sendResponseHeaders( $context, $etag, false );
 			return true;
 		}
@@ -1004,8 +923,8 @@ class ResourceLoader implements LoggerAwareInterface {
 	 */
 	private function sendSourceMapVersionMismatch( $currentVersion ) {
 		HttpStatus::header( 404 );
-		header( 'Content-Type: text/plain; charset=utf-8' );
-		header( 'X-Content-Type-Options: nosniff' );
+		HttpHeader::send( 'Content-Type: text/plain; charset=utf-8' );
+		HttpHeader::send( 'X-Content-Type-Options: nosniff' );
 		echo "Can't deliver a source map for the requested version " .
 			"since the version is now '$currentVersion'\n";
 	}
@@ -1016,8 +935,8 @@ class ResourceLoader implements LoggerAwareInterface {
 	 */
 	private function sendSourceMapTypeNotImplemented() {
 		HttpStatus::header( 404 );
-		header( 'Content-Type: text/plain; charset=utf-8' );
-		header( 'X-Content-Type-Options: nosniff' );
+		HttpHeader::send( 'Content-Type: text/plain; charset=utf-8' );
+		HttpHeader::send( 'X-Content-Type-Options: nosniff' );
 		echo "Can't make a source map for this content type\n";
 	}
 
@@ -1153,9 +1072,8 @@ MESSAGE;
 
 		if ( $indexMap ) {
 			return $indexMap->getMap();
-		} else {
-			return $out;
 		}
+		return $out;
 	}
 
 	/**
@@ -1188,15 +1106,18 @@ MESSAGE;
 			];
 		}
 
+		$replayMinifier = new ReplayMinifierState;
+		$this->addOneModuleResponse( $context, $replayMinifier, $name, $module, $this->extraHeaders );
+
 		$minifier = new IdentityMinifierState;
-		$this->addOneModuleResponse( $context, $minifier, $name, $module, $this->extraHeaders );
+		$replayMinifier->replayOn( $minifier );
 		$plainContent = $minifier->getMinifiedOutput();
 		if ( $context->getDebug() ) {
 			return [ $plainContent, null ];
 		}
 
 		$isHit = true;
-		$callback = function () use ( $context, $name, $module, &$isHit ) {
+		$callback = function () use ( $context, $replayMinifier, &$isHit ) {
 			$isHit = false;
 			if ( $context->isSourceMap() ) {
 				$minifier = ( new JavaScriptMapperState )
@@ -1207,9 +1128,7 @@ MESSAGE;
 			} else {
 				$minifier = new JavaScriptMinifierState;
 			}
-			// We only need to add one set of headers, and we did that for the identity response
-			$discardedHeaders = null;
-			$this->addOneModuleResponse( $context, $minifier, $name, $module, $discardedHeaders );
+			$replayMinifier->replayOn( $minifier );
 			if ( $context->isSourceMap() ) {
 				$sourceMap = $minifier->getRawSourceMap();
 				$generated = $minifier->getMinifiedOutput();
@@ -1219,6 +1138,11 @@ MESSAGE;
 				return [ $minifier->getMinifiedOutput(), null ];
 			}
 		};
+
+		// The below is based on ResourceLoader::filter. Keep together to ease review/maintenance:
+		// * Handle $shouldCache, skip cache and minify directly if set.
+		// * Use minify cache, minify on-demand and populate cache as needed.
+		// * Emit resourceloader_cache_total stats.
 
 		if ( $shouldCache ) {
 			[ $response, $offsetArray ] = $this->srvCache->getWithSetCallback(
@@ -1234,13 +1158,9 @@ MESSAGE;
 			);
 
 			$mapType = $context->isSourceMap() ? 'map-js' : 'minify-js';
-			$statsdNamespace = implode( '.', [
-				"resourceloader_cache", $mapType, $isHit ? 'hit' : 'miss'
-			] );
 			$this->statsFactory->getCounter( 'resourceloader_cache_total' )
 				->setLabel( 'type', $mapType )
 				->setLabel( 'status', $isHit ? 'hit' : 'miss' )
-				->copyToStatsdAt( [ $statsdNamespace ] )
 				->increment();
 		} else {
 			[ $response, $offsetArray ] = $callback();
@@ -1561,6 +1481,7 @@ MESSAGE;
 	 * Combines an associative array mapping media type to CSS into a
 	 * single stylesheet with "@media" blocks.
 	 *
+	 * @internal For use by ResourceLoader and Installer
 	 * @param array<string,string|string[]> $stylePairs Map from media type to CSS string(s)
 	 * @return string[] CSS strings
 	 */
@@ -1576,9 +1497,6 @@ MESSAGE;
 				if ( $style === '' ) {
 					continue;
 				}
-				// Transform the media type based on request params and config
-				// The way that this relies on $wgRequest to propagate request params is slightly evil
-				$media = OutputPage::transformCssMedia( $media );
 
 				if ( $media === '' || $media == 'all' ) {
 					$out[] = $style;
@@ -1589,33 +1507,6 @@ MESSAGE;
 			}
 		}
 		return $out;
-	}
-
-	/**
-	 * Wrapper around json_encode that avoids needless escapes,
-	 * and pretty-prints in debug mode.
-	 *
-	 * @param mixed $data
-	 * @return string|false JSON string, false on error
-	 */
-	private static function encodeJsonForScript( $data ) {
-		// Keep output as small as possible by disabling needless escape modes
-		// that PHP uses by default.
-		// However, while most module scripts are only served on HTTP responses
-		// for JavaScript, some modules can also be embedded in the HTML as inline
-		// scripts. This, and the fact that we sometimes need to export strings
-		// containing user-generated content and labels that may genuinely contain
-		// a sequences like "</script>", we need to encode either '/' or '<'.
-		// By default PHP escapes '/'. Let's escape '<' instead which is less common
-		// and allows URLs to mostly remain readable.
-		$jsonFlags = JSON_UNESCAPED_SLASHES |
-			JSON_UNESCAPED_UNICODE |
-			JSON_HEX_TAG |
-			JSON_HEX_AMP;
-		if ( self::inDebugMode() ) {
-			$jsonFlags |= JSON_PRETTY_PRINT;
-		}
-		return json_encode( $data, $jsonFlags );
 	}
 
 	/**
@@ -1637,7 +1528,7 @@ MESSAGE;
 			. ');';
 	}
 
-	private static function isEmptyObject( stdClass $obj ) {
+	private static function isEmptyObject( stdClass $obj ): bool {
 		foreach ( $obj as $value ) {
 			return false;
 		}
@@ -1654,8 +1545,6 @@ MESSAGE;
 	 * - new HtmlJsCode( '{}' )
 	 * - new stdClass()
 	 * - (object)[]
-	 *
-	 * @param array &$array
 	 */
 	private static function trimArray( array &$array ): void {
 		$i = count( $array );
@@ -1691,10 +1580,10 @@ MESSAGE;
 	 *  - string: module name
 	 *  - string: module version
 	 *  - array|null: List of dependencies (optional)
-	 *  - string|null: Module group (optional)
+	 *  - int|null: Module group (optional)
 	 *  - string|null: Name of foreign module source, or 'local' (optional)
 	 *  - string|null: Script body of a skip function (optional)
-	 * @phan-param array<int,array{0:string,1:string,2?:?array,3?:?string,4?:?string,5?:?string}> $modules
+	 * @phan-param array<int,array{0:string,1:string,2?:?array,3?:?int,4?:?string,5?:?string}> $modules
 	 * @return string JavaScript code
 	 */
 	public static function makeLoaderRegisterScript(
@@ -1769,7 +1658,7 @@ MESSAGE;
 	public static function makeInlineCodeWithModule( $modules, $script ) {
 		// Adds an array to lazy-created RLQ
 		return '(RLQ=window.RLQ||[]).push(['
-			. self::encodeJsonForScript( $modules ) . ','
+			. json_encode( $modules ) . ','
 			. 'function(){' . trim( $script ) . '}'
 			. ']);';
 	}
@@ -1791,27 +1680,6 @@ MESSAGE;
 			"<script>(RLQ=window.RLQ||[]).push(function(){",
 			'});</script>'
 		);
-	}
-
-	/**
-	 * Return JS code which will set the MediaWiki configuration array to
-	 * the given value.
-	 *
-	 * @param array $configuration List of configuration values keyed by variable name
-	 * @return string JavaScript code
-	 * @throws LogicException
-	 */
-	public static function makeConfigSetScript( array $configuration ) {
-		$json = self::encodeJsonForScript( $configuration );
-		if ( $json === false ) {
-			$e = new LogicException(
-				'JSON serialization of config data failed. ' .
-				'This usually means the config data is not valid UTF-8.'
-			);
-			MWExceptionHandler::logException( $e );
-			return 'mw.log.error(' . self::encodeJsonForScript( $e->__toString() ) . ');';
-		}
-		return "mw.config.set($json);";
 	}
 
 	/**
@@ -1859,7 +1727,7 @@ MESSAGE;
 		$retval = [];
 		$exploded = explode( '|', $modules );
 		foreach ( $exploded as $group ) {
-			if ( strpos( $group, ',' ) === false ) {
+			if ( !str_contains( $group, ',' ) ) {
 				// This is not a set of modules in foo.bar,baz notation
 				// but a single module
 				$retval[] = $group;
@@ -1890,16 +1758,17 @@ MESSAGE;
 	 * - 2) Cookie,
 	 * - 3) Site configuration.
 	 *
+	 * @deprecated since 1.47
 	 * @return int
 	 */
 	public static function inDebugMode() {
+		wfDeprecated( __METHOD__, '1.47' );
 		if ( self::$debugMode === null ) {
-			global $wgRequest;
-
 			$resourceLoaderDebug = MediaWikiServices::getInstance()->getMainConfig()->get(
 				MainConfigNames::ResourceLoaderDebug );
-			$str = $wgRequest->getRawVal( 'debug' ) ??
-				$wgRequest->getCookie( 'resourceLoaderDebug', '', $resourceLoaderDebug ? 'true' : '' );
+			$request = RequestContext::getMain()->getRequest();
+			$str = $request->getRawVal( 'debug' ) ??
+				$request->getCookie( 'resourceLoaderDebug', '', $resourceLoaderDebug ? 'true' : '' );
 			self::$debugMode = Context::debugFromString( $str );
 		}
 		return self::$debugMode;
@@ -1957,7 +1826,7 @@ MESSAGE;
 			$context->getVersion(),
 			$context->getDebug(),
 			$context->getOnly(),
-			$context->getRequest()->getBool( 'printable' ),
+			null,
 			null,
 			$extraQuery
 		);
@@ -1974,14 +1843,14 @@ MESSAGE;
 	 * @param string|null $version
 	 * @param int $debug
 	 * @param string|null $only
-	 * @param bool $printable
+	 * @param bool|null $printable Unused as of MW 1.47
 	 * @param bool|null $handheld Unused as of MW 1.38
 	 * @param array $extraQuery
 	 * @return array
 	 */
 	public static function makeLoaderQuery( array $modules, $lang, $skin, $user = null,
 		$version = null, $debug = Context::DEBUG_OFF, $only = null,
-		$printable = false, $handheld = null, array $extraQuery = []
+		$printable = null, $handheld = null, array $extraQuery = []
 	) {
 		$query = [
 			'modules' => self::makePackedModulesString( $modules ),
@@ -2008,9 +1877,6 @@ MESSAGE;
 		if ( $only !== null ) {
 			$query['only'] = $only;
 		}
-		if ( $printable ) {
-			$query['printable'] = 1;
-		}
 		foreach ( $extraQuery as $name => $value ) {
 			$query[$name] = $value;
 		}
@@ -2031,7 +1897,9 @@ MESSAGE;
 	 */
 	public static function isValidModuleName( $moduleName ) {
 		$len = strlen( $moduleName );
-		return $len <= 255 && strcspn( $moduleName, '!,|', 0, $len ) === $len;
+		return ( $len <= 255
+			&& strcspn( $moduleName, '!,|', 0, $len ) === $len )
+			&& ( !str_starts_with( $moduleName, "./" ) && !str_starts_with( $moduleName, "../" ) );
 	}
 
 	/**
@@ -2057,7 +1925,7 @@ MESSAGE;
 		$parser = new Less_Parser;
 		$parser->ModifyVars( $vars );
 		$parser->SetOption( 'relativeUrls', false );
-		$parser->SetOption( 'math', 'always' );
+		$parser->SetOption( 'math', 'parens-division' );
 
 		// SetImportDirs expects an array like [ 'path1' => '', 'path2' => '' ]
 		$formattedImportDirs = array_fill_keys( $importDirs, '' );
@@ -2076,7 +1944,7 @@ MESSAGE;
 				'mediawiki.skin.codex-design-tokens/' => $codexDevDir !== null ?
 					"$codexDevDir/packages/codex-design-tokens/dist/" :
 					MW_INSTALL_PATH . '/resources/lib/codex-design-tokens/',
-				'@wikimedia/codex-design-tokens/' => /** @return never */ static function ( $unused_path ) {
+				'@wikimedia/codex-design-tokens/' => static function ( $unused_path ): never {
 					throw new RuntimeException(
 						'Importing from @wikimedia/codex-design-tokens is not supported. ' .
 						"To use the Codex tokens, use `@import 'mediawiki.skin.variables.less';` instead."
@@ -2087,7 +1955,8 @@ MESSAGE;
 				if ( str_starts_with( $path, $importPath ) ) {
 					$restOfPath = substr( $path, strlen( $importPath ) );
 					if ( is_callable( $substPath ) ) {
-						$resolvedPath = call_user_func( $substPath, $restOfPath );
+						// @phan-suppress-next-line PhanUseReturnValueOfNever
+						$resolvedPath = $substPath( $restOfPath );
 					} else {
 						$filePath = $substPath . $restOfPath;
 
@@ -2117,34 +1986,6 @@ MESSAGE;
 	}
 
 	/**
-	 * Resolve a possibly relative URL against a base URL.
-	 *
-	 * The base URL must have a server and should have a protocol.
-	 * A protocol-relative base expands to HTTPS.
-	 *
-	 * This is a standalone version of MediaWiki's UrlUtils::expand (T32956).
-	 *
-	 * @internal For use by core ResourceLoader classes only
-	 * @param string $base
-	 * @param string $url
-	 * @return string URL
-	 */
-	public function expandUrl( string $base, string $url ): string {
-		// Net_URL2::resolve() doesn't allow protocol-relative URLs, but we do.
-		$isProtoRelative = strpos( $base, '//' ) === 0;
-		if ( $isProtoRelative ) {
-			$base = "https:$base";
-		}
-		// Net_URL2::resolve() takes care of throwing if $base doesn't have a server.
-		$baseUrl = new Net_URL2( $base );
-		$ret = $baseUrl->resolve( $url );
-		if ( $isProtoRelative ) {
-			$ret->setScheme( false );
-		}
-		return $ret->getURL();
-	}
-
-	/**
 	 * Run JavaScript or CSS data through a filter, caching the filtered result for future calls.
 	 *
 	 * Available filters are:
@@ -2162,17 +2003,13 @@ MESSAGE;
 	 * @return string Filtered data or unfiltered data
 	 */
 	public static function filter( $filter, $data, array $options = [] ) {
-		if ( strpos( $data, self::FILTER_NOMIN ) !== false ) {
-			return $data;
-		}
-
 		if ( isset( $options['cache'] ) && $options['cache'] === false ) {
 			return self::applyFilter( $filter, $data ) ?? $data;
 		}
 
 		$statsFactory = MediaWikiServices::getInstance()->getStatsFactory();
-		$cache = MediaWikiServices::getInstance()->getObjectCacheFactory()
-			->getLocalServerInstance( CACHE_ANYTHING );
+		// Same as ResourceLoader->srvCache
+		$cache = MediaWikiServices::getInstance()->getLocalServerObjectCache();
 
 		$key = $cache->makeGlobalKey(
 			'resourceloader-filter',
@@ -2182,20 +2019,17 @@ MESSAGE;
 		);
 
 		$status = 'hit';
-		$incKey = "resourceloader_cache.$filter.$status";
 		$result = $cache->getWithSetCallback(
 			$key,
 			BagOStuff::TTL_DAY,
-			static function () use ( $filter, $data, &$incKey, &$status ) {
+			static function () use ( $filter, $data, &$status ) {
 				$status = 'miss';
-				$incKey = "resourceloader_cache.$filter.$status";
 				return self::applyFilter( $filter, $data );
 			}
 		);
 		$statsFactory->getCounter( 'resourceloader_cache_total' )
 			->setLabel( 'type', $filter )
 			->setLabel( 'status', $status )
-			->copyToStatsdAt( [ $incKey ] )
 			->increment();
 
 		// Use $data on cache failure

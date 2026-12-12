@@ -2,64 +2,57 @@
 /**
  * Copyright © 2008 - 2010 Bryan Tong Minh <Bryan.TongMinh@Gmail.com>
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 /**
- * @todo: create a UploadCommandFactory and UploadComand classes to share logic with Special:Upload
+ * @todo: create a UploadCommandFactory and UploadCommand classes to share logic with Special:Upload
  * @todo: split the different cases of upload in subclasses or submethods.
  */
 
 namespace MediaWiki\Api;
 
-use AssembleUploadChunksJob;
-use ChangeTags;
 use Exception;
-use JobQueueGroup;
+use MediaWiki\ChangeTags\ChangeTags;
 use MediaWiki\Config\Config;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\File\LocalFile;
+use MediaWiki\FileRepo\LocalRepo;
+use MediaWiki\FileRepo\RepoGroup;
+use MediaWiki\JobQueue\JobQueueGroup;
+use MediaWiki\JobQueue\Jobs\AssembleUploadChunksJob;
+use MediaWiki\JobQueue\Jobs\PublishStashedFileJob;
+use MediaWiki\JobQueue\Jobs\UploadFromUrlJob;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
+use MediaWiki\Specials\SpecialUpload;
 use MediaWiki\Status\Status;
+use MediaWiki\Upload\Exception\UploadStashBadPathException;
+use MediaWiki\Upload\Exception\UploadStashException;
+use MediaWiki\Upload\Exception\UploadStashFileException;
+use MediaWiki\Upload\Exception\UploadStashFileNotFoundException;
+use MediaWiki\Upload\Exception\UploadStashNoSuchKeyException;
+use MediaWiki\Upload\Exception\UploadStashNotLoggedInException;
+use MediaWiki\Upload\Exception\UploadStashWrongOwnerException;
+use MediaWiki\Upload\Exception\UploadStashZeroLengthFileException;
+use MediaWiki\Upload\UploadBase;
+use MediaWiki\Upload\UploadFromChunks;
+use MediaWiki\Upload\UploadFromFile;
+use MediaWiki\Upload\UploadFromStash;
+use MediaWiki\Upload\UploadFromUrl;
 use MediaWiki\User\Options\UserOptionsLookup;
 use MediaWiki\User\User;
+use MediaWiki\Watchlist\WatchedItemStoreInterface;
 use MediaWiki\Watchlist\WatchlistManager;
 use Psr\Log\LoggerInterface;
-use PublishStashedFileJob;
 use StatusValue;
-use UploadBase;
-use UploadFromChunks;
-use UploadFromFile;
-use UploadFromStash;
-use UploadFromUrl;
-use UploadFromUrlJob;
-use UploadStashBadPathException;
-use UploadStashException;
-use UploadStashFileException;
-use UploadStashFileNotFoundException;
-use UploadStashNoSuchKeyException;
-use UploadStashNotLoggedInException;
-use UploadStashWrongOwnerException;
-use UploadStashZeroLengthFileException;
 use Wikimedia\Message\MessageSpecifier;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * @ingroup API
@@ -68,31 +61,34 @@ class ApiUpload extends ApiBase {
 
 	use ApiWatchlistTrait;
 
-	/** @var UploadBase|UploadFromChunks */
+	/** @var UploadBase|UploadFromChunks|null */
 	protected $mUpload = null;
 
 	/** @var array */
 	protected $mParams;
 
-	private JobQueueGroup $jobQueueGroup;
+	private readonly LocalRepo $localRepo;
 
 	private LoggerInterface $log;
 
 	public function __construct(
 		ApiMain $mainModule,
 		string $moduleName,
-		JobQueueGroup $jobQueueGroup,
+		private readonly JobQueueGroup $jobQueueGroup,
 		WatchlistManager $watchlistManager,
-		UserOptionsLookup $userOptionsLookup
+		WatchedItemStoreInterface $watchedItemStore,
+		UserOptionsLookup $userOptionsLookup,
+		RepoGroup $repoGroup,
 	) {
 		parent::__construct( $mainModule, $moduleName );
-		$this->jobQueueGroup = $jobQueueGroup;
+		$this->localRepo = $repoGroup->getLocalRepo();
 
 		// Variables needed in ApiWatchlistTrait trait
 		$this->watchlistExpiryEnabled = $this->getConfig()->get( MainConfigNames::WatchlistExpiry );
 		$this->watchlistMaxDuration =
 			$this->getConfig()->get( MainConfigNames::WatchlistExpiryMaxDuration );
 		$this->watchlistManager = $watchlistManager;
+		$this->watchedItemStore = $watchedItemStore;
 		$this->userOptionsLookup = $userOptionsLookup;
 		$this->log = LoggerFactory::getInstance( 'upload' );
 	}
@@ -104,16 +100,31 @@ class ApiUpload extends ApiBase {
 		}
 
 		$user = $this->getUser();
+		$config = $this->getConfig();
 
 		// Parameter handling
 		$this->mParams = $this->extractRequestParams();
 		// Check if async mode is actually supported (jobs done in cli mode)
-		$this->mParams['async'] = ( $this->mParams['async'] &&
-			$this->getConfig()->get( MainConfigNames::EnableAsyncUploads ) );
+		$this->mParams['async'] = $this->mParams['async'] &&
+			$config->get( MainConfigNames::EnableAsyncUploads ) &&
+			( !$this->mParams['url'] || $config->get( MainConfigNames::EnableAsyncUploadsByURL ) );
 
 		// Copy the session key to the file key, for backward compatibility.
 		if ( !$this->mParams['filekey'] && $this->mParams['sessionkey'] ) {
 			$this->mParams['filekey'] = $this->mParams['sessionkey'];
+		}
+
+		// 'text' is only used as the file page's text when actually
+		// publishing. A stash request never creates the page, so 'text' is
+		// ignored.
+		if ( $this->mParams['stash'] && $this->mParams['text'] !== null ) {
+			$this->addWarning( 'apiwarn-upload-textwithstash' );
+		}
+
+		// 'autotext' generates the file page's text when publishing. A stash
+		// request never creates the page, so 'autotext' is ignored.
+		if ( $this->mParams['stash'] && $this->mParams['autotext'] ) {
+			$this->addWarning( 'apiwarn-upload-autotextwithstash' );
 		}
 
 		if ( !$this->mParams['checkstatus'] ) {
@@ -123,11 +134,13 @@ class ApiUpload extends ApiBase {
 		// Select an upload module
 		try {
 			if ( !$this->selectUploadModule() ) {
-				return; // not a true upload, but a status request or similar
-			} elseif ( !isset( $this->mUpload ) ) {
-				$this->dieDebug( __METHOD__, 'No upload module set' );
+				// not a true upload, but a status request or similar
+				return;
+			} elseif ( !$this->mUpload ) {
+				self::dieDebug( __METHOD__, 'No upload module set' );
 			}
-		} catch ( UploadStashException $e ) { // XXX: don't spam exception log
+		} catch ( UploadStashException $e ) {
+			// XXX: don't spam exception log
 			$this->dieStatus( $this->handleStashException( $e ) );
 		}
 
@@ -161,23 +174,23 @@ class ApiUpload extends ApiBase {
 		// (This check is irrelevant if stashing is already requested, since the errors
 		//  can always be fixed by changing the title)
 		if ( !$this->mParams['stash'] ) {
-			$permErrors = $this->mUpload->verifyTitlePermissions( $user );
-			if ( $permErrors !== true ) {
-				$this->dieRecoverableError( $permErrors, 'filename' );
+			$status = $this->mUpload->authorizeUpload( $user );
+			if ( !$status->isGood() ) {
+				$this->dieRecoverableError( $status->getMessages(), 'filename' );
 			}
 		}
 
 		// Get the result based on the current upload context:
 		try {
 			$result = $this->getContextResult();
-		} catch ( UploadStashException $e ) { // XXX: don't spam exception log
+		} catch ( UploadStashException $e ) {
+			// XXX: don't spam exception log
 			$this->dieStatus( $this->handleStashException( $e ) );
 		}
 		$this->getResult()->addValue( null, $this->getModuleName(), $result );
 
 		// Add 'imageinfo' in a separate addValue() call. File metadata can be unreasonably large,
 		// so otherwise when it exceeded $wgAPIMaxResultSize, no result would be returned (T143993).
-		// @phan-suppress-next-line PhanTypeArraySuspiciousNullable False positive
 		if ( $result['result'] === 'Success' ) {
 			$imageinfo = $this->getUploadImageInfo( $this->mUpload );
 			$this->getResult()->addValue( $this->getModuleName(), 'imageinfo', $imageinfo );
@@ -187,18 +200,23 @@ class ApiUpload extends ApiBase {
 		$this->mUpload->cleanupTempFile();
 	}
 
+	/**
+	 * @deprecated Since 1.46, subclasses of ApiUpload can use
+	 * ApiUpload::getUploadImageInfo() instead. Hard-deprecated since 1.47.
+	 */
 	public static function getDummyInstance(): self {
+		wfDeprecated( __METHOD__, '1.46' );
 		$services = MediaWikiServices::getInstance();
-		$apiMain = new ApiMain(); // dummy object (XXX)
-		$apiUpload = new ApiUpload(
-			$apiMain,
+		return new ApiUpload(
+			// dummy object (XXX)
+			new ApiMain(),
 			'upload',
 			$services->getJobQueueGroup(),
 			$services->getWatchlistManager(),
-			$services->getUserOptionsLookup()
+			$services->getWatchedItemStore(),
+			$services->getUserOptionsLookup(),
+			$services->getRepoGroup(),
 		);
-
-		return $apiUpload;
 	}
 
 	/**
@@ -209,16 +227,24 @@ class ApiUpload extends ApiBase {
 	 * the "result" object down just so it can do that with the appropriate
 	 * format, presumably.
 	 *
-	 * @internal For use in upload jobs and a deprecated method on UploadBase.
-	 * @todo Extract the logic actually needed by the jobs, and separate it
-	 *       from the structure used in API responses.
+	 * @internal For use in a deprecated method on UploadBase.
 	 *
 	 * @return array Image info
 	 */
 	public function getUploadImageInfo( UploadBase $upload ): array {
-		$result = $this->getResult();
 		$stashFile = $upload->getStashFile();
+		if ( $stashFile ) {
+			$info = $this->getUploadImageInfoInternal( $stashFile, true );
+		} else {
+			$localFile = $upload->getLocalFile();
+			$info = $this->getUploadImageInfoInternal( $localFile, false );
+		}
 
+		return $info;
+	}
+
+	private function getUploadImageInfoInternal( File $file, bool $stashedImageInfos ): array {
+		$result = $this->getResult();
 		// Calling a different API module depending on whether the file was stashed is less than optimal.
 		// In fact, calling API modules here at all is less than optimal. Maybe it should be refactored.
 
@@ -244,15 +270,14 @@ class ApiUpload extends ApiBase {
 			'bitdepth',
 			'badfile',
 		];
-		if ( $stashFile ) {
+		if ( $stashedImageInfos ) {
 			$imParam = $iiprops;
 			$info = ApiQueryStashImageInfo::getInfo(
-				$stashFile,
+				$file,
 				array_fill_keys( $imParam, true ),
 				$result
 			);
 		} else {
-			$localFile = $upload->getLocalFile();
 			$imParam = [
 				...$iiprops,
 				'user',
@@ -263,7 +288,7 @@ class ApiUpload extends ApiBase {
 				'archivename',
 			];
 			$info = ApiQueryImageInfo::getInfo(
-				$localFile,
+				$file,
 				array_fill_keys( $imParam, true ),
 				$result
 			);
@@ -300,8 +325,7 @@ class ApiUpload extends ApiBase {
 	 * @return array
 	 */
 	private function getStashResult( $warnings ) {
-		$result = [];
-		$result['result'] = 'Success';
+		$result = [ 'result' => 'Success' ];
 		if ( $warnings && count( $warnings ) > 0 ) {
 			$result['warnings'] = $warnings;
 		}
@@ -318,9 +342,11 @@ class ApiUpload extends ApiBase {
 	 * @return array
 	 */
 	private function getWarningsResult( $warnings ) {
-		$result = [];
-		$result['result'] = 'Warning';
-		$result['warnings'] = $warnings;
+		$result = [
+			'result' => 'Warning',
+			'warnings' => $warnings,
+		];
+
 		// in case the warnings can be fixed with some further user action, let's stash this upload
 		// and return a key they can use to restart it
 		$this->performStash( 'optional', $result );
@@ -486,40 +512,82 @@ class ApiUpload extends ApiBase {
 						'chunkSize' => $chunkSize,
 					]
 				);
+				UploadBase::setSessionStatus(
+					$this->getUser(),
+					$filekey,
+					[ 'result' => 'Poll', 'stage' => 'assembling', 'status' => Status::newGood() ]
+				);
 
-				$status = $this->mUpload->concatenateChunks();
-				if ( !$status->isGood() ) {
+				try {
+					$status = $this->mUpload->concatenateChunks();
+					if ( !$status->isGood() ) {
+						UploadBase::setSessionStatus(
+							$this->getUser(),
+							$filekey,
+							[ 'result' => 'Failure', 'stage' => 'assembling', 'status' => $status ]
+						);
+						$this->log->info( "Non jobqueue assembly of {filename} failed because {status}",
+							[
+								'user' => $this->getUser()->getName(),
+								'filename' => $this->mParams['filename'] ?? '-',
+								'filekey' => $this->mParams['filekey'] ?? '-',
+								'filesize' => $this->mParams['filesize'],
+								'chunkSize' => $chunkSize,
+								'status' => (string)$status
+							]
+						);
+						$this->dieStatusWithCode( $status, 'stashfailed' );
+					}
+
+					// We can only get warnings like 'duplicate' after concatenating the chunks
+					$warnings = $this->getApiWarnings();
+					if ( $warnings ) {
+						$result['warnings'] = $warnings;
+					}
+
+					// The fully concatenated file has a new filekey. So remove
+					// the old filekey and fetch the new one.
+					$this->mUpload->stash->removeFile( $filekey );
+					$uploadFilekey = $filekey;
+					$filekey = $this->mUpload->getStashFile()->getFileKey();
+
+					$result['result'] = 'Success';
 					UploadBase::setSessionStatus(
 						$this->getUser(),
-						$filekey,
-						[ 'result' => 'Failure', 'stage' => 'assembling', 'status' => $status ]
+						$uploadFilekey,
+						[
+							'result' => 'Success',
+							'stage' => 'assembling',
+							'filekey' => $filekey,
+							'status' => $status
+						]
 					);
-					$this->log->info( "Non jobqueue assembly of {filename} failed because {status}",
+				} catch ( ApiUsageException $e ) {
+					// Forward from self::dieStatusWithCode
+					throw $e;
+				} catch ( Exception $e ) {
+					$this->log->info(
+						'Non jobqueue assembly of {filename} failed: ' . get_class( $e ) . ' ' . $e->getMessage(),
 						[
 							'user' => $this->getUser()->getName(),
 							'filename' => $this->mParams['filename'] ?? '-',
 							'filekey' => $this->mParams['filekey'] ?? '-',
 							'filesize' => $this->mParams['filesize'],
 							'chunkSize' => $chunkSize,
-							'status' => (string)$status
+							'exception' => $e,
 						]
 					);
-					$this->dieStatusWithCode( $status, 'stashfailed' );
+
+					$status = Status::newFatal( $this->getErrorFormatter()->getMessageFromException(
+						$e, [ 'wrap' => new ApiMessage( 'apierror-stashexception', 'stashfailed' ) ]
+					) );
+					UploadBase::setSessionStatus(
+						$this->getUser(),
+						$filekey,
+						[ 'result' => 'Failure', 'stage' => 'assembling', 'status' => $status ]
+					);
+					throw $e;
 				}
-
-				// We can only get warnings like 'duplicate' after concatenating the chunks
-				$warnings = $this->getApiWarnings();
-				if ( $warnings ) {
-					$result['warnings'] = $warnings;
-				}
-
-				// The fully concatenated file has a new filekey. So remove
-				// the old filekey and fetch the new one.
-				UploadBase::setSessionStatus( $this->getUser(), $filekey, false );
-				$this->mUpload->stash->removeFile( $filekey );
-				$filekey = $this->mUpload->getStashFile()->getFileKey();
-
-				$result['result'] = 'Success';
 			}
 		} else {
 			UploadBase::setSessionStatus(
@@ -554,6 +622,10 @@ class ApiUpload extends ApiBase {
 	 * @return string|null File key
 	 */
 	private function performStash( $failureMode, &$data = [] ) {
+		if ( $failureMode === 'optional' && $this->mUpload->skipStashFileAttempt() ) {
+			return null;
+		}
+
 		$isPartial = (bool)$this->mParams['chunk'];
 		try {
 			$status = $this->mUpload->tryStashFile( $this->getUser(), $isPartial );
@@ -620,13 +692,12 @@ class ApiUpload extends ApiBase {
 	 * Throw an error that the user can recover from by providing a better
 	 * value for $parameter
 	 *
-	 * @param array $errors Array of Message objects, message keys, key+param
-	 *  arrays, or StatusValue::getErrors()-style arrays
+	 * @param MessageSpecifier[] $errors
 	 * @param string|null $parameter Parameter that needs revising
 	 * @throws ApiUsageException
 	 * @return never
 	 */
-	private function dieRecoverableError( $errors, $parameter = null ) {
+	private function dieRecoverableError( $errors, $parameter = null ): never {
 		$data = [];
 		$this->performStash( 'optional', $data );
 
@@ -647,13 +718,13 @@ class ApiUpload extends ApiBase {
 	 * Like dieStatus(), but always uses $overrideCode for the error code, unless the code comes from
 	 * IApiMessage.
 	 *
-	 * @param Status $status
+	 * @param StatusValue $status
 	 * @param string $overrideCode Error code to use if there isn't one from IApiMessage
 	 * @param array|null $moreExtraData
 	 * @throws ApiUsageException
 	 * @return never
 	 */
-	public function dieStatusWithCode( $status, $overrideCode, $moreExtraData = null ) {
+	public function dieStatusWithCode( $status, $overrideCode, $moreExtraData = null ): never {
 		$sv = StatusValue::newGood();
 		foreach ( $status->getMessages() as $error ) {
 			$msg = ApiMessage::create( $error, $overrideCode );
@@ -680,13 +751,16 @@ class ApiUpload extends ApiBase {
 		}
 
 		// Status report for "upload to stash"/"upload from stash"/"upload by url"
-		if ( $this->mParams['checkstatus'] && ( $this->mParams['filekey'] || $this->mParams['url'] ) ) {
+		if ( $this->mParams['checkstatus'] &&
+			( $this->mParams['filekey'] || ( $this->mParams['url'] && $this->mParams['filename'] ) )
+		) {
 			$statusKey = $this->mParams['filekey'] ?: UploadFromUrl::getCacheKey( $this->mParams );
 			$progress = UploadBase::getSessionStatus( $this->getUser(), $statusKey );
 			if ( !$progress ) {
 				$this->log->info( "Cannot check upload status due to missing upload session for {user}",
 					[
 						'user' => $this->getUser()->getName(),
+						'url' => $this->mParams['url'] ?? '-',
 						'filename' => $this->mParams['filename'] ?? '-',
 						'filekey' => $this->mParams['filekey'] ?? '-'
 					]
@@ -704,11 +778,28 @@ class ApiUpload extends ApiBase {
 					$progress['warnings'] = $warnings;
 				}
 			}
-			unset( $progress['status'] ); // remove Status object
+			// remove Status object
+			unset( $progress['status'] );
 			$imageinfo = null;
-			if ( isset( $progress['imageinfo'] ) ) {
-				$imageinfo = $progress['imageinfo'];
-				unset( $progress['imageinfo'] );
+			if ( $progress['result'] === 'Success' ) {
+				if ( isset( $progress['filekey'] ) ) {
+					// assembled file, load stashed file from upload stash for imageinfo
+					try {
+						$file = $this->localRepo->getUploadStash( $this->getUser() )->getFile( $progress['filekey'] );
+						$imageinfo = $this->getUploadImageInfoInternal( $file, true );
+					} catch ( UploadStashFileNotFoundException ) {
+						// Stash already gone, but not die to get a valid response and report the "Success" result.
+					}
+				} elseif ( isset( $progress['filename'] ) && isset( $progress['timestamp'] ) ) {
+					// published file, load local file from local repo for imageinfo
+					$file = $this->localRepo->findFile(
+						$progress['filename'],
+						[ 'time' => $progress['timestamp'], 'latest' => true ]
+					);
+					if ( $file ) {
+						$imageinfo = $this->getUploadImageInfoInternal( $file, false );
+					}
+				}
 			}
 
 			$this->getResult()->addValue( null, $this->getModuleName(), $progress );
@@ -791,8 +882,10 @@ class ApiUpload extends ApiBase {
 			}
 
 			$this->mUpload = new UploadFromUrl;
+			// This will not create the temp file in initialize() in async mode.
+			// We still have enough information to call checkWarnings() and such.
 			$this->mUpload->initialize( $this->mParams['filename'],
-				$this->mParams['url'] );
+				$this->mParams['url'], !$this->mParams['async'] );
 		}
 
 		return true;
@@ -827,7 +920,7 @@ class ApiUpload extends ApiBase {
 	 */
 	protected function verifyUpload() {
 		if ( $this->mParams['chunk'] ) {
-			$maxSize = UploadBase::getMaxUploadSize();
+			$maxSize = UploadBase::getMaxUploadSize( 'file' );
 			if ( $this->mParams['filesize'] > $maxSize ) {
 				$this->dieWithError( 'file-too-large' );
 			}
@@ -876,86 +969,14 @@ class ApiUpload extends ApiBase {
 	 * @param array $verification
 	 * @return never
 	 */
-	protected function checkVerification( array $verification ) {
-		switch ( $verification['status'] ) {
-			// Recoverable errors
-			case UploadBase::MIN_LENGTH_PARTNAME:
-				$this->dieRecoverableError( [ 'filename-tooshort' ], 'filename' );
-				// dieRecoverableError prevents continuation
-			case UploadBase::ILLEGAL_FILENAME:
-				$this->dieRecoverableError(
-					[ ApiMessage::create(
-						'illegal-filename', null, [ 'filename' => $verification['filtered'] ]
-					) ], 'filename'
-				);
-				// dieRecoverableError prevents continuation
-			case UploadBase::FILENAME_TOO_LONG:
-				$this->dieRecoverableError( [ 'filename-toolong' ], 'filename' );
-				// dieRecoverableError prevents continuation
-			case UploadBase::FILETYPE_MISSING:
-				$this->dieRecoverableError( [ 'filetype-missing' ], 'filename' );
-				// dieRecoverableError prevents continuation
-			case UploadBase::WINDOWS_NONASCII_FILENAME:
-				$this->dieRecoverableError( [ 'windows-nonascii-filename' ], 'filename' );
-
-			// Unrecoverable errors
-			case UploadBase::EMPTY_FILE:
-				$this->dieWithError( 'empty-file' );
-				// dieWithError prevents continuation
-			case UploadBase::FILE_TOO_LARGE:
-				$this->dieWithError( 'file-too-large' );
-				// dieWithError prevents continuation
-
-			case UploadBase::FILETYPE_BADTYPE:
-				$extradata = [
-					'filetype' => $verification['finalExt'],
-					'allowed' => array_values( array_unique(
-						$this->getConfig()->get( MainConfigNames::FileExtensions ) ) )
-				];
-				$extensions =
-					array_unique( $this->getConfig()->get( MainConfigNames::FileExtensions ) );
-				$msg = [
-					'filetype-banned-type',
-					null, // filled in below
-					Message::listParam( $extensions, 'comma' ),
-					count( $extensions ),
-					null, // filled in below
-				];
-				ApiResult::setIndexedTagName( $extradata['allowed'], 'ext' );
-
-				if ( isset( $verification['blacklistedExt'] ) ) {
-					$msg[1] = Message::listParam( $verification['blacklistedExt'], 'comma' );
-					$msg[4] = count( $verification['blacklistedExt'] );
-					$extradata['blacklisted'] = array_values( $verification['blacklistedExt'] );
-					ApiResult::setIndexedTagName( $extradata['blacklisted'], 'ext' );
-				} else {
-					$msg[1] = $verification['finalExt'];
-					$msg[4] = 1;
-				}
-
-				$this->dieWithError( $msg, 'filetype-banned', $extradata );
-				// dieWithError prevents continuation
-
-			case UploadBase::VERIFICATION_ERROR:
-				$msg = ApiMessage::create( $verification['details'], 'verification-error' );
-				if ( $verification['details'][0] instanceof MessageSpecifier ) {
-					$details = [ $msg->getKey(), ...$msg->getParams() ];
-				} else {
-					$details = $verification['details'];
-				}
-				ApiResult::setIndexedTagName( $details, 'detail' );
-				$msg->setApiData( $msg->getApiData() + [ 'details' => $details ] );
-				$this->dieWithError( $msg );
-				// dieWithError prevents continuation
-
-			case UploadBase::HOOK_ABORTED:
-				$msg = $verification['error'] === '' ? 'hookaborted' : $verification['error'];
-				$this->dieWithError( $msg, 'hookaborted', [ 'details' => $verification['error'] ] );
-				// dieWithError prevents continuation
-			default:
-				$this->dieWithError( 'apierror-unknownerror-nocode', 'unknown-error',
-					[ 'details' => [ 'code' => $verification['status'] ] ] );
+	protected function checkVerification( array $verification ): never {
+		$status = $this->mUpload->convertVerifyErrorToStatus( $verification );
+		if ( $status->isRecoverableError() ) {
+			$this->dieRecoverableError( [ $status->asApiMessage() ], $status->getInvalidParameter() );
+			// dieRecoverableError prevents continuation
 		}
+		$this->dieWithError( $status->asApiMessage() );
+		// dieWithError prevents continuation
 	}
 
 	/**
@@ -973,7 +994,7 @@ class ApiUpload extends ApiBase {
 		return $this->transformWarnings( $warnings );
 	}
 
-	protected function transformWarnings( $warnings ) {
+	protected function transformWarnings( array $warnings ): array {
 		if ( $warnings ) {
 			// Add indices
 			ApiResult::setIndexedTagName( $warnings, 'warning' );
@@ -996,7 +1017,7 @@ class ApiUpload extends ApiBase {
 				unset( $warnings['no-change'] );
 
 				$warnings['nochange'] = [
-					'timestamp' => wfTimestamp( TS_ISO_8601, $file['timestamp'] )
+					'timestamp' => wfTimestamp( TS::ISO_8601, $file['timestamp'] )
 				];
 			}
 
@@ -1004,17 +1025,13 @@ class ApiUpload extends ApiBase {
 				$dupes = [];
 				foreach ( $warnings['duplicate-version'] as $dupe ) {
 					$dupes[] = [
-						'timestamp' => wfTimestamp( TS_ISO_8601, $dupe['timestamp'] )
+						'timestamp' => wfTimestamp( TS::ISO_8601, $dupe['timestamp'] )
 					];
 				}
 				unset( $warnings['duplicate-version'] );
 
 				ApiResult::setIndexedTagName( $dupes, 'ver' );
 				$warnings['duplicateversions'] = $dupes;
-			}
-			// We haven't downloaded the file, so this will result in an empty file warning
-			if ( $this->mParams['async'] && $this->mParams['url'] ) {
-				unset( $warnings['empty-file'] );
 			}
 		}
 
@@ -1077,8 +1094,22 @@ class ApiUpload extends ApiBase {
 	 * @return array
 	 */
 	protected function performUpload( $warnings ) {
-		// Use comment as initial page text by default
-		$this->mParams['text'] ??= $this->mParams['comment'];
+		if ( $this->mParams['autotext'] ) {
+			// Generate the file page wikitext server-side from the provided
+			// parameters, overriding any client-supplied 'text'. Extensions
+			// may alter this text via the UploadForm:getInitialPageText hook,
+			// just like Special:Upload does.
+			$this->mParams['text'] = SpecialUpload::getInitialPageText(
+				$this->mParams['comment'],
+				$this->mParams['license'],
+				$this->mParams['copystatus'],
+				$this->mParams['source'],
+				$this->getConfig()
+			);
+		} else {
+			// Use comment as initial page text by default
+			$this->mParams['text'] ??= $this->mParams['comment'];
+		}
 
 		/** @var LocalFile $file */
 		$file = $this->mUpload->getLocalFile();
@@ -1100,7 +1131,8 @@ class ApiUpload extends ApiBase {
 				$this->getWatchlistValue( 'preferences', $title, $user, 'watchcreations' )
 			);
 		}
-		$watchlistExpiry = $this->getExpiryFromParams( $this->mParams );
+		$expiryOption = $file->exists() ? 'watchdefault-expiry' : 'watchcreations-expiry';
+		$watchlistExpiry = $this->getExpiryFromParams( $this->mParams, $title, $user, $expiryOption );
 
 		// Deprecated parameters
 		if ( $this->mParams['watch'] ) {
@@ -1176,7 +1208,6 @@ class ApiUpload extends ApiBase {
 			$result['result'] = 'Poll';
 			$result['stage'] = 'queued';
 		} else {
-			/** @var Status $status */
 			$status = $this->mUpload->performUpload(
 				$this->mParams['comment'],
 				$this->mParams['text'],
@@ -1208,14 +1239,17 @@ class ApiUpload extends ApiBase {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	public function mustBePosted() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isWriteMode() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		$params = [
 			'filename' => [
@@ -1260,7 +1294,7 @@ class ApiUpload extends ApiBase {
 			'filesize' => [
 				ParamValidator::PARAM_TYPE => 'integer',
 				IntegerDef::PARAM_MIN => 0,
-				IntegerDef::PARAM_MAX => UploadBase::getMaxUploadSize(),
+				IntegerDef::PARAM_MAX => UploadBase::getMaxUploadSize( 'file' ),
 			],
 			'offset' => [
 				ParamValidator::PARAM_TYPE => 'integer',
@@ -1272,15 +1306,39 @@ class ApiUpload extends ApiBase {
 
 			'async' => false,
 			'checkstatus' => false,
+
+			'autotext' => [
+				ParamValidator::PARAM_TYPE => 'boolean',
+				ParamValidator::PARAM_DEFAULT => false,
+			],
+			'license' => [
+				ParamValidator::PARAM_TYPE => 'string',
+				ParamValidator::PARAM_DEFAULT => ''
+			],
 		];
+
+		if ( $this->getConfig()->get( MainConfigNames::UseCopyrightUpload ) ) {
+			$params += [
+				'copystatus' => [
+					ParamValidator::PARAM_TYPE => 'string',
+					ParamValidator::PARAM_DEFAULT => ''
+				],
+				'source' => [
+					ParamValidator::PARAM_TYPE => 'string',
+					ParamValidator::PARAM_DEFAULT => ''
+				],
+			];
+		}
 
 		return $params;
 	}
 
+	/** @inheritDoc */
 	public function needsToken() {
 		return 'csrf';
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=upload&filename=Wiki.png' .
@@ -1291,6 +1349,7 @@ class ApiUpload extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Upload';
 	}

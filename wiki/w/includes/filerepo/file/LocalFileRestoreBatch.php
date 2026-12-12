@@ -1,31 +1,22 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\FileRepo\File;
+
+use MediaWiki\Context\RequestContext;
 use MediaWiki\Deferred\DeferredUpdates;
 use MediaWiki\Deferred\SiteStatsUpdate;
-use MediaWiki\FileRepo\File\FileSelectQueryBuilder;
-use MediaWiki\Language\Language;
+use MediaWiki\FileRepo\FileRepo;
+use MediaWiki\FileRepo\LocalRepo;
+use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Status\Status;
 use Wikimedia\Rdbms\SelectQueryBuilder;
 use Wikimedia\ScopedCallback;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Helper class for file undeletion
@@ -92,8 +83,7 @@ class LocalFileRestoreBatch {
 	 * @return Status
 	 */
 	public function execute() {
-		/** @var Language $wgLang */
-		global $wgLang;
+		$lang = RequestContext::getMain()->getLanguage();
 
 		$repo = $this->file->getRepo();
 		if ( !$this->all && !$this->ids ) {
@@ -121,17 +111,35 @@ class LocalFileRestoreBatch {
 
 		$status = $this->file->repo->newGood();
 
-		$queryBuilder = $dbw->newSelectQueryBuilder()
-			->select( '1' )
-			->from( 'image' )
-			->where( [ 'img_name' => $this->file->getName() ] );
-		// The acquireFileLock() should already prevent changes, but this still may need
-		// to bypass any transaction snapshot. However, if we started the
-		// trx (which we probably did) then snapshot is post-lock and up-to-date.
-		if ( !$ownTrx ) {
-			$queryBuilder->lockInShareMode();
+		$migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::FileSchemaMigrationStage
+		);
+
+		if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+			$queryBuilder = $dbw->newSelectQueryBuilder()
+				->select( '1' )
+				->from( 'image' )
+				->where( [ 'img_name' => $this->file->getName() ] );
+			// The acquireFileLock() should already prevent changes, but this still may need
+			// to bypass any transaction snapshot. However, if we started the
+			// trx (which we probably did) then snapshot is post-lock and up-to-date.
+			if ( !$ownTrx ) {
+				$queryBuilder->lockInShareMode();
+			}
+			$exists = (bool)$queryBuilder->caller( __METHOD__ )->fetchField();
+		} else {
+			$queryBuilder = $dbw->newSelectQueryBuilder()
+				->select( '1' )
+				->from( 'file' )
+				->where( [ 'file_name' => $this->file->getName(), 'file_deleted' => 0 ] );
+			// The acquireFileLock() should already prevent changes, but this still may need
+			// to bypass any transaction snapshot. However, if we started the
+			// trx (which we probably did) then snapshot is post-lock and up-to-date.
+			if ( !$ownTrx ) {
+				$queryBuilder->lockInShareMode();
+			}
+			$exists = (bool)$queryBuilder->caller( __METHOD__ )->fetchField();
 		}
-		$exists = (bool)$queryBuilder->caller( __METHOD__ )->fetchField();
 
 		// Fetch all or selected archived revisions for the file,
 		// sorted from the most recent to the oldest.
@@ -149,6 +157,7 @@ class LocalFileRestoreBatch {
 		$storeBatch = [];
 		$insertBatch = [];
 		$insertCurrent = false;
+		$insertFileRevisions = [];
 		$deleteIds = [];
 		$first = true;
 		$archiveNames = [];
@@ -157,14 +166,14 @@ class LocalFileRestoreBatch {
 			$idsPresent[] = $row->fa_id;
 
 			if ( $row->fa_name != $this->file->getName() ) {
-				$status->error( 'undelete-filename-mismatch', $wgLang->timeanddate( $row->fa_timestamp ) );
+				$status->error( 'undelete-filename-mismatch', $lang->timeanddate( $row->fa_timestamp ) );
 				$status->failCount++;
 				continue;
 			}
 
 			if ( $row->fa_storage_key == '' ) {
 				// Revision was missing pre-deletion
-				$status->error( 'undelete-bad-store-key', $wgLang->timeanddate( $row->fa_timestamp ) );
+				$status->error( 'undelete-bad-store-key', $lang->timeanddate( $row->fa_timestamp ) );
 				$status->failCount++;
 				continue;
 			}
@@ -191,7 +200,7 @@ class LocalFileRestoreBatch {
 				|| $row->fa_metadata === null
 			) {
 				// Refresh our metadata
-				// Required for a new current revision; nice for older ones too. :)
+				// Required for a new latest revision; nice for older ones too. :)
 				$this->file->loadFromFile( $deletedUrl );
 				$mime = $this->file->getMimeType();
 				[ $majorMime, $minorMime ] = File::splitMime( $mime );
@@ -209,8 +218,25 @@ class LocalFileRestoreBatch {
 					'metadata' => $row->fa_metadata
 				];
 			}
-
+			$this->file->setProps( [
+				'media_type' => $mediaInfo['media_type'],
+				'major_mime' => $mediaInfo['major_mime'],
+				'minor_mime' => $mediaInfo['minor_mime'],
+			] );
 			$comment = $commentStore->getComment( 'fa_description', $row );
+
+			$commentFieldsNew = $commentStore->insert( $dbw, 'fr_description', $comment );
+			$fileRevisionRow = [
+				'fr_size' => $row->fa_size,
+				'fr_width' => $row->fa_width,
+				'fr_height' => $row->fa_height,
+				'fr_metadata' => $mediaInfo['metadata'],
+				'fr_bits' => $row->fa_bits,
+				'fr_actor' => $row->fa_actor,
+				'fr_timestamp' => $row->fa_timestamp,
+				'fr_sha1' => $sha1
+			] + $commentFieldsNew;
+
 			if ( $first && !$exists ) {
 				// This revision will be published as the new current version
 				$destRel = $this->file->getRel();
@@ -235,6 +261,8 @@ class LocalFileRestoreBatch {
 					$status->fatal( 'undeleterevdel' );
 					return $status;
 				}
+				$fileRevisionRow['fr_archive_name'] = '';
+				$fileRevisionRow['fr_deleted'] = 0;
 			} else {
 				$archiveName = $row->fa_archive_name;
 
@@ -242,10 +270,10 @@ class LocalFileRestoreBatch {
 					// This was originally a current version; we
 					// have to devise a new archive name for it.
 					// Format is <timestamp of archiving>!<name>
-					$timestamp = (int)wfTimestamp( TS_UNIX, $row->fa_deleted_timestamp );
+					$timestamp = (int)wfTimestamp( TS::UNIX, $row->fa_deleted_timestamp );
 
 					do {
-						$archiveName = wfTimestamp( TS_MW, $timestamp ) . '!' . $row->fa_name;
+						$archiveName = wfTimestamp( TS::MW, $timestamp ) . '!' . $row->fa_name;
 						$timestamp++;
 					} while ( isset( $archiveNames[$archiveName] ) );
 				}
@@ -268,7 +296,11 @@ class LocalFileRestoreBatch {
 					'oi_deleted' => $this->unsuppress ? 0 : $row->fa_deleted,
 					'oi_sha1' => $sha1
 				] + $commentStore->insert( $dbw, 'oi_description', $comment );
+
+				$fileRevisionRow['fr_archive_name'] = $archiveName;
+				$fileRevisionRow['fr_deleted'] = $this->unsuppress ? 0 : $row->fa_deleted;
 			}
+			$insertFileRevisions[] = $fileRevisionRow;
 
 			$deleteIds[] = $row->fa_id;
 
@@ -321,14 +353,26 @@ class LocalFileRestoreBatch {
 		// no data loss, but leaving unregistered files scattered throughout the
 		// public zone.
 		// This is not ideal, which is why it's important to lock the image row.
+		$migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::FileSchemaMigrationStage
+		);
 		if ( $insertCurrent ) {
-			$dbw->newInsertQueryBuilder()
-				->insertInto( 'image' )
-				->row( $insertCurrent )
-				->caller( __METHOD__ )->execute();
+			if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+				$dbw->newInsertQueryBuilder()
+					->insertInto( 'image' )
+					->row( $insertCurrent )
+					->caller( __METHOD__ )->execute();
+			}
+			if ( $migrationStage & SCHEMA_COMPAT_WRITE_NEW ) {
+				$dbw->newUpdateQueryBuilder()
+					->update( 'file' )
+					->set( [ 'file_deleted' => 0 ] )
+					->where( [ 'file_id' => $this->file->acquireFileIdFromName() ] )
+					->caller( __METHOD__ )->execute();
+			}
 		}
 
-		if ( $insertBatch ) {
+		if ( $insertBatch && ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) ) {
 			$dbw->newInsertQueryBuilder()
 				->insertInto( 'oldimage' )
 				->rows( $insertBatch )
@@ -340,6 +384,31 @@ class LocalFileRestoreBatch {
 				->deleteFrom( 'filearchive' )
 				->where( [ 'fa_id' => $deleteIds ] )
 				->caller( __METHOD__ )->execute();
+		}
+
+		if ( $insertFileRevisions && ( $migrationStage & SCHEMA_COMPAT_WRITE_NEW ) ) {
+			// reverse the order to make the newest have the highest id
+			$insertFileRevisions = array_reverse( $insertFileRevisions );
+
+			foreach ( $insertFileRevisions as &$row ) {
+				$row['fr_file'] = $this->file->getFileIdFromName();
+			}
+			$dbw->newInsertQueryBuilder()
+				->insertInto( 'filerevision' )
+				->rows( $insertFileRevisions )
+				->caller( __METHOD__ )->execute();
+			$latestId = $dbw->newSelectQueryBuilder()
+				->select( 'fr_id' )
+				->from( 'filerevision' )
+				->where( [ 'fr_file' => $this->file->getFileIdFromName() ] )
+				->orderBy( 'fr_timestamp', 'DESC' )
+				->caller( __METHOD__ )->fetchField();
+			$dbw->newUpdateQueryBuilder()
+				->update( 'file' )
+				->set( [ 'file_latest' => $latestId ] )
+				->where( [ 'file_id' => $this->file->getFileIdFromName() ] )
+				->caller( __METHOD__ )->execute();
+
 		}
 
 		// If store batch is empty (all files are missing), deletion is to be considered successful
@@ -450,3 +519,6 @@ class LocalFileRestoreBatch {
 		$this->file->repo->cleanupBatch( $cleanupBatch );
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( LocalFileRestoreBatch::class, 'LocalFileRestoreBatch' );

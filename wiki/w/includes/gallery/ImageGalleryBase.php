@@ -1,28 +1,16 @@
 <?php
 /**
- * Image gallery.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\Gallery;
 
 use MediaWiki\Context\ContextSource;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Context\RequestContext;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\Gallery\Exception\ImageGalleryClassNotFoundException;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Language\Language;
 use MediaWiki\MainConfigNames;
@@ -43,7 +31,7 @@ abstract class ImageGalleryBase extends ContextSource {
 
 	/**
 	 * @var array[] Gallery images
-	 * @phan-var array<int,array{0:Title,1:string,2:string,3:string,4:array,5:int}>
+	 * @phan-var array<int,array{0:Title,1:string,2:?string,3:string,4:array,5:int,6:?array}>
 	 */
 	protected $mImages;
 
@@ -77,6 +65,7 @@ abstract class ImageGalleryBase extends ContextSource {
 	 * A value of 'true' will truncate the filename to one line using CSS
 	 * and will be the behaviour after deprecation.
 	 *
+	 * @deprecated since 1.28, hard-deprecated since 1.47
 	 * @var bool|int
 	 */
 	protected $mCaptionLength = true;
@@ -109,7 +98,7 @@ abstract class ImageGalleryBase extends ContextSource {
 	/** @var int */
 	protected $mHeights;
 
-	/** @var array */
+	/** @var array<string,class-string<self>> */
 	private static $modeMapping;
 
 	/**
@@ -187,6 +176,13 @@ abstract class ImageGalleryBase extends ContextSource {
 		$this->mHeights = $galleryOptions['imageHeight'];
 		$this->mCaptionLength = $galleryOptions['captionLength'];
 		$this->mMode = $mode;
+
+		if ( $this->mCaptionLength !== true ) {
+			wfDeprecatedMsg(
+				"\$wgGalleryOptions['captionLength'] is deprecated, use CSS to truncate captions instead",
+				'1.47'
+			);
+		}
 	}
 
 	/**
@@ -298,17 +294,17 @@ abstract class ImageGalleryBase extends ContextSource {
 	 * @param string $link Override image link (optional)
 	 * @param array $handlerOpts Array of options for image handler (aka page number)
 	 * @param int $loading Sets loading attribute of the underlying <img> (optional)
-	 * @param ?array $imageOptions To supercede the $link param
+	 * @param ?array $imageOptions To supersede the $link param
 	 */
 	public function add(
-			$title,
-			$html = '',
-			$alt = '',
-			$link = '',
-			$handlerOpts = [],
-			$loading = self::LOADING_DEFAULT,
-			?array $imageOptions = null
-		) {
+		$title,
+		$html = '',
+		$alt = '',
+		$link = '',
+		$handlerOpts = [],
+		$loading = self::LOADING_DEFAULT,
+		?array $imageOptions = null
+	) {
 		if ( $title instanceof File ) {
 			// Old calling convention
 			$title = $title->getTitle();
@@ -323,32 +319,32 @@ abstract class ImageGalleryBase extends ContextSource {
 	 * @param Title $title Title object of the image that is added to the gallery
 	 * @param string $html Additional HTML text to be shown. The name and size
 	 *   of the image are always shown.
-	 * @param string $alt Alt text for the image
+	 * @param string|null $alt Alt text for the image, or null to omit
 	 * @param string $link Override image link (optional)
 	 * @param array $handlerOpts Array of options for image handler (aka page number)
 	 * @param int $loading Sets loading attribute of the underlying <img> (optional)
-	 * @param ?array $imageOptions To supercede the $link param
+	 * @param ?array $imageOptions To supersede the $link param
 	 */
 	public function insert(
-			$title,
-			$html = '',
-			$alt = '',
-			$link = '',
-			$handlerOpts = [],
-			$loading = self::LOADING_DEFAULT,
-			?array $imageOptions = null
-		) {
+		$title,
+		$html = '',
+		$alt = '',
+		$link = '',
+		$handlerOpts = [],
+		$loading = self::LOADING_DEFAULT,
+		?array $imageOptions = null
+	) {
 		if ( $title instanceof File ) {
 			// Old calling convention
 			$title = $title->getTitle();
 		}
-		array_unshift( $this->mImages, [ &$title, $html, $alt, $link, $handlerOpts, $loading, $imageOptions ] );
+		array_unshift( $this->mImages, [ $title, $html, $alt, $link, $handlerOpts, $loading, $imageOptions ] );
 	}
 
 	/**
 	 * Returns the list of images this gallery contains
 	 * @return array[]
-	 * @phan-return array<int,array{0:Title,1:string,2:string,3:string,4:array}>
+	 * @phan-return array<int,array{0:Title,1:string,2:?string,3:string,4:array,5:int,6:?array}>
 	 */
 	public function getImages() {
 		return $this->mImages;
@@ -447,3 +443,6 @@ abstract class ImageGalleryBase extends ContextSource {
 			: $this->getLanguage();
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ImageGalleryBase::class, 'ImageGalleryBase' );

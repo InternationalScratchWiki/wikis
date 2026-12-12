@@ -1,31 +1,18 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use DifferenceEngine;
 use Exception;
 use MediaWiki\CommentFormatter\CommentFormatter;
+use MediaWiki\Content\ContentSerializationException;
 use MediaWiki\Content\IContentHandlerFactory;
 use MediaWiki\Content\Transform\ContentTransformer;
 use MediaWiki\Context\DerivativeContext;
+use MediaWiki\Diff\DifferenceEngine;
 use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Revision\ArchivedRevisionLookup;
 use MediaWiki\Revision\MutableRevisionRecord;
@@ -37,52 +24,37 @@ use MediaWiki\Revision\SlotRoleRegistry;
 use MediaWiki\Title\Title;
 use MediaWiki\User\TempUser\TempUserCreator;
 use MediaWiki\User\UserFactory;
-use MWContentSerializationException;
+use MediaWiki\User\UserIdentity;
+use Wikimedia\ArrayUtils\ArrayUtils;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\RequestTimeout\TimeoutException;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * @ingroup API
  */
 class ApiComparePages extends ApiBase {
 
-	private RevisionStore $revisionStore;
-	private ArchivedRevisionLookup $archivedRevisionLookup;
-	private SlotRoleRegistry $slotRoleRegistry;
-
 	/** @var Title|null|false */
 	private $guessedTitle = false;
 	/** @var array<string,true> */
 	private $props;
 
-	private IContentHandlerFactory $contentHandlerFactory;
-	private ContentTransformer $contentTransformer;
-	private CommentFormatter $commentFormatter;
-	private TempUserCreator $tempUserCreator;
-	private UserFactory $userFactory;
 	private DifferenceEngine $differenceEngine;
 
 	public function __construct(
 		ApiMain $mainModule,
 		string $moduleName,
-		RevisionStore $revisionStore,
-		ArchivedRevisionLookup $archivedRevisionLookup,
-		SlotRoleRegistry $slotRoleRegistry,
-		IContentHandlerFactory $contentHandlerFactory,
-		ContentTransformer $contentTransformer,
-		CommentFormatter $commentFormatter,
-		TempUserCreator $tempUserCreator,
-		UserFactory $userFactory
+		private readonly RevisionStore $revisionStore,
+		private readonly ArchivedRevisionLookup $archivedRevisionLookup,
+		private readonly SlotRoleRegistry $slotRoleRegistry,
+		private readonly IContentHandlerFactory $contentHandlerFactory,
+		private readonly ContentTransformer $contentTransformer,
+		private readonly CommentFormatter $commentFormatter,
+		private readonly TempUserCreator $tempUserCreator,
+		private readonly UserFactory $userFactory,
 	) {
 		parent::__construct( $mainModule, $moduleName );
-		$this->revisionStore = $revisionStore;
-		$this->archivedRevisionLookup = $archivedRevisionLookup;
-		$this->slotRoleRegistry = $slotRoleRegistry;
-		$this->contentHandlerFactory = $contentHandlerFactory;
-		$this->contentTransformer = $contentTransformer;
-		$this->commentFormatter = $commentFormatter;
-		$this->tempUserCreator = $tempUserCreator;
-		$this->userFactory = $userFactory;
 		$this->differenceEngine = new DifferenceEngine;
 	}
 
@@ -123,7 +95,7 @@ class ApiComparePages extends ApiBase {
 					$fromRelRev = $fromRev;
 					$fromValsRev = $fromRev;
 					if ( !$fromRev ) {
-						$title = Title::newFromLinkTarget( $toRelRev->getPageAsLinkTarget() );
+						$title = Title::newFromPageIdentity( $toRelRev->getPage() );
 						$this->addWarning( [
 							'apiwarn-compare-no-prev',
 							wfEscapeWikiText( $title->getPrefixedText() ),
@@ -132,12 +104,10 @@ class ApiComparePages extends ApiBase {
 
 						// (T203433) Create an empty dummy revision as the "previous".
 						// The main slot has to exist, the rest will be handled by DifferenceEngine.
-						$fromRev = new MutableRevisionRecord(
-							$title ?: $toRev->getPage()
-						);
+						$fromRev = new MutableRevisionRecord( $title );
 						$fromRev->setContent(
 							SlotRecord::MAIN,
-							$toRelRev->getContent( SlotRecord::MAIN, RevisionRecord::RAW )
+							$toRelRev->getMainContentRaw()
 								->getContentHandler()
 								->makeEmptyContent()
 						);
@@ -149,7 +119,7 @@ class ApiComparePages extends ApiBase {
 					$toRelRev = $toRev;
 					$toValsRev = $toRev;
 					if ( !$toRev ) {
-						$title = Title::newFromLinkTarget( $fromRelRev->getPageAsLinkTarget() );
+						$title = Title::newFromPageIdentity( $fromRelRev->getPage() );
 						$this->addWarning( [
 							'apiwarn-compare-no-next',
 							wfEscapeWikiText( $title->getPrefixedText() ),
@@ -164,10 +134,10 @@ class ApiComparePages extends ApiBase {
 					break;
 
 				case 'cur':
-					$title = $fromRelRev->getPageAsLinkTarget();
+					$title = $fromRelRev->getPage();
 					$toRev = $this->revisionStore->getRevisionByTitle( $title );
 					if ( !$toRev ) {
-						$title = Title::newFromLinkTarget( $title );
+						$title = Title::newFromPageIdentity( $title );
 						$this->dieWithError(
 							[ 'apierror-missingrev-title', wfEscapeWikiText( $title->getPrefixedText() ) ],
 							'nosuchrevid'
@@ -176,6 +146,8 @@ class ApiComparePages extends ApiBase {
 					$toRelRev = $toRev;
 					$toValsRev = $toRev;
 					break;
+				default:
+					self::dieDebug( __METHOD__, 'unknown torelative value' );
 			}
 		} else {
 			[ $toRev, $toRelRev, $toValsRev ] = $this->getDiffRevision( 'to', $params );
@@ -183,7 +155,6 @@ class ApiComparePages extends ApiBase {
 
 		// Handle missing from or to revisions (should never happen)
 		// @codeCoverageIgnoreStart
-		// @phan-suppress-next-line PhanPossiblyUndeclaredVariable T240141
 		if ( !$fromRev || !$toRev ) {
 			$this->dieWithError( 'apierror-baddiff' );
 		}
@@ -199,11 +170,10 @@ class ApiComparePages extends ApiBase {
 
 		// Get the diff
 		$context = new DerivativeContext( $this->getContext() );
-		if ( $fromRelRev && $fromRelRev->getPageAsLinkTarget() ) {
-			$context->setTitle( Title::newFromLinkTarget( $fromRelRev->getPageAsLinkTarget() ) );
-		// @phan-suppress-next-line PhanPossiblyUndeclaredVariable T240141
-		} elseif ( $toRelRev && $toRelRev->getPageAsLinkTarget() ) {
-			$context->setTitle( Title::newFromLinkTarget( $toRelRev->getPageAsLinkTarget() ) );
+		if ( $fromRelRev ) {
+			$context->setTitle( Title::newFromPageIdentity( $fromRelRev->getPage() ) );
+		} elseif ( $toRelRev ) {
+			$context->setTitle( Title::newFromPageIdentity( $toRelRev->getPage() ) );
 		} else {
 			$guessedTitle = $this->guessTitle();
 			if ( $guessedTitle ) {
@@ -231,7 +201,6 @@ class ApiComparePages extends ApiBase {
 		// Fill in the response
 		$vals = [];
 		$this->setVals( $vals, 'from', $fromValsRev );
-		// @phan-suppress-next-line PhanPossiblyUndeclaredVariable T240141
 		$this->setVals( $vals, 'to', $toValsRev );
 
 		if ( isset( $this->props['rel'] ) ) {
@@ -313,7 +282,7 @@ class ApiComparePages extends ApiBase {
 			if ( $params["{$prefix}rev"] !== null ) {
 				$rev = $this->getRevisionById( $params["{$prefix}rev"] );
 				if ( $rev ) {
-					$this->guessedTitle = Title::newFromLinkTarget( $rev->getPageAsLinkTarget() );
+					$this->guessedTitle = Title::newFromPageIdentity( $rev->getPage() );
 					break;
 				}
 			}
@@ -452,7 +421,7 @@ class ApiComparePages extends ApiBase {
 			if ( !$rev ) {
 				$this->dieWithError( [ 'apierror-nosuchrevid', $revId ] );
 			}
-			$title = Title::newFromLinkTarget( $rev->getPageAsLinkTarget() );
+			$title = Title::newFromPageIdentity( $rev->getPage() );
 
 			// If we don't have supplied content, return here. Otherwise,
 			// continue on below with the supplied content.
@@ -462,7 +431,6 @@ class ApiComparePages extends ApiBase {
 				// Deprecated 'fromsection'/'tosection'
 				if ( isset( $params["{$prefix}section"] ) ) {
 					$section = $params["{$prefix}section"];
-					// @phan-suppress-next-line PhanTypeMismatchArgumentNullable T240141
 					$newRev = MutableRevisionRecord::newFromParentRevision( $rev );
 					$newRev->setVisibility( $rev->getVisibility() );
 					$content = $rev->getContent( SlotRecord::MAIN, RevisionRecord::FOR_THIS_USER,
@@ -479,7 +447,6 @@ class ApiComparePages extends ApiBase {
 							"nosuch{$prefix}section"
 						);
 					}
-					// @phan-suppress-next-line PhanTypeMismatchArgumentNullable T240141
 					$newRev->setContent( SlotRecord::MAIN, $content );
 				}
 
@@ -543,7 +510,7 @@ class ApiComparePages extends ApiBase {
 				$content = $this->contentHandlerFactory
 					->getContentHandler( $model )
 					->unserializeContent( $text, $format );
-			} catch ( MWContentSerializationException $ex ) {
+			} catch ( ContentSerializationException $ex ) {
 				$this->dieWithException( $ex, [
 					'wrap' => ApiMessage::create( 'apierror-contentserializationexception', 'parseerror' )
 				] );
@@ -556,7 +523,6 @@ class ApiComparePages extends ApiBase {
 				$popts = ParserOptions::newFromContext( $this->getContext() );
 				$content = $this->contentTransformer->preSaveTransform(
 					$content,
-					// @phan-suppress-next-line PhanTypeMismatchArgumentNullable T240141
 					$title,
 					$this->getUserForPreview(),
 					$popts
@@ -579,11 +545,10 @@ class ApiComparePages extends ApiBase {
 					$this->dieWithError( [ 'apierror-sectionsnotsupported', $content->getModel() ] );
 				}
 				try {
-					// @phan-suppress-next-line PhanTypeMismatchArgumentNullable T240141
 					$content = $oldContent->replaceSection( $section, $content, '' );
 				} catch ( TimeoutException $e ) {
 					throw $e;
-				} catch ( Exception $ex ) {
+				} catch ( Exception ) {
 					// Probably a content model mismatch.
 					$content = null;
 				}
@@ -604,7 +569,6 @@ class ApiComparePages extends ApiBase {
 				}
 			}
 
-			// @phan-suppress-next-line PhanTypeMismatchArgumentNullable T240141
 			$newRev->setContent( $role, $content );
 		}
 		return [ $newRev, $rev, null ];
@@ -619,7 +583,7 @@ class ApiComparePages extends ApiBase {
 	 */
 	private function setVals( &$vals, $prefix, $rev ) {
 		if ( $rev ) {
-			$title = Title::newFromLinkTarget( $rev->getPageAsLinkTarget() );
+			$title = Title::newFromPageIdentity( $rev->getPage() );
 			if ( isset( $this->props['ids'] ) ) {
 				$vals["{$prefix}id"] = $title->getArticleID();
 				$vals["{$prefix}revid"] = $rev->getId();
@@ -633,7 +597,7 @@ class ApiComparePages extends ApiBase {
 			if ( isset( $this->props['timestamp'] ) ) {
 				$revTimestamp = $rev->getTimestamp();
 				if ( $revTimestamp ) {
-					$vals["{$prefix}timestamp"] = wfTimestamp( TS_ISO_8601, $revTimestamp );
+					$vals["{$prefix}timestamp"] = wfTimestamp( TS::ISO_8601, $revTimestamp );
 				}
 			}
 
@@ -685,7 +649,7 @@ class ApiComparePages extends ApiBase {
 		}
 	}
 
-	private function getUserForPreview() {
+	private function getUserForPreview(): UserIdentity {
 		$user = $this->getUser();
 		if ( $this->tempUserCreator->shouldAutoCreate( $user, 'edit' ) ) {
 			return $this->userFactory->newUnsavedTempUser(
@@ -695,6 +659,7 @@ class ApiComparePages extends ApiBase {
 		return $user;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		$slotRoles = $this->slotRoleRegistry->getKnownRoles();
 		sort( $slotRoles, SORT_STRING );
@@ -763,7 +728,7 @@ class ApiComparePages extends ApiBase {
 			$ret["to$k"] = $v;
 		}
 
-		$ret = wfArrayInsertAfter(
+		$ret = ArrayUtils::insertAfter(
 			$ret,
 			[ 'torelative' => [ ParamValidator::PARAM_TYPE => [ 'prev', 'next', 'cur' ], ] ],
 			'torev'
@@ -801,6 +766,7 @@ class ApiComparePages extends ApiBase {
 		return $ret;
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=compare&fromrev=1&torev=2'
@@ -808,6 +774,7 @@ class ApiComparePages extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Compare';
 	}

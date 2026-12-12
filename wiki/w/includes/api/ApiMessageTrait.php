@@ -1,20 +1,9 @@
 <?php
+
+// @phan-file-suppress PhanTraitParentReference,PhanUndeclaredMethod
+
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -26,8 +15,6 @@ use InvalidArgumentException;
  * Trait to implement the IApiMessage interface for Message subclasses
  * @since 1.27
  * @ingroup API
- * @phan-file-suppress PhanTraitParentReference
- * @phan-file-suppress PhanUndeclaredMethod
  */
 trait ApiMessageTrait {
 
@@ -35,6 +22,7 @@ trait ApiMessageTrait {
 	 * Compatibility code mappings for various MW messages.
 	 * @todo Ideally anything relying on this should be changed to use ApiMessage.
 	 * @var string[]
+	 * @phpcs-require-sorted-array
 	 */
 	protected static $messageMap = [
 		'actionthrottledtext' => 'ratelimited',
@@ -54,14 +42,16 @@ trait ApiMessageTrait {
 		'cantrollback' => 'onlyauthor',
 		'confirmedittext' => 'confirmemail',
 		'content-not-allowed-here' => 'contentnotallowedhere',
-		'deleteprotected' => 'cantedit',
 		'delete-toobig' => 'bigdelete',
+		'deleteprotected' => 'cantedit',
 		'edit-conflict' => 'editconflict',
+		'edit-constraint-confirmrecreate' => 'pagedeleted',
+		'edit-constraint-confirmrecreate-noreason' => 'pagedeleted',
 		'imagenocrossnamespace' => 'nonfilenamespace',
 		'imagetypemismatch' => 'filetypemismatch',
+		'import-noarticle' => 'badinterwiki',
 		'importbadinterwiki' => 'badinterwiki',
 		'importcantopen' => 'cantopenfile',
-		'import-noarticle' => 'badinterwiki',
 		'importnofile' => 'nofile',
 		'importuploaderrorpartial' => 'partialupload',
 		'importuploaderrorsize' => 'filetoobig',
@@ -72,6 +62,7 @@ trait ApiMessageTrait {
 		'ipb_cant_unblock' => 'cantunblock',
 		'ipb_expiry_invalid' => 'invalidexpiry',
 		'ip_range_invalid' => 'invalidrange',
+		'longpageerror' => 'contenttoobig',
 		'mailnologin' => 'cantsend',
 		'markedaspatrollederror-noautopatrol' => 'noautopatrol',
 		'movenologintext' => 'cantmove-anon',
@@ -95,8 +86,8 @@ trait ApiMessageTrait {
 		'systemblockedtext' => 'blocked',
 		'titleprotected' => 'protectedtitle',
 		'undo-failure' => 'undofailure',
-		'userrights-nodatabase' => 'nosuchdatabase',
 		'userrights-no-interwiki' => 'nointerwikiuserrights',
+		'userrights-nodatabase' => 'nosuchdatabase',
 	];
 
 	/** @var string|null */
@@ -104,6 +95,7 @@ trait ApiMessageTrait {
 	/** @var array */
 	protected $apiData = [];
 
+	/** @inheritDoc */
 	public function getApiCode() {
 		if ( $this->apiCode === null ) {
 			$key = $this->getKey();
@@ -126,6 +118,7 @@ trait ApiMessageTrait {
 		return $this->apiCode;
 	}
 
+	/** @inheritDoc */
 	public function setApiCode( $code, ?array $data = null ) {
 		if ( $code !== null && !ApiErrorFormatter::isValidApiCode( $code ) ) {
 			throw new InvalidArgumentException( "Invalid code \"$code\"" );
@@ -137,6 +130,7 @@ trait ApiMessageTrait {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getApiData() {
 		return $this->apiData;
 	}

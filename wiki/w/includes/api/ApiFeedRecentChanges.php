@@ -1,30 +1,16 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @since 1.23
  */
 
 namespace MediaWiki\Api;
 
-use ChangesFeed;
 use MediaWiki\Context\DerivativeContext;
 use MediaWiki\Feed\ChannelFeed;
 use MediaWiki\MainConfigNames;
+use MediaWiki\RecentChanges\ChangesFeed;
 use MediaWiki\Request\DerivativeRequest;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\SpecialPage\SpecialPageFactory;
@@ -45,24 +31,13 @@ class ApiFeedRecentChanges extends ApiBase {
 	/** @var array */
 	private $params;
 
-	private SpecialPageFactory $specialPageFactory;
-	private TempUserConfig $tempUserConfig;
-
-	/**
-	 * @param ApiMain $mainModule
-	 * @param string $moduleName
-	 * @param SpecialPageFactory $specialPageFactory
-	 * @param TempUserConfig $tempUserConfig
-	 */
 	public function __construct(
 		ApiMain $mainModule,
 		string $moduleName,
-		SpecialPageFactory $specialPageFactory,
-		TempUserConfig $tempUserConfig
+		private readonly SpecialPageFactory $specialPageFactory,
+		private readonly TempUserConfig $tempUserConfig,
 	) {
 		parent::__construct( $mainModule, $moduleName );
-		$this->specialPageFactory = $specialPageFactory;
-		$this->tempUserConfig = $tempUserConfig;
 	}
 
 	/**
@@ -88,6 +63,7 @@ class ApiFeedRecentChanges extends ApiBase {
 		}
 
 		$feedClasses = $config->get( MainConfigNames::FeedClasses );
+		'@phan-var array<string,class-string<ChannelFeed>> $feedClasses';
 		if ( !isset( $feedClasses[$this->params['feedformat']] ) ) {
 			$this->dieWithError( 'feed-invalid' );
 		}
@@ -161,6 +137,7 @@ class ApiFeedRecentChanges extends ApiBase {
 		return $feedObj;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		$config = $this->getConfig();
 		$feedFormatNames = array_keys( $config->get( MainConfigNames::FeedClasses ) );
@@ -218,6 +195,7 @@ class ApiFeedRecentChanges extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=feedrecentchanges'
@@ -227,6 +205,7 @@ class ApiFeedRecentChanges extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Feedrecentchanges';
 	}

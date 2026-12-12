@@ -1,28 +1,7 @@
 <?php
 /**
- * Content object for wiki text pages.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
- * @since 1.21
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Content
- *
- * @author Daniel Kinzler
  */
 
 namespace MediaWiki\Content;
@@ -39,7 +18,9 @@ use MediaWiki\Title\Title;
  * Content object for wiki text pages.
  *
  * @newable
+ * @since 1.21
  * @ingroup Content
+ * @author Daniel Kinzler
  */
 class WikitextContent extends TextContent {
 
@@ -107,11 +88,10 @@ class WikitextContent extends TextContent {
 
 		if ( $sectionId === 'new' ) {
 			# Inserting a new section
-			$subject = strval( $sectionTitle ) !== '' ? wfMessage( 'newsectionheaderdefaultlevel' )
-					->plaintextParams( $sectionTitle )->inContentLanguage()->text() . "\n\n" : '';
+			$subject = self::getSectionHeader( $sectionTitle );
 			$hookRunner = ( new HookRunner( MediaWikiServices::getInstance()->getHookContainer() ) );
 			if ( $hookRunner->onPlaceNewSection( $this, $oldtext, $subject, $text ) ) {
-				$text = strlen( trim( $oldtext ) ) > 0
+				$text = trim( $oldtext ) !== ''
 					? "{$oldtext}\n\n{$subject}{$text}"
 					: "{$subject}{$text}";
 			}
@@ -135,28 +115,22 @@ class WikitextContent extends TextContent {
 	 * @return Content
 	 */
 	public function addSectionHeader( $header ) {
-		$text = strval( $header ) !== '' ? wfMessage( 'newsectionheaderdefaultlevel' )
-			->plaintextParams( $header )->inContentLanguage()->text() . "\n\n" : '';
+		$text = self::getSectionHeader( $header );
 		$text .= $this->getText();
 
 		return new static( $text );
 	}
 
 	/**
-	 * Extract the redirect target and the remaining text on the page.
+	 * Returns a level-2 heading as a string
 	 *
-	 * @since 1.23
-	 * @deprecated since 1.41, use WikitextContentHandler::getRedirectTargetAndText
-	 *
-	 * @return array List of two elements: Title|null and string.
+	 * @param string $header The text of the header
+	 * @return string The wikitext header.
 	 */
-	public function getRedirectTargetAndText() {
-		wfDeprecated( __METHOD__, '1.41' );
-
-		$handler = $this->getContentHandler();
-		[ $target, $content ] = $handler->extractRedirectTargetAndText( $this );
-
-		return [ Title::castFromLinkTarget( $target ), $content->getText() ];
+	public static function getSectionHeader( $header ) {
+		$text = strval( $header ) !== '' ? wfMessage( 'newsectionheaderdefaultlevel' )
+			->plaintextParams( $header )->inContentLanguage()->text() . "\n" : '';
+		return $text;
 	}
 
 	/**
@@ -232,8 +206,7 @@ class WikitextContent extends TextContent {
 				$contentRenderer = MediaWikiServices::getInstance()->getContentRenderer();
 				// @phan-suppress-next-line PhanTypeMismatchArgumentNullable getTitle does not return null here
 				$po = $contentRenderer->getParserOutput( $this, $title, null, null, false );
-				$links = $po->getLinks();
-				$hasLinks = $links !== [];
+				$hasLinks = $po->hasLinks();
 			}
 
 			return $hasLinks;

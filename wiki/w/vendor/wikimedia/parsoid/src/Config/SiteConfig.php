@@ -3,34 +3,38 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Config;
 
-use Liuggio\StatsdClient\Factory\StatsdDataFactoryInterface;
+use JsonSchema\Constraints\Constraint;
+use JsonSchema\Validator;
 use Monolog\Formatter\LineFormatter;
 use Monolog\Handler\ErrorLogHandler;
 use Monolog\Handler\StreamHandler;
 use Monolog\Logger;
 use Psr\Container\ContainerInterface;
 use Psr\Container\NotFoundExceptionInterface;
+use Psr\Log\LoggerAwareTrait;
 use Psr\Log\LoggerInterface;
-use Psr\Log\LogLevel;
 use Psr\Log\NullLogger;
+use UtfNormal\Validator as UtfNormalValidator;
 use Wikimedia\Assert\Assert;
 use Wikimedia\Bcp47Code\Bcp47Code;
+use Wikimedia\JsonCodec\Hint;
+use Wikimedia\JsonCodec\JsonCodec;
 use Wikimedia\ObjectFactory\ObjectFactory;
-use Wikimedia\Parsoid\Core\ContentMetadataCollector;
 use Wikimedia\Parsoid\Core\ContentModelHandler;
 use Wikimedia\Parsoid\Core\LinkTarget;
-use Wikimedia\Parsoid\DOM\Document;
 use Wikimedia\Parsoid\Ext\AnnotationStripper;
+use Wikimedia\Parsoid\Ext\BuiltInAttributes;
 use Wikimedia\Parsoid\Ext\ExtensionModule;
 use Wikimedia\Parsoid\Ext\ExtensionTagHandler;
 use Wikimedia\Parsoid\Ext\Gallery\Gallery;
 use Wikimedia\Parsoid\Ext\Indicator\Indicator;
 use Wikimedia\Parsoid\Ext\JSON\JSON;
-use Wikimedia\Parsoid\Ext\LST\LST;
 use Wikimedia\Parsoid\Ext\Nowiki\Nowiki;
+use Wikimedia\Parsoid\Ext\PFragmentHandler;
 use Wikimedia\Parsoid\Ext\Pre\Pre;
-use Wikimedia\Parsoid\Utils\DOMUtils;
+use Wikimedia\Parsoid\Fragments\PFragment;
 use Wikimedia\Parsoid\Utils\PHPUtils;
+use Wikimedia\Parsoid\Utils\RichCodecable;
 use Wikimedia\Parsoid\Utils\Utils;
 use Wikimedia\Parsoid\Wikitext\Consts;
 
@@ -40,6 +44,8 @@ use Wikimedia\Parsoid\Wikitext\Consts;
  * This includes both global configuration and wiki-level configuration.
  */
 abstract class SiteConfig {
+	use LoggerAwareTrait;
+
 	/**
 	 * FIXME: not private so that ParserTests can reset these variables
 	 * since they reuse site config and other objects between tests for
@@ -58,8 +64,17 @@ abstract class SiteConfig {
 	/** @var array|null */
 	private $mediaOptions;
 
-	/** @var array|null */
-	protected $functionSynonyms;
+	/**
+	 * @var array{0:array<string,string>,1:array<string,string>}
+	 *   Localized aliases for legacy parser functions.
+	 */
+	protected array $functionSynonyms = [ [], [], ];
+
+	/**
+	 * @var array{0:array<string,string>,1:array<string,string>}
+	 *   Localized aliases for parser functions defined with PFragment handlers.
+	 */
+	protected array $pFragmentHandlerFuncSynonyms = [ [], [] ];
 
 	/** @var string[] */
 	private $protocolsRegexes = [];
@@ -87,6 +102,8 @@ abstract class SiteConfig {
 	 * @var class-string<ExtensionModule>[]
 	 */
 	private static $coreExtModules = [
+		// built-in rich attributes
+		BuiltInAttributes::class,
 		// content modules
 		JSON::class,
 		// extension tags
@@ -94,26 +111,29 @@ abstract class SiteConfig {
 		Pre::class,
 		Gallery::class,
 		Indicator::class,
-		// The following implementations will move to their own repositories
-		// soon, but for now are implemented in the Parsoid repo.
-		LST::class
 	];
 
 	/**
-	 * Array specifying fully qualified class name for Parsoid-compatible extensions
+	 * Array mapping parsoid internal extension ID to ExtensionModule object.
 	 * @var ?array<int,ExtensionModule>
 	 */
-	private $extModules = null;
-	/**
-	 * Private counter to assign IDs to $extModules
-	 * @var int
-	 */
-	private $extModuleNextId = 0;
+	private ?array $extModules = null;
 
-	// phpcs:disable Generic.Files.LineLength.TooLong
+	/**
+	 * Array mapping parsoid internal extension ID to mediawiki Extension
+	 * name.
+	 * @var array<int,string>
+	 */
+	private array $extModuleOwner = [];
+
+	/**
+	 * Private counter to assign IDs to $extModules / $extModuleOwner
+	 */
+	private int $extModuleNextId = 0;
 
 	/**
 	 * Register a Parsoid extension module.
+	 * @phpcs:ignore Generic.Files.LineLength.TooLong
 	 * @param string|array{name:string}|array{factory:callable}|array{class:class-string<ExtensionModule>} $configOrSpec
 	 *  Either an object factory specification for an ExtensionModule object,
 	 *  or else the configuration array which ExtensionModule::getConfig()
@@ -124,6 +144,14 @@ abstract class SiteConfig {
 	 */
 	final public function registerExtensionModule( $configOrSpec ): int {
 		$this->getExtensionModules(); // ensure it's initialized w/ core modules
+		// MediaWiki core passes along the name of the MediaWiki extension
+		// which registered this extension module as 'extension-name'
+		$extensionName = null;
+		if ( !is_string( $configOrSpec ) ) {
+			$extensionName = $configOrSpec['extension-name'] ?? null;
+			unset( $configOrSpec['extension-name'] );
+		}
+
 		if ( is_string( $configOrSpec ) || isset( $configOrSpec['class'] ) || isset( $configOrSpec['factory'] ) ) {
 			// Treat this as an object factory spec for an ExtensionModule
 			// ObjectFactory::createObject accepts an array, not just a callable (phan bug)
@@ -135,14 +163,11 @@ abstract class SiteConfig {
 			// Treat this as a configuration array, create a new anonymous
 			// ExtensionModule object for it.
 			$module = new class( $configOrSpec ) implements ExtensionModule {
-				private $config;
-
-				/** @param array $config */
-				public function __construct( $config ) {
-					$this->config = $config;
+				public function __construct(
+					private readonly array $config,
+				) {
 				}
 
-				/** @inheritDoc */
 				public function getConfig(): array {
 					return $this->config;
 				}
@@ -150,12 +175,11 @@ abstract class SiteConfig {
 		}
 		$extId = $this->extModuleNextId++;
 		$this->extModules[$extId] = $module;
+		$this->extModuleOwner[$extId] = $extensionName;
 		// remove cached extConfig to ensure this registration is picked up
 		$this->extConfig = null;
 		return $extId;
 	}
-
-	// phpcs:enable Generic.Files.LineLength.TooLong
 
 	/**
 	 * Unregister a Parsoid extension module.  This is typically used
@@ -166,27 +190,29 @@ abstract class SiteConfig {
 	 */
 	final public function unregisterExtensionModule( int $extId ): void {
 		unset( $this->extModules[$extId] );
-		$this->extConfig = null; // remove cached extConfig
+		unset( $this->extModuleOwner[$extId] );
+		// remove cached extConfig; this will also regenerate
+		// magic word synonyms from the still-registered modules.
+		$this->extConfig = null;
 	}
 
 	/**
 	 * Return the set of Parsoid extension modules associated with this
 	 * SiteConfig.
 	 *
-	 * @return ExtensionModule[]
+	 * @return list<ExtensionModule>
 	 */
-	final public function getExtensionModules() {
+	final public function getExtensionModules(): array {
 		if ( $this->extModules === null ) {
 			$this->extModules = [];
 			foreach ( self::$coreExtModules as $m ) {
-				$this->extModules[$this->extModuleNextId++] = new $m();
+				$extId = $this->extModuleNextId++;
+				$this->extModules[$extId] = new $m();
+				$this->extModuleOwner[$extId] = null; // native module
 			}
 		}
 		return array_values( $this->extModules );
 	}
-
-	/** @var LoggerInterface|null */
-	protected $logger = null;
 
 	/** @var int */
 	protected $iwMatcherBatchSize = 4096;
@@ -260,14 +286,6 @@ abstract class SiteConfig {
 	}
 
 	/**
-	 * Set the log channel, for debugging
-	 * @param ?LoggerInterface $logger
-	 */
-	public function setLogger( ?LoggerInterface $logger ): void {
-		$this->logger = $logger;
-	}
-
-	/**
 	 * Default gallery options for this wiki.
 	 * @return array<string,string|int|bool>
 	 */
@@ -293,15 +311,6 @@ abstract class SiteConfig {
 	}
 
 	/**
-	 * Statistics aggregator, for counting and timing.
-	 *
-	 * @return StatsdDataFactoryInterface|null
-	 */
-	public function metrics(): ?StatsdDataFactoryInterface {
-		return null;
-	}
-
-	/**
 	 * Increment a counter metric
 	 * @param string $name
 	 * @param array $labels
@@ -323,6 +332,24 @@ abstract class SiteConfig {
 	 * @return void
 	 */
 	abstract public function observeTiming( string $name, float $value, array $labels );
+
+	/**
+	 * Record a histogram metric
+	 * @param string $name
+	 * @param float $value A time value in milliseconds
+	 * @param array $buckets The buckets used in this histogram
+	 * @param array $labels The metric labels
+	 * @return void
+	 */
+	abstract public function observeHistogram( string $name, float $value, array $buckets, array $labels );
+
+	/**
+	 * Generate histogram buckets based on mean and skip
+	 * @param float $mean
+	 * @param int $skip
+	 * @return array
+	 */
+	abstract public function getHistogramBuckets( float $mean, int $skip );
 
 	/**
 	 * If enabled, bidi chars adjacent to category links will be stripped
@@ -373,16 +400,19 @@ abstract class SiteConfig {
 	}
 
 	/**
-	 * Regex matching all double-underscore magic words
+	 * Regex matching mw:PageProp followed by the magic word key for all
+	 * double-underscore behavior switches.
 	 * @return string
 	 */
 	public function bswPagePropRegexp(): string {
 		static $bswPagePropRegexp = null;
 		if ( $bswPagePropRegexp === null ) {
-			$bswRegexp = $this->bswRegexp();
 			$bswPagePropRegexp =
 				'@(?:^|\\s)mw:PageProp/(?:' .
-				PHPUtils::reStrip( $bswRegexp, '@' ) .
+				implode( '|', array_map(
+					static fn ( $s ) => preg_quote( $s, '@' ),
+					$this->getDoubleUnderscoreIDs()
+				) ) .
 				')(?=$|\\s)@uDS';
 		}
 		return $bswPagePropRegexp;
@@ -444,7 +474,11 @@ abstract class SiteConfig {
 	}
 
 	/**
-	 * Uppercasing method for titles
+	 * Uppercasing method for titles.
+	 *
+	 * This is a SiteConfig method because mediawiki-core can actually
+	 * configure $wgOverrideUcfirstCharacters to change the way uppercasing
+	 * is done, which is useful for Unicode version transitions (T219279).
 	 * @param string $str
 	 * @return string
 	 */
@@ -465,7 +499,9 @@ abstract class SiteConfig {
 		} else {
 			// fall back to more complex logic in case of multibyte strings
 			$char = mb_substr( $str, 0, 1 );
-			return mb_strtoupper( $char ) . mb_substr( $str, 1 );
+			return UtfNormalValidator::toNFC(
+				mb_convert_case( $char, MB_CASE_TITLE ) . mb_substr( $str, 1 )
+			);
 		}
 	}
 
@@ -544,11 +580,11 @@ abstract class SiteConfig {
 			$patterns = [ [], [] ];
 			foreach ( $this->interwikiMapNoNamespaces() as $key => $iw ) {
 				$key = (string)$key;
-				$lang = (int)( !empty( $iw['language'] ) );
+				$lang = (int)( isset( $iw['language'] ) );
 
 				$url = $iw['url'];
-				$protocolRelative = substr( $url, 0, 2 ) === '//';
-				if ( !empty( $iw['protorel'] ) ) {
+				$protocolRelative = str_starts_with( $url, '//' );
+				if ( $iw['protorel'] ?? false ) {
 					$url = preg_replace( '/^https?:/', '', $url );
 					$protocolRelative = true;
 				}
@@ -561,7 +597,7 @@ abstract class SiteConfig {
 					// Convert placeholder to group match
 					. strtr( preg_quote( $url, '/' ), [ '\\$1' => '(.*?)' ] );
 
-				if ( !empty( $iw['local'] ) ) {
+				if ( $iw['local'] ?? false ) {
 					// ./$interwikiPrefix:$title and
 					// $interwikiPrefix%3A$title shortcuts
 					// are recognized and the local wiki forwards
@@ -660,7 +696,7 @@ abstract class SiteConfig {
 		if ( $this->linkTrailRegex === false ) {
 			$trail = $this->linkTrail();
 			$trail = str_replace( '(.*)$', '', $trail );
-			if ( strpos( $trail, '()' ) !== false ) {
+			if ( str_contains( $trail, '()' ) ) {
 				// Empty regex from zh-hans
 				$this->linkTrailRegex = null;
 			} else {
@@ -725,126 +761,6 @@ abstract class SiteConfig {
 	abstract public function server(): string;
 
 	/**
-	 * Export content metadata via meta tags (and via a stylesheet
-	 * for now to aid some clients).
-	 *
-	 * @param Document $document
-	 * @param ContentMetadataCollector $metadata
-	 * @param string $defaultTitle The default title to display, as an
-	 *   unescaped string
-	 * @param Bcp47Code $lang a BCP-47 language code
-	 */
-	abstract public function exportMetadataToHeadBcp47(
-		Document $document,
-		ContentMetadataCollector $metadata,
-		string $defaultTitle,
-		Bcp47Code $lang
-	): void;
-
-	/**
-	 * Helper function to create <head> elements from metadata.
-	 * @param Document $document
-	 * @param string $modulesLoadURI
-	 * @param string[] $modules
-	 * @param string[] $moduleStyles
-	 * @param array<string,mixed> $jsConfigVars
-	 * @param string $htmlTitle The display title, as escaped HTML
-	 * @param Bcp47Code $lang a Bcp47Code object
-	 */
-	protected function exportMetadataHelper(
-		Document $document,
-		string $modulesLoadURI,
-		array $modules,
-		array $moduleStyles,
-		array $jsConfigVars,
-		string $htmlTitle,
-		Bcp47Code $lang
-	): void {
-		// $htmlTitle contains the DISPLAYTITLE but it corresponds to the
-		// value of the ParserOutput *not* the ultimate value which would
-		// be used in the <h1> tag *nor* the plaintext value which would
-		// be used for the page <title>.  OutputPage does additional
-		// validation/stripping on the displaytitle value before using it.
-		// As such we're going to just ignore $htmlTitle for now rather
-		// than report an incorrect value in the <head> (T324431).
-
-		// JsConfigVars
-		$content = null;
-		try {
-			if ( $jsConfigVars ) {
-				$content = PHPUtils::jsonEncode( $jsConfigVars );
-			}
-		} catch ( \Exception $e ) {
-			// Similar to ResourceLoader::makeConfigSetScript.  See T289358
-			$this->getLogger()->log(
-				LogLevel::WARNING,
-				'JSON serialization of config data failed. ' .
-				'This usually means the config data is not valid UTF-8.'
-			);
-		}
-		if ( $content ) {
-			DOMUtils::appendToHead( $document, 'meta', [
-				'property' => 'mw:jsConfigVars',
-				'content' => $content,
-			] );
-		}
-		// Styles from modules returned from preprocessor / parse requests
-		if ( $modules ) {
-			// mw:generalModules can be processed via JS (and async) and are usually (but
-			// not always) JS scripts.
-			DOMUtils::appendToHead( $document, 'meta', [
-				'property' => 'mw:generalModules',
-				'content' => implode( '|', array_unique( $modules ) )
-			] );
-		}
-		// Styles from modules returned from preprocessor / parse requests
-		if ( $moduleStyles ) {
-			// mw:moduleStyles are CSS modules that are render-blocking.
-			DOMUtils::appendToHead( $document, 'meta', [
-				'property' => 'mw:moduleStyles',
-				'content' => implode( '|', array_unique( $moduleStyles ) )
-			] );
-		}
-		/*
-		* While unnecessary for Wikimedia clients, a stylesheet url in
-		* the <head> is useful for clients like Kiwix and others who
-		* might not want to process the meta tags to construct the
-		* resourceloader url.
-		*
-		* Given that these clients will be consuming Parsoid HTML outside
-		* a MediaWiki skin, the clients are effectively responsible for
-		* their own "skin". But, once again, as a courtesy, we are
-		* hardcoding the vector skin modules for them. But, note that
-		* this may cause page elements to render differently than how
-		* they render on Wikimedia sites with the vector skin since this
-		* is probably missing a number of other modules.
-		*
-		* All that said, note that JS-generated parts of the page will
-		* still require them to have more intimate knowledge of how to
-		* process the JS modules. Except for <graph>s, page content
-		* doesn't require JS modules at this point. So, where these
-		* clients want to invest in the necessary logic to construct a
-		* better resourceloader url, they could simply delete / ignore
-		* this stylesheet.
-		*/
-		$moreStyles = array_merge( $moduleStyles, [
-			'mediawiki.skinning.content.parsoid',
-			// Use the base styles that API output and fallback skin use.
-			'mediawiki.skinning.interface',
-			// Make sure to include contents of user generated styles
-			// e.g. MediaWiki:Common.css / MediaWiki:Mobile.css
-			'site.styles'
-		] );
-		# need to use MW-internal language code for constructing resource
-		# loader path.
-		$langMw = Utils::bcp47ToMwCode( $lang );
-		$styleURI = $modulesLoadURI . '?lang=' . $langMw . '&modules=' .
-			PHPUtils::encodeURIComponent( implode( '|', array_unique( $moreStyles ) ) ) .
-			'&only=styles&skin=vector';
-		DOMUtils::appendToHead( $document, 'link', [ 'rel' => 'stylesheet', 'href' => $styleURI ] );
-	}
-
-	/**
 	 * A regexp matching the localized 'REDIRECT' marker for this wiki.
 	 * The regexp should be delimited, but should not have boundary anchors
 	 * or capture groups.
@@ -861,14 +777,6 @@ abstract class SiteConfig {
 	abstract public function categoryRegexp(): string;
 
 	/**
-	 * A regexp matching localized behavior switches for this wiki.
-	 * The regexp should be delimited, but should not have boundary anchors
-	 * or capture groups.
-	 * @return string
-	 */
-	abstract public function bswRegexp(): string;
-
-	/**
 	 * A regex matching a line containing just whitespace, comments, and
 	 * sol transparent links and behavior switches.
 	 * @return string
@@ -880,7 +788,9 @@ abstract class SiteConfig {
 		if ( $solTransparentWikitextRegexp === null ) {
 			$redirect = PHPUtils::reStrip( $this->redirectRegexp(), '@' );
 			$category = PHPUtils::reStrip( $this->categoryRegexp(), '@' );
-			$bswRegexp = PHPUtils::reStrip( $this->bswRegexp(), '@' );
+			$bswRegexp = PHPUtils::reStrip(
+				$this->mwaToRegex( $this->getDoubleUnderscoreIDs() ), '@'
+			);
 			$comment = PHPUtils::reStrip( Utils::COMMENT_REGEXP, '@' );
 			$solTransparentWikitextRegexp = '@' .
 				'^[ \t\n\r\0\x0b]*' .
@@ -890,7 +800,7 @@ abstract class SiteConfig {
 				')?' .
 				'(?:' .
 				'\[\[' . $category . '\:[^\]]*?\]\]|' .
-				'__(?:' . $bswRegexp . ')__|' .
+				'(?:' . $bswRegexp . ')|' .
 				$comment . '|' .
 				'[ \t\n\r\0\x0b]' .
 				')*$@';
@@ -914,7 +824,9 @@ abstract class SiteConfig {
 		if ( $solTransparentWikitextNoWsRegexp === null ) {
 			$redirect = PHPUtils::reStrip( $this->redirectRegexp(), '@' );
 			$category = PHPUtils::reStrip( $this->categoryRegexp(), '@' );
-			$bswRegexp = PHPUtils::reStrip( $this->bswRegexp(), '@' );
+			$bswRegexp = PHPUtils::reStrip(
+				$this->mwaToRegex( $this->getDoubleUnderscoreIDs() ), '@'
+			);
 			$comment = PHPUtils::reStrip( Utils::COMMENT_REGEXP, '@' );
 			$solTransparentWikitextNoWsRegexp = '@' .
 				'((?:' .
@@ -923,7 +835,7 @@ abstract class SiteConfig {
 				')?' .
 				'(?:' .
 				'\[\[' . $category . '\:[^\]]*?\]\]|' .
-				'__(?:' . $bswRegexp . ')__|' .
+				'(?:' . $bswRegexp . ')|' .
 				$comment .
 				// FIXME(SSS): What about onlyinclude and noinclude?
 				( $addIncludes ? '|<includeonly>[\S\s]*?</includeonly>' : '' ) .
@@ -954,7 +866,18 @@ abstract class SiteConfig {
 	 */
 	abstract public function widthOption(): int;
 
+	/**
+	 * Return list of magic word IDs used for magic variables
+	 * (memoized zero-argument parser functions).
+	 * @return list<string>
+	 */
 	abstract protected function getVariableIDs(): array;
+
+	/**
+	 * Return list of magic word IDs used for behavior switches.
+	 * @return list<string>
+	 */
+	abstract protected function getDoubleUnderscoreIDs(): array;
 
 	abstract protected function getMagicWords(): array;
 
@@ -968,40 +891,71 @@ abstract class SiteConfig {
 	}
 
 	/**
-	 * Get a list of precomputed function synonyms
+	 * Get a list of precomputed synonyms for parser functions registered
+	 * with the legacy parser.  Be aware that this is distinct from the
+	 * set of parser functions with Parsoid-native implementations!
+	 * @return array{0:array<string,string>,1:array<string,string>}
 	 */
 	protected function getFunctionSynonyms(): array {
-		return [];
+		return [ [], [], ];
 	}
 
+	/**
+	 * If ::haveComputedFunctionSynoyms() returns false, this function is
+	 * called once on every magic word alias.  This function is responsible
+	 * for determining if the magic word key ($magicword) corresponds to a
+	 * registered legacy parser function (list obtained via
+	 * `action=query&meta=siteinfo&siprop=functionhooks`) and setting
+	 * `$this->functionSynonyms[$case][$alias] = $magicword` if so.
+	 *
+	 * @param string $func A localized aliases for this magic word
+	 * @param string $magicword The lookup key for this magic word
+	 * @param bool $caseSensitive If true, $func is to be treated as
+	 *   case-sensitive.
+	 */
 	protected function updateFunctionSynonym( string $func, string $magicword, bool $caseSensitive ): void {
 		throw new \RuntimeException( "Unexpected code path!" );
 	}
 
+	/**
+	 * Reset our cached magic word lookup tables.
+	 *
+	 * This function is intended to be used by parser tests to
+	 * re-compute magic words, behavior switches, lists of magic
+	 * variables, etc after processing test-specific settings.
+	 * @internal
+	 */
+	public function resetMagicWords() {
+		$this->mwAliases = null;
+	}
+
 	private function populateMagicWords() {
-		if ( !empty( $this->mwAliases ) ) {
+		if ( $this->mwAliases !== null ) {
 			return;
 		}
 
 		$this->mwAliases = $this->behaviorSwitches = $this->variables = $this->mediaOptions = [];
+		$doubleUnderscoreMap = PHPUtils::makeSet( $this->getDoubleUnderscoreIDs() );
 		$variablesMap = PHPUtils::makeSet( $this->getVariableIDs() );
 		$this->functionSynonyms = $this->getFunctionSynonyms();
 		$haveSynonyms = $this->haveComputedFunctionSynonyms();
 		foreach ( $this->getMagicWords() as $magicword => $aliases ) {
 			$caseSensitive = array_shift( $aliases );
 			$isVariable = isset( $variablesMap[$magicword] );
+			$isBehaviorSwitch = isset( $doubleUnderscoreMap[$magicword] );
 			$isMediaOption = preg_match( '/^(img|timedmedia)_/', $magicword );
 			foreach ( $aliases as $alias ) {
 				$this->mwAliases[$magicword][] = $alias;
 				if ( !$caseSensitive ) {
+					// T389029: strtolower is not the same as case-folding
 					$alias = mb_strtolower( $alias );
 					$this->mwAliases[$magicword][] = $alias;
 				}
-				if ( substr( $alias, 0, 2 ) === '__' ) {
+				if ( $isBehaviorSwitch ) {
 					$this->behaviorSwitches[$alias] = [ $caseSensitive, $magicword ];
 				}
 				if ( $isVariable ) {
-					$this->variables[$alias] = $magicword;
+					$this->variables[$alias] = [ $caseSensitive, $magicword ];
 				}
 				if ( $isMediaOption ) {
 					$this->mediaOptions[$alias] = [ $caseSensitive, $magicword ];
@@ -1014,6 +968,29 @@ abstract class SiteConfig {
 	}
 
 	/**
+	 * Convert a list of magic word IDs to a regexp matching their localized
+	 * aliases.
+	 * @param list<string> $ids
+	 * @return string
+	 */
+	private function mwaToRegex( array $ids ): string {
+		$magicWordMap = $this->getMagicWords();
+		$pieces = array_map( static function ( $id ) use ( $magicWordMap ) {
+			$aliases = $magicWordMap[$id];
+			$caseSensitive = array_shift( $aliases );
+			$re = implode(
+				'|',
+				array_map( static fn ( $s )=>preg_quote( $s, '/' ), $aliases )
+			);
+			if ( !$caseSensitive ) {
+				$re = "(?i:$re)";
+			}
+			return $re;
+		}, $ids );
+		return '/' . implode( '|', $pieces ) . '/';
+	}
+
+	/**
 	 * List all magic words by canonical name
 	 * @return string[][] Keys are canonical names, values are arrays of aliases.
 	 */
@@ -1023,15 +1000,38 @@ abstract class SiteConfig {
 	}
 
 	/**
-	 * Return canonical magic word for a function hook
-	 * @param string $str
-	 * @return string|null
+	 * Return canonical magic word for a parser function
+	 * @param string $str A localized potential parser function name, including
+	 *   any leading `#` (but not a trailing colon or bar)
+	 * @return array{key:?string,isNative:bool}
+	 *   The magic word "key" for this parser function and a boolean
+	 *   indicating whether this is a parsoid-native PFragment handler
+	 *   (true) or a parser function handled by the legacy parser
+	 *   fallback (false).  The key is `null` if no parser function
+	 *   matching $str is known.
 	 */
-	public function getMagicWordForFunctionHook( string $str ): ?string {
-		$this->populateMagicWords();
-		return $this->functionSynonyms[1][$str] ??
-			# Case insensitive functions
-			$this->functionSynonyms[0][mb_strtolower( $str )] ?? null;
+	public function getMagicWordForParserFunction( string $str ): array {
+		# Case insensitive functions:
+		# Core uses $parser->contLang->lc($str) which is optimized but
+		# equivalent to mb_strtolower; case-insensitivity for parser
+		# function names should be deprecated, though, and converting
+		# to lower case doesn't actually yield a case-insensitive match
+		# (T389029)
+		$lower = mb_strtolower( $str );
+
+		# Native implementations take precedence
+		$isNative = true;
+		$this->getExtConfig();
+		$key = $this->pFragmentHandlerFuncSynonyms[1][$str] ??
+			$this->pFragmentHandlerFuncSynonyms[0][$lower] ?? null;
+		if ( $key === null ) {
+			# Legacy parser functions
+			$isNative = false;
+			$this->populateMagicWords();
+			$key = $this->functionSynonyms[1][$str] ??
+				$this->functionSynonyms[0][$lower] ?? null;
+		}
+		return [ 'key' => $key, 'isNative' => $isNative ];
 	}
 
 	/**
@@ -1041,7 +1041,7 @@ abstract class SiteConfig {
 	 */
 	public function getMagicWordForVariable( string $str ): ?string {
 		$this->populateMagicWords();
-		return $this->variables[$str] ?? null;
+		return self::getMagicWordCanonicalName( $this->variables, $str );
 	}
 
 	private static function getMagicWordCanonicalName( array $mws, string $word ): ?string {
@@ -1070,16 +1070,6 @@ abstract class SiteConfig {
 	public function getMagicWordForBehaviorSwitch( string $word ): ?string {
 		$this->populateMagicWords();
 		return self::getMagicWordCanonicalName( $this->behaviorSwitches, $word );
-	}
-
-	/**
-	 * Check if a string is a recognized behavior switch.
-	 *
-	 * @param string $word
-	 * @return bool
-	 */
-	public function isBehaviorSwitch( string $word ): bool {
-		return $this->getMagicWordForBehaviorSwitch( $word ) !== null;
 	}
 
 	/**
@@ -1204,15 +1194,7 @@ abstract class SiteConfig {
 		$pats = [
 			'ISBN' => '(?:\.\.?/)*(?i:' . $nsAliases . ')(?:%3[Aa]|:)'
 				. '(?i:' . $pageAliases . ')(?:%2[Ff]|/)(?P<ISBN>\d+[Xx]?)',
-			// Recently the target url for RFCs changed from
-			// tools.ietf.org to datatracker.ietf.org/docs.
-			// Given edit stash storage on Wikimedia wikis, we need to retain the
-			// old mapping to ensure html->wt can handle that HTML properly
-			// But, 3rd party wikis with Parsoid HTML in their caches will also
-			// need this b/c support for much longer. Once the MW LTS release with
-			// tools.ietf.org EOLs, we can remove the tools.ietf.org string here.
-			// T382963 tracks the eventual removal of this b/c.
-			'RFC' => '[^/]*//(?:datatracker\.ietf\.org/doc|tools\.ietf\.org)/html/rfc(?P<RFC>\w+)',
+			'RFC' => '[^/]*//datatracker\.ietf\.org/doc/html/rfc(?P<RFC>\w+)',
 			'PMID' => '[^/]*//www\.ncbi\.nlm\.nih\.gov/pubmed/(?P<PMID>\w+)\?dopt=Abstract',
 		];
 		// T145590: remove patterns for disabled magic links
@@ -1224,7 +1206,7 @@ abstract class SiteConfig {
 		$regex = '!^(?:' . implode( '|', $pats ) . ')$!';
 		return static function ( $text ) use ( $pats, $regex ) {
 			if ( preg_match( $regex, $text, $m ) ) {
-				foreach ( $pats as $k => $re ) {
+				foreach ( $pats as $k => $_re ) {
 					if ( isset( $m[$k] ) && $m[$k] !== '' ) {
 						return [ $k, $m[$k] ];
 					}
@@ -1245,7 +1227,7 @@ abstract class SiteConfig {
 	 * Return the desired linter configuration.  These are heuristic values
 	 * which have hardcoded defaults but could be overridden on a per-wiki
 	 * basis.
-	 * @return array{enabled?:string[],disabled?:string[],maxTableColumnHeuristic?:int,maxTableRowsToCheck?:int}
+	 * @return array{enabled?:?string[],disabled?:?string[],maxTableColumnHeuristic?:int,maxTableRowsToCheck?:int}
 	 */
 	public function getLinterSiteConfig(): array {
 		return [
@@ -1412,6 +1394,16 @@ abstract class SiteConfig {
 	}
 
 	/**
+	 * Whether to validate extension module's configuration arrays
+	 * against the schema.  Returns true by default.  Subclasses
+	 * should return true when running tests, but may elect to return
+	 * false in production.
+	 */
+	protected function shouldValidateExtConfig(): bool {
+		return true;
+	}
+
+	/**
 	 * FIXME: might benefit from T250230 (caching) but see T270307 --
 	 * currently SiteConfig::unregisterExtensionModule() is called
 	 * during testing, which requires invalidating $this->extConfig.
@@ -1429,6 +1421,7 @@ abstract class SiteConfig {
 			'domProcessors'  => [],
 			'annotationStrippers' => [],
 			'contentModels'  => [],
+			'pFragmentHandlers'  => [],
 		];
 
 		// There may be some tags defined by the parent wiki which have no
@@ -1436,8 +1429,17 @@ abstract class SiteConfig {
 		// the legacy parser.
 		$this->extConfig['allTags'] = $this->getNonNativeExtensionTags();
 
-		foreach ( $this->getExtensionModules() as $module ) {
-			$this->processExtensionModule( $module );
+		// Reset the list of PFragment handler synonyms; they will be recreated
+		// as we process the extension modules.
+		$this->pFragmentHandlerFuncSynonyms = [ [], [], ];
+
+		// Reset the list of t299103Tags; they will be recreated
+		// as we process the extension modules.
+		$this->t299103Tags = [];
+
+		$this->getExtensionModules();
+		foreach ( $this->extModules as $extId => $module ) {
+			$this->processExtensionModule( $module, $this->extModuleOwner[$extId] );
 		}
 	}
 
@@ -1446,21 +1448,52 @@ abstract class SiteConfig {
 	 * @return bool
 	 */
 	public function tagNeedsNowikiStrippedInTagPF( string $lowerTagName ): bool {
+		$this->getExtConfig();
 		return isset( $this->t299103Tags[$lowerTagName] );
+	}
+
+	/**
+	 * Return the JSON Schema for Extension Modules.
+	 */
+	private static function getExtensionModuleSchema(): object {
+		static $schema = null;
+		if ( $schema === null ) {
+			$schemaPath = __DIR__ . '/../Ext/moduleconfig.schema.json';
+			$schema = json_decode( file_get_contents( $schemaPath ) );
+		}
+		return $schema;
 	}
 
 	/**
 	 * Register a Parsoid-compatible extension
 	 * @param ExtensionModule $ext
+	 * @param string|null $extensionOwner the MediaWiki extension which registered
+	 *   this extension module.
 	 */
-	protected function processExtensionModule( ExtensionModule $ext ): void {
+	protected function processExtensionModule( ExtensionModule $ext, ?string $extensionOwner = null ): void {
 		Assert::invariant( $this->extConfig !== null, "not yet inited!" );
 		$extConfig = $ext->getConfig();
+		$name = $extConfig['name'] ?? null;
 		Assert::invariant(
-			isset( $extConfig['name'] ),
+			$name !== null,
 			"Every extension module must have a name."
 		);
-		$name = $extConfig['name'];
+
+		static $previouslyValidated = [];
+		if ( $this->shouldValidateExtConfig() && !isset( $previouslyValidated[$name] ) ) {
+			$previouslyValidated[$name] = true;
+			$validator = new Validator;
+			$validator->validate(
+				$extConfig,
+				self::getExtensionModuleSchema(),
+				Constraint::CHECK_MODE_TYPE_CAST // allow associative arrays
+			);
+			Assert::invariant(
+				$validator->isValid(),
+				"Found errors when validating $name ExtensionModule config: " .
+				json_encode( $validator->getErrors(), JSON_PRETTY_PRINT )
+			);
+		}
 
 		// These are extension tag handlers.  They have
 		// wt2html (sourceToDom), html2wt (domToWikitext), and
@@ -1479,8 +1512,8 @@ abstract class SiteConfig {
 
 		if ( isset( $extConfig['annotations'] ) ) {
 			$annotationConfig = $extConfig['annotations'];
-			$annotationTags = $annotationConfig['tagNames'] ?? $annotationConfig;
-			foreach ( $annotationTags ?? [] as $aTag ) {
+			$annotationTags = $annotationConfig['tagNames'] ?? [];
+			foreach ( $annotationTags as $aTag ) {
 				$lowerTagName = mb_strtolower( $aTag );
 				$this->extConfig['allTags'][$lowerTagName] = true;
 				$this->extConfig['annotationTags'][$lowerTagName] = true;
@@ -1491,6 +1524,50 @@ abstract class SiteConfig {
 					'assertClass' => AnnotationStripper::class,
 				] );
 				$this->extConfig['annotationStrippers'][$name] = $obj;
+			}
+		}
+
+		$this->populateMagicWords();
+		$magicWordMap = $this->getMagicWords();
+		// PFragment handlers are named using magic words
+		foreach ( $extConfig['pFragmentHandlers'] ?? $extConfig['fragmentHandlers'] ?? [] as $pFragmentHandler ) {
+			$key = $pFragmentHandler['key'] ?? null; # A magic word
+			if ( !$key ) {
+				continue;
+			}
+			# transfer information about the extension and parsoid module
+			# in which this fragment handler is defined
+			$pFragmentHandler['module-name'] = $name;
+			$pFragmentHandler['extension-name'] = $extensionOwner;
+			$this->extConfig['pFragmentHandlers'][$key] = $pFragmentHandler;
+			if ( !array_key_exists( $key, $magicWordMap ) ) {
+				continue;
+			}
+			// Case-insensitive is deprecated! T389029
+			$caseSensitive = $magicWordMap[$key][0] ?? 0;
+			foreach ( $this->mwAliases[$key] as $alias ) {
+				if ( isset( $pFragmentHandler['options']['parserFunction'] ) ) {
+					# 'hash' is the default; for legacy compatibility a few
+					# parser functions are defined without a hash or have
+					# the hash already prepended to the magic word alias
+					$pfAlias = $alias;
+					if ( !isset( $pFragmentHandler['options']['nohash'] ) ) {
+						$pfAlias = '#' . $pfAlias;
+					}
+					# Some legacy parser functions have the colon included
+					# as part of the magic word alias
+					$pfAlias = preg_replace( '/(:|：)$/', '', $pfAlias );
+					$this->pFragmentHandlerFuncSynonyms[$caseSensitive][$pfAlias] = $key;
+					if ( str_starts_with( $pfAlias, '#' ) ) {
+						# support Japanese double-wide hash (T415405)
+						$pfAlias = '＃' . substr( $pfAlias, 1 );
+						$this->pFragmentHandlerFuncSynonyms[$caseSensitive][$pfAlias] = $key;
+					}
+				}
+				// TODO (T390342): ['options']['extensionTag'] can also be set,
+				// and we would register this PFragment handler as a
+				// localizable (!) extension tag.
+				// $this->pFragmentHandlerTagSynonyms[$case][$alias]=$key;
 			}
 		}
 
@@ -1512,6 +1589,56 @@ abstract class SiteConfig {
 				'assertClass' => ContentModelHandler::class,
 			] );
 			$this->extConfig['contentModels'][$cm] = $handler;
+		}
+
+		// Extension modules can register new PFragment types
+		foreach ( $extConfig['PFragmentTypes'] ?? [] as $pfClass ) {
+			PFragment::registerFragmentClass( $pfClass );
+		}
+		// Extension modules can register new rich attribute types
+		foreach ( $extConfig['richAttributes'] ?? [] as $richAttr ) {
+			$name = $richAttr['name'];
+			$hint = $richAttr['hint'];
+			$containsEmbeddedHtml = $richAttr['containsEmbeddedHtml'] ?? true;
+			if ( !is_string( $hint ) ) {
+				if (
+					( $hint['factory'] ?? false ) &&
+					!( $hint['services'] ?? false )
+				) {
+					// evaluate simple factories ourselves,
+					// to allow them to return 'class-string'
+					// (ObjectFactory generally wants an object aka a Hint)
+					$args = array_merge(
+						$hint['extraArgs'] ?? [],
+						$hint['args'] ?? [],
+					);
+					$hint = $hint['factory']( ...$args );
+				} else {
+					$hint = $this->getObjectFactory()->createObject( $hint, [
+						'allowClassName' => false,
+						'assertClass' => Hint::class,
+					] );
+				}
+			}
+			// Validate that this is a string or a Hint, and that the base
+			// type is RichCodecable.
+			if ( is_string( $hint ) || $hint instanceof Hint ) {
+				$parent = $hint;
+				while ( !is_string( $parent ) ) {
+					$parent = $parent->parent;
+				}
+				if ( !is_a( $parent, RichCodecable::class, true ) ) {
+					throw new \InvalidArgumentException(
+						"Bad hint for {$name}: {$parent} is not RichCodecable"
+					);
+				}
+			} else {
+				throw new \InvalidArgumentException(
+					"Bad hint for {$name}: " . get_debug_type( $hint )
+				);
+			}
+			// Store this for later use by the codec.
+			$this->extConfig['richAttributes'][$name] = [ $hint, $containsEmbeddedHtml ];
 		}
 	}
 
@@ -1576,7 +1703,7 @@ abstract class SiteConfig {
 	 * Get an array of defined extension tags, with the lower case name
 	 * in the key, and the value being arbitrary.
 	 *
-	 * @return array
+	 * @return array<string,true>
 	 */
 	public function getExtensionTagNameMap(): array {
 		$extConfig = $this->getExtConfig();
@@ -1592,7 +1719,10 @@ abstract class SiteConfig {
 		return $extConfig['parsoidExtTags'][mb_strtolower( $tagName )] ?? null;
 	}
 
-	private $tagHandlerCache = [];
+	/** @var array<string,?ExtensionTagHandler> */
+	private array $tagHandlerCache = [];
+	/** @var array<string,?PFragmentHandler> */
+	private array $pFragmentHandlerCache = [];
 
 	/**
 	 * @param string $tagName Extension tag name
@@ -1600,6 +1730,7 @@ abstract class SiteConfig {
 	 *   Returns the implementation of the named extension, if there is one.
 	 */
 	public function getExtTagImpl( string $tagName ): ?ExtensionTagHandler {
+		$tagName = mb_strtolower( $tagName );
 		if ( !array_key_exists( $tagName, $this->tagHandlerCache ) ) {
 			$tagConfig = $this->getExtTagConfig( $tagName );
 			$this->tagHandlerCache[$tagName] = isset( $tagConfig['handler'] ) ?
@@ -1613,13 +1744,103 @@ abstract class SiteConfig {
 	}
 
 	/**
+	 * @return list<string> Magic word IDs naming PFragment handlers
+	 *  registered with Parsoid.
+	 */
+	public function getPFragmentHandlerKeys() {
+		$extConfig = $this->getExtConfig();
+		return array_keys( $extConfig['pFragmentHandlers'] ?? [] );
+	}
+
+	/**
+	 * @param string $key Magic word ID naming this PFragment handler
+	 * @return array{handler?:string|array}|null Configuration for the
+	 *   fragment handler, including a 'handler' property which contains
+	 *   an object factory specification for a PFragmentHandler.
+	 */
+	public function getPFragmentHandlerConfig( string $key ) {
+		$extConfig = $this->getExtConfig();
+		return $extConfig['pFragmentHandlers'][$key] ?? null;
+	}
+
+	/**
+	 * @param string $key Magic word ID naming this PFragment handler
+	 *
+	 * @return ?PFragmentHandler
+	 */
+	public function getPFragmentHandlerImpl( string $key ): ?PFragmentHandler {
+		if ( !array_key_exists( $key, $this->pFragmentHandlerCache ) ) {
+			$handlerConfig = $this->getPFragmentHandlerConfig( $key );
+			$this->pFragmentHandlerCache[$key] = isset( $handlerConfig['handler'] ) ?
+				$this->getObjectFactory()->createObject( $handlerConfig['handler'], [
+					'allowClassName' => true,
+					'assertClass' => PFragmentHandler::class,
+				] ) : null;
+		}
+
+		return $this->pFragmentHandlerCache[$key];
+	}
+
+	/**
+	 * Register the list of rich attribute hints with the given codec.
+	 */
+	public function registerAttributesInCodec( JsonCodec $codec ) {
+		/* These abbreviations shouldn't be used in practice, since Parsoid
+		 * will always give a proper codec hint when encoding an attribute
+		 * value.  But if you wanted to decouple the codec from the SiteConfig,
+		 * you could use `$codec->getAbbrev( "attr-{$name}" )?->hint` instead
+		 * of `$siteConfig->getRichAttributes()` to retrieve the appropriate
+		 * hint for a given HTML attribute.  The abbreviations will also
+		 * appear in logging output if (eg) you log a rich attribute value
+		 * out of context.  In generally describing the rich type of
+		 * DataParsoid as `@attr-data-parsoid` is more platform-independent
+		 * than describing it as `\Wikimedia\Parsoid\NodeData\DataParsoid`
+		 * (and terser, too). */
+		foreach ( $this->getRichAttributes() as $name => $hint ) {
+			$codec->addAbbrev( "attr-{$name}", $hint );
+		}
+	}
+
+	/**
+	 * Enumerate the set of rich attributes.
+	 * @param bool $onlyEmbeddedHtml If true, only return those attributes
+	 *  which contain embedded html
+	 * @return \Generator<string,string|Hint>
+	 */
+	public function getRichAttributes( bool $onlyEmbeddedHtml = false ): \Generator {
+		$extConfig = $this->getExtConfig();
+		foreach ( $extConfig['richAttributes'] ?? [] as $name => [ $hint, $containsEmbeddedHtml ] ) {
+			if ( $onlyEmbeddedHtml && !$containsEmbeddedHtml ) {
+				continue;
+			}
+			yield $name => $hint;
+		}
+	}
+
+	/**
+	 * Return the hint for a given rich attribute.
+	 */
+	public function getRichAttributeHint( string $name ): string|Hint|null {
+		$extConfig = $this->getExtConfig();
+		return $extConfig['richAttributes'][$name][0] ?? null;
+	}
+
+	/**
 	 * Return an array mapping extension name to an array of object factory
 	 * specs for Ext\DOMProcessor objects
-	 * @return array
+	 * @return array<name,list<string|array>>
 	 */
 	public function getExtDOMProcessors(): array {
 		$extConfig = $this->getExtConfig();
 		return $extConfig['domProcessors'];
+	}
+
+	/**
+	 * Return the localization key we should use for asynchronous
+	 * fallback content.
+	 */
+	public function getAsyncFallbackMessageKey(): string {
+		return 'parsoid-async-not-ready-fallback';
 	}
 
 	/** @var array<string,int> */
@@ -1636,9 +1857,8 @@ abstract class SiteConfig {
 		// Max transclusions per page
 		'transclusion' => 10000,
 
-		// DISABLED for now
 		// Max images per page
-		'image' => 1000,
+		'image' => 5000,
 
 		// Max top-level token size
 		'token' => 1000000, // 1M
@@ -1682,7 +1902,7 @@ abstract class SiteConfig {
 		$handler->setFormatter( new LineFormatter( $format, null, true ) );
 		$logger->pushHandler( $handler );
 
-		if ( $filePath ) {
+		if ( $filePath && !str_starts_with( $filePath, 'php://' ) ) {
 			// Separator between logs since StreamHandler appends
 			$logger->log( Logger::INFO, "-------------- starting fresh log --------------" );
 		}
@@ -1694,4 +1914,48 @@ abstract class SiteConfig {
 
 	/** @return string|false */
 	abstract public function getExternalLinkTarget();
+
+	/**
+	 * The URL that can be used to upload files. Red file links will point there.
+	 */
+	abstract public function getUploadUrl( LinkTarget $fileName ): string;
+
+	/**
+	 * Logs a warning that a deprecated feature was used.
+	 *
+	 * Can be overridden to use similar functionality in the
+	 * host MediaWiki (wfDeprecated).
+	 *
+	 * @param string $function Feature that is deprecated.
+	 * @param string $version Version of Parsoid that the feature
+	 *  was deprecated in
+	 * @param int $callerOffset How far up the call stack is the original
+	 *  caller. 2 = function that called the function that called
+	 *  SiteConfig::deprecated()
+	 */
+	public function deprecated( string $function, string $version, int $callerOffset = 2 ): void {
+		// By default, use our @internal implementation.
+		PHPUtils::deprecated( $function, $version, $callerOffset + 1 );
+	}
+
+	/**
+	 * Deprecation messages matching the supplied regex will be suppressed.
+	 * Use this to filter deprecation warnings when testing deprecated code.
+	 *
+	 * @param string $regex
+	 */
+	public function filterDeprecationForTest(
+		string $regex
+	): void {
+		// By default, use our @internal implementation
+		PHPUtils::filterDeprecationForTest( $regex );
+	}
+
+	/**
+	 * Clear all deprecation filters.
+	 */
+	public function clearDeprecationFilters(): void {
+		// By default, use our @internal implementation
+		PHPUtils::clearDeprecationFilters();
+	}
 }

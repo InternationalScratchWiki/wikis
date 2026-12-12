@@ -1,45 +1,45 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\RecentChanges;
+
+use MediaWiki\ChangeTags\ChangeTagsFormatter;
 use MediaWiki\CommentFormatter\RowCommentFormatter;
 use MediaWiki\Context\ContextSource;
 use MediaWiki\Context\IContextSource;
-use MediaWiki\Context\RequestContext;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\HookContainer\ProtectedHookAccessorTrait;
 use MediaWiki\Html\Html;
 use MediaWiki\Language\Language;
 use MediaWiki\Linker\Linker;
 use MediaWiki\Linker\LinkRenderer;
+use MediaWiki\Linker\UserLinkRenderer;
+use MediaWiki\Logging\DatabaseLogEntry;
+use MediaWiki\Logging\LogEventsList;
+use MediaWiki\Logging\LogFormatterFactory;
+use MediaWiki\Logging\LogPage;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
-use MediaWiki\Pager\PagerTools;
 use MediaWiki\Parser\Sanitizer;
 use MediaWiki\Permissions\Authority;
+use MediaWiki\RecentChanges\ChangesListQuery\WatchlistLabelCondition;
+use MediaWiki\RecentChanges\ChangeTools\ChangeToolsFactory;
 use MediaWiki\Revision\MutableRevisionRecord;
 use MediaWiki\Revision\RevisionRecord;
+use MediaWiki\Specials\SpecialWatchlist;
 use MediaWiki\Title\Title;
 use MediaWiki\User\User;
 use MediaWiki\User\UserIdentityValue;
 use MediaWiki\Watchlist\WatchedItem;
+use MediaWiki\Watchlist\WatchlistLabel;
 use OOUI\IconWidget;
+use RuntimeException;
+use stdClass;
+use Wikimedia\HtmlArmor\HtmlArmor;
+use Wikimedia\ObjectCache\MapCacheLRU;
 use Wikimedia\Rdbms\IResultWrapper;
 
 /**
@@ -92,7 +92,7 @@ class ChangesList extends ContextSource {
 	protected $formattedComments;
 
 	/**
-	 * @var ChangesListFilterGroup[]
+	 * @var ChangesListFilterGroupContainer
 	 */
 	protected $filterGroups;
 
@@ -108,20 +108,37 @@ class ChangesList extends ContextSource {
 
 	private LogFormatterFactory $logFormatterFactory;
 
+	protected UserLinkRenderer $userLinkRenderer;
+
+	private ChangeToolsFactory $changeToolsFactory;
+	private ChangeTagsFormatter $changeTagsFormatter;
+
+	protected array $userLabels;
+
 	/**
 	 * @param IContextSource $context
-	 * @param ChangesListFilterGroup[] $filterGroups Array of ChangesListFilterGroup objects (currently optional)
+	 * @param ChangesListFilterGroupContainer|null $filterGroups
+	 * @param ChangeToolsFactory|null $changeToolsFactory
+	 * @param ChangeTagsFormatter|null $changeTagsFormatter
 	 */
-	public function __construct( $context, array $filterGroups = [] ) {
+	public function __construct(
+		$context,
+		?ChangesListFilterGroupContainer $filterGroups = null,
+		?ChangeToolsFactory $changeToolsFactory = null,
+		?ChangeTagsFormatter $changeTagsFormatter = null,
+	) {
 		$this->setContext( $context );
 		$this->preCacheMessages();
 		$this->watchMsgCache = new MapCacheLRU( 50 );
-		$this->filterGroups = $filterGroups;
+		$this->filterGroups = $filterGroups ?? new ChangesListFilterGroupContainer();
 
 		$services = MediaWikiServices::getInstance();
 		$this->linkRenderer = $services->getLinkRenderer();
 		$this->commentFormatter = $services->getRowCommentFormatter();
 		$this->logFormatterFactory = $services->getLogFormatterFactory();
+		$this->userLinkRenderer = $services->getUserLinkRenderer();
+		$this->changeToolsFactory = $changeToolsFactory ?? $services->getChangeToolsFactory();
+		$this->changeTagsFormatter = $changeTagsFormatter ?? $services->getChangeTagsFormatter();
 		$this->tagsCache = new MapCacheLRU( 50 );
 		$this->userLinkCache = new MapCacheLRU( 50 );
 	}
@@ -131,14 +148,18 @@ class ChangesList extends ContextSource {
 	 * Some users might want to use an enhanced list format, for instance
 	 *
 	 * @param IContextSource $context
-	 * @param array $groups Array of ChangesListFilterGroup objects (currently optional)
+	 * @param ChangesListFilterGroupContainer|null $groups
 	 * @return ChangesList
 	 */
-	public static function newFromContext( IContextSource $context, array $groups = [] ) {
+	public static function newFromContext(
+		IContextSource $context,
+		?ChangesListFilterGroupContainer $groups = null
+	) {
 		$user = $context->getUser();
 		$sk = $context->getSkin();
 		$services = MediaWikiServices::getInstance();
 		$list = null;
+		$groups ??= new ChangesListFilterGroupContainer();
 		if ( ( new HookRunner( $services->getHookContainer() ) )->onFetchChangesList( $user, $sk, $list, $groups ) ) {
 			$userOptionsLookup = $services->getUserOptionsLookup();
 			$new = $context->getRequest()->getBool(
@@ -215,6 +236,7 @@ class ChangesList extends ContextSource {
 	 * they are called often, we call them once and save them in $this->message
 	 */
 	private function preCacheMessages() {
+		// @phan-suppress-next-line MediaWikiNoIssetIfDefined False positives when documented as nullable
 		if ( !isset( $this->message ) ) {
 			$this->message = [];
 			foreach ( [
@@ -297,11 +319,7 @@ class ChangesList extends ContextSource {
 			( $nsInfo->isTalk( $rc->mAttribs['rc_namespace'] ) ? 'talk' : 'subject' )
 		);
 
-		foreach ( $this->filterGroups as $filterGroup ) {
-			foreach ( $filterGroup->getFilters() as $filter ) {
-				$filter->applyCssClassIfNeeded( $this, $rc, $classes );
-			}
-		}
+		$this->filterGroups->applyCssClassIfNeeded( $this->getContext(), $rc, $classes );
 
 		return $classes;
 	}
@@ -313,10 +331,10 @@ class ChangesList extends ContextSource {
 	 * Styling for these flags is provided through mediawiki.interface.helpers.styles.
 	 *
 	 * @param string $flag One key of $wgRecentChangesFlags
-	 * @param IContextSource|null $context
+	 * @param IContextSource $context
 	 * @return string HTML
 	 */
-	public static function flag( $flag, ?IContextSource $context = null ) {
+	public static function flag( $flag, IContextSource $context ) {
 		static $map = [ 'minoredit' => 'minor', 'botedit' => 'bot' ];
 		static $flagInfos = null;
 
@@ -331,8 +349,6 @@ class ChangesList extends ContextSource {
 				$flagInfos[$key]['class'] = $value['class'] ?? $key;
 			}
 		}
-
-		$context = $context ?: RequestContext::getMain();
 
 		// Inconsistent naming, kept for b/c
 		if ( isset( $map[$flag] ) ) {
@@ -388,14 +404,10 @@ class ChangesList extends ContextSource {
 	 *
 	 * @param int $old Number of bytes
 	 * @param int $new Number of bytes
-	 * @param IContextSource|null $context
+	 * @param IContextSource $context
 	 * @return string
 	 */
-	public static function showCharacterDifference( $old, $new, ?IContextSource $context = null ) {
-		if ( !$context ) {
-			$context = RequestContext::getMain();
-		}
-
+	public static function showCharacterDifference( $old, $new, IContextSource $context ) {
 		$new = (int)$new;
 		$old = (int)$old;
 		$szdiff = $new - $old;
@@ -561,11 +573,17 @@ class ChangesList extends ContextSource {
 	 * @param bool|null $unpatrolled Unused variable, since 1.27.
 	 */
 	public function insertDiffHist( &$s, &$rc, $unpatrolled = null ) {
+		$title = $rc->getTitle();
+		if ( $rc->mAttribs['rc_source'] === RecentChange::SRC_CATEGORIZE ) {
+			// rc_title is the category, but the links are about the page that was
+			// added or removed, which is rc_cur_id (T420216)
+			$title = Title::newFromID( $rc->mAttribs['rc_cur_id'] ) ?? $title;
+		}
+
 		# Diff link
 		if (
-			$rc->mAttribs['rc_type'] == RC_NEW ||
-			$rc->mAttribs['rc_type'] == RC_LOG ||
-			$rc->mAttribs['rc_type'] == RC_CATEGORIZE
+			$rc->mAttribs['rc_source'] === RecentChange::SRC_NEW ||
+			$rc->mAttribs['rc_source'] === RecentChange::SRC_LOG
 		) {
 			$diffLink = $this->message['diff'];
 		} elseif ( !self::userCan( $rc, RevisionRecord::DELETED_TEXT, $this->getAuthority() ) ) {
@@ -578,25 +596,21 @@ class ChangesList extends ContextSource {
 			];
 
 			$diffLink = $this->linkRenderer->makeKnownLink(
-				$rc->getTitle(),
+				$title,
 				new HtmlArmor( $this->message['diff'] ),
 				[ 'class' => 'mw-changeslist-diff' ],
 				$query
 			);
 		}
-		if ( $rc->mAttribs['rc_type'] == RC_CATEGORIZE ) {
-			$histLink = $this->message['hist'];
-		} else {
-			$histLink = $this->linkRenderer->makeKnownLink(
-				$rc->getTitle(),
-				new HtmlArmor( $this->message['hist'] ),
-				[ 'class' => 'mw-changeslist-history' ],
-				[
-					'curid' => $rc->mAttribs['rc_cur_id'],
-					'action' => 'history'
-				]
-			);
-		}
+		$histLink = $this->linkRenderer->makeKnownLink(
+			$title,
+			new HtmlArmor( $this->message['hist'] ),
+			[ 'class' => 'mw-changeslist-history' ],
+			[
+				'curid' => $rc->mAttribs['rc_cur_id'],
+				'action' => 'history'
+			]
+		);
 
 		$s .= Html::rawElement( 'span', [ 'class' => 'mw-changeslist-links' ],
 				Html::rawElement( 'span', [], $diffLink ) .
@@ -647,6 +661,7 @@ class ChangesList extends ContextSource {
 
 		// Watchlist expiry icon.
 		$watchlistExpiry = '';
+		// @phan-suppress-next-line MediaWikiNoIssetIfDefined
 		if ( isset( $rc->watchlistExpiry ) && $rc->watchlistExpiry ) {
 			$watchlistExpiry = $this->getWatchlistExpiry( $rc );
 		}
@@ -706,7 +721,7 @@ class ChangesList extends ContextSource {
 		// contain the full date (month, year) and adds consistency with Special:Contributions
 		// and other pages.
 		$separatorClass = $rc->watchlistExpiry ? 'mw-changeslist-separator' : 'mw-changeslist-separator--semicolon';
-		return Html::element( 'span', [ 'class' => $separatorClass ] ) . ' ' .
+		return Html::element( 'span', [ 'class' => $separatorClass ] ) . $this->message['word-separator'] .
 			'<span class="mw-changeslist-date mw-changeslist-time">' .
 			htmlspecialchars( $this->getLanguage()->userTime(
 				$rc->mAttribs['rc_timestamp'],
@@ -739,6 +754,10 @@ class ChangesList extends ContextSource {
 			$s .= ' <span class="' . $deletedClass . '">' .
 				$this->msg( 'rev-deleted-user' )->escaped() . '</span>';
 		} else {
+			$s .= $this->linkRenderer->makeUserLink(
+				$rc->getPerformerIdentity(),
+				$this
+			);
 			# Don't wrap result of this with another tag, see T376814
 			$s .= $this->userLinkCache->getWithSetCallback(
 				$this->userLinkCache->makeKey(
@@ -746,18 +765,13 @@ class ChangesList extends ContextSource {
 					$this->getUser()->getName(),
 					$this->getLanguage()->getCode()
 				),
-				static function () use ( $rc ) {
-					return Linker::userLink(
-						$rc->mAttribs['rc_user'],
-						$rc->mAttribs['rc_user_text']
-					) . Linker::userToolLinks(
-						$rc->mAttribs['rc_user'], $rc->mAttribs['rc_user_text'],
-						false, 0, null,
-						// The text content of tools is not wrapped with parentheses or "piped".
-						// This will be handled in CSS (T205581).
-						false
-					);
-				}
+				// The text content of tools is not wrapped with parentheses or "piped".
+				// This will be handled in CSS (T205581).
+				static fn () => Linker::userToolLinks(
+					$rc->mAttribs['rc_user'], $rc->mAttribs['rc_user_text'],
+					false, 0, null,
+					false
+				)
 			);
 		}
 	}
@@ -766,10 +780,11 @@ class ChangesList extends ContextSource {
 	 * Insert a formatted action
 	 *
 	 * @param RecentChange $rc
-	 * @return string
+	 * @return string HTML
 	 */
 	public function insertLogEntry( $rc ) {
-		$formatter = $this->logFormatterFactory->newFromRow( $rc->mAttribs );
+		$entry = DatabaseLogEntry::newFromRow( $rc->mAttribs );
+		$formatter = $this->logFormatterFactory->newFromEntry( $entry );
 		$formatter->setContext( $this->getContext() );
 		$formatter->setShowUserToolLinks( true );
 
@@ -779,13 +794,20 @@ class ChangesList extends ContextSource {
 			$comment = Html::rawElement( 'bdi', [ 'dir' => $dir ], $comment );
 		}
 
-		return Html::openElement( 'span', [ 'class' => 'mw-changeslist-log-entry' ] )
-			. $formatter->getActionText()
-			. ' '
-			. $comment
-			. $this->message['word-separator']
-			. $formatter->getActionLinks()
-			. Html::closeElement( 'span' );
+		$html = $formatter->getActionText() . $this->message['word-separator'] . $comment .
+			$this->message['word-separator'] . $formatter->getActionLinks();
+		$classes = [ 'mw-changeslist-log-entry' ];
+		$attribs = [];
+
+		// Let extensions add data to the outputted log entry in a similar way to the LogEventsListLineEnding hook
+		$this->getHookRunner()->onChangesListInsertLogEntry( $entry, $this->getContext(), $html, $classes, $attribs );
+		$attribs = array_filter( $attribs,
+			Sanitizer::isReservedDataAttribute( ... ),
+			ARRAY_FILTER_USE_KEY
+		);
+		$attribs['class'] = $classes;
+
+		return Html::rawElement( 'span', $attribs, $html );
 	}
 
 	/**
@@ -854,18 +876,15 @@ class ChangesList extends ContextSource {
 	}
 
 	/**
-	 * Determine if the current user is allowed to view a particular
+	 * Determine if the given user is allowed to view a particular
 	 * field of this revision, if it's marked as deleted.
 	 * @param RCCacheEntry|RecentChange $rc
 	 * @param int $field
-	 * @param Authority|null $performer to check permissions against. If null, the global RequestContext's
-	 * User is assumed instead.
+	 * @param Authority $performer to check permissions against
 	 * @return bool
 	 */
-	public static function userCan( $rc, $field, ?Authority $performer = null ) {
-		$performer ??= RequestContext::getMain()->getAuthority();
-
-		if ( $rc->mAttribs['rc_type'] == RC_LOG ) {
+	public static function userCan( $rc, $field, Authority $performer ) {
+		if ( $rc->mAttribs['rc_source'] === RecentChange::SRC_LOG ) {
 			return LogEventsList::userCanBitfield( $rc->mAttribs['rc_deleted'], $field, $performer );
 		}
 
@@ -901,11 +920,10 @@ class ChangesList extends ContextSource {
 	 *
 	 * @param string &$s
 	 * @param RecentChange &$rc
-	 *
 	 */
 	private function insertPageTools( &$s, &$rc ) {
 		// FIXME Some page tools (e.g. thanks) might make sense for log entries.
-		if ( !in_array( $rc->mAttribs['rc_type'], [ RC_EDIT, RC_NEW ] )
+		if ( !in_array( $rc->mAttribs['rc_source'], [ RecentChange::SRC_EDIT, RecentChange::SRC_NEW ] )
 			// FIXME When would either of these not exist when type is RC_EDIT? Document.
 			|| !$rc->mAttribs['rc_this_oldid']
 			|| !$rc->mAttribs['rc_cur_id']
@@ -913,7 +931,7 @@ class ChangesList extends ContextSource {
 			return;
 		}
 
-		// Construct a fake revision for PagerTools. FIXME can't we just obtain the real one?
+		// Construct a fake revision for ChangeTools. FIXME can't we just obtain the real one?
 		$title = $rc->getTitle();
 		$revRecord = new MutableRevisionRecord( $title );
 		$revRecord->setId( (int)$rc->mAttribs['rc_this_oldid'] );
@@ -924,17 +942,13 @@ class ChangesList extends ContextSource {
 		);
 		$revRecord->setUser( $user );
 
-		$tools = new PagerTools(
+		$tools = $this->changeToolsFactory->buildChangeTools(
 			$revRecord,
 			null,
 			// only show a rollback link on the top-most revision
 			$rc->getAttribute( 'page_latest' ) == $rc->mAttribs['rc_this_oldid']
-				&& $rc->mAttribs['rc_type'] != RC_NEW,
-			$this->getHookRunner(),
-			$title,
+			&& $rc->mAttribs['rc_source'] !== RecentChange::SRC_NEW,
 			$this->getContext(),
-			// @todo: Inject
-			MediaWikiServices::getInstance()->getLinkRenderer()
 		);
 
 		$s .= $tools->toHTML();
@@ -972,14 +986,14 @@ class ChangesList extends ContextSource {
 				$this->getUser()->getName(),
 				$this->getLanguage()->getCode()
 			),
-			fn () => ChangeTags::formatSummaryRow(
+			fn () => $this->changeTagsFormatter->formatTagsAsSummaryList(
 				$rc->mAttribs['ts_tags'],
-				'changeslist',
-				$this->getContext()
+				$this->getContext(),
+				$this->getAuthority()
 			)
 		);
 		$classes = array_merge( $classes, $newClasses );
-		$s .= ' ' . $tagSummary;
+		$s .= $this->message['word-separator'] . $tagSummary;
 	}
 
 	/**
@@ -994,10 +1008,57 @@ class ChangesList extends ContextSource {
 		return $s;
 	}
 
+	/**
+	 * @param RecentChange $rc
+	 * @param string[] &$classes
+	 * @return string
+	 * @since 1.45
+	 */
+	public function getLabels( RecentChange $rc, &$classes ): string {
+		if ( !$this->getConfig()->get( MainConfigNames::EnableWatchlistLabels ) ) {
+			return '';
+		}
+		if ( empty( $rc->mAttribs[ WatchlistLabelCondition::LABEL_IDS ] ) ) {
+			return '';
+		}
+		$labelIds = explode( ',', $rc->mAttribs[ WatchlistLabelCondition::LABEL_IDS ] );
+		$labelStrings = [];
+		foreach ( $labelIds as $labelId ) {
+			$classes[] = SpecialWatchlist::WATCHLIST_LABEL_CSS_CLASS_PREFIX . $labelId;
+			$labelStrings[] = wfEscapeWikiText( $this->userLabels[ $labelId ]->getName() );
+		}
+		$labelsList = $this->msg( 'watchlistlabels-list-wrapper' )->params(
+			$this->getLanguage()->commaList( $labelStrings )
+		)->parse();
+		return $this->message['word-separator'] .
+			Html::rawElement(
+				'span',
+				[ 'class' => 'mw-changeslist-watchlistlabels' ],
+				$this->msg( 'parentheses' )->rawParams( $labelsList )->escaped()
+			);
+	}
+
+	/**
+	 * @param string &$s
+	 * @param RecentChange &$rc
+	 * @param string[] &$classes
+	 */
+	public function insertLabels( &$s, &$rc, &$classes ) {
+		$s .= $this->getLabels( $rc, $classes );
+	}
+
+	/**
+	 * @param string &$s
+	 * @param RecentChange &$rc
+	 * @param string[] &$classes
+	 */
 	public function insertExtra( &$s, &$rc, &$classes ) {
 		// Empty, used for subclasses to add anything special.
 	}
 
+	/**
+	 * @return bool
+	 */
 	protected function showAsUnpatrolled( RecentChange $rc ) {
 		return self::isUnpatrolled( $rc, $this->getUser() );
 	}
@@ -1010,11 +1071,11 @@ class ChangesList extends ContextSource {
 	public static function isUnpatrolled( $rc, User $user ) {
 		if ( $rc instanceof RecentChange ) {
 			$isPatrolled = $rc->mAttribs['rc_patrolled'];
-			$rcType = $rc->mAttribs['rc_type'];
+			$rcSource = $rc->mAttribs['rc_source'];
 			$rcLogType = $rc->mAttribs['rc_log_type'];
 		} else {
 			$isPatrolled = $rc->rc_patrolled;
-			$rcType = $rc->rc_type;
+			$rcSource = $rc->rc_source;
 			$rcLogType = $rc->rc_log_type;
 		}
 
@@ -1023,7 +1084,7 @@ class ChangesList extends ContextSource {
 		}
 
 		return $user->useRCPatrol() ||
-			( $rcType == RC_NEW && $user->useNPPatrol() ) ||
+			( $rcSource === RecentChange::SRC_NEW && $user->useNPPatrol() ) ||
 			( $rcLogType === 'upload' && $user->useFilePatrol() );
 	}
 
@@ -1037,7 +1098,7 @@ class ChangesList extends ContextSource {
 	 * @return bool
 	 */
 	protected function isCategorizationWithoutRevision( $rcObj ) {
-		return intval( $rcObj->getAttribute( 'rc_type' ) ) === RC_CATEGORIZE
+		return $rcObj->getAttribute( 'rc_source' ) === RecentChange::SRC_CATEGORIZE
 			&& intval( $rcObj->getAttribute( 'rc_this_oldid' ) ) === 0;
 	}
 
@@ -1049,8 +1110,8 @@ class ChangesList extends ContextSource {
 	protected function getDataAttributes( RecentChange $rc ) {
 		$attrs = [];
 
-		$type = $rc->getAttribute( 'rc_source' );
-		switch ( $type ) {
+		$source = $rc->getAttribute( 'rc_source' );
+		switch ( $source ) {
 			case RecentChange::SRC_EDIT:
 			case RecentChange::SRC_CATEGORIZE:
 			case RecentChange::SRC_NEW:
@@ -1078,4 +1139,15 @@ class ChangesList extends ContextSource {
 	public function setChangeLinePrefixer( callable $prefixer ) {
 		$this->changeLinePrefixer = $prefixer;
 	}
+
+	/**
+	 * @param WatchlistLabel[] $userLabels Array of WatchlistLabel objects, indexed by the label id
+	 * @return void
+	 */
+	public function setUserLabels( array $userLabels ): void {
+		$this->userLabels = $userLabels;
+	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ChangesList::class, 'ChangesList' );

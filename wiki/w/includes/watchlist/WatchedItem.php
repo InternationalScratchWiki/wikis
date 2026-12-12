@@ -1,35 +1,20 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Watchlist
  */
 
 namespace MediaWiki\Watchlist;
 
-use MediaWiki\Linker\LinkTarget;
-use MediaWiki\Page\PageIdentity;
-use MediaWiki\Title\TitleValue;
+use MediaWiki\Language\MessageLocalizer;
+use MediaWiki\Page\PageReference;
+use MediaWiki\RecentChanges\RecentChange;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\Utils\MWTimestamp;
-use MessageLocalizer;
-use RecentChange;
 use Wikimedia\ParamValidator\TypeDef\ExpiryDef;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Representation of a pair of user and title for watchlist entries.
@@ -41,7 +26,7 @@ use Wikimedia\Timestamp\ConvertibleTimestamp;
  */
 class WatchedItem {
 	/**
-	 * @var LinkTarget|PageIdentity deprecated LinkTarget since 1.36
+	 * @var PageReference
 	 */
 	private $target;
 
@@ -62,6 +47,11 @@ class WatchedItem {
 	private $expiry;
 
 	/**
+	 * @var WatchlistLabel[]
+	 */
+	private $labels;
+
+	/**
 	 * Used to calculate how many days are remaining until a watched item will expire.
 	 * Uses a different algorithm from Language::getDurationIntervals for calculating
 	 * days remaining in an interval of time
@@ -72,15 +62,17 @@ class WatchedItem {
 
 	/**
 	 * @param UserIdentity $user
-	 * @param LinkTarget|PageIdentity $target deprecated passing LinkTarget since 1.36
+	 * @param PageReference $target
 	 * @param bool|null|string $notificationTimestamp the value of the wl_notificationtimestamp field
 	 * @param null|string $expiry Optional expiry timestamp in any format acceptable to wfTimestamp()
+	 * @param WatchlistLabel[] $labels
 	 */
 	public function __construct(
 		UserIdentity $user,
-		$target,
+		PageReference $target,
 		$notificationTimestamp,
-		?string $expiry = null
+		?string $expiry = null,
+		array $labels = []
 	) {
 		$this->user = $user;
 		$this->target = $target;
@@ -93,6 +85,8 @@ class WatchedItem {
 		if ( $this->expiry === 'infinity' ) {
 			$this->expiry = null;
 		}
+
+		$this->labels = $labels;
 	}
 
 	/**
@@ -118,18 +112,7 @@ class WatchedItem {
 	}
 
 	/**
-	 * @return LinkTarget
-	 * @deprecated since 1.36, use getTarget() instead
-	 */
-	public function getLinkTarget() {
-		if ( !$this->target instanceof LinkTarget ) {
-			return TitleValue::newFromPage( $this->target );
-		}
-		return $this->getTarget();
-	}
-
-	/**
-	 * @return LinkTarget|PageIdentity deprecated returning LinkTarget since 1.36
+	 * @return PageReference
 	 * @since 1.36
 	 */
 	public function getTarget() {
@@ -149,11 +132,11 @@ class WatchedItem {
 	 * When the watched item will expire.
 	 *
 	 * @since 1.35
-	 * @param int|null $style Given timestamp format to style the ConvertibleTimestamp
-	 * @return string|null null or in a format acceptable to ConvertibleTimestamp (TS_* constants).
-	 *  Default is TS_MW format.
+	 * @param int|TS|null $style Given timestamp format to style the ConvertibleTimestamp
+	 * @return string|null null or in a format acceptable to ConvertibleTimestamp (TS::* constants).
+	 *  Default is TS::MW format.
 	 */
-	public function getExpiry( ?int $style = TS_MW ) {
+	public function getExpiry( int|TS|null $style = TS::MW ) {
 		return $this->expiry instanceof ConvertibleTimestamp
 			? $this->expiry->getTimestamp( $style )
 			: $this->expiry;
@@ -200,15 +183,15 @@ class WatchedItem {
 			return null;
 		}
 
-		$unixTimeExpiry = (int)MWTimestamp::convert( TS_UNIX, $expiry );
-		$diffInSeconds = $unixTimeExpiry - (int)wfTimestamp( TS_UNIX );
+		$unixTimeExpiry = (int)MWTimestamp::convert( TS::UNIX, $expiry );
+		$diffInSeconds = $unixTimeExpiry - (int)ConvertibleTimestamp::now( TS::UNIX );
 		$diffInDays = $diffInSeconds / self::SECONDS_IN_A_DAY;
 
 		if ( $diffInDays < 1 ) {
 			return 0;
 		}
 
-		return (int)ceil( $diffInDays );
+		return (int)floor( $diffInDays );
 	}
 
 	/**
@@ -235,10 +218,20 @@ class WatchedItem {
 		}
 
 		if ( $isDropdownOption ) {
-			return $msgLocalizer->msg( 'watchlist-expiry-days-left', [ $expiryInDays ] )->text();
+			return $msgLocalizer->msg( 'watchlist-expiry-days-left' )->numParams( $expiryInDays )->text();
 		}
 
-		return $msgLocalizer->msg( 'watchlist-expiring-days-full-text', [ $expiryInDays ] )->text();
+		return $msgLocalizer->msg( 'watchlist-expiring-days-full-text' )->numParams( $expiryInDays )->text();
+	}
+
+	/**
+	 * Get labels associated with a watched item
+	 *
+	 * @since 1.46
+	 * @return WatchlistLabel[]
+	 */
+	public function getLabels(): array {
+		return $this->labels;
 	}
 }
 /** @deprecated class alias since 1.43 */

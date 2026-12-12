@@ -114,15 +114,15 @@
 		 * @return {jQuery.Promise} Edit API response
 		 */
 		edit: function ( title, transform ) {
-			const api = this;
 
 			title = String( title );
 
 			let basetimestamp, curtimestamp;
-			return api.get( {
+			return this.get( {
 				action: 'query',
 				prop: 'revisions',
 				rvprop: [ 'content', 'timestamp' ],
+				rvslots: 'main',
 				titles: [ title ],
 				formatversion: '2',
 				curtimestamp: true
@@ -143,12 +143,12 @@
 					curtimestamp = data.curtimestamp;
 					return transform( {
 						timestamp: revision.timestamp,
-						content: revision.content
+						content: revision.slots.main.content
 					} );
 				} )
 				.then( ( params ) => {
 					const editParams = typeof params === 'object' ? params : { text: String( params ) };
-					return api.postWithEditToken( Object.assign( {
+					return this.postWithEditToken( Object.assign( {
 						action: 'edit',
 						title: title,
 						formatversion: '2',

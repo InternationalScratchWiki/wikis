@@ -2,24 +2,12 @@
 /**
  * Basic search engine highlighting
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Search
  */
+
+namespace MediaWiki\Search;
 
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
@@ -148,11 +136,11 @@ class SearchHighlighter {
 								break;
 							} else {
 								// end of nested element
-								$level -= 1;
+								$level--;
 							}
 						} else {
 							// nested
-							$level += 1;
+							$level++;
 						}
 						$offset = $endMatches[0][1] + strlen( $endMatches[0][0] );
 					}
@@ -178,7 +166,7 @@ class SearchHighlighter {
 			if ( preg_match( '/[\x80-\xff]/', $term ) ) {
 				$terms[$index] = preg_replace_callback(
 					'/./us',
-					[ $this, 'caseCallback' ],
+					$this->caseCallback( ... ),
 					$terms[$index]
 				);
 			} else {
@@ -209,7 +197,7 @@ class SearchHighlighter {
 		$first = 0;
 		$firstText = '';
 		foreach ( $textExt as $index => $line ) {
-			if ( strlen( $line ) > 0 && $line[0] != ';' && $line[0] != ':' ) {
+			if ( $line !== '' && $line[0] != ';' && $line[0] != ':' ) {
 				$firstText = $this->extract( $line, 0, $contextchars * $contextlines );
 				$first = $index;
 				break;
@@ -266,7 +254,7 @@ class SearchHighlighter {
 			$extended[$index] = $line;
 			$len = strlen( $line );
 			// @phan-suppress-next-next-line PhanPossiblyUndeclaredVariable
-			// $targetchars is set when $snippes contains anything
+			// $targetchars is set when $snippets contains anything
 			if ( $len < $targetchars - 20 ) {
 				// complete this line
 				if ( $len < strlen( $all[$index] ) ) {
@@ -274,7 +262,7 @@ class SearchHighlighter {
 						$all[$index],
 						$offsets[$index],
 						// @phan-suppress-next-next-line PhanPossiblyUndeclaredVariable
-						// $targetchars is set when $snippes contains anything
+						// $targetchars is set when $snippets contains anything
 						$offsets[$index] + $targetchars,
 						$offsets[$index]
 					);
@@ -284,13 +272,13 @@ class SearchHighlighter {
 				// add more lines
 				$add = $index + 1;
 				// @phan-suppress-next-next-line PhanPossiblyUndeclaredVariable
-				// $targetchars is set when $snippes contains anything
+				// $targetchars is set when $snippets contains anything
 				while ( $len < $targetchars - 20
 						&& array_key_exists( $add, $all )
 						&& !array_key_exists( $add, $snippets ) ) {
 					$offsets[$add] = 0;
 					// @phan-suppress-next-next-line PhanPossiblyUndeclaredVariable
-					// $targetchars is set when $snippes contains anything
+					// $targetchars is set when $snippets contains anything
 					$tt = "\n" . $this->extract( $all[$add], 0, $targetchars - $len, $offsets[$add] );
 					$extended[$add] = $tt;
 					$len += strlen( $tt );
@@ -496,7 +484,7 @@ class SearchHighlighter {
 		$text = preg_replace( "/\\[\\[([^|]+?)\\]\\]/", "\\1", $text );
 		$text = preg_replace_callback(
 			"/\\[\\[([^|]+\\|)(.*?)\\]\\]/",
-			[ $this, 'linkReplace' ],
+			$this->linkReplace( ... ),
 			$text
 		);
 		$text = preg_replace( "/<\/?[^>]+>/", "", $text );
@@ -611,3 +599,6 @@ class SearchHighlighter {
 		return str_replace( "\n", '<br>', $text );
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( SearchHighlighter::class, 'SearchHighlighter' );

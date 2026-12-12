@@ -1,27 +1,14 @@
 <?php
 
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Installer
  */
 
 namespace MediaWiki\Installer;
 
+use MediaWiki\Installer\Task\Task;
 use MediaWiki\Status\Status;
 
 class WebInstallerInstall extends WebInstallerPage {
@@ -44,16 +31,13 @@ class WebInstallerInstall extends WebInstallerPage {
 		} elseif ( $this->parent->request->wasPosted() ) {
 			$this->startForm();
 			$this->addHTML( "<ul>" );
-			$results = $this->parent->performInstallation(
-				[ $this, 'startStage' ],
-				[ $this, 'endStage' ]
+			$status = $this->parent->performInstallation(
+				$this->startStage( ... ),
+				$this->endStage( ... )
 			);
 			$this->addHTML( "</ul>" );
-			// PerformInstallation bails on a fatal, so make sure the last item
-			// completed before giving 'next.' Likewise, only provide back on failure
-			$lastStep = end( $results );
-			$continue = $lastStep->isOK() ? 'continue' : false;
-			$back = $lastStep->isOK() ? false : 'back';
+			$continue = $status->isOK() ? 'continue' : false;
+			$back = $status->isOK() ? false : 'back';
 			$this->endForm( $continue, $back );
 		} else {
 			$this->startForm();
@@ -65,25 +49,23 @@ class WebInstallerInstall extends WebInstallerPage {
 	}
 
 	/**
-	 * @param string $step
+	 * @param Task $task
 	 */
-	public function startStage( $step ) {
-		// Messages: config-install-database, config-install-tables, config-install-interwiki,
-		// config-install-stats, config-install-keys, config-install-sysop, config-install-mainpage
-		$this->addHTML( "<li>" . wfMessage( "config-install-$step" )->escaped() .
+	public function startStage( $task ) {
+		$this->addHTML( "<li>" . $task->getDescriptionMessage()->escaped() .
 			wfMessage( 'ellipsis' )->escaped() );
 
-		if ( $step == 'extension-tables' ) {
+		if ( $task->getName() == 'extension-tables' ) {
 			$this->startLiveBox();
 		}
 	}
 
 	/**
-	 * @param string $step
+	 * @param Task $task
 	 * @param Status $status
 	 */
-	public function endStage( $step, $status ) {
-		if ( $step == 'extension-tables' ) {
+	public function endStage( $task, $status ) {
+		if ( $task->getName() == 'extension-tables' ) {
 			$this->endLiveBox();
 		}
 		$msg = $status->isOK() ? 'config-install-step-done' : 'config-install-step-failed';

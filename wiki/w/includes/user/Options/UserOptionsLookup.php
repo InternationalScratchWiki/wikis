@@ -1,26 +1,13 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\User\Options;
 
 use MediaWiki\User\UserIdentity;
+use MediaWiki\User\UserNameUtils;
 use Wikimedia\Rdbms\IDBAccessObject;
 
 /**
@@ -40,6 +27,11 @@ abstract class UserOptionsLookup {
 	 * @since 1.43
 	 */
 	public const LOCAL_EXCEPTION_SUFFIX = '-local-exception';
+
+	public function __construct(
+		private readonly UserNameUtils $userNameUtils,
+	) {
+	}
 
 	/**
 	 * Combine the language default options with any site-specific and user-specific defaults
@@ -150,6 +142,26 @@ abstract class UserOptionsLookup {
 	}
 
 	/**
+	 * Get a cache key for a user
+	 * @param UserIdentity $user
+	 * @return string
+	 */
+	protected function getCacheKey( UserIdentity $user ): string {
+		$name = $user->getName();
+		if ( $this->userNameUtils->isIP( $name ) || $this->userNameUtils->isTemp( $name ) ) {
+			// IP and temporary users may not have custom preferences, so they can share a key
+			return 'anon';
+		} elseif ( $user->isRegistered() ) {
+			return "u:{$user->getId()}";
+		} else {
+			// Allow users with no local account to have preferences provided by alternative
+			// UserOptionsStore implementations (e.g. in GlobalPreferences)
+			$canonical = $this->userNameUtils->getCanonical( $name ) ?: $name;
+			return "a:$canonical";
+		}
+	}
+
+	/**
 	 * Determine if a user option came from a source other than the local store
 	 * or the defaults. If this is true, setting the option will be ignored
 	 * unless GLOBAL_OVERRIDE or GLOBAL_UPDATE is passed to setOption().
@@ -161,6 +173,23 @@ abstract class UserOptionsLookup {
 	public function isOptionGlobal( UserIdentity $user, string $key ) {
 		return false;
 	}
+
+	/**
+	 * Get a single option for a batch of users, given their names.
+	 *
+	 * Results are uncached. Use getOption() to get options with a per-user
+	 * cache.
+	 *
+	 * User names are used because that's what GenderCache has. If you're
+	 * calling this and you're not GenderCache, consider adding a method
+	 * taking an array of UserIdentity objects instead.
+	 *
+	 * @since 1.44
+	 * @param string[] $users A normalized list of usernames
+	 * @param string $key The option to get
+	 * @return array The option values, indexed by the provided usernames
+	 */
+	abstract public function getOptionBatchForUserNames( array $users, string $key );
 }
 /** @deprecated class alias since 1.42 */
 class_alias( UserOptionsLookup::class, 'MediaWiki\\User\\UserOptionsLookup' );

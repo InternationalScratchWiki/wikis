@@ -1,10 +1,10 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Media\Hook;
 
-use File;
-use MediaTransformOutput;
-use TransformationalImageHandler;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\Media\MediaTransformOutput;
+use MediaWiki\Media\TransformationalImageHandler;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -30,3 +30,6 @@ interface BitmapHandlerTransformHook {
 		&$mto
 	);
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( BitmapHandlerTransformHook::class, 'MediaWiki\\Hook\\BitmapHandlerTransformHook' );

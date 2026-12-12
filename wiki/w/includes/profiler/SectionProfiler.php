@@ -1,25 +1,14 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Profiler;
+
 use MediaWiki\Logger\LoggerFactory;
 use Psr\Log\LoggerInterface;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
 
 /**
  * Arbitrary section name based PHP profiling.
@@ -61,15 +50,13 @@ class SectionProfiler {
 	/**
 	 * @param string $section
 	 */
+	#[\NoDiscard]
 	public function scopedProfileIn( $section ): ?SectionProfileCallback {
 		$this->profileInInternal( $section );
 
 		return new SectionProfileCallback( $this, $section );
 	}
 
-	/**
-	 * @param ?SectionProfileCallback &$section
-	 */
 	public function scopedProfileOut( ?SectionProfileCallback &$section ) {
 		$section = null;
 	}
@@ -289,7 +276,7 @@ class SectionProfiler {
 	 *   - false (default): will fall back to default metric
 	 * @return float
 	 */
-	protected function getTime( $metric = 'wall' ) {
+	private function getTime( $metric = 'wall' ) {
 		if ( $metric === 'cpu' || $metric === 'user' ) {
 			$ru = getrusage( 0 /* RUSAGE_SELF */ );
 			$time = $ru['ru_utime.tv_sec'] + $ru['ru_utime.tv_usec'] / 1e6;
@@ -300,7 +287,10 @@ class SectionProfiler {
 			}
 			return $time;
 		} else {
-			return microtime( true );
+			return ConvertibleTimestamp::hrtime() / 1e9;
 		}
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( SectionProfiler::class, 'SectionProfiler' );

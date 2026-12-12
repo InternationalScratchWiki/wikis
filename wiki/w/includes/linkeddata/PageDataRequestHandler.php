@@ -1,26 +1,12 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\LinkedData;
 
-use HttpError;
+use MediaWiki\Exception\HttpError;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Output\OutputPage;
 use MediaWiki\Request\WebRequest;
@@ -66,13 +52,13 @@ class PageDataRequestHandler {
 	 *
 	 * @param string|null $subPage
 	 * @param WebRequest $request The request parameters. Known parameters are:
-	 *        - title: the page title
-	 *        - format: the format
-	 *        - oldid|revision: the revision ID
+	 *   - title: the page title
+	 *   - format: the format
+	 *   - oldid|revision: the revision ID
 	 * @param OutputPage $output
 	 *
 	 * @note Instead of an output page, a WebResponse could be sufficient, but
-	 *        redirect logic is currently implemented in OutputPage.
+	 *   redirect logic is currently implemented in OutputPage.
 	 *
 	 * @throws HttpError
 	 */
@@ -88,23 +74,23 @@ class PageDataRequestHandler {
 
 		if ( $subPage !== '' ) {
 			$parts = explode( '/', $subPage, 2 );
-			$title = $parts[1] ?? '';
+			$titleText = $parts[1] ?? '';
 		} else {
-			$title = $request->getText( 'target' );
+			$titleText = $request->getText( 'target' );
 		}
 
 		$revision = $request->getInt( 'oldid', $revision );
 		$revision = $request->getInt( 'revision', $revision );
 
-		if ( $title === null || $title === '' ) {
+		if ( $titleText === null || $titleText === '' ) {
 			// TODO: different error message?
-			throw new HttpError( 400, wfMessage( 'pagedata-bad-title', $title ) );
+			throw new HttpError( 400, wfMessage( 'pagedata-bad-title', (string)$titleText ) );
 		}
 
 		try {
-			$title = MediaWikiServices::getInstance()->getTitleFactory()->newFromTextThrow( $title );
-		} catch ( MalformedTitleException $ex ) {
-			throw new HttpError( 400, wfMessage( 'pagedata-bad-title', $title ) );
+			$title = MediaWikiServices::getInstance()->getTitleFactory()->newFromTextThrow( $titleText );
+		} catch ( MalformedTitleException ) {
+			throw new HttpError( 400, wfMessage( 'pagedata-bad-title', $titleText ) );
 		}
 
 		$this->httpContentNegotiation( $request, $output, $title, $revision );

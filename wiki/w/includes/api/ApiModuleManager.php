@@ -2,21 +2,7 @@
 /**
  * Copyright © 2012 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @since 1.21
  */
@@ -37,10 +23,6 @@ use Wikimedia\ObjectFactory\ObjectFactory;
  */
 class ApiModuleManager extends ContextSource {
 
-	/**
-	 * @var ApiBase
-	 */
-	private $mParent;
 	/**
 	 * @var ApiBase[]
 	 */
@@ -64,8 +46,10 @@ class ApiModuleManager extends ContextSource {
 	 * @param ApiBase $parentModule Parent module instance will be used during instantiation
 	 * @param ObjectFactory|null $objectFactory Object factory to use when instantiating modules
 	 */
-	public function __construct( ApiBase $parentModule, ?ObjectFactory $objectFactory = null ) {
-		$this->mParent = $parentModule;
+	public function __construct(
+		private readonly ApiBase $parentModule,
+		?ObjectFactory $objectFactory = null,
+	) {
 		$this->objectFactory = $objectFactory ?? MediaWikiServices::getInstance()->getObjectFactory();
 	}
 
@@ -75,7 +59,7 @@ class ApiModuleManager extends ContextSource {
 	 *
 	 * This simply calls `addModule()` for each module in `$modules`.
 	 *
-	 * @see ApiModuleManager::addModule()
+	 * @see self::addModule()
 	 * @param array $modules A map of ModuleName => ModuleSpec
 	 * @param string $group Which group modules belong to (action,format,...)
 	 */
@@ -172,7 +156,7 @@ class ApiModuleManager extends ContextSource {
 			$spec,
 			[
 				'extraArgs' => [
-					$this->mParent,
+					$this->parentModule,
 					$name
 				],
 				'assertClass' => $spec['class']

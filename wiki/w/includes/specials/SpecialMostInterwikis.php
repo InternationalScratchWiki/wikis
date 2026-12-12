@@ -1,36 +1,23 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup SpecialPage
  */
 
 namespace MediaWiki\Specials;
 
-use MediaWiki\Cache\LinkBatchFactory;
+use MediaWiki\Deferred\LinksUpdate\LangLinksTable;
 use MediaWiki\Html\Html;
 use MediaWiki\Linker\Linker;
+use MediaWiki\Page\LinkBatchFactory;
+use MediaWiki\Skin\Skin;
 use MediaWiki\SpecialPage\QueryPage;
 use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
-use Skin;
 use stdClass;
 use Wikimedia\Rdbms\IConnectionProvider;
-use Wikimedia\Rdbms\IDatabase;
+use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\IResultWrapper;
 
 /**
@@ -40,62 +27,48 @@ use Wikimedia\Rdbms\IResultWrapper;
  */
 class SpecialMostInterwikis extends QueryPage {
 
-	private NamespaceInfo $namespaceInfo;
-
-	/**
-	 * @param NamespaceInfo $namespaceInfo
-	 * @param IConnectionProvider $dbProvider
-	 * @param LinkBatchFactory $linkBatchFactory
-	 */
 	public function __construct(
-		NamespaceInfo $namespaceInfo,
+		private readonly NamespaceInfo $namespaceInfo,
 		IConnectionProvider $dbProvider,
-		LinkBatchFactory $linkBatchFactory
+		LinkBatchFactory $linkBatchFactory,
 	) {
 		parent::__construct( 'Mostinterwikis' );
-		$this->namespaceInfo = $namespaceInfo;
 		$this->setDatabaseProvider( $dbProvider );
 		$this->setLinkBatchFactory( $linkBatchFactory );
 	}
 
+	/** @inheritDoc */
 	public function isExpensive() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isSyndicated() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function getQueryInfo() {
 		return [
-			'tables' => [
-				'langlinks',
-				'page'
-			], 'fields' => [
+			'tables' => [ 'langlinks', 'page' ],
+			'fields' => [
 				'namespace' => 'page_namespace',
 				'title' => 'page_title',
 				'value' => 'COUNT(*)'
-			], 'conds' => [
-				'page_namespace' => $this->namespaceInfo->getContentNamespaces()
-			], 'options' => [
+			],
+			'conds' => [ 'page_namespace' => $this->namespaceInfo->getContentNamespaces() ],
+			'join_conds' => [ 'page' => [ 'LEFT JOIN', 'page_id = ll_from' ] ],
+			'options' => [
 				'HAVING' => 'COUNT(*) > 1',
-				'GROUP BY' => [
-					'page_namespace',
-					'page_title'
-				]
-			], 'join_conds' => [
-				'page' => [
-					'LEFT JOIN',
-					'page_id = ll_from'
-				]
-			]
+				'GROUP BY' => [ 'page_namespace', 'page_title' ]
+			],
 		];
 	}
 
 	/**
 	 * Pre-fill the link cache
 	 *
-	 * @param IDatabase $db
+	 * @param IReadableDatabase $db
 	 * @param IResultWrapper $res
 	 */
 	public function preprocessResults( $db, $res ) {
@@ -133,13 +106,24 @@ class SpecialMostInterwikis extends QueryPage {
 		return $this->getLanguage()->specialList( $link, $count );
 	}
 
+	/** @inheritDoc */
+	protected function getRecacheDB() {
+		return $this->getDatabaseProvider()->getReplicaDatabase(
+			LangLinksTable::VIRTUAL_DOMAIN,
+			'vslow'
+		);
+	}
+
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'highuse';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialMostInterwikis::class, 'SpecialMostInterwikis' );
+// @codeCoverageIgnoreEnd

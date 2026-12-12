@@ -1,21 +1,7 @@
 <?php
 
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Installer
  */
@@ -23,11 +9,13 @@
 namespace MediaWiki\Installer;
 
 use MediaWiki\Context\RequestContext;
+use MediaWiki\Installer\Task\Task;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Message\Message;
 use MediaWiki\Parser\Sanitizer;
 use MediaWiki\Password\UserPasswordPolicy;
-use MediaWiki\Status\Status;
 use MediaWiki\User\User;
+use StatusValue;
 use Wikimedia\Message\MessageSpecifier;
 
 /**
@@ -79,13 +67,13 @@ class CliInstaller extends Installer {
 		}
 
 		if ( isset( $options['lang'] ) ) {
-			global $wgLang, $wgLanguageCode;
+			global $wgLanguageCode;
 			$this->setVar( '_UserLang', $options['lang'] );
 			$wgLanguageCode = $options['lang'];
 			$this->setVar( 'wgLanguageCode', $wgLanguageCode );
-			$wgLang = MediaWikiServices::getInstance()->getLanguageFactory()
+			$lang = MediaWikiServices::getInstance()->getLanguageFactory()
 				->getLanguage( $options['lang'] );
-			RequestContext::getMain()->setLanguage( $wgLang );
+			RequestContext::getMain()->setLanguage( $lang );
 		}
 
 		$this->setVar( 'wgSitename', $siteName );
@@ -117,7 +105,7 @@ class CliInstaller extends Installer {
 			if ( isset( $options['pass'] ) ) {
 				$adminUser = User::newFromName( $admin );
 				if ( !$adminUser ) {
-					throw new InstallException( Status::newFatal( 'config-admin-name-invalid' ) );
+					throw new InstallException( StatusValue::newFatal( 'config-admin-name-invalid' ) );
 				}
 				$upp = new UserPasswordPolicy(
 					$wgPasswordPolicy['policies'],
@@ -126,7 +114,7 @@ class CliInstaller extends Installer {
 				$status = $upp->checkUserPasswordForGroups( $adminUser, $options['pass'],
 					[ 'bureaucrat', 'sysop', 'interface-admin' ] ); // per Installer::createSysop()
 				if ( !$status->isGood() ) {
-					throw new InstallException( Status::newFatal(
+					throw new InstallException( StatusValue::newFatal(
 						$status->getMessage( 'config-admin-error-password-invalid' ) ) );
 				}
 				$this->setVar( '_AdminPassword', $options['pass'] );
@@ -173,9 +161,14 @@ class CliInstaller extends Installer {
 		$this->setVar( '_WithDevelopmentSettings', isset( $options['with-developmentsettings'] ) );
 	}
 
-	private function validateExtensions( $type, $directory, $nameLists ) {
+	/**
+	 * @param string $type
+	 * @param string $directory
+	 * @param string|string[] $nameLists
+	 */
+	private function validateExtensions( string $type, string $directory, $nameLists ): StatusValue {
 		$extensions = [];
-		$status = new Status;
+		$status = new StatusValue();
 		foreach ( (array)$nameLists as $nameList ) {
 			foreach ( explode( ',', $nameList ) as $name ) {
 				$name = trim( $name );
@@ -197,7 +190,7 @@ class CliInstaller extends Installer {
 
 	/**
 	 * Main entry point.
-	 * @return Status
+	 * @return StatusValue
 	 */
 	public function execute() {
 		// If APC is available, use that as the MainCacheType, instead of nothing.
@@ -211,22 +204,19 @@ class CliInstaller extends Installer {
 
 		$vars = Installer::getExistingLocalSettings();
 		if ( $vars ) {
-			$status = Status::newFatal( "config-localsettings-cli-upgrade" );
+			$status = StatusValue::newFatal( "config-localsettings-cli-upgrade" );
 			$this->showStatusMessage( $status );
 			return $status;
 		}
 
-		$result = $this->performInstallation(
-			[ $this, 'startStage' ],
-			[ $this, 'endStage' ]
+		$status = $this->performInstallation(
+			$this->startStage( ... ),
+			$this->endStage( ... )
 		);
-		// PerformInstallation bails on a fatal, so make sure the last item
-		// completed before giving 'next.' Likewise, only provide back on failure
-		$lastStepStatus = end( $result );
-		if ( $lastStepStatus->isOK() ) {
-			return Status::newGood();
+		if ( $status->isOK() ) {
+			return StatusValue::newGood();
 		} else {
-			return $lastStepStatus;
+			return $status;
 		}
 	}
 
@@ -240,14 +230,19 @@ class CliInstaller extends Installer {
 		$ls->writeFile( "$path/LocalSettings.php" );
 	}
 
-	public function startStage( $step ) {
-		// Messages: config-install-database, config-install-tables, config-install-interwiki,
-		// config-install-stats, config-install-keys, config-install-sysop, config-install-mainpage,
-		// config-install-extensions
-		$this->showMessage( "config-install-$step" );
+	/**
+	 * @param Task $task
+	 */
+	public function startStage( $task ) {
+		// @phan-suppress-next-line SecurityCheck-XSS -- it's CLI
+		echo $this->formatMessage( $task->getDescriptionMessage() ) . '... ';
 	}
 
-	public function endStage( $step, $status ) {
+	/**
+	 * @param Task $task
+	 * @param StatusValue $status
+	 */
+	public function endStage( $task, $status ) {
 		$this->showStatusMessage( $status );
 		if ( $status->isOK() ) {
 			$this->showMessage( 'config-install-step-done' );
@@ -256,24 +251,28 @@ class CliInstaller extends Installer {
 		}
 	}
 
+	/** @inheritDoc */
 	public function showMessage( $msg, ...$params ) {
 		// @phan-suppress-next-line SecurityCheck-XSS
 		echo $this->getMessageText( $msg, $params ) . "\n";
 		flush();
 	}
 
+	/** @inheritDoc */
 	public function showSuccess( $msg, ...$params ) {
 		// @phan-suppress-next-line SecurityCheck-XSS
 		echo $this->getMessageText( $msg, $params ) . "\n";
 		flush();
 	}
 
+	/** @inheritDoc */
 	public function showWarning( $msg, ...$params ) {
 		// @phan-suppress-next-line SecurityCheck-XSS
 		echo $this->getMessageText( $msg, $params ) . "\n";
 		flush();
 	}
 
+	/** @inheritDoc */
 	public function showError( $msg, ...$params ) {
 		// @phan-suppress-next-line SecurityCheck-XSS
 		echo "***{$this->getMessageText( $msg, $params )}***\n";
@@ -282,26 +281,24 @@ class CliInstaller extends Installer {
 
 	/**
 	 * @param string|MessageSpecifier $msg
-	 * @param array $params
+	 * @param (string|int|float)[] $params Message parameters
 	 * @return string
 	 */
 	protected function getMessageText( $msg, $params ) {
-		$text = wfMessage( $msg, $params )->parse();
-
-		$text = preg_replace( '/<a href="(.*?)".*?>(.*?)<\/a>/', '$2 &lt;$1&gt;', $text );
-
-		return Sanitizer::stripAllTags( $text );
+		return $this->formatMessage( wfMessage( $msg, $params ) );
 	}
 
 	/**
-	 * Dummy
-	 * @param string $msg Key for wfMessage()
-	 * @param mixed ...$params
+	 * @param Message $message
+	 * @return string
 	 */
-	public function showHelpBox( $msg, ...$params ) {
+	protected function formatMessage( $message ) {
+		$text = $message->parse();
+		$text = preg_replace( '/<a href="(.*?)".*?>(.*?)<\/a>/', '$2 &lt;$1&gt;', $text );
+		return Sanitizer::stripAllTags( $text );
 	}
 
-	public function showStatusMessage( Status $status ) {
+	public function showStatusMessage( StatusValue $status ) {
 		// Show errors at the end in CLI installer to make them easier to notice
 		foreach ( $status->getMessages( 'warning' ) as $msg ) {
 			$this->showMessage( $msg );
@@ -311,6 +308,7 @@ class CliInstaller extends Installer {
 		}
 	}
 
+	/** @inheritDoc */
 	public function envCheckPath() {
 		if ( !$this->specifiedScriptPath ) {
 			$this->showMessage( 'config-no-cli-uri', $this->getVar( "wgScriptPath" ) );
@@ -319,11 +317,13 @@ class CliInstaller extends Installer {
 		return parent::envCheckPath();
 	}
 
+	/** @inheritDoc */
 	protected function envGetDefaultServer() {
 		// Use a basic value if the user didn't pass in --server
 		return 'http://localhost';
 	}
 
+	/** @inheritDoc */
 	public function dirIsExecutable( $dir, $url ) {
 		$this->showMessage( 'config-no-cli-uploads-check', $dir );
 

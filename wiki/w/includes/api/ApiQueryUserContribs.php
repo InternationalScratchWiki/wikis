@@ -2,31 +2,18 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
+use MediaWiki\ChangeTags\ChangeTagsStore;
 use MediaWiki\CommentFormatter\CommentFormatter;
 use MediaWiki\CommentStore\CommentStore;
 use MediaWiki\MainConfigNames;
-use MediaWiki\MediaWikiServices;
 use MediaWiki\ParamValidator\TypeDef\UserDef;
+use MediaWiki\RecentChanges\RecentChange;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\RevisionStore;
 use MediaWiki\Storage\NameTableAccessException;
@@ -38,12 +25,12 @@ use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityLookup;
 use MediaWiki\User\UserIdentityValue;
 use MediaWiki\User\UserNameUtils;
-use RecentChange;
 use stdClass;
 use Wikimedia\IPUtils;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
 use Wikimedia\Rdbms\SelectQueryBuilder;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * This query action adds a list of a specified user's contributions to the output.
@@ -52,33 +39,19 @@ use Wikimedia\Rdbms\SelectQueryBuilder;
  */
 class ApiQueryUserContribs extends ApiQueryBase {
 
-	private CommentStore $commentStore;
-	private UserIdentityLookup $userIdentityLookup;
-	private UserNameUtils $userNameUtils;
-	private RevisionStore $revisionStore;
-	private NameTableStore $changeTagDefStore;
-	private ActorMigration $actorMigration;
-	private CommentFormatter $commentFormatter;
-
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
-		CommentStore $commentStore,
-		UserIdentityLookup $userIdentityLookup,
-		UserNameUtils $userNameUtils,
-		RevisionStore $revisionStore,
-		NameTableStore $changeTagDefStore,
-		ActorMigration $actorMigration,
-		CommentFormatter $commentFormatter
+		private readonly CommentStore $commentStore,
+		private readonly UserIdentityLookup $userIdentityLookup,
+		private readonly UserNameUtils $userNameUtils,
+		private readonly RevisionStore $revisionStore,
+		private readonly NameTableStore $changeTagDefStore,
+		private readonly ChangeTagsStore $changeTagsStore,
+		private readonly ActorMigration $actorMigration,
+		private readonly CommentFormatter $commentFormatter,
 	) {
 		parent::__construct( $query, $moduleName, 'uc' );
-		$this->commentStore = $commentStore;
-		$this->userIdentityLookup = $userIdentityLookup;
-		$this->userNameUtils = $userNameUtils;
-		$this->revisionStore = $revisionStore;
-		$this->changeTagDefStore = $changeTagDefStore;
-		$this->actorMigration = $actorMigration;
-		$this->commentFormatter = $commentFormatter;
 	}
 
 	private array $params;
@@ -87,32 +60,14 @@ class ApiQueryUserContribs extends ApiQueryBase {
 	/** @var array<int,int> */
 	private array $parentSizes;
 
-	private bool $fld_ids = false;
-	private bool $fld_title = false;
-	private bool $fld_timestamp = false;
-	private bool $fld_comment = false;
-	private bool $fld_parsedcomment = false;
-	private bool $fld_flags = false;
-	private bool $fld_patrolled = false;
-	private bool $fld_tags = false;
-	private bool $fld_size = false;
-	private bool $fld_sizediff = false;
+	/** @var array<string,true> */
+	private array $prop = [];
 
 	public function execute() {
 		// Parse some parameters
 		$this->params = $this->extractRequestParams();
 
-		$prop = array_fill_keys( $this->params['prop'], true );
-		$this->fld_ids = isset( $prop['ids'] );
-		$this->fld_title = isset( $prop['title'] );
-		$this->fld_comment = isset( $prop['comment'] );
-		$this->fld_parsedcomment = isset( $prop['parsedcomment'] );
-		$this->fld_size = isset( $prop['size'] );
-		$this->fld_sizediff = isset( $prop['sizediff'] );
-		$this->fld_flags = isset( $prop['flags'] );
-		$this->fld_timestamp = isset( $prop['timestamp'] );
-		$this->fld_patrolled = isset( $prop['patrolled'] );
-		$this->fld_tags = isset( $prop['tags'] );
+		$this->prop = array_fill_keys( $this->params['prop'], true );
 
 		$dbSecondary = $this->getDB(); // any random replica DB
 
@@ -336,11 +291,11 @@ class ApiQueryUserContribs extends ApiQueryBase {
 			$this->prepareQuery( $users, $limit - $count );
 			$res = $this->select( __METHOD__, [], $hookData );
 
-			if ( $this->fld_title ) {
+			if ( isset( $this->prop['title'] ) ) {
 				$this->executeGenderCacheFromResultWrapper( $res, __METHOD__ );
 			}
 
-			if ( $this->fld_sizediff ) {
+			if ( isset( $this->prop['sizediff'] ) ) {
 				$revIds = [];
 				foreach ( $res as $row ) {
 					if ( $row->rev_parent_id ) {
@@ -455,15 +410,16 @@ class ApiQueryUserContribs extends ApiQueryBase {
 			$show[] = 'top';
 		}
 		if ( $show !== null ) {
+			/** @var array<string,true> $show */
 			$show = array_fill_keys( $show, true );
 
-			if ( ( isset( $show['minor'] ) && isset( $show['!minor'] ) )
-				|| ( isset( $show['patrolled'] ) && isset( $show['!patrolled'] ) )
-				|| ( isset( $show['autopatrolled'] ) && isset( $show['!autopatrolled'] ) )
-				|| ( isset( $show['autopatrolled'] ) && isset( $show['!patrolled'] ) )
-				|| ( isset( $show['top'] ) && isset( $show['!top'] ) )
-				|| ( isset( $show['new'] ) && isset( $show['!new'] ) )
-			) {
+			foreach ( $show as $key => $_ ) {
+				// If there is a negated and non-negated option the same time
+				if ( str_starts_with( $key, '!' ) && isset( $show[substr( $key, 1 )] ) ) {
+					$this->dieWithError( 'apierror-show' );
+				}
+			}
+			if ( isset( $show['autopatrolled'] ) && isset( $show['!patrolled'] ) ) {
 				$this->dieWithError( 'apierror-show' );
 			}
 
@@ -493,7 +449,8 @@ class ApiQueryUserContribs extends ApiQueryBase {
 		$this->addOption( 'LIMIT', $limit + 1 );
 
 		if ( isset( $show['patrolled'] ) || isset( $show['!patrolled'] ) ||
-			isset( $show['autopatrolled'] ) || isset( $show['!autopatrolled'] ) || $this->fld_patrolled
+			isset( $show['autopatrolled'] ) || isset( $show['!autopatrolled'] ) ||
+			isset( $this->prop['patrolled'] )
 		) {
 			$user = $this->getUser();
 			if ( !$user->useRCPatrol() && !$user->useNPPatrol() ) {
@@ -509,23 +466,26 @@ class ApiQueryUserContribs extends ApiQueryBase {
 			] ] );
 		}
 
-		$this->addFieldsIf( 'rc_patrolled', $this->fld_patrolled );
+		$this->addFieldsIf( 'rc_patrolled', isset( $this->prop['patrolled'] ) );
 
-		if ( $this->fld_tags ) {
+		if ( isset( $this->prop['tags'] ) ) {
 			$this->addFields( [
-				'ts_tags' => MediaWikiServices::getInstance()->getChangeTagsStore()
-					->makeTagSummarySubquery( 'revision' )
+				'ts_tags' => $this->changeTagsStore->makeTagSummarySubquery( 'revision', $this->getAuthority() )
 			] );
 		}
 
 		if ( isset( $this->params['tag'] ) ) {
+			if ( !$this->changeTagsStore->canViewTag( $this->params['tag'], $this->getAuthority() ) ) {
+				$this->addWhere( '1=0' );
+			}
+
 			$this->addTables( 'change_tag' );
 			$this->addJoinConds(
 				[ 'change_tag' => [ 'JOIN', [ $idField . ' = ct_rev_id' ] ] ]
 			);
 			try {
 				$this->addWhereFld( 'ct_tag_id', $this->changeTagDefStore->getId( $this->params['tag'] ) );
-			} catch ( NameTableAccessException $exception ) {
+			} catch ( NameTableAccessException ) {
 				// Return nothing.
 				$this->addWhere( '1=0' );
 			}
@@ -558,7 +518,7 @@ class ApiQueryUserContribs extends ApiQueryBase {
 			$vals['userhidden'] = true;
 			$anyHidden = true;
 		}
-		if ( $this->fld_ids ) {
+		if ( $this->prop['ids'] ?? false ) {
 			$vals['pageid'] = (int)$row->rev_page;
 			$vals['revid'] = (int)$row->rev_id;
 
@@ -569,21 +529,21 @@ class ApiQueryUserContribs extends ApiQueryBase {
 
 		$title = Title::makeTitle( $row->page_namespace, $row->page_title );
 
-		if ( $this->fld_title ) {
+		if ( isset( $this->prop['title'] ) ) {
 			ApiQueryBase::addTitleInfo( $vals, $title );
 		}
 
-		if ( $this->fld_timestamp ) {
-			$vals['timestamp'] = wfTimestamp( TS_ISO_8601, $row->rev_timestamp );
+		if ( isset( $this->prop['timestamp'] ) ) {
+			$vals['timestamp'] = wfTimestamp( TS::ISO_8601, $row->rev_timestamp );
 		}
 
-		if ( $this->fld_flags ) {
+		if ( isset( $this->prop['flags'] ) ) {
 			$vals['new'] = $row->rev_parent_id == 0 && $row->rev_parent_id !== null;
 			$vals['minor'] = (bool)$row->rev_minor_edit;
 			$vals['top'] = $row->page_latest == $row->rev_id;
 		}
 
-		if ( $this->fld_comment || $this->fld_parsedcomment ) {
+		if ( isset( $this->prop['comment'] ) || isset( $this->prop['parsedcomment'] ) ) {
 			if ( $row->rev_deleted & RevisionRecord::DELETED_COMMENT ) {
 				$vals['commenthidden'] = true;
 				$anyHidden = true;
@@ -596,26 +556,26 @@ class ApiQueryUserContribs extends ApiQueryBase {
 
 			if ( $userCanView ) {
 				$comment = $this->commentStore->getComment( 'rev_comment', $row )->text;
-				if ( $this->fld_comment ) {
+				if ( isset( $this->prop['comment'] ) ) {
 					$vals['comment'] = $comment;
 				}
 
-				if ( $this->fld_parsedcomment ) {
+				if ( isset( $this->prop['parsedcomment'] ) ) {
 					$vals['parsedcomment'] = $this->commentFormatter->format( $comment, $title );
 				}
 			}
 		}
 
-		if ( $this->fld_patrolled ) {
+		if ( isset( $this->prop['patrolled'] ) ) {
 			$vals['patrolled'] = $row->rc_patrolled != RecentChange::PRC_UNPATROLLED;
 			$vals['autopatrolled'] = $row->rc_patrolled == RecentChange::PRC_AUTOPATROLLED;
 		}
 
-		if ( $this->fld_size && $row->rev_len !== null ) {
+		if ( isset( $this->prop['size'] ) && $row->rev_len !== null ) {
 			$vals['size'] = (int)$row->rev_len;
 		}
 
-		if ( $this->fld_sizediff
+		if ( isset( $this->prop['sizediff'] )
 			&& $row->rev_len !== null
 			&& $row->rev_parent_id !== null
 		) {
@@ -623,7 +583,7 @@ class ApiQueryUserContribs extends ApiQueryBase {
 			$vals['sizediff'] = (int)$row->rev_len - $parentSize;
 		}
 
-		if ( $this->fld_tags ) {
+		if ( isset( $this->prop['tags'] ) ) {
 			if ( $row->ts_tags ) {
 				$tags = explode( ',', $row->ts_tags );
 				ApiResult::setIndexedTagName( $tags, 'tag' );
@@ -640,7 +600,7 @@ class ApiQueryUserContribs extends ApiQueryBase {
 		return $vals;
 	}
 
-	private function continueStr( $row ) {
+	private function continueStr( \stdClass $row ): string {
 		if ( $this->multiUserMode ) {
 			switch ( $this->orderBy ) {
 				case 'name':
@@ -653,12 +613,14 @@ class ApiQueryUserContribs extends ApiQueryBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		// This module provides access to deleted revisions and patrol flags if
 		// the requester is logged in
 		return 'anon-public-user-private';
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'limit' => [
@@ -748,6 +710,7 @@ class ApiQueryUserContribs extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&list=usercontribs&ucuser=Example'
@@ -757,6 +720,7 @@ class ApiQueryUserContribs extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Usercontribs';
 	}

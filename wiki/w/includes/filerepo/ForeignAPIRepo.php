@@ -1,32 +1,27 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\FileRepo;
+
+use LogicException;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\File\ForeignAPIFile;
 use MediaWiki\Json\FormatJson;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Media\MediaTransformError;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Title\Title;
+use RuntimeException;
 use Wikimedia\FileBackend\FileBackend;
 use Wikimedia\ObjectCache\WANObjectCache;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * A foreign repository for a remote MediaWiki accessible through api.php requests.
@@ -335,9 +330,9 @@ class ForeignAPIRepo extends FileRepo implements IForeignRepoWithMWApi {
 			&& isset( $metadata['timestamp'] )
 		) {
 			wfDebug( __METHOD__ . " Thumbnail was already downloaded before" );
-			$modified = (int)wfTimestamp( TS_UNIX, $backend->getFileTimestamp( [ 'src' => $localFilename ] ) );
-			$remoteModified = (int)wfTimestamp( TS_UNIX, $metadata['timestamp'] );
-			$current = (int)wfTimestamp( TS_UNIX );
+			$modified = (int)wfTimestamp( TS::UNIX, $backend->getFileTimestamp( [ 'src' => $localFilename ] ) );
+			$remoteModified = (int)wfTimestamp( TS::UNIX, $metadata['timestamp'] );
+			$current = (int)ConvertibleTimestamp::now( TS::UNIX );
 			$diff = abs( $modified - $current );
 			if ( $remoteModified < $modified && $diff < $this->fileCacheExpiry ) {
 				/* Use our current and already downloaded thumbnail */
@@ -365,11 +360,7 @@ class ForeignAPIRepo extends FileRepo implements IForeignRepoWithMWApi {
 			return $foreignUrl;
 		}
 		$knownThumbUrls[$sizekey] = $localUrl;
-
-		$ttl = $mtime
-			? $this->wanCache->adaptiveTTL( $mtime, $this->apiThumbCacheExpiry )
-			: $this->apiThumbCacheExpiry;
-		$this->wanCache->set( $key, $knownThumbUrls, $ttl );
+		$this->wanCache->set( $key, $knownThumbUrls, $this->apiThumbCacheExpiry );
 		wfDebug( __METHOD__ . " got local thumb $localUrl, saving to cache" );
 
 		return $localUrl;
@@ -491,7 +482,7 @@ class ForeignAPIRepo extends FileRepo implements IForeignRepoWithMWApi {
 
 		if ( $status->isOK() ) {
 			$lmod = $req->getResponseHeader( 'Last-Modified' );
-			$mtime = $lmod ? (int)wfTimestamp( TS_UNIX, $lmod ) : false;
+			$mtime = $lmod ? (int)wfTimestamp( TS::UNIX, $lmod ) : false;
 
 			return $req->getContent();
 		} else {
@@ -525,17 +516,11 @@ class ForeignAPIRepo extends FileRepo implements IForeignRepoWithMWApi {
 			// is transparent to client wikis (which are not expected to issue purges).
 			$this->wanCache->makeGlobalKey( "filerepo-$attribute", sha1( $url ) ),
 			$cacheTTL,
-			function ( $curValue, &$ttl ) use ( $url ) {
+			function () use ( $url ) {
 				$html = $this->httpGet( $url, 'default', [], $mtime );
-				// FIXME: This should use the mtime from the api response body
-				// not the mtime from the last-modified header which usually is not set.
-				if ( $html !== false ) {
-					$ttl = $mtime ? $this->wanCache->adaptiveTTL( $mtime, $ttl ) : $ttl;
-				} else {
-					$ttl = $this->wanCache->adaptiveTTL( $mtime, $ttl );
+				if ( $html === false ) {
 					$html = null; // caches negatives
 				}
-
 				return $html;
 			},
 			[ 'pcGroup' => 'http-get:3', 'pcTTL' => WANObjectCache::TTL_PROC_LONG ]
@@ -546,14 +531,14 @@ class ForeignAPIRepo extends FileRepo implements IForeignRepoWithMWApi {
 	 * @param callable $callback
 	 * @return never
 	 */
-	public function enumFiles( $callback ) {
+	public function enumFiles( $callback ): never {
 		throw new RuntimeException( 'enumFiles is not supported by ' . static::class );
 	}
 
-	/**
-	 * @return never
-	 */
-	protected function assertWritableRepo() {
+	protected function assertWritableRepo(): never {
 		throw new LogicException( static::class . ': write operations are not supported.' );
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ForeignAPIRepo::class, 'ForeignAPIRepo' );

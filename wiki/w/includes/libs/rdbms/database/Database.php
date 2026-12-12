@@ -1,24 +1,11 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms;
 
+use Exception;
 use InvalidArgumentException;
 use LogicException;
 use Psr\Log\LoggerAwareInterface;
@@ -27,13 +14,17 @@ use Psr\Log\NullLogger;
 use RuntimeException;
 use Stringable;
 use Throwable;
-use Wikimedia\AtEase\AtEase;
 use Wikimedia\Rdbms\Database\DatabaseFlags;
 use Wikimedia\Rdbms\Platform\SQLPlatform;
 use Wikimedia\Rdbms\Replication\ReplicationReporter;
 use Wikimedia\RequestTimeout\CriticalSectionProvider;
 use Wikimedia\RequestTimeout\CriticalSectionScope;
 use Wikimedia\ScopedCallback;
+use Wikimedia\Telemetry\NoopTracer;
+use Wikimedia\Telemetry\SpanInterface;
+use Wikimedia\Telemetry\TracerInterface;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * A single concrete connection to a relational database.
@@ -56,6 +47,8 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	protected $deprecationLogger;
 	/** @var callable|null */
 	protected $profiler;
+	/** @var TracerInterface */
+	private $tracer;
 	/** @var TransactionManager */
 	private $transactionManager;
 
@@ -117,8 +110,8 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 
 	/** @var float UNIX timestamp of the last server response */
 	private $lastPing = 0.0;
-	/** @var float|false UNIX timestamp of last write query */
-	private $lastWriteTime = false;
+	/** @var float|null UNIX timestamp of the last committed write */
+	private $lastWriteTime;
 	/** @var string|false The last PHP error from a query or connection attempt */
 	private $lastPhpError = false;
 
@@ -126,7 +119,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	private $csmId;
 	/** @var string|null Last critical section caller name */
 	private $csmFname;
-	/** @var DBUnexpectedError|null Last unresolved critical section error */
+	/** @var Exception|null Last unresolved critical section error */
 	private $csmError;
 
 	/** Whether the database is a file on disk */
@@ -163,8 +156,8 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	/** Dummy SQL query */
 	private const PING_QUERY = 'SELECT 1 AS ping';
 
-	/** Hostname or IP address to use on all connections */
-	protected const CONN_HOST = 'host';
+	/** Hostname/address and optional port to use on all connections */
+	protected const CONN_SERVER = 'server';
 	/** Database server username to use on all connections */
 	protected const CONN_USER = 'user';
 	/** Database server password to use on all connections */
@@ -175,6 +168,9 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	protected const CONN_INITIAL_SCHEMA = 'schema';
 	/** Table prefix to use on initial connection */
 	protected const CONN_INITIAL_TABLE_PREFIX = 'tablePrefix';
+
+	/** @deprecated Since 1.46 */
+	protected const CONN_HOST = self::CONN_SERVER;
 
 	/** @var SQLPlatform */
 	protected $platform;
@@ -193,7 +189,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 			$params['trxProfiler']
 		);
 		$this->connectionParams = [
-			self::CONN_HOST => ( isset( $params['host'] ) && $params['host'] !== '' )
+			self::CONN_SERVER => ( isset( $params['host'] ) && $params['host'] !== '' )
 				? $params['host']
 				: null,
 			self::CONN_USER => ( isset( $params['user'] ) && $params['user'] !== '' )
@@ -244,6 +240,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 			$this->currentDomain,
 			$this->errorLogger
 		);
+		$this->tracer = $params['tracer'] ?? new NoopTracer();
 		// Children classes must set $this->replicationReporter.
 	}
 
@@ -261,7 +258,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		}
 		// Establish the connection
 		$this->open(
-			$this->connectionParams[self::CONN_HOST],
+			$this->connectionParams[self::CONN_SERVER],
 			$this->connectionParams[self::CONN_USER],
 			$this->connectionParams[self::CONN_PASSWORD],
 			$this->connectionParams[self::CONN_INITIAL_DB],
@@ -294,17 +291,17 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 
 	/**
 	 * Set the PSR-3 logger interface to use.
-	 *
-	 * @param LoggerInterface $logger
 	 */
-	public function setLogger( LoggerInterface $logger ) {
+	public function setLogger( LoggerInterface $logger ): void {
 		$this->logger = $logger;
 	}
 
+	/** @inheritDoc */
 	public function getServerInfo() {
 		return $this->getServerVersion();
 	}
 
+	/** @inheritDoc */
 	public function tablePrefix( $prefix = null ) {
 		$old = $this->currentDomain->getTablePrefix();
 
@@ -320,6 +317,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return $old;
 	}
 
+	/** @inheritDoc */
 	public function dbSchema( $schema = null ) {
 		$old = $this->currentDomain->getSchema();
 
@@ -343,6 +341,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return (string)$old;
 	}
 
+	/** @inheritDoc */
 	public function getLBInfo( $name = null ) {
 		if ( $name === null ) {
 			return $this->lbInfo;
@@ -355,6 +354,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return null;
 	}
 
+	/** @inheritDoc */
 	public function setLBInfo( $nameOrArray, $value = null ) {
 		if ( is_array( $nameOrArray ) ) {
 			$this->lbInfo = $nameOrArray;
@@ -369,8 +369,9 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		}
 	}
 
+	/** @inheritDoc */
 	public function lastDoneWrites() {
-		return $this->lastWriteTime ?: false;
+		return $this->lastWriteTime;
 	}
 
 	/**
@@ -383,24 +384,24 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	}
 
 	/**
-	 * @return string|null ID of the active explicit transaction round being participating in
+	 * @return ?string Owner name of explicit transaction round being participating in; null if none
 	 */
-	final protected function getTransactionRoundId() {
+	final protected function getTransactionRoundFname() {
 		if ( $this->flagsHolder->hasImplicitTrxFlag() ) {
 			// LoadBalancer transaction round participation is enabled for this DB handle;
-			// get the ID of the active explicit transaction round (if any)
-			$id = $this->getLBInfo( self::LB_TRX_ROUND_ID );
-
-			return is_string( $id ) ? $id : null;
+			// get the owner of the active explicit transaction round (if any)
+			return $this->getLBInfo( self::LB_TRX_ROUND_FNAME );
 		}
 
 		return null;
 	}
 
+	/** @inheritDoc */
 	public function isOpen() {
 		return (bool)$this->conn;
 	}
 
+	/** @inheritDoc */
 	public function getDomainID() {
 		return $this->currentDomain->getId();
 	}
@@ -419,7 +420,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	protected function installErrorHandler() {
 		$this->lastPhpError = false;
 		$this->htmlErrors = ini_set( 'html_errors', '0' );
-		set_error_handler( [ $this, 'connectionErrorLogger' ] );
+		set_error_handler( $this->connectionErrorLogger( ... ) );
 	}
 
 	/**
@@ -469,16 +470,14 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	 * @return array
 	 */
 	protected function getLogContext( array $extras = [] ) {
-		return array_merge(
-			[
-				'db_server' => $this->getServerName(),
-				'db_name' => $this->getDBname(),
-				'db_user' => $this->connectionParams[self::CONN_USER] ?? null,
-			],
-			$extras
-		);
+		return $extras + [
+			'db_server' => $this->getServerName(),
+			'db_name' => $this->getDBname(),
+			'db_user' => $this->connectionParams[self::CONN_USER] ?? null,
+		];
 	}
 
+	/** @inheritDoc */
 	final public function close( $fname = __METHOD__ ) {
 		$error = null; // error to throw after disconnecting
 
@@ -600,8 +599,6 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 
 	/**
 	 * Register creation and dropping of temporary tables
-	 *
-	 * @param Query $query
 	 */
 	protected function registerTempTables( Query $query ) {
 		$table = $query->getWriteTable();
@@ -623,6 +620,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		}
 	}
 
+	/** @inheritDoc */
 	public function query( $sql, $fname = __METHOD__, $flags = 0 ) {
 		if ( !( $sql instanceof Query ) ) {
 			$flags = (int)$flags; // b/c; this field used to be a bool
@@ -762,21 +760,21 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 			$this->sessionTempTables
 		);
 		// Get the transaction-aware SQL string used for profiling
-		$prefix = (
-			$this->replicationReporter->getTopologyRole() === self::ROLE_STREAMING_MASTER
-		) ? 'role-primary: ' : '';
-
-		// Start profile section
-		if ( $sql->getCleanedSql() ) {
-			$generalizedSql = $sql;
-			$ps = $this->profiler ? ( $this->profiler )( $sql->getCleanedSql() ) : null;
-		} else {
-			$generalizedSql = new GeneralizedSql( $sql->getSQL(), $prefix );
-			$ps = $this->profiler ? ( $this->profiler )( $generalizedSql->stringify() ) : null;
-		}
+		$generalizedSql = GeneralizedSql::newFromQuery(
+			$sql,
+			( $this->replicationReporter->getTopologyRole() === self::ROLE_STREAMING_MASTER )
+				? 'role-primary: '
+				: ''
+		);
 		// Add agent and calling method comments to the SQL
 		$cStatement = $this->makeCommentedSql( $sql->getSQL(), $fname );
-		$startTime = microtime( true );
+		// Start profile section
+		$ps = $this->profiler ? ( $this->profiler )( $generalizedSql->stringify() ) : null;
+		// Wall clock, because it is handed to the transaction profiler, which
+		// compares it against its own clock and against other queries
+		$startTimestamp = microtime( true );
+		// Monotonic, because it only ever measures this query's duration
+		$queryTimer = ConvertibleTimestamp::hrtime();
 
 		// Clear any overrides from a prior "query method". Note that this does not affect
 		// any such methods that are currently invoking query() itself since those query
@@ -784,29 +782,64 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		$this->lastEmulatedAffectedRows = null;
 		$this->lastEmulatedInsertId = null;
 
+		// Record an OTEL span for this query.
+		$writeTableName = $sql->getWriteTable();
+		$spanName = $writeTableName ?
+			"Database {$sql->getVerb()} {$this->getDBname()}.{$writeTableName}" :
+			"Database {$sql->getVerb()} {$this->getDBname()}";
+		$span = $this->tracer->createSpan( $spanName )
+			->setSpanKind( SpanInterface::SPAN_KIND_CLIENT )
+			->start();
+		if ( $span->getContext()->isSampled() ) {
+			$span->setAttributes( [
+				'code.function' => $fname,
+				'db.namespace' => $this->getDBname(),
+				'db.operation.name' => $sql->getVerb(),
+				'db.query.text' => $generalizedSql->stringify(),
+				'db.system' => $this->getType(),
+				'server.address' => $this->getServerName(),
+				'db.collection.name' => $writeTableName, # nulls filtered out
+			] );
+		}
+
 		$status = $this->doSingleStatementQuery( $cStatement );
 
 		// End profile section
-		$endTime = microtime( true );
-		$queryRuntime = max( $endTime - $startTime, 0.0 );
+		// Wall clock, because it becomes lastPing and lastWriteTime
+		$endTimestamp = microtime( true );
+		$queryRuntime = ( ConvertibleTimestamp::hrtime() - $queryTimer ) / 1e9;
 		unset( $ps );
+		$span->end();
 
 		if ( $status->res !== false ) {
-			$this->lastPing = $endTime;
+			$this->lastPing = $endTimestamp;
+			$span->setSpanStatus( SpanInterface::SPAN_STATUS_OK );
+		} else {
+			$span->setSpanStatus( SpanInterface::SPAN_STATUS_ERROR )
+				->setAttributes( [
+				'db.response.status_code' => $status->code,
+				'exception.message' => $status->message,
+			] );
 		}
 
 		$affectedRowCount = $status->rowsAffected;
 		$returnedRowCount = $status->rowsReturned;
 		$this->lastQueryAffectedRows = $affectedRowCount;
 
+		if ( $span->getContext()->isSampled() ) {
+			$span->setAttributes( [
+				'db.response.affected_rows' => $affectedRowCount,
+				'db.response.returned_rows' => $returnedRowCount,
+			] );
+		}
+
 		if ( $status->res !== false ) {
 			if ( $isPermWrite ) {
-				$this->lastWriteTime = $startTime;
 				if ( $this->trxLevel() ) {
 					$this->transactionManager->transactionWritingIn(
 						$this->getServerName(),
 						$this->getDomainID(),
-						$startTime
+						$startTimestamp
 					);
 					$this->transactionManager->updateTrxWriteQueryReport(
 						$sql->getSQL(),
@@ -814,16 +847,19 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 						$affectedRowCount,
 						$fname
 					);
+				} else {
+					$this->lastWriteTime = $endTimestamp;
 				}
 			}
 		}
 
 		$this->transactionManager->recordQueryCompletion(
 			$generalizedSql,
-			$startTime,
+			$startTimestamp,
 			$isPermWrite,
 			$isPermWrite ? $affectedRowCount : $returnedRowCount,
-			$this->getServerName()
+			$this->getServerName(),
+			$fname
 		);
 
 		// Check if the query failed...
@@ -831,12 +867,13 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		// Avoid the overhead of logging calls unless debug mode is enabled
 		if ( $this->flagsHolder->getFlag( self::DBO_DEBUG ) ) {
 			$this->logger->debug(
-				"{method} [{runtime_ms}ms] {db_server}: {sql}",
+				"{method} [{runtime_ms}ms] [{rows} rows] {db_server}: {sql}",
 				$this->getLogContext( [
 					'method' => $fname,
 					'sql' => $sql->getSQL(),
 					'domain' => $this->getDomainID(),
 					'runtime_ms' => round( $queryRuntime * 1000, 3 ),
+					'rows' => $isPermWrite ? $affectedRowCount : $returnedRowCount,
 					'db_log_category' => 'query'
 				] )
 			);
@@ -845,7 +882,9 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return $status;
 	}
 
-	private function handleErroredQuery( QueryStatus $status, $sql, $fname, $queryRuntime, $priorSessInfo ) {
+	private function handleErroredQuery(
+		QueryStatus $status, Query $sql, string $fname, float $queryRuntime, CriticalSessionInfo $priorSessInfo
+	): int {
 		$errflags = self::ERR_NONE;
 		$error = $status->message;
 		$errno = $status->code;
@@ -1074,7 +1113,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 			// Transaction automatically rolled back, breaking the expectations of callers
 			// relying on the continued existence of that transaction for things like atomic
 			// writes, serializability, or reads from the same point-in-time snapshot. If the
-			// connection loss occured on ROLLBACK (non-SAVEPOINT) or COMMIT, then we do not
+			// connection loss occurred on ROLLBACK (non-SAVEPOINT) or COMMIT, then we do not
 			// need to mark the transaction state as corrupt, since no transaction would still
 			// be open even if the query did succeed (T127428).
 			$res = max( $res, self::ERR_ABORT_TRX );
@@ -1224,8 +1263,6 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	/**
 	 * Get a SelectQueryBuilder bound to this connection. This is overridden by
 	 * DBConnRef.
-	 *
-	 * @return SelectQueryBuilder
 	 */
 	public function newSelectQueryBuilder(): SelectQueryBuilder {
 		return new SelectQueryBuilder( $this );
@@ -1234,8 +1271,6 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	/**
 	 * Get a UnionQueryBuilder bound to this connection. This is overridden by
 	 * DBConnRef.
-	 *
-	 * @return UnionQueryBuilder
 	 */
 	public function newUnionQueryBuilder(): UnionQueryBuilder {
 		return new UnionQueryBuilder( $this );
@@ -1244,8 +1279,6 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	/**
 	 * Get an UpdateQueryBuilder bound to this connection. This is overridden by
 	 * DBConnRef.
-	 *
-	 * @return UpdateQueryBuilder
 	 */
 	public function newUpdateQueryBuilder(): UpdateQueryBuilder {
 		return new UpdateQueryBuilder( $this );
@@ -1254,8 +1287,6 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	/**
 	 * Get a DeleteQueryBuilder bound to this connection. This is overridden by
 	 * DBConnRef.
-	 *
-	 * @return DeleteQueryBuilder
 	 */
 	public function newDeleteQueryBuilder(): DeleteQueryBuilder {
 		return new DeleteQueryBuilder( $this );
@@ -1264,8 +1295,6 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	/**
 	 * Get a InsertQueryBuilder bound to this connection. This is overridden by
 	 * DBConnRef.
-	 *
-	 * @return InsertQueryBuilder
 	 */
 	public function newInsertQueryBuilder(): InsertQueryBuilder {
 		return new InsertQueryBuilder( $this );
@@ -1274,13 +1303,12 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	/**
 	 * Get a ReplaceQueryBuilder bound to this connection. This is overridden by
 	 * DBConnRef.
-	 *
-	 * @return ReplaceQueryBuilder
 	 */
 	public function newReplaceQueryBuilder(): ReplaceQueryBuilder {
 		return new ReplaceQueryBuilder( $this );
 	}
 
+	/** @inheritDoc */
 	public function selectField(
 		$tables, $var, $cond = '', $fname = __METHOD__, $options = [], $join_conds = []
 	) {
@@ -1306,6 +1334,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return reset( $row );
 	}
 
+	/** @inheritDoc */
 	public function selectFieldValues(
 		$tables, $var, $cond = '', $fname = __METHOD__, $options = [], $join_conds = []
 	): array {
@@ -1329,6 +1358,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return $values;
 	}
 
+	/** @inheritDoc */
 	public function select(
 		$tables, $vars, $conds = '', $fname = __METHOD__, $options = [], $join_conds = []
 	) {
@@ -1345,6 +1375,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return $this->query( $query, $fname );
 	}
 
+	/** @inheritDoc */
 	public function selectRow( $tables, $vars, $conds, $fname = __METHOD__,
 		$options = [], $join_conds = []
 	) {
@@ -1383,6 +1414,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return isset( $row['rowcount'] ) ? (int)$row['rowcount'] : 0;
 	}
 
+	/** @inheritDoc */
 	public function selectRowCount(
 		$tables, $var = '*', $conds = '', $fname = __METHOD__, $options = [], $join_conds = []
 	): int {
@@ -1421,6 +1453,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return isset( $row['rowcount'] ) ? (int)$row['rowcount'] : 0;
 	}
 
+	/** @inheritDoc */
 	public function lockForUpdate(
 		$table, $conds = '', $fname = __METHOD__, $options = [], $join_conds = []
 	) {
@@ -1437,25 +1470,32 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return $this->selectRowCount( $table, '*', $conds, $fname, $options, $join_conds );
 	}
 
+	/** @inheritDoc */
 	public function fieldExists( $table, $field, $fname = __METHOD__ ) {
 		$info = $this->fieldInfo( $table, $field );
 
 		return (bool)$info;
 	}
 
+	/** @inheritDoc */
 	abstract public function tableExists( $table, $fname = __METHOD__ );
 
+	/** @inheritDoc */
 	public function indexExists( $table, $index, $fname = __METHOD__ ) {
 		$info = $this->indexInfo( $table, $index, $fname );
 
 		return (bool)$info;
 	}
 
+	/** @inheritDoc */
 	public function indexUnique( $table, $index, $fname = __METHOD__ ) {
 		$info = $this->indexInfo( $table, $index, $fname );
 
 		return $info ? $info['unique'] : null;
 	}
+
+	/** @inheritDoc */
+	abstract public function getPrimaryKeyColumns( $table, $fname = __METHOD__ );
 
 	/**
 	 * Get information about an index into an object
@@ -1468,6 +1508,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	 */
 	abstract public function indexInfo( $table, $index, $fname = __METHOD__ );
 
+	/** @inheritDoc */
 	public function insert( $table, $rows, $fname = __METHOD__, $options = [] ) {
 		$query = $this->platform->dispatchingInsertSqlText( $table, $rows, $options );
 		if ( !$query ) {
@@ -1491,6 +1532,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	protected function checkInsertWarnings( Query $query, $fname ) {
 	}
 
+	/** @inheritDoc */
 	public function update( $table, $set, $conds, $fname = __METHOD__, $options = [] ) {
 		$query = $this->platform->updateSqlText( $table, $set, $conds, $options );
 		$this->query( $query, $fname );
@@ -1498,10 +1540,12 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function databasesAreIndependent() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	final public function selectDomain( $domain ) {
 		$cs = $this->commenceCriticalSection( __METHOD__ );
 
@@ -1526,18 +1570,22 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		$this->platform->setCurrentDomain( $this->currentDomain );
 	}
 
+	/** @inheritDoc */
 	public function getDBname() {
 		return $this->currentDomain->getDatabase();
 	}
 
+	/** @inheritDoc */
 	public function getServer() {
-		return $this->connectionParams[self::CONN_HOST] ?? null;
+		return $this->connectionParams[self::CONN_SERVER] ?? null;
 	}
 
+	/** @inheritDoc */
 	public function getServerName() {
 		return $this->serverName ?? $this->getServer() ?? 'unknown';
 	}
 
+	/** @inheritDoc */
 	public function addQuotes( $s ) {
 		if ( $s instanceof RawSQLValue ) {
 			return $s->toSql();
@@ -1556,18 +1604,22 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		}
 	}
 
+	/** @inheritDoc */
 	public function expr( string $field, string $op, $value ): Expression {
 		return new Expression( $field, $op, $value );
 	}
 
+	/** @inheritDoc */
 	public function andExpr( array $conds ): AndExpressionGroup {
 		return AndExpressionGroup::newFromArray( $conds );
 	}
 
+	/** @inheritDoc */
 	public function orExpr( array $conds ): OrExpressionGroup {
 		return OrExpressionGroup::newFromArray( $conds );
 	}
 
+	/** @inheritDoc */
 	public function replace( $table, $uniqueKeys, $rows, $fname = __METHOD__ ) {
 		$uniqueKey = $this->platform->normalizeUpsertParams( $uniqueKeys, $rows );
 		if ( !$rows ) {
@@ -1599,6 +1651,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		$this->lastEmulatedInsertId = $insertId;
 	}
 
+	/** @inheritDoc */
 	public function upsert( $table, array $rows, $uniqueKeys, array $set, $fname = __METHOD__ ) {
 		$uniqueKey = $this->platform->normalizeUpsertParams( $uniqueKeys, $rows );
 		if ( !$rows ) {
@@ -1611,15 +1664,12 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		// Get any AUTO_INCREMENT/SERIAL column for this table so we can set insertId()
 		$autoIncrementColumn = $this->getInsertIdColumnForUpsert( $table );
 		// Check if there is a SQL assignment expression in $set (as generated by SQLPlatform::buildExcludedValue)
-		$useWith = (bool)array_filter(
+		$useWith = array_any(
 			$set,
-			static function ( $v, $k ) {
-				return $v instanceof RawSQLValue || is_int( $k );
-			},
-			ARRAY_FILTER_USE_BOTH
+			static fn ( $v, $k ) => ( $v instanceof RawSQLValue || is_int( $k ) )
 		);
 		// Subclasses might need explicit type casting within "WITH...AS (VALUES ...)"
-		// so that these CTE rows can be referenced within the SET clause assigments.
+		// so that these CTE rows can be referenced within the SET clause assignments.
 		$typeByColumn = $useWith ? $this->getValueTypesForWithClause( $table ) : [];
 
 		$first = true;
@@ -1701,6 +1751,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return [];
 	}
 
+	/** @inheritDoc */
 	public function deleteJoin(
 		$delTable,
 		$joinTable,
@@ -1714,12 +1765,14 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		$this->query( $query, $fname );
 	}
 
+	/** @inheritDoc */
 	public function delete( $table, $conds, $fname = __METHOD__ ) {
 		$this->query( $this->platform->deleteSqlText( $table, $conds ), $fname );
 
 		return true;
 	}
 
+	/** @inheritDoc */
 	final public function insertSelect(
 		$destTable,
 		$srcTable,
@@ -1915,12 +1968,14 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return false;
 	}
 
+	/** @inheritDoc */
 	final public function onTransactionResolution( callable $callback, $fname = __METHOD__ ) {
 		$this->transactionManager->onTransactionResolution( $this, $callback, $fname );
 	}
 
+	/** @inheritDoc */
 	final public function onTransactionCommitOrIdle( callable $callback, $fname = __METHOD__ ) {
-		if ( !$this->trxLevel() && $this->getTransactionRoundId() ) {
+		if ( !$this->trxLevel() && $this->getTransactionRoundFname() !== null ) {
 			// This DB handle is set to participate in LoadBalancer transaction rounds and
 			// an explicit transaction round is active. Start an implicit transaction on this
 			// DB handle (setting trxAutomatic) similar to how query() does in such situations.
@@ -1937,8 +1992,9 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		}
 	}
 
+	/** @inheritDoc */
 	final public function onTransactionPreCommitOrIdle( callable $callback, $fname = __METHOD__ ) {
-		if ( !$this->trxLevel() && $this->getTransactionRoundId() ) {
+		if ( !$this->trxLevel() && $this->getTransactionRoundFname() !== null ) {
 			// This DB handle is set to participate in LoadBalancer transaction rounds and
 			// an explicit transaction round is active. Start an implicit transaction on this
 			// DB handle (setting trxAutomatic) similar to how query() does in such situations.
@@ -1966,10 +2022,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		}
 	}
 
-	final public function onAtomicSectionCancel( callable $callback, $fname = __METHOD__ ) {
-		$this->transactionManager->onAtomicSectionCancel( $this, $callback, $fname );
-	}
-
+	/** @inheritDoc */
 	final public function setTransactionListener( $name, ?callable $callback = null ) {
 		$this->transactionManager->setTransactionListener( $name, $callback );
 	}
@@ -2014,14 +2067,14 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		$autoTrx = $this->flagsHolder->hasImplicitTrxFlag(); // automatic begin() enabled?
 		// Drain the queues of transaction "idle" and "end" callbacks until they are empty
 		do {
-			$callbackEntries = $this->transactionManager->consumeEndCallbacks( $trigger );
+			$callbackEntries = $this->transactionManager->consumeEndCallbacks();
 			$count += count( $callbackEntries );
 			foreach ( $callbackEntries as $entry ) {
 				$this->flagsHolder->clearFlag( self::DBO_TRX ); // make each query its own transaction
 				try {
-					$entry[0]( $trigger, $this );
+					$entry[0]( $trigger );
 				} catch ( DBError $ex ) {
-					call_user_func( $this->errorLogger, $ex );
+					( $this->errorLogger )( $ex );
 					$errors[] = $ex;
 					// Some callbacks may use startAtomic/endAtomic, so make sure
 					// their transactions are ended so other callbacks don't fail
@@ -2099,6 +2152,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		$this->lastEmulatedAffectedRows = 0; // for the sake of consistency
 	}
 
+	/** @inheritDoc */
 	final public function startAtomic(
 		$fname = __METHOD__,
 		$cancelable = self::ATOMIC_NOT_CANCELABLE
@@ -2161,6 +2215,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return $sectionId;
 	}
 
+	/** @inheritDoc */
 	final public function endAtomic( $fname = __METHOD__ ) {
 		[ $savepointId, $sectionId ] = $this->transactionManager->onEndAtomic( $this, $fname );
 
@@ -2194,6 +2249,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		}
 	}
 
+	/** @inheritDoc */
 	final public function cancelAtomic(
 		$fname = __METHOD__,
 		?AtomicSectionIdentifier $sectionId = null
@@ -2238,11 +2294,6 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 					$query = new Query( $sql, self::QUERY_CHANGE_TRX, 'ROLLBACK TO SAVEPOINT' );
 					$this->query( $query, $fname );
 					$this->transactionManager->setTrxStatusToOk(); // no exception; recovered
-					$this->transactionManager->runOnAtomicSectionCancelCallbacks(
-						$this,
-						self::TRIGGER_CANCEL,
-						$excisedSectionIds
-					);
 				}
 			} else {
 				// Put the transaction into an error state if it's not already in one
@@ -2270,6 +2321,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		}
 	}
 
+	/** @inheritDoc */
 	final public function doAtomicSection(
 		$fname,
 		callable $callback,
@@ -2291,6 +2343,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return $res;
 	}
 
+	/** @inheritDoc */
 	final public function begin( $fname = __METHOD__, $mode = self::TRANSACTION_EXPLICIT ) {
 		static $modes = [ self::TRANSACTION_EXPLICIT, self::TRANSACTION_INTERNAL ];
 		if ( !in_array( $mode, $modes, true ) ) {
@@ -2307,16 +2360,15 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		$this->assertHasConnectionHandle();
 
 		$cs = $this->commenceCriticalSection( __METHOD__ );
-		$timeStart = microtime( true );
+		$beginTimer = ConvertibleTimestamp::hrtime();
 		try {
 			$this->doBegin( $fname );
 		} catch ( DBError $e ) {
 			$this->completeCriticalSection( __METHOD__, $cs );
 			throw $e;
 		}
-		$timeEnd = microtime( true );
 		// Treat "BEGIN" as a trivial query to gauge the RTT delay
-		$rtt = max( $timeEnd - $timeStart, 0.0 );
+		$rtt = ( ConvertibleTimestamp::hrtime() - $beginTimer ) / 1e9;
 		$this->transactionManager->onBeginInCriticalSection( $mode, $fname, $rtt );
 		$this->replicationReporter->resetReplicationLagStatus( $this );
 		$this->completeCriticalSection( __METHOD__, $cs );
@@ -2334,6 +2386,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		$this->query( $query, $fname );
 	}
 
+	/** @inheritDoc */
 	final public function commit( $fname = __METHOD__, $flush = self::FLUSHING_ONE ) {
 		static $modes = [ self::FLUSHING_ONE, self::FLUSHING_ALL_PEERS, self::FLUSHING_INTERNAL ];
 		if ( !in_array( $flush, $modes, true ) ) {
@@ -2371,6 +2424,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		$this->completeCriticalSection( __METHOD__, $cs );
 	}
 
+	/** @inheritDoc */
 	final public function rollback( $fname = __METHOD__, $flush = self::FLUSHING_ONE ) {
 		if (
 			$flush !== self::FLUSHING_INTERNAL &&
@@ -2439,6 +2493,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		$this->transactionManager = $transactionManager;
 	}
 
+	/** @inheritDoc */
 	public function flushSession( $fname = __METHOD__, $flush = self::FLUSHING_ONE ) {
 		if (
 			$flush !== self::FLUSHING_INTERNAL &&
@@ -2506,8 +2561,14 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		// no-op
 	}
 
+	/** @inheritDoc */
 	public function flushSnapshot( $fname = __METHOD__, $flush = self::FLUSHING_ONE ) {
-		$this->transactionManager->onFlushSnapshot( $this, $fname, $flush, $this->getTransactionRoundId() );
+		$this->transactionManager->onFlushSnapshot(
+			$this,
+			$fname,
+			$flush,
+			$this->getTransactionRoundFname()
+		);
 		if (
 			$this->transactionManager->sessionStatus() === TransactionManager::STATUS_SESS_ERROR ||
 			$this->transactionManager->trxStatus() === TransactionManager::STATUS_TRX_ERROR
@@ -2518,6 +2579,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		}
 	}
 
+	/** @inheritDoc */
 	public function duplicateTableStructure(
 		$oldName,
 		$newName,
@@ -2527,16 +2589,19 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		throw new RuntimeException( __METHOD__ . ' is not implemented in descendant class' );
 	}
 
+	/** @inheritDoc */
 	public function listTables( $prefix = null, $fname = __METHOD__ ) {
 		throw new RuntimeException( __METHOD__ . ' is not implemented in descendant class' );
 	}
 
+	/** @inheritDoc */
 	public function affectedRows() {
 		$this->lastEmulatedAffectedRows ??= $this->lastQueryAffectedRows;
 
 		return $this->lastEmulatedAffectedRows;
 	}
 
+	/** @inheritDoc */
 	public function insertId() {
 		if ( $this->lastEmulatedInsertId === null ) {
 			// Guard against misuse of this method by checking affectedRows(). Note that calls
@@ -2566,6 +2631,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	 */
 	abstract protected function lastInsertId();
 
+	/** @inheritDoc */
 	public function ping() {
 		if ( $this->isOpen() ) {
 			// If the connection was recently used, assume that it is still good
@@ -2605,7 +2671,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 
 		try {
 			$this->open(
-				$this->connectionParams[self::CONN_HOST],
+				$this->connectionParams[self::CONN_SERVER],
 				$this->connectionParams[self::CONN_USER],
 				$this->connectionParams[self::CONN_PASSWORD],
 				$this->currentDomain->getDatabase(),
@@ -2668,22 +2734,13 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	 *   - pending: whether any of the DBs have uncommitted changes
 	 * @throws DBError
 	 * @since 1.27
+	 * @deprecated since 1.47, has no effect and should be removed
 	 */
 	public static function getCacheSetOptions( ?IReadableDatabase ...$dbs ) {
-		$res = [ 'lag' => 0, 'since' => INF, 'pending' => false ];
+		wfDeprecated( __METHOD__, '1.47' );
+		$res = [ 'pending' => false ];
 
-		foreach ( func_get_args() as $db ) {
-			if ( $db instanceof IReadableDatabase ) {
-				$status = $db->getSessionLagStatus();
-
-				if ( $status['lag'] === false ) {
-					$res['lag'] = false;
-				} elseif ( $res['lag'] !== false ) {
-					$res['lag'] = max( $res['lag'], $status['lag'] );
-				}
-				$res['since'] = min( $res['since'], $status['since'] );
-			}
-
+		foreach ( $dbs as $db ) {
 			if ( $db instanceof IDatabaseForOwner ) {
 				$res['pending'] = $res['pending'] ?: $db->writesPending();
 			}
@@ -2692,10 +2749,12 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return $res;
 	}
 
+	/** @inheritDoc */
 	public function encodeBlob( $b ) {
 		return $b;
 	}
 
+	/** @inheritDoc */
 	public function decodeBlob( $b ) {
 		if ( $b instanceof Blob ) {
 			$b = $b->fetch();
@@ -2706,6 +2765,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	public function setSessionOptions( array $options ) {
 	}
 
+	/** @inheritDoc */
 	public function sourceFile(
 		$filename,
 		?callable $lineCallback = null,
@@ -2713,9 +2773,8 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		$fname = false,
 		?callable $inputCallback = null
 	) {
-		AtEase::suppressWarnings();
-		$fp = fopen( $filename, 'r' );
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$fp = @fopen( $filename, 'r' );
 
 		if ( $fp === false ) {
 			throw new RuntimeException( "Could not open \"{$filename}\"" );
@@ -2738,6 +2797,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		}
 	}
 
+	/** @inheritDoc */
 	public function sourceStream(
 		$fp,
 		?callable $lineCallback = null,
@@ -2755,7 +2815,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 
 		while ( !feof( $fp ) ) {
 			if ( $lineCallback ) {
-				call_user_func( $lineCallback );
+				$lineCallback();
 			}
 
 			$line = trim( fgets( $fp ) );
@@ -2834,35 +2894,11 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	/**
 	 * @inheritDoc
 	 */
-	public function lockIsFree( $lockName, $method ) {
-		// RDBMs methods for checking named locks may or may not count this thread itself.
-		// In MySQL, IS_FREE_LOCK() returns 0 if the thread already has the lock. This is
-		// the behavior chosen by the interface for this method.
-		if ( isset( $this->sessionNamedLocks[$lockName] ) ) {
-			$lockIsFree = false;
-		} else {
-			$lockIsFree = $this->doLockIsFree( $lockName, $method );
-		}
-
-		return $lockIsFree;
-	}
-
-	/**
-	 * @see lockIsFree()
-	 *
-	 * @param string $lockName
-	 * @param string $method
-	 * @return bool Success
-	 * @throws DBError
-	 */
-	protected function doLockIsFree( string $lockName, string $method ) {
-		return true; // not implemented
-	}
-
-	/**
-	 * @inheritDoc
-	 */
 	public function lock( $lockName, $method, $timeout = 5, $flags = 0 ) {
+		$logContext = [
+			'lockname' => $lockName,
+			'db_log_category' => 'locking'
+		];
 		$lockTsUnix = $this->doLock( $lockName, $method, $timeout );
 		if ( $lockTsUnix !== null ) {
 			$locked = true;
@@ -2870,14 +2906,15 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 				'ts' => $lockTsUnix,
 				'trxId' => $this->transactionManager->getTrxId()
 			];
+			$this->logger->debug(
+				__METHOD__ . ": acquired lock '{lockname}'",
+				$logContext
+			);
 		} else {
 			$locked = false;
 			$this->logger->info(
 				__METHOD__ . ": failed to acquire lock '{lockname}'",
-				[
-					'lockname' => $lockName,
-					'db_log_category' => 'locking'
-				]
+				$logContext
 			);
 		}
 
@@ -2901,20 +2938,28 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	 * @inheritDoc
 	 */
 	public function unlock( $lockName, $method ) {
+		$logContext = [
+			'lockname' => $lockName,
+			'db_log_category' => 'locking'
+		];
 		if ( !isset( $this->sessionNamedLocks[$lockName] ) ) {
 			$released = false;
 			$this->logger->warning(
-				__METHOD__ . ": trying to release unheld lock '$lockName'\n",
-				[ 'db_log_category' => 'locking' ]
+				__METHOD__ . ": trying to release unheld lock '{lockname}'\n",
+				$logContext
 			);
 		} else {
 			$released = $this->doUnlock( $lockName, $method );
 			if ( $released ) {
 				unset( $this->sessionNamedLocks[$lockName] );
+				$this->logger->debug(
+					__METHOD__ . ": released lock '{lockname}'",
+					$logContext
+				);
 			} else {
 				$this->logger->warning(
-					__METHOD__ . ": failed to release lock '$lockName'\n",
-					[ 'db_log_category' => 'locking' ]
+					__METHOD__ . ": failed to release lock '{lockname}'\n",
+					$logContext
 				);
 			}
 		}
@@ -2934,7 +2979,10 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return true; // not implemented
 	}
 
-	public function getScopedLockAndFlush( $lockKey, $fname, $timeout ) {
+	/** @inheritDoc */
+	#[\NoDiscard]
+	public function getScopedLockAndFlush( $lockKey, $fname, $timeout ): ?ScopedCallback {
+		wfDeprecated( __METHOD__, '1.47' );
 		$this->transactionManager->onGetScopedLockAndFlush( $this, $fname );
 
 		if ( !$this->lock( $lockKey, $fname, $timeout ) ) {
@@ -2969,6 +3017,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return $unlocker;
 	}
 
+	/** @inheritDoc */
 	public function dropTable( $table, $fname = __METHOD__ ) {
 		if ( !$this->tableExists( $table, $fname ) ) {
 			return false;
@@ -2985,12 +3034,14 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function truncateTable( $table, $fname = __METHOD__ ) {
 		$sql = "TRUNCATE TABLE " . $this->tableName( $table );
 		$query = new Query( $sql, self::QUERY_CHANGE_SCHEMA, 'TRUNCATE', $table );
 		$this->query( $query, $fname );
 	}
 
+	/** @inheritDoc */
 	public function isReadOnly() {
 		return ( $this->getReadOnlyReason() !== null );
 	}
@@ -3170,7 +3221,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 			$this->transactionManager->clearEndCallbacks();
 			$this->handleSessionLossPreconnect(); // no trx or locks anymore
 			$this->open(
-				$this->connectionParams[self::CONN_HOST],
+				$this->connectionParams[self::CONN_SERVER],
 				$this->connectionParams[self::CONN_USER],
 				$this->connectionParams[self::CONN_PASSWORD],
 				$this->currentDomain->getDatabase(),
@@ -3187,7 +3238,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	 * not restored on unserialize.
 	 * @return never
 	 */
-	public function __sleep() {
+	public function __serialize(): never {
 		throw new RuntimeException( 'Database serialization may cause problems, since ' .
 			'the connection is not restored on wakeup' );
 	}
@@ -3210,27 +3261,30 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		if ( $this->conn ) {
 			// Avoid connection leaks. Normally, resources close at script completion.
 			// The connection might already be closed in PHP by now, so suppress warnings.
-			AtEase::suppressWarnings();
-			$this->closeConnection();
-			AtEase::restoreWarnings();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			@$this->closeConnection();
 			$this->conn = null;
 		}
 	}
 
 	/* Start of methods delegated to DatabaseFlags. Avoid using them outside of rdbms library */
 
+	/** @inheritDoc */
 	public function setFlag( $flag, $remember = self::REMEMBER_NOTHING ) {
 		$this->flagsHolder->setFlag( $flag, $remember );
 	}
 
+	/** @inheritDoc */
 	public function clearFlag( $flag, $remember = self::REMEMBER_NOTHING ) {
 		$this->flagsHolder->clearFlag( $flag, $remember );
 	}
 
+	/** @inheritDoc */
 	public function restoreFlags( $state = self::RESTORE_PRIOR ) {
 		$this->flagsHolder->restoreFlags( $state );
 	}
 
+	/** @inheritDoc */
 	public function getFlag( $flag ) {
 		return $this->flagsHolder->getFlag( $flag );
 	}
@@ -3239,6 +3293,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 
 	/* Start of methods delegated to TransactionManager. Avoid using them outside of rdbms library */
 
+	/** @inheritDoc */
 	final public function trxLevel() {
 		// FIXME: A lot of tests disable constructor leading to trx manager being
 		// null and breaking, this is unacceptable but hopefully this should
@@ -3249,26 +3304,32 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return $this->transactionManager->trxLevel();
 	}
 
+	/** @inheritDoc */
 	public function trxTimestamp() {
 		return $this->transactionManager->trxTimestamp();
 	}
 
+	/** @return int */
 	public function trxStatus() {
 		return $this->transactionManager->trxStatus();
 	}
 
+	/** @inheritDoc */
 	public function writesPending() {
 		return $this->transactionManager->writesPending();
 	}
 
+	/** @inheritDoc */
 	public function writesOrCallbacksPending() {
 		return $this->transactionManager->writesOrCallbacksPending();
 	}
 
+	/** @inheritDoc */
 	public function pendingWriteQueryDuration( $type = self::ESTIMATE_TOTAL ) {
 		return $this->transactionManager->pendingWriteQueryDuration( $type );
 	}
 
+	/** @inheritDoc */
 	public function pendingWriteCallers() {
 		if ( !$this->transactionManager ) {
 			return [];
@@ -3276,6 +3337,7 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return $this->transactionManager->pendingWriteCallers();
 	}
 
+	/** @return string[] */
 	public function pendingWriteAndCallbackCallers() {
 		if ( !$this->transactionManager ) {
 			return [];
@@ -3283,10 +3345,15 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return $this->transactionManager->pendingWriteAndCallbackCallers();
 	}
 
+	/**
+	 * @return int Number of callbacks attempted
+	 * @throws Throwable Any exception thrown by a callback
+	 */
 	public function runOnTransactionPreCommitCallbacks() {
-		return $this->transactionManager->runOnTransactionPreCommitCallbacks( $this );
+		return $this->transactionManager->runOnTransactionPreCommitCallbacks();
 	}
 
+	/** @inheritDoc */
 	public function explicitTrxActive() {
 		return $this->transactionManager->explicitTrxActive();
 	}
@@ -3295,158 +3362,194 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 
 	/* Start of methods delegated to SQLPlatform. Avoid using them outside of rdbms library */
 
+	/** @inheritDoc */
 	public function implicitOrderby() {
 		return $this->platform->implicitOrderby();
 	}
 
+	/** @inheritDoc */
 	public function selectSQLText(
 		$tables, $vars, $conds = '', $fname = __METHOD__, $options = [], $join_conds = []
 	) {
 		return $this->platform->selectSQLText( $tables, $vars, $conds, $fname, $options, $join_conds );
 	}
 
+	/** @inheritDoc */
 	public function buildComparison( string $op, array $conds ): string {
 		return $this->platform->buildComparison( $op, $conds );
 	}
 
+	/** @inheritDoc */
 	public function makeList( array $a, $mode = self::LIST_COMMA ) {
 		return $this->platform->makeList( $a, $mode );
 	}
 
+	/** @inheritDoc */
 	public function makeWhereFrom2d( $data, $baseKey, $subKey ) {
 		return $this->platform->makeWhereFrom2d( $data, $baseKey, $subKey );
 	}
 
+	/** @inheritDoc */
 	public function factorConds( $condsArray ) {
 		return $this->platform->factorConds( $condsArray );
 	}
 
+	/** @inheritDoc */
 	public function bitNot( $field ) {
 		return $this->platform->bitNot( $field );
 	}
 
+	/** @inheritDoc */
 	public function bitAnd( $fieldLeft, $fieldRight ) {
 		return $this->platform->bitAnd( $fieldLeft, $fieldRight );
 	}
 
+	/** @inheritDoc */
 	public function bitOr( $fieldLeft, $fieldRight ) {
 		return $this->platform->bitOr( $fieldLeft, $fieldRight );
 	}
 
+	/** @inheritDoc */
 	public function buildConcat( $stringList ) {
 		return $this->platform->buildConcat( $stringList );
 	}
 
+	/** @inheritDoc */
+	public function buildGroupConcat( $field, $delim ): string {
+		return $this->platform->buildGroupConcat( $field, $delim );
+	}
+
+	/** @inheritDoc */
 	public function buildGreatest( $fields, $values ) {
 		return $this->platform->buildGreatest( $fields, $values );
 	}
 
+	/** @inheritDoc */
 	public function buildLeast( $fields, $values ) {
 		return $this->platform->buildLeast( $fields, $values );
 	}
 
+	/** @inheritDoc */
 	public function buildSubstring( $input, $startPosition, $length = null ) {
 		return $this->platform->buildSubstring( $input, $startPosition, $length );
 	}
 
+	/** @inheritDoc */
 	public function buildStringCast( $field ) {
 		return $this->platform->buildStringCast( $field );
 	}
 
+	/** @inheritDoc */
 	public function buildIntegerCast( $field ) {
 		return $this->platform->buildIntegerCast( $field );
 	}
 
+	/** @inheritDoc */
 	public function tableName( string $name, $format = 'quoted' ) {
 		return $this->platform->tableName( $name, $format );
 	}
 
-	public function tableNames( ...$tables ) {
-		return $this->platform->tableNames( ...$tables );
-	}
-
+	/** @inheritDoc */
 	public function tableNamesN( ...$tables ) {
 		return $this->platform->tableNamesN( ...$tables );
 	}
 
+	/** @inheritDoc */
 	public function addIdentifierQuotes( $s ) {
 		return $this->platform->addIdentifierQuotes( $s );
 	}
 
+	/**
+	 * @param string $name
+	 * @return bool
+	 */
 	public function isQuotedIdentifier( $name ) {
 		return $this->platform->isQuotedIdentifier( $name );
 	}
 
+	/** @inheritDoc */
 	public function buildLike( $param, ...$params ) {
 		return $this->platform->buildLike( $param, ...$params );
 	}
 
+	/** @inheritDoc */
 	public function anyChar() {
 		return $this->platform->anyChar();
 	}
 
+	/** @inheritDoc */
 	public function anyString() {
 		return $this->platform->anyString();
 	}
 
+	/** @inheritDoc */
 	public function limitResult( $sql, $limit, $offset = false ) {
 		return $this->platform->limitResult( $sql, $limit, $offset );
 	}
 
+	/** @inheritDoc */
 	public function unionSupportsOrderAndLimit() {
 		return $this->platform->unionSupportsOrderAndLimit();
 	}
 
+	/** @inheritDoc */
 	public function unionQueries( $sqls, $all, $options = [] ) {
 		return $this->platform->unionQueries( $sqls, $all, $options );
 	}
 
+	/** @inheritDoc */
 	public function conditional( $cond, $caseTrueExpression, $caseFalseExpression ) {
 		return $this->platform->conditional( $cond, $caseTrueExpression, $caseFalseExpression );
 	}
 
+	/** @inheritDoc */
 	public function strreplace( $orig, $old, $new ) {
 		return $this->platform->strreplace( $orig, $old, $new );
 	}
 
+	/** @inheritDoc */
 	public function timestamp( $ts = 0 ) {
 		return $this->platform->timestamp( $ts );
 	}
 
+	/** @inheritDoc */
 	public function timestampOrNull( $ts = null ) {
 		return $this->platform->timestampOrNull( $ts );
 	}
 
+	/** @inheritDoc */
 	public function getInfinity() {
 		return $this->platform->getInfinity();
 	}
 
+	/** @inheritDoc */
 	public function encodeExpiry( $expiry ) {
 		return $this->platform->encodeExpiry( $expiry );
 	}
 
-	public function decodeExpiry( $expiry, $format = TS_MW ) {
+	/** @inheritDoc */
+	public function decodeExpiry( $expiry, $format = TS::MW ) {
 		return $this->platform->decodeExpiry( $expiry, $format );
 	}
 
+	/** @inheritDoc */
 	public function setTableAliases( array $aliases ) {
 		$this->platform->setTableAliases( $aliases );
 	}
 
+	/** @inheritDoc */
 	public function getTableAliases() {
 		return $this->platform->getTableAliases();
 	}
 
-	public function setIndexAliases( array $aliases ) {
-		$this->platform->setIndexAliases( $aliases );
-	}
-
+	/** @inheritDoc */
 	public function buildGroupConcatField(
 		$delim, $tables, $field, $conds = '', $join_conds = []
 	) {
 		return $this->platform->buildGroupConcatField( $delim, $tables, $field, $conds, $join_conds );
 	}
 
+	/** @inheritDoc */
 	public function buildSelectSubquery(
 		$tables, $vars, $conds = '', $fname = __METHOD__,
 		$options = [], $join_conds = []
@@ -3454,10 +3557,12 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 		return $this->platform->buildSelectSubquery( $tables, $vars, $conds, $fname, $options, $join_conds );
 	}
 
+	/** @inheritDoc */
 	public function buildExcludedValue( $column ) {
 		return $this->platform->buildExcludedValue( $column );
 	}
 
+	/** @inheritDoc */
 	public function setSchemaVars( $vars ) {
 		$this->platform->setSchemaVars( $vars );
 	}
@@ -3465,18 +3570,23 @@ abstract class Database implements Stringable, IDatabaseForOwner, IMaintainableD
 	/* End of methods delegated to SQLPlatform. */
 
 	/* Start of methods delegated to ReplicationReporter. */
+
+	/** @inheritDoc */
 	public function primaryPosWait( DBPrimaryPos $pos, $timeout ) {
 		return $this->replicationReporter->primaryPosWait( $this, $pos, $timeout );
 	}
 
+	/** @inheritDoc */
 	public function getPrimaryPos() {
 		return $this->replicationReporter->getPrimaryPos( $this );
 	}
 
+	/** @inheritDoc */
 	public function getLag() {
 		return $this->replicationReporter->getLag( $this );
 	}
 
+	/** @inheritDoc */
 	public function getSessionLagStatus() {
 		return $this->replicationReporter->getSessionLagStatus( $this );
 	}

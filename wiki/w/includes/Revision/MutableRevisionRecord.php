@@ -2,21 +2,7 @@
 /**
  * Mutable RevisionRecord implementation, for building new revision entries programmatically.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -26,9 +12,11 @@ use InvalidArgumentException;
 use MediaWiki\CommentStore\CommentStoreComment;
 use MediaWiki\Content\Content;
 use MediaWiki\Page\PageIdentity;
+use MediaWiki\Page\PageIdentityValue;
 use MediaWiki\Storage\RevisionSlotsUpdate;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\Utils\MWTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Mutable RevisionRecord implementation, for building new revision entries programmatically.
@@ -45,7 +33,7 @@ class MutableRevisionRecord extends RevisionRecord {
 	/**
 	 * Returns an incomplete MutableRevisionRecord which uses $parent as its
 	 * parent revision, and inherits all slots form it. If saved unchanged,
-	 * the new revision will act as a null-revision.
+	 * the new revision will act as a dummy revision.
 	 *
 	 * @param RevisionRecord $parent
 	 *
@@ -85,7 +73,8 @@ class MutableRevisionRecord extends RevisionRecord {
 		$newRevisionRecord->setId( $revision->getId( $revision->getWikiId() ) );
 		$newRevisionRecord->setPageId( $revision->getPageId( $revision->getWikiId() ) );
 		$newRevisionRecord->setParentId( $revision->getParentId( $revision->getWikiId() ) );
-		$newRevisionRecord->setUser( $revision->getUser() );
+		$newRevisionRecord->setUser( $revision->getUser( RevisionRecord::RAW ) );
+		$newRevisionRecord->setComment( $revision->getComment( RevisionRecord::RAW ) );
 
 		foreach ( $revision->getSlots()->getSlots() as $slot ) {
 			$newRevisionRecord->setSlot( $slot );
@@ -96,6 +85,20 @@ class MutableRevisionRecord extends RevisionRecord {
 		}
 
 		return $newRevisionRecord;
+	}
+
+	/**
+	 * Returns a MutableRevisionRecord with content in its main slot
+	 *
+	 * @param PageIdentity $page
+	 * @param Content $content
+	 * @return MutableRevisionRecord
+	 * @since 1.47
+	 */
+	public static function newFromContent( PageIdentity $page, Content $content ) {
+		$revision = new MutableRevisionRecord( $page );
+		$revision->setSlot( SlotRecord::newUnsaved( SlotRecord::MAIN, $content ) );
+		return $revision;
 	}
 
 	/**
@@ -231,22 +234,6 @@ class MutableRevisionRecord extends RevisionRecord {
 	}
 
 	/**
-	 * Set revision hash, for optimization. Prevents getSha1() from re-calculating the hash.
-	 *
-	 * @note This should only be used if the calling code is sure that the given hash is correct
-	 * for the revision's content, and there is no chance of the content being manipulated
-	 * later. When in doubt, this method should not be called.
-	 *
-	 * @param string $sha1 SHA1 hash as a base36 string.
-	 * @return self
-	 */
-	public function setSha1( string $sha1 ) {
-		$this->mSha1 = $sha1;
-
-		return $this;
-	}
-
-	/**
 	 * Set nominal revision size, for optimization. Prevents getSize() from re-calculating the size.
 	 *
 	 * @note This should only be used if the calling code is sure that the given size is correct
@@ -277,7 +264,7 @@ class MutableRevisionRecord extends RevisionRecord {
 	 * @return self
 	 */
 	public function setTimestamp( string $timestamp ) {
-		$this->mTimestamp = MWTimestamp::convert( TS_MW, $timestamp );
+		$this->mTimestamp = MWTimestamp::convert( TS::MW, $timestamp );
 
 		return $this;
 	}
@@ -335,6 +322,12 @@ class MutableRevisionRecord extends RevisionRecord {
 		}
 
 		$this->mPageId = $pageId;
+		$this->mPage = new PageIdentityValue(
+			$pageId,
+			$this->mPage->getNamespace(),
+			$this->mPage->getDBkey(),
+			$this->mPage->getWikiId()
+		);
 
 		return $this;
 	}
@@ -361,17 +354,12 @@ class MutableRevisionRecord extends RevisionRecord {
 	 * @return string The revision hash, may be computed on the fly if not yet known.
 	 */
 	public function getSha1() {
-		// If not known, re-calculate and remember. Will be reset when slots change.
-		$this->mSha1 ??= $this->mSlots->computeSha1();
-
-		return $this->mSha1;
+		return $this->mSlots->computeSha1();
 	}
 
 	/**
 	 * Returns the slots defined for this revision as a MutableRevisionSlots instance,
 	 * which can be modified to defined the slots for this revision.
-	 *
-	 * @return MutableRevisionSlots
 	 */
 	public function getSlots(): MutableRevisionSlots {
 		// Overwritten just to guarantee the more narrow return type.
@@ -385,7 +373,6 @@ class MutableRevisionRecord extends RevisionRecord {
 	 */
 	private function resetAggregateValues() {
 		$this->mSize = null;
-		$this->mSha1 = null;
 	}
 
 }

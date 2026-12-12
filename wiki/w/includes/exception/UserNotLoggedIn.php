@@ -1,22 +1,10 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\Exception;
 
 use MediaWiki\Context\RequestContext;
 use MediaWiki\SpecialPage\SpecialPage;
@@ -114,7 +102,7 @@ class UserNotLoggedIn extends ErrorPageError {
 	public function report( $action = self::SEND_OUTPUT ) {
 		// If an unsupported message is used, don't try redirecting to Special:Userlogin,
 		// since the message may not be compatible.
-		if ( !in_array( $this->msg, LoginHelper::getValidErrorMessages() ) ) {
+		if ( !in_array( $this->msg, LoginErrorHelper::getValidErrorMessages() ) ) {
 			parent::report( $action );
 			return;
 		}
@@ -129,15 +117,18 @@ class UserNotLoggedIn extends ErrorPageError {
 		}
 
 		$output = $context->getOutput();
-		$query = $context->getRequest()->getValues();
+		$query = $context->getRequest()->getQueryValues();
 		// Title will be overridden by returnto
 		unset( $query['title'] );
 		// Redirect to Special:Userlogin
 		$output->redirect( SpecialPage::getTitleFor( $specialPageName )->getFullURL( [
+			'warning' => $this->msg,
 			// Return to this page when the user logs in
 			'returnto' => $context->getTitle()->getFullText(),
 			'returntoquery' => wfArrayToCgi( $query ),
-			'warning' => $this->msg,
+			// keep the current language
+			'uselang' => $query['uselang'] ?? null,
+			'variant' => $query['variant'] ?? null,
 			// Forward the 'display' parameter if provided
 			'display' => $query['display'] ?? null,
 		] ) );
@@ -147,3 +138,6 @@ class UserNotLoggedIn extends ErrorPageError {
 		}
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( UserNotLoggedIn::class, 'UserNotLoggedIn' );

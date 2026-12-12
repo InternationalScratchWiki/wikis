@@ -1,18 +1,18 @@
 {
 	"@metadata": {
 		"authors": [
+			"A.jalate",
 			"DannyS712",
 			"Eulalio",
 			"Fitoschido",
+			"Geom",
 			"Ihojose",
+			"JorgeElias2302",
+			"Luigi Nakano",
 			"MarcoAurelio",
 			"McDutchie",
-			"No se",
-			"Geom",
 			"Monicapozo03",
-			"JorgeElias2302",
-			"A.jalate",
-			"Luigi Nakano"
+			"No se"
 		]
 	},
 	"rest-prefix-mismatch": "La ruta solicitada ($1) no estaba en la ruta base de la API REST ($2)",
@@ -69,5 +69,14 @@
 	"rest-unsupported-profile-conversion": "No sabemos cómo hacer esta conversión.",
 	"rest-unknown-parsoid-transformation": "Transformación desconocida.",
 	"rest-target-variant-required": "Se requiere variante de destino.",
-	"rest-page-bundle-validation-error": "PageBundle no coincide con el contenidoVersión: $1"
+	"rest-page-bundle-validation-error": "PageBundle no coincide con el contenidoVersión: $1",
+	"rest-module": "Módulo",
+	"rest-module-default": "Módulo predeterminado",
+	"rest-module-extra-routes-title": "API REST de MediaWiki",
+	"rest-module-specs.v0-title": "Especificaciones",
+	"rest-module-content.v1-title": "Contenido de la página",
+	"rest-param-desc-media-links-title": "Título del archivo",
+	"rest-param-desc-media-mediatype": "El tipo de archivo",
+	"rest-responseheader-desc-cachecontrol": "Dicta el comportamiento de almacenamiento en caché de un navegador, permitiéndole saber con qué frecuencia debe actualizar los recursos almacenados localmente.",
+	"rest-responseheader-desc-deprecation": "Dicta el comportamiento de almacenamiento en caché de un navegador, permitiéndole saber con qué frecuencia debe actualizar los recursos almacenados localmente."
 }

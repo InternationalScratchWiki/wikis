@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -22,15 +8,16 @@ namespace MediaWiki\Specials;
 
 use MediaWiki\Block\BlockActionInfo;
 use MediaWiki\Block\BlockRestrictionStore;
-use MediaWiki\Block\BlockUtils;
+use MediaWiki\Block\BlockTargetFactory;
 use MediaWiki\Block\HideUserUtils;
-use MediaWiki\Cache\LinkBatchFactory;
 use MediaWiki\CommentFormatter\RowCommentFormatter;
 use MediaWiki\CommentStore\CommentStore;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
-use MediaWiki\Pager\BlockListPager;
+use MediaWiki\Page\LinkBatchFactory;
+use MediaWiki\Parser\ParserOptions;
 use MediaWiki\SpecialPage\SpecialPage;
+use MediaWiki\Specials\Pager\BlockListPager;
 use Wikimedia\Rdbms\IConnectionProvider;
 
 /**
@@ -41,45 +28,17 @@ use Wikimedia\Rdbms\IConnectionProvider;
  */
 class SpecialAutoblockList extends SpecialPage {
 
-	private LinkBatchFactory $linkBatchFactory;
-	private BlockRestrictionStore $blockRestrictionStore;
-	private IConnectionProvider $dbProvider;
-	private CommentStore $commentStore;
-	private BlockUtils $blockUtils;
-	private HideUserUtils $hideUserUtils;
-	private BlockActionInfo $blockActionInfo;
-	private RowCommentFormatter $rowCommentFormatter;
-
-	/**
-	 * @param LinkBatchFactory $linkBatchFactory
-	 * @param BlockRestrictionStore $blockRestrictionStore
-	 * @param IConnectionProvider $dbProvider
-	 * @param CommentStore $commentStore
-	 * @param BlockUtils $blockUtils
-	 * @param HideUserUtils $hideUserUtils
-	 * @param BlockActionInfo $blockActionInfo
-	 * @param RowCommentFormatter $rowCommentFormatter
-	 */
 	public function __construct(
-		LinkBatchFactory $linkBatchFactory,
-		BlockRestrictionStore $blockRestrictionStore,
-		IConnectionProvider $dbProvider,
-		CommentStore $commentStore,
-		BlockUtils $blockUtils,
-		HideUserUtils $hideUserUtils,
-		BlockActionInfo $blockActionInfo,
-		RowCommentFormatter $rowCommentFormatter
+		private readonly LinkBatchFactory $linkBatchFactory,
+		private readonly BlockRestrictionStore $blockRestrictionStore,
+		private readonly IConnectionProvider $dbProvider,
+		private readonly CommentStore $commentStore,
+		private readonly BlockTargetFactory $blockTargetFactory,
+		private readonly HideUserUtils $hideUserUtils,
+		private readonly BlockActionInfo $blockActionInfo,
+		private readonly RowCommentFormatter $rowCommentFormatter
 	) {
 		parent::__construct( 'AutoblockList' );
-
-		$this->linkBatchFactory = $linkBatchFactory;
-		$this->blockRestrictionStore = $blockRestrictionStore;
-		$this->dbProvider = $dbProvider;
-		$this->commentStore = $commentStore;
-		$this->blockUtils = $blockUtils;
-		$this->hideUserUtils = $hideUserUtils;
-		$this->blockActionInfo = $blockActionInfo;
-		$this->rowCommentFormatter = $rowCommentFormatter;
 	}
 
 	/**
@@ -113,6 +72,7 @@ class SpecialAutoblockList extends SpecialPage {
 			->setFormIdentifier( 'blocklist' )
 			->setWrapperLegendMsg( 'autoblocklist-legend' )
 			->setSubmitTextMsg( 'autoblocklist-submit' )
+			->setId( 'mw-autoblock-list-form' )
 			->prepareForm()
 			->displayForm( false );
 
@@ -136,7 +96,7 @@ class SpecialAutoblockList extends SpecialPage {
 			$this->getContext(),
 			$this->blockActionInfo,
 			$this->blockRestrictionStore,
-			$this->blockUtils,
+			$this->blockTargetFactory,
 			$this->hideUserUtils,
 			$this->commentStore,
 			$this->linkBatchFactory,
@@ -170,7 +130,10 @@ class SpecialAutoblockList extends SpecialPage {
 		}
 
 		if ( $pager->getNumRows() ) {
-			$out->addParserOutputContent( $pager->getFullOutput() );
+			$out->addParserOutputContent(
+				$pager->getFullOutput(),
+				ParserOptions::newFromContext( $this->getContext() )
+			);
 		} else {
 			$out->addWikiMsg( 'autoblocklist-empty' );
 		}
@@ -197,10 +160,16 @@ class SpecialAutoblockList extends SpecialPage {
 		}
 	}
 
+	/**
+	 * @codeCoverageIgnore Merely declarative
+	 * @inheritDoc
+	 */
 	protected function getGroupName() {
 		return 'users';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialAutoblockList::class, 'SpecialAutoblockList' );
+// @codeCoverageIgnoreEnd

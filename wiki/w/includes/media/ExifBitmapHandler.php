@@ -1,28 +1,17 @@
 <?php
 
+namespace MediaWiki\Media;
+
 /**
  * Handler for bitmap images with exif metadata.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
 
 use MediaWiki\Context\IContextSource;
+use MediaWiki\FileRepo\File\File;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 
@@ -40,6 +29,7 @@ class ExifBitmapHandler extends BitmapHandler {
 	/** Outdated error extracting metadata */
 	public const OLD_BROKEN_FILE = '0';
 
+	/** @inheritDoc */
 	public function convertMetadataVersion( $metadata, $version = 1 ) {
 		// basically flattens arrays.
 		$version = is_int( $version ) ? $version : (int)explode( ';', $version, 2 )[0];
@@ -140,7 +130,7 @@ class ExifBitmapHandler extends BitmapHandler {
 	/**
 	 * @param File $image
 	 * @param IContextSource|false $context
-	 * @return array[]|false
+	 * @return array<string,array[]>|false
 	 */
 	public function formatMetadata( $image, $context = false ) {
 		$meta = $this->getCommonMetaArray( $image );
@@ -151,6 +141,7 @@ class ExifBitmapHandler extends BitmapHandler {
 		return $this->formatMetadataHelper( $meta, $context );
 	}
 
+	/** @inheritDoc */
 	public function getCommonMetaArray( File $file ) {
 		$exif = $file->getMetadataArray();
 		if ( !$exif ) {
@@ -161,10 +152,16 @@ class ExifBitmapHandler extends BitmapHandler {
 		return $exif;
 	}
 
+	/** @inheritDoc */
 	public function getMetadataType( $image ) {
 		return 'exif';
 	}
 
+	/**
+	 * @param array $info
+	 * @param array $metadata
+	 * @return array
+	 */
 	protected function applyExifRotation( $info, $metadata ) {
 		if ( $this->autoRotateEnabled() ) {
 			$rotation = $this->getRotationForExifFromOrientation( $metadata['Orientation'] ?? null );
@@ -202,6 +199,18 @@ class ExifBitmapHandler extends BitmapHandler {
 	}
 
 	/**
+	 * @inheritDoc
+	 */
+	public function getMirrored( $file ): string {
+		if ( !$this->autoRotateEnabled() ) {
+			return '';
+		}
+
+		$orientation = $file->getMetadataItem( 'Orientation' );
+		return $this->getMirroringForExifFromOrientation( $orientation );
+	}
+
+	/**
 	 * Given a chunk of serialized Exif metadata, return the orientation as
 	 * degrees of rotation.
 	 *
@@ -215,14 +224,43 @@ class ExifBitmapHandler extends BitmapHandler {
 		}
 		# See http://sylvana.net/jpegcrop/exif_orientation.html
 		switch ( $orientation ) {
+			case 7:
 			case 8:
 				return 90;
 			case 3:
 				return 180;
+			case 5:
 			case 6:
 				return 270;
 			default:
 				return 0;
 		}
 	}
+
+	/**
+	 * Given a chunk of serialized Exif metadata, return the axis to
+	 * mirror the image on
+	 *
+	 * @param int|null $orientation
+	 * @return string either empty string, 'horizontal', 'vertical'
+	 */
+	protected function getMirroringForExifFromOrientation( $orientation ) {
+		if ( $orientation === null ) {
+			return '';
+		}
+		# See http://sylvana.net/jpegcrop/exif_orientation.html
+		switch ( $orientation ) {
+			case 2:
+			case 5:
+			case 7:
+				return 'horizontal';
+			case 4:
+				return 'vertical';
+			default:
+				return '';
+		}
+	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ExifBitmapHandler::class, 'ExifBitmapHandler' );

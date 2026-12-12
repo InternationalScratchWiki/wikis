@@ -2,39 +2,35 @@
 /**
  * Contains a class for dealing with manual log entries
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author Niklas Laxström
  * @license GPL-2.0-or-later
  * @since 1.19
  */
 
+namespace MediaWiki\Logging;
+
+use InvalidArgumentException;
 use MediaWiki\ChangeTags\Taggable;
 use MediaWiki\Context\RequestContext;
+use MediaWiki\DAO\WikiAwareEntity;
 use MediaWiki\Deferred\DeferredUpdates;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\PageIdentity;
 use MediaWiki\Page\PageReference;
+use MediaWiki\RecentChanges\RecentChange;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserIdentity;
+use MediaWiki\WikiMap\WikiMap;
+use RuntimeException;
+use UnexpectedValueException;
 use Wikimedia\Assert\Assert;
 use Wikimedia\Rdbms\IDatabase;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Class for creating new log entries and inserting them into the database.
@@ -62,8 +58,8 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 	/** @var UserIdentity Performer of the action for the log entry */
 	protected $performer;
 
-	/** @var Title Target title for the log entry */
-	protected $target;
+	/** Target page for the log entry */
+	protected PageReference $targetPage;
 
 	/** @var string Timestamp of creation of the log entry */
 	protected $timestamp;
@@ -77,7 +73,7 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 	/** @var string[] Change tags add to the log entry */
 	protected $tags = [];
 
-	/** @var int Deletion state of the log entry */
+	/** @var int|null Deletion state of the log entry */
 	protected $deleted;
 
 	/** @var int ID of the log entry */
@@ -149,6 +145,23 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 	 */
 	public function setParameters( $parameters ) {
 		$this->parameters = $parameters;
+		if ( isset( $this->parameters['_legacy_'] ) ) {
+			unset( $this->parameters['_legacy_'] );
+			$this->legacy = true;
+		}
+	}
+
+	/**
+	 * Add a parameter to the list already set.
+	 *
+	 * @see setParameters
+	 * @since 1.44
+	 *
+	 * @param string $name
+	 * @param mixed $value
+	 */
+	public function addParameter( $name, $value ) {
+		$this->parameters[$name] = $value;
 	}
 
 	/**
@@ -167,8 +180,11 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 	/**
 	 * Set the user that performed the action being logged.
 	 *
-	 * @since 1.19
+	 * Since 1.46, the user can belong to another wiki, not just the current one.
+	 * The database passed to ::insert() must belong to the same wiki.
+	 *
 	 * @param UserIdentity $performer
+	 * @since 1.19
 	 */
 	public function setPerformer( UserIdentity $performer ) {
 		$this->performer = $performer;
@@ -177,15 +193,18 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 	/**
 	 * Set the title of the object changed.
 	 *
+	 * Since 1.46, the page can belong to another wiki, not just the current one.
+	 * The database passed to ::insert() must belong to the same wiki.
+	 *
 	 * @param LinkTarget|PageReference $target calling with LinkTarget
 	 *   is deprecated since 1.37
 	 * @since 1.19
 	 */
 	public function setTarget( $target ) {
 		if ( $target instanceof PageReference ) {
-			$this->target = Title::newFromPageReference( $target );
+			$this->targetPage = $target;
 		} elseif ( $target instanceof LinkTarget ) {
-			$this->target = Title::newFromLinkTarget( $target );
+			$this->targetPage = Title::newFromLinkTarget( $target );
 		} else {
 			throw new InvalidArgumentException( "Invalid target provided" );
 		}
@@ -258,6 +277,9 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 	/**
 	 * Set the 'legacy' flag
 	 *
+	 * This is intended primarily for use in tests that need to create legacy log entries
+	 * to verify their behavior. Do not use in new non-test code.
+	 *
 	 * @since 1.25
 	 * @param bool $legacy
 	 */
@@ -278,7 +300,7 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 	/**
 	 * Set the bot flag in the recent changes to this value.
 	 *
-	 * @since 1.40
+	 * @since 1.40 (also backported to 1.39.14)
 	 * @param bool $forceBotFlag
 	 */
 	public function setForceBotFlag( bool $forceBotFlag ): void {
@@ -288,15 +310,24 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 	/**
 	 * Insert the entry into the `logging` table.
 	 *
-	 * @param IDatabase|null $dbw
+	 * Since 1.46, the provided IDatabase may belong to a different wiki than the current one.
+	 * In that case it's your responsibility to ensure that the log performer, target, and any
+	 * parameters are all referring to users, titles, etc. that are valid on that wiki.
+	 * Publishing such log entries to recent changes (see ::publish()) is not supported.
+	 *
 	 * @return int ID of the log entry
 	 */
 	public function insert( ?IDatabase $dbw = null ) {
 		$services = MediaWikiServices::getInstance();
 		$dbw = $dbw ?: $services->getConnectionProvider()->getPrimaryDatabase();
 
+		$wikiId = WikiMap::getWikiIdFromDbDomain( $dbw->getDomainID() );
+		$wikiIdOrLocal = $wikiId === WikiMap::getCurrentWikiId() ? WikiAwareEntity::LOCAL : $wikiId;
+
+		$actorStore = $services->getActorStoreFactory()->getActorStore( $wikiIdOrLocal );
+
 		$this->timestamp ??= wfTimestampNow();
-		$actorId = $services->getActorStore()->acquireActorId( $this->getPerformerIdentity(), $dbw );
+		$actorId = $actorStore->acquireActorId( $this->getPerformerIdentity(), $dbw );
 
 		// Trim spaces on user supplied text
 		$comment = trim( $this->getComment() ?? '' );
@@ -311,17 +342,24 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 			$relations['associated_rev_id'] = $revId;
 		}
 
+		if ( $this->legacy ) {
+			$params = array_values( $params );
+			$params['_legacy_'] = true;
+		}
+
+		$targetPage = $this->getTargetPage();
 		$row = [
 			'log_type' => $this->getType(),
 			'log_action' => $this->getSubtype(),
 			'log_timestamp' => $dbw->timestamp( $this->getTimestamp() ),
 			'log_actor' => $actorId,
-			'log_namespace' => $this->getTarget()->getNamespace(),
-			'log_title' => $this->getTarget()->getDBkey(),
-			'log_page' => $this->getTarget()->getArticleID(),
+			'log_namespace' => $targetPage->getNamespace(),
+			'log_title' => $targetPage->getDBkey(),
+			'log_page' => ( $targetPage instanceof PageIdentity && $targetPage->canExist() )
+				? $targetPage->getId( $wikiIdOrLocal ) : 0,
 			'log_params' => LogEntryBase::makeParamBlob( $params ),
 		];
-		if ( isset( $this->deleted ) ) {
+		if ( $this->deleted !== null ) {
 			$row['log_deleted'] = $this->deleted;
 		}
 		$row += $services->getCommentStore()->insert( $dbw, 'log_comment', $comment );
@@ -335,7 +373,7 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 
 		$rows = [];
 		foreach ( $relations as $tag => $values ) {
-			if ( !strlen( $tag ) ) {
+			if ( $tag === '' ) {
 				throw new UnexpectedValueException( "Got empty log search tag." );
 			}
 
@@ -371,13 +409,15 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 	 * @since 1.23
 	 */
 	public function getRecentChange( $newId = 0 ) {
-		$formatter = MediaWikiServices::getInstance()->getLogFormatterFactory()->newFromEntry( $this );
+		$services = MediaWikiServices::getInstance();
+		$recentChangeStore = $services->getRecentChangeStore();
+		$formatter = $services->getLogFormatterFactory()->newFromEntry( $this );
 		$context = RequestContext::newExtraneousContext( $this->getTarget() );
 		$formatter->setContext( $context );
 
 		$logpage = SpecialPage::getTitleFor( 'Log', $this->getType() );
 
-		return RecentChange::newLogEntry(
+		return $recentChangeStore->createLogRecentChange(
 			$this->getTimestamp(),
 			$logpage,
 			$this->getPerformerIdentity(),
@@ -385,7 +425,7 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 			'',
 			$this->getType(),
 			$this->getSubtype(),
-			$this->getTarget(),
+			$this->getTargetPage(),
 			$this->getComment(),
 			LogEntryBase::makeParamBlob( $this->getParameters() ),
 			$newId,
@@ -420,23 +460,27 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 			$canAddTags = false;
 		}
 
-		DeferredUpdates::addCallableUpdate(
-			function () use ( $newId, $to, $canAddTags ) {
-				$log = new LogPage( $this->getType() );
-				if ( !$log->isRestricted() ) {
-					( new HookRunner( MediaWikiServices::getInstance()->getHookContainer() ) )
-						->onManualLogEntryBeforePublish( $this );
-					$rc = $this->getRecentChange( $newId );
+		$log = new LogPage( $this->getType() );
+		if ( !$log->isRestricted() ) {
+			// We need to generate a RecentChanges object now so that we can have the rc_bot attribute set based
+			// on any temporary user rights assigned to the user as part of the creation of this log entry.
+			// We do not attempt to save it to the DB until POSTSEND to avoid writes blocking a response (T127852).
+			( new HookRunner( MediaWikiServices::getInstance()->getHookContainer() ) )
+				->onManualLogEntryBeforePublish( $this );
+			$rc = $this->getRecentChange( $newId );
 
+			DeferredUpdates::addCallableUpdate(
+				function () use ( $newId, $to, $canAddTags, $rc ) {
+					$services = MediaWikiServices::getInstance();
 					if ( $to === 'rc' || $to === 'rcandudp' ) {
 						// save RC, passing tags so they are applied there
 						$rc->addTags( $this->getTags() );
-						$rc->save( $rc::SEND_NONE );
+						$services->getRecentChangeFactory()->insertRecentChange( $rc, $rc::SEND_NONE );
 					} else {
 						$tags = $this->getTags();
 						if ( $tags && $canAddTags ) {
 							$revId = $this->getAssociatedRevId();
-							MediaWikiServices::getInstance()->getChangeTagsStore()->addTags(
+							$services->getChangeTagsStore()->addTags(
 								$tags,
 								null,
 								$revId > 0 ? $revId : null,
@@ -446,13 +490,13 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 					}
 
 					if ( $to === 'udp' || $to === 'rcandudp' ) {
-						$rc->notifyRCFeeds();
+						$services->getRecentChangeRCFeedNotifier()->notifyRCFeeds( $rc );
 					}
-				}
-			},
-			DeferredUpdates::POSTSEND,
-			MediaWikiServices::getInstance()->getConnectionProvider()->getPrimaryDatabase()
-		);
+				},
+				DeferredUpdates::POSTSEND,
+				MediaWikiServices::getInstance()->getConnectionProvider()->getPrimaryDatabase()
+			);
+		}
 	}
 
 	/**
@@ -476,27 +520,30 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 		return $this->parameters;
 	}
 
-	/**
-	 * @return UserIdentity
-	 */
 	public function getPerformerIdentity(): UserIdentity {
 		return $this->performer;
 	}
 
 	/**
+	 * This method will throw if the target page belongs to another wiki.
+	 * To avoid problems, use ::getTargetPage() in new code.
 	 * @return Title
 	 */
 	public function getTarget() {
-		return $this->target;
+		return Title::newFromPageReference( $this->targetPage );
+	}
+
+	public function getTargetPage(): PageReference {
+		return $this->targetPage;
 	}
 
 	/**
-	 * @return string|false TS_MW timestamp, a string with 14 digits
+	 * @return string|false TS::MW timestamp, a string with 14 digits
 	 */
 	public function getTimestamp() {
 		$ts = $this->timestamp ?? wfTimestampNow();
 
-		return wfTimestamp( TS_MW, $ts );
+		return wfTimestamp( TS::MW, $ts );
 	}
 
 	/**
@@ -536,7 +583,7 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 	 * @since 1.25
 	 * @return bool
 	 */
-	public function isLegacy() {
+	public function isLegacy(): bool {
 		return $this->legacy;
 	}
 
@@ -547,3 +594,6 @@ class ManualLogEntry extends LogEntryBase implements Taggable {
 		return (int)$this->deleted;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ManualLogEntry::class, 'ManualLogEntry' );

@@ -1,37 +1,21 @@
 <?php
 
+/**
+ * @license GPL-2.0-or-later
+ * @author DannyS712
+ */
+
 namespace MediaWiki\SpecialPage;
 
 use MediaWiki\HTMLForm\HTMLForm;
-use MediaWiki\MediaWikiServices;
-use MediaWiki\Status\Status;
-use MediaWiki\Title\MalformedTitleException;
+use MediaWiki\Search\SearchEngineFactory;
 use MediaWiki\Title\Title;
-use SearchEngineFactory;
 
 /**
  * Abstract to simplify creation of redirect special pages
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
  * @stable to extend
- *
- * @file
  * @ingroup SpecialPage
- * @author DannyS712
  */
 abstract class SpecialRedirectWithAction extends RedirectSpecialPage {
 	/** @var string */
@@ -40,9 +24,6 @@ abstract class SpecialRedirectWithAction extends RedirectSpecialPage {
 	/** @var string */
 	protected $msgPrefix;
 
-	/** @var SearchEngineFactory */
-	private $searchEngineFactory;
-
 	/**
 	 * @stable to call
 	 * @since 1.39 SearchEngineFactory added
@@ -50,23 +31,17 @@ abstract class SpecialRedirectWithAction extends RedirectSpecialPage {
 	 * @param string $name
 	 * @param string $action
 	 * @param string $msgPrefix
-	 * @param SearchEngineFactory|null $searchEngineFactory Not providing this param is deprecated since 1.39
+	 * @param SearchEngineFactory $searchEngineFactory
 	 */
 	public function __construct(
 		$name,
 		$action,
 		$msgPrefix,
-		?SearchEngineFactory $searchEngineFactory = null
+		private readonly SearchEngineFactory $searchEngineFactory,
 	) {
 		parent::__construct( $name );
 		$this->action = $action;
 		$this->msgPrefix = $msgPrefix;
-		if ( !$searchEngineFactory ) {
-			// Fallback to global state if the new parameter was not provided
-			wfDeprecated( __METHOD__ . ' without providing SearchEngineFactory', '1.39' );
-			$searchEngineFactory = MediaWikiServices::getInstance()->getSearchEngineFactory();
-		}
-		$this->searchEngineFactory = $searchEngineFactory;
 	}
 
 	/**
@@ -97,14 +72,15 @@ abstract class SpecialRedirectWithAction extends RedirectSpecialPage {
 		// Each special page that extends this should include those as comments for grep
 		$form = HTMLForm::factory( 'ooui', [
 			'page' => [
-				'type' => 'text',
+				'type' => 'title',
 				'name' => 'page',
 				'label-message' => 'special' . $this->msgPrefix . '-page',
 				'required' => true,
+				'creatable' => true,
 			],
 		], $this->getContext(), $this->msgPrefix );
 		$form->setSubmitTextMsg( 'special' . $this->msgPrefix . '-submit' );
-		$form->setSubmitCallback( [ $this, 'onFormSubmit' ] );
+		$form->setSubmitCallback( $this->onFormSubmit( ... ) );
 		$form->show();
 	}
 
@@ -112,16 +88,10 @@ abstract class SpecialRedirectWithAction extends RedirectSpecialPage {
 	 * @stable to override
 	 *
 	 * @param array $formData
-	 *
-	 * @return Status|null
 	 */
 	public function onFormSubmit( $formData ) {
 		$title = $formData['page'];
-		try {
-			$page = Title::newFromTextThrow( $title );
-		} catch ( MalformedTitleException $e ) {
-			return Status::newFatal( $e->getMessageObject() );
-		}
+		$page = Title::newFromText( $title );
 		$query = [ 'action' => $this->action ];
 		$url = $page->getFullUrlForRedirect( $query );
 		$this->getOutput()->redirect( $url );
@@ -130,6 +100,7 @@ abstract class SpecialRedirectWithAction extends RedirectSpecialPage {
 	/**
 	 * @stable to override
 	 * @return bool
+	 * @codeCoverageIgnore Merely declarative
 	 */
 	public function isListed() {
 		return true;
@@ -150,11 +121,14 @@ abstract class SpecialRedirectWithAction extends RedirectSpecialPage {
 	/**
 	 * @stable to override
 	 * @return string
+	 * @codeCoverageIgnore Merely declarative
 	 */
 	protected function getGroupName() {
 		return 'redirects';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialRedirectWithAction::class, 'SpecialRedirectWithAction' );
+// @codeCoverageIgnoreEnd

@@ -1,9 +1,9 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\FileRepo\Hook;
 
-use File;
-use MediaTransformOutput;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\Media\MediaTransformOutput;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -26,3 +26,6 @@ interface FileTransformedHook {
 	 */
 	public function onFileTransformed( $file, $thumb, $tmpThumbPath, $thumbPath );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( FileTransformedHook::class, 'MediaWiki\\Hook\\FileTransformedHook' );

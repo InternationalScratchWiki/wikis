@@ -3,21 +3,7 @@
  * Class for fetching backlink lists, approximate backlink counts and
  * partitions.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author Tim Starling
  * @copyright © 2009, Tim Starling, Domas Mituzas
@@ -30,20 +16,25 @@ namespace MediaWiki\Cache;
 use Iterator;
 use LogicException;
 use MediaWiki\Config\ServiceOptions;
+use MediaWiki\Deferred\LinksUpdate\CategoryLinksTable;
+use MediaWiki\Deferred\LinksUpdate\ExistenceLinksTable;
+use MediaWiki\Deferred\LinksUpdate\ImageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\PageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\TemplateLinksTable;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Linker\LinksMigration;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Page\CacheKeyHelper;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Page\PageIdentityValue;
 use MediaWiki\Page\PageReference;
+use MediaWiki\Permissions\RestrictionStore;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleValue;
 use Psr\Log\LoggerInterface;
 use RuntimeException;
-use stdClass;
 use Wikimedia\ObjectCache\WANObjectCache;
-use Wikimedia\Rdbms\Database;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\IResultWrapper;
@@ -113,6 +104,7 @@ class BacklinkCache {
 	private IConnectionProvider $dbProvider;
 	private ServiceOptions $options;
 	private LinksMigration $linksMigration;
+	private RestrictionStore $restrictionStore;
 	private LoggerInterface $logger;
 
 	/**
@@ -123,6 +115,7 @@ class BacklinkCache {
 	 * @param WANObjectCache $wanCache
 	 * @param HookContainer $hookContainer
 	 * @param IConnectionProvider $dbProvider
+	 * @param RestrictionStore $restrictionStore
 	 * @param LoggerInterface $logger
 	 * @param PageReference $page Page to create a backlink cache for
 	 */
@@ -132,6 +125,7 @@ class BacklinkCache {
 		WANObjectCache $wanCache,
 		HookContainer $hookContainer,
 		IConnectionProvider $dbProvider,
+		RestrictionStore $restrictionStore,
 		LoggerInterface $logger,
 		PageReference $page
 	) {
@@ -141,6 +135,7 @@ class BacklinkCache {
 		$this->wanCache = $wanCache;
 		$this->hookRunner = new HookRunner( $hookContainer );
 		$this->dbProvider = $dbProvider;
+		$this->restrictionStore = $restrictionStore;
 		$this->logger = $logger;
 		$this->page = $page;
 	}
@@ -156,10 +151,11 @@ class BacklinkCache {
 	/**
 	 * Get the replica DB connection to the database
 	 *
+	 * @param string|false $domain
 	 * @return IReadableDatabase
 	 */
-	private function getDB() {
-		return $this->dbProvider->getReplicaDatabase();
+	private function getDB( string|false $domain = false ): IReadableDatabase {
+		return $this->dbProvider->getReplicaDatabase( $domain );
 	}
 
 	/**
@@ -247,6 +243,7 @@ class BacklinkCache {
 			'categorylinks' => 'cl',
 			'templatelinks' => 'tl',
 			'redirect' => 'rd',
+			'existencelinks' => 'exl',
 		];
 
 		if ( isset( $prefixes[$table] ) ) {
@@ -271,8 +268,17 @@ class BacklinkCache {
 	 * @return SelectQueryBuilder
 	 */
 	private function initQueryBuilderForTable( string $table, string $select ): SelectQueryBuilder {
+		$domainMap = [
+			'categorylinks' => CategoryLinksTable::VIRTUAL_DOMAIN,
+			'existencelinks' => ExistenceLinksTable::VIRTUAL_DOMAIN,
+			'imagelinks' => ImageLinksTable::VIRTUAL_DOMAIN,
+			'pagelinks' => PageLinksTable::VIRTUAL_DOMAIN,
+			'templatelinks' => TemplateLinksTable::VIRTUAL_DOMAIN,
+		];
+		$domain = $domainMap[$table] ?? false;
+
 		$prefix = $this->getPrefix( $table );
-		$queryBuilder = $this->getDB()->newSelectQueryBuilder();
+		$queryBuilder = $this->dbProvider->getReplicaDatabase( $domain )->newSelectQueryBuilder();
 		$joinPageTable = $select !== 'ids';
 
 		if ( $select === 'ids' ) {
@@ -295,6 +301,9 @@ class BacklinkCache {
 		switch ( $table ) {
 			case 'pagelinks':
 			case 'templatelinks':
+			case 'categorylinks':
+			case 'existencelinks':
+			case 'imagelinks':
 				$queryBuilder->where(
 					$this->linksMigration->getLinksConditions( $table, TitleValue::newFromPage( $this->page ) )
 				);
@@ -304,12 +313,6 @@ class BacklinkCache {
 					"{$prefix}_namespace" => $this->page->getNamespace(),
 					"{$prefix}_title" => $this->page->getDBkey(),
 					"{$prefix}_interwiki" => [ '', null ],
-				] );
-				break;
-			case 'imagelinks':
-			case 'categorylinks':
-				$queryBuilder->where( [
-					"{$prefix}_to" => $this->page->getDBkey(),
 				] );
 				break;
 			default:
@@ -389,9 +392,7 @@ class BacklinkCache {
 				$table
 			),
 			self::CACHE_EXPIRY,
-			function ( $oldValue, &$ttl, array &$setOpts ) use ( $table ) {
-				$setOpts += Database::getCacheSetOptions( $this->getDB() );
-
+			function () use ( $table ) {
 				// Use partition() since it will batch the query and skip the JOIN.
 				// Use $wgUpdateRowsPerJob just to encourage cache reuse for jobs.
 				$batchSize = $this->options->get( MainConfigNames::UpdateRowsPerJob );
@@ -439,9 +440,7 @@ class BacklinkCache {
 				$batchSize
 			),
 			self::CACHE_EXPIRY,
-			function ( $oldValue, &$ttl, array &$setOpts ) use ( $table, $batchSize ) {
-				$setOpts += Database::getCacheSetOptions( $this->getDB() );
-
+			function () use ( $table, $batchSize ) {
 				$value = [ 'numRows' => 0, 'batches' => [] ];
 
 				// Do the selects in batches to avoid client-side OOMs (T45452).
@@ -474,8 +473,6 @@ class BacklinkCache {
 	 * Modify an array of batches, setting the start of the first batch to
 	 * false, and the end of the last batch to false, so that the complete
 	 * set of batches covers the entire ID range from 0 to infinity.
-	 *
-	 * @param array &$batches
 	 */
 	private function openBatchEnds( array &$batches ) {
 		if ( !count( $batches ) ) {
@@ -525,59 +522,15 @@ class BacklinkCache {
 	 * @since 1.37
 	 */
 	public function getCascadeProtectedLinkPages(): Iterator {
-		foreach ( $this->getCascadeProtectedLinksInternal() as $row ) {
-			yield PageIdentityValue::localIdentity(
-				$row->page_id, $row->page_namespace, $row->page_title );
+		$pageIdentity = PageIdentityValue::localIdentity( 0, $this->page->getNamespace(), $this->page->getDBkey() );
+		$cascadeSources = $this->restrictionStore->getCascadeProtectionSources( $pageIdentity );
+
+		// getCascadeProtectionSources returns [ $sources, $pageRestrictions, $tlSources, $ilSources ]
+		$sources = $cascadeSources[0];
+
+		foreach ( $sources as $pageIdentityValue ) {
+			yield $pageIdentityValue;
 		}
-	}
-
-	/**
-	 * Get an array of cascade-protected template/file use backlinks
-	 *
-	 * @return stdClass[]
-	 */
-	private function getCascadeProtectedLinksInternal(): array {
-		$dbr = $this->getDB();
-
-		// @todo: use UNION without breaking tests that use temp tables
-		$resSets = [];
-		$linkConds = $this->linksMigration->getLinksConditions(
-			'templatelinks', TitleValue::newFromPage( $this->page )
-		);
-		$resSets[] = $dbr->newSelectQueryBuilder()
-			->select( [ 'page_namespace', 'page_title', 'page_id' ] )
-			->from( 'templatelinks' )
-			->join( 'page_restrictions', null, 'tl_from = pr_page' )
-			->join( 'page', null, 'page_id = tl_from' )
-			->where( $linkConds )
-			->andWhere( [ 'pr_cascade' => 1 ] )
-			->distinct()
-			->caller( __METHOD__ )->fetchResultSet();
-		if ( $this->page->getNamespace() === NS_FILE ) {
-			$resSets[] = $dbr->newSelectQueryBuilder()
-				->select( [ 'page_namespace', 'page_title', 'page_id' ] )
-				->from( 'imagelinks' )
-				->join( 'page_restrictions', null, 'il_from = pr_page' )
-				->join( 'page', null, 'page_id = il_from' )
-				->where( [
-					'il_to' => $this->page->getDBkey(),
-					'pr_cascade' => 1,
-				] )
-				->distinct()
-				->caller( __METHOD__ )->fetchResultSet();
-		}
-
-		// Combine and de-duplicate the results
-		$mergedRes = [];
-		foreach ( $resSets as $res ) {
-			foreach ( $res as $row ) {
-				// Index by page_id to remove duplicates
-				$mergedRes[$row->page_id] = $row;
-			}
-		}
-
-		// Now that we've de-duplicated, throw away the keys
-		return array_values( $mergedRes );
 	}
 }
 

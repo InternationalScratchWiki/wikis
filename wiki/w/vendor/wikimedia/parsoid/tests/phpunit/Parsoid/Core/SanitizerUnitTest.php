@@ -1,4 +1,5 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Core;
 
@@ -18,7 +19,7 @@ class SanitizerUnitTest extends \PHPUnit\Framework\TestCase {
 		$this->assertSame( $expected, Sanitizer::decodeCharReferences( $input ) );
 	}
 
-	public function provideDecodeCharReferences() {
+	public static function provideDecodeCharReferences() {
 		return [
 			'decode named entities' => [
 				"\u{00E9}cole",

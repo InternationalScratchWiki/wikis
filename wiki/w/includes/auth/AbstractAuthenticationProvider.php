@@ -1,22 +1,7 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Auth
  */
 
 namespace MediaWiki\Auth;
@@ -29,28 +14,18 @@ use Psr\Log\LoggerInterface;
 
 /**
  * A base class that implements some of the boilerplate for an AuthenticationProvider
+ *
  * @stable to extend
  * @ingroup Auth
  * @since 1.27
  */
 abstract class AbstractAuthenticationProvider implements AuthenticationProvider {
-	/** @var LoggerInterface */
-	protected $logger;
-
-	/** @var AuthManager */
-	protected $manager;
-
-	/** @var Config */
-	protected $config;
-
-	/** @var HookContainer */
-	private $hookContainer;
-
-	/** @var HookRunner */
-	private $hookRunner;
-
-	/** @var UserNameUtils */
-	protected $userNameUtils;
+	protected LoggerInterface $logger;
+	protected AuthManager $manager;
+	protected Config $config;
+	private HookContainer $hookContainer;
+	private HookRunner $hookRunner;
+	protected UserNameUtils $userNameUtils;
 
 	/**
 	 * Initialise with dependencies of an AuthenticationProvider
@@ -59,12 +34,6 @@ abstract class AbstractAuthenticationProvider implements AuthenticationProvider 
 	 * @internal In production code AuthManager will initialize the
 	 * AbstractAuthenticationProvider, in tests
 	 * AuthenticationProviderTestTrait must be used.
-	 *
-	 * @param LoggerInterface $logger
-	 * @param AuthManager $manager
-	 * @param HookContainer $hookContainer
-	 * @param Config $config
-	 * @param UserNameUtils $userNameUtils
 	 */
 	public function init(
 		LoggerInterface $logger,

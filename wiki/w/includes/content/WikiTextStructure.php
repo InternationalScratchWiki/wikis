@@ -2,9 +2,10 @@
 
 namespace MediaWiki\Content;
 
-use HtmlFormatter\HtmlFormatter;
 use MediaWiki\Parser\ParserOutput;
 use MediaWiki\Parser\Sanitizer;
+use Wikimedia\Parsoid\Utils\DOMCompat;
+use Wikimedia\Parsoid\Utils\DOMUtils;
 
 /**
  * Class allowing to explore the structure of parsed wikitext.
@@ -15,7 +16,6 @@ class WikiTextStructure {
 	private ?string $allText = null;
 	/** @var string[] */
 	private array $auxText = [];
-	private ParserOutput $parserOutput;
 
 	/**
 	 * Selectors to elements that are excluded entirely from search
@@ -59,9 +59,13 @@ class WikiTextStructure {
 
 	/**
 	 * @param ParserOutput $parserOutput
+	 * @param string[] $additionalExcludedSelectors CSS selectors for elements to
+	 *  remove from all text fields, on top of the built-in exclusions (since 1.47)
 	 */
-	public function __construct( ParserOutput $parserOutput ) {
-		$this->parserOutput = $parserOutput;
+	public function __construct(
+		private readonly ParserOutput $parserOutput,
+		private readonly array $additionalExcludedSelectors = [],
+	) {
 	}
 
 	/**
@@ -157,7 +161,7 @@ class WikiTextStructure {
 		if ( $this->allText !== null ) {
 			return;
 		}
-		$text = $this->parserOutput->getRawText();
+		$text = $this->parserOutput->getContentHolderText();
 		if ( $text === '' ) {
 			$this->allText = "";
 
@@ -167,22 +171,26 @@ class WikiTextStructure {
 
 		$this->openingText = $this->extractTextBeforeFirstHeading( $text );
 
-		$formatter = new HtmlFormatter( $text );
+		$doc = DOMUtils::parseHTML( $text );
 
 		// Strip elements from the page that we never want in the search text.
-		$formatter->remove( self::EXCLUDED_ELEMENT_SELECTORS );
-		$formatter->filterContent();
+		foreach ( array_merge( self::EXCLUDED_ELEMENT_SELECTORS, $this->additionalExcludedSelectors ) as $selector ) {
+			foreach ( DOMCompat::querySelectorAll( $doc, $selector ) as $element ) {
+				$element->parentNode->removeChild( $element );
+			}
+		}
 
 		// Strip elements from the page that are auxiliary text.  These will still be
 		// searched, but matches will be ranked lower and non-auxiliary matches will be
 		// preferred in highlighting.
-		$formatter->remove( self::AUXILIARY_ELEMENT_SELECTORS );
-		$auxiliaryElements = $formatter->filterContent();
-		$this->allText = trim( Sanitizer::stripAllTags( $formatter->getText() ) );
-		foreach ( $auxiliaryElements as $auxiliaryElement ) {
-			$this->auxText[] =
-				trim( Sanitizer::stripAllTags( $formatter->getText( $auxiliaryElement ) ) );
+		foreach ( self::AUXILIARY_ELEMENT_SELECTORS as $selector ) {
+			foreach ( DOMCompat::querySelectorAll( $doc, $selector ) as $element ) {
+				$this->auxText[] = trim( Sanitizer::stripAllTags( DOMCompat::getInnerHTML( $element ) ) );
+				$element->parentNode->removeChild( $element );
+			}
 		}
+
+		$this->allText = trim( Sanitizer::stripAllTags( DOMCompat::getInnerHTML( DOMCompat::getBody( $doc ) ) ) );
 	}
 
 	/**
@@ -206,11 +214,16 @@ class WikiTextStructure {
 			return null;
 		}
 
-		$formatter = new HtmlFormatter( $text );
-		$formatter->remove( self::EXCLUDED_ELEMENT_SELECTORS );
-		$formatter->remove( self::AUXILIARY_ELEMENT_SELECTORS );
-		$formatter->filterContent();
-		$text = trim( Sanitizer::stripAllTags( $formatter->getText() ) );
+		$doc = DOMUtils::parseHTML( $text );
+		$excludedSelectors = array_merge( self::EXCLUDED_ELEMENT_SELECTORS,
+			self::AUXILIARY_ELEMENT_SELECTORS, $this->additionalExcludedSelectors );
+		foreach ( $excludedSelectors as $selector ) {
+			foreach ( DOMCompat::querySelectorAll( $doc, $selector ) as $element ) {
+				$element->parentNode->removeChild( $element );
+			}
+		}
+
+		$text = trim( Sanitizer::stripAllTags( DOMCompat::getInnerHTML( DOMCompat::getBody( $doc ) ) ) );
 
 		if ( !$text ) {
 			// There isn't any text after filtering before the first heading, so we declare

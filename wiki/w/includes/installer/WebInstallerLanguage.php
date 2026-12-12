@@ -1,29 +1,16 @@
 <?php
 
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Installer
  */
 
 namespace MediaWiki\Installer;
 
+use MediaWiki\Context\RequestContext;
 use MediaWiki\Html\Html;
-use MediaWiki\Languages\LanguageNameUtils;
+use MediaWiki\Language\LanguageNameUtils;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Xml\XmlSelect;
 
@@ -33,7 +20,7 @@ class WebInstallerLanguage extends WebInstallerPage {
 	 * @return string|null
 	 */
 	public function execute() {
-		global $wgLang;
+		$lang = RequestContext::getMain()->getLanguage();
 		$r = $this->parent->request;
 		$userLang = $r->getVal( 'uselang', '' );
 		$contLang = $r->getVal( 'ContLang', '' );
@@ -59,7 +46,7 @@ class WebInstallerLanguage extends WebInstallerPage {
 				} else {
 					$msg = 'config-no-session';
 				}
-				$this->parent->showError( $msg, $wgLang->formatTimePeriod( $lifetime ) );
+				$this->parent->showError( $msg, $lang->formatTimePeriod( $lifetime ) );
 			} else {
 				if ( isset( $languages[$userLang] ) ) {
 					$this->setVar( '_UserLang', $userLang );
@@ -74,7 +61,7 @@ class WebInstallerLanguage extends WebInstallerPage {
 			# The user was knocked back from another page to the start
 			# This probably indicates a session expiry
 			$this->parent->showError( 'config-session-expired',
-				$wgLang->formatTimePeriod( $lifetime ) );
+				$lang->formatTimePeriod( $lifetime ) );
 		}
 
 		$this->parent->setSession( 'test', true );

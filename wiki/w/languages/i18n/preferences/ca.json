@@ -4,6 +4,7 @@
 			"Aleator",
 			"Alvaro Vidal-Abarca",
 			"Amire80",
+			"Arnaugir",
 			"Bombolla",
 			"Davidpar",
 			"Fitoschido",
@@ -24,8 +25,7 @@
 			"V27t",
 			"Vfc",
 			"Vriullop",
-			"Àlex",
-			"Arnaugir"
+			"Àlex"
 		]
 	},
 	"preferences": "Preferències",
@@ -96,7 +96,7 @@
 	"prefs-help-email": "L'adreça electrònica és opcional, però permet l'enviament d'una nova contrasenya en cas que oblideu l'actual.",
 	"prefs-help-email-required": "Cal una adreça de correu electrònic.",
 	"prefs-help-email-others": "També podeu optar per deixar que els altres contactin amb vós a través de la pàgina personal de discussió, sense necessitat de desvetllar la vostra identitat.",
-	"tog-requireemail": "Envia correus electrònics per a restablir la contrasenya només quan s'hagin proporcionat tant l'adreça de correu electrònic i com el nom d'usuari.",
+	"tog-requireemail": "Envia correus electrònics per a restablir la contrasenya només quan s'hagin indicat tant l'adreça electrònica com el nom d'usuari.",
 	"prefs-help-requireemail": "Això millora la privacitat i ajuda a evitar que rebeu correus electrònics no desitjats.",
 	"noemailprefs": "Especifiqueu una adreça electrònica per activar aquestes característiques.",
 	"emailnotauthenticated": "La vostra adreça de correu electrònic <strong>encara no està autenticada</strong>. No rebrà cap missatge de correu electrònic per a cap de les següents funcionalitats.",
@@ -120,8 +120,8 @@
 	"prefs-custom-css": "CSS personalitzat",
 	"prefs-custom-js": "JavaScript personalitzat",
 	"prefs-skin-prefs": "Preferències de l'aparença",
-	"prefs-skin-responsive": "Activa el mode responsiu",
-	"prefs-help-skin-responsive": "Adapta la disposició a la mida de la pantalla en el mòbil.",
+	"prefs-skin-responsive": "Dona preferència al lloc mòbil, si està disponible",
+	"prefs-help-skin-responsive": "Adapta la disposició a la mida de la pantalla en el mòbil, quan sigui possible.",
 	"prefs-dateformat": "Format de la data",
 	"datedefault": "Cap preferència",
 	"prefs-timeoffset": "Decalatge horari",
@@ -241,6 +241,7 @@
 	"search-thumbnail-extra-namespaces-label": "Mostra miniatures en Especial:Cerca a l'escriptori",
 	"search-thumbnail-extra-namespaces-message": "Mostra les miniatures de $1 dels resultats {{PLURAL:$2|de l'espai de noms|dels espais de noms}} a la pàgina {{#special:search}}",
 	"prefs-advancedsearchoptions": "Opcions avançades",
+	"prefs-misc": "Altres preferències",
 	"prefs-reset-intro": "Podeu usar aquesta pàgina per a restablir les vostres preferències als valors per defecte.\nNo es podrà desfer el canvi.",
 	"prefs-reset-confirm": "Sí, vull reinicialitzar les meves preferències.",
 	"restoreprefs": "Restaura les preferències per defecte"

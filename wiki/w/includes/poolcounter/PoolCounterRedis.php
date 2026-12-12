@@ -1,30 +1,15 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\PoolCounter;
 
-use ArrayUtils;
 use Exception;
-use HashRing;
 use MediaWiki\Status\Status;
 use RedisException;
+use Wikimedia\HashRing\HashRing;
 use Wikimedia\ObjectCache\RedisConnectionPool;
 use Wikimedia\ObjectCache\RedisConnRef;
 
@@ -70,7 +55,7 @@ class PoolCounterRedis extends PoolCounter {
 	protected $keySha1;
 	/** @var int TTL for locks to expire (work should finish in this time) */
 	protected $lockTTL;
-	/** @var RedisConnRef */
+	/** @var RedisConnRef|null */
 	protected $conn;
 	/** @var string|null Pool slot value */
 	protected $slot;
@@ -87,7 +72,7 @@ class PoolCounterRedis extends PoolCounter {
 	/** @var PoolCounterRedis[] List of active PoolCounterRedis objects in this script */
 	protected static $active = null;
 
-	public function __construct( $conf, $type, $key ) {
+	public function __construct( array $conf, string $type, string $key ) {
 		parent::__construct( $conf, $type, $key );
 
 		$this->serversByLabel = $conf['servers'];
@@ -99,12 +84,13 @@ class PoolCounterRedis extends PoolCounter {
 		$this->pool = RedisConnectionPool::singleton( $conf['redisConfig'] );
 
 		$this->keySha1 = sha1( $this->key );
+		$this->session = bin2hex( random_bytes( 16 ) );
 		$met = ini_get( 'max_execution_time' ); // usually 0 in CLI mode
 		$this->lockTTL = $met ? 2 * (int)$met : 3600;
 
 		if ( self::$active === null ) {
 			self::$active = [];
-			register_shutdown_function( [ __CLASS__, 'releaseAll' ] );
+			register_shutdown_function( self::releaseAll( ... ) );
 		}
 	}
 
@@ -112,10 +98,9 @@ class PoolCounterRedis extends PoolCounter {
 	 * @return Status Uses RediConnRef as value on success
 	 */
 	protected function getConnection() {
-		if ( !isset( $this->conn ) ) {
+		if ( !$this->conn ) {
 			$conn = false;
 			$servers = $this->ring->getLocations( $this->key, 3 );
-			ArrayUtils::consistentHashSort( $servers, $this->key );
 			foreach ( $servers as $server ) {
 				$conn = $this->pool->getConnection( $this->serversByLabel[$server], $this->logger );
 				if ( $conn ) {
@@ -130,6 +115,7 @@ class PoolCounterRedis extends PoolCounter {
 		return Status::newGood( $this->conn );
 	}
 
+	/** @inheritDoc */
 	public function acquireForMe( $timeout = null ) {
 		$status = $this->precheckAcquire();
 		if ( !$status->isGood() ) {
@@ -139,6 +125,7 @@ class PoolCounterRedis extends PoolCounter {
 		return $this->waitForSlotOrNotif( self::AWAKE_ONE, $timeout );
 	}
 
+	/** @inheritDoc */
 	public function acquireForAnyone( $timeout = null ) {
 		$status = $this->precheckAcquire();
 		if ( !$status->isGood() ) {
@@ -148,6 +135,7 @@ class PoolCounterRedis extends PoolCounter {
 		return $this->waitForSlotOrNotif( self::AWAKE_ALL, $timeout );
 	}
 
+	/** @inheritDoc */
 	public function release() {
 		if ( $this->slot === null ) {
 			return Status::newGood( PoolCounter::NOT_LOCKED ); // not locked
@@ -443,6 +431,8 @@ LUA;
 			}
 		}
 		if ( $e ) {
+			// ::release() should not throw, so this can only throw unchecked exceptions
+			// @phan-suppress-next-line PhanThrowTypeAbsent
 			throw $e;
 		}
 	}

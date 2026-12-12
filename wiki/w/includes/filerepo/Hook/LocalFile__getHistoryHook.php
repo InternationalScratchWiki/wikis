@@ -1,9 +1,9 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\FileRepo\Hook;
 
 // phpcs:disable Squiz.Classes.ValidClassName.NotCamelCaps
-use File;
+use MediaWiki\FileRepo\File\File;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -30,3 +30,6 @@ interface LocalFile__getHistoryHook {
 		&$opts, &$join_conds
 	);
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( LocalFile__getHistoryHook::class, 'MediaWiki\\Hook\\LocalFile__getHistoryHook' );

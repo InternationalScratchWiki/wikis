@@ -1,33 +1,21 @@
 <?php
-
 /**
  * Base class for the output of file transformation methods.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
 
+namespace MediaWiki\Media;
+
+use InvalidArgumentException;
+use MediaWiki\FileRepo\File\File;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Html\Html;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Title\Title;
-use MediaWiki\Xml\Xml;
 
 /**
  * Media transform output for images
@@ -91,53 +79,13 @@ class ThumbnailImage extends MediaTransformOutput {
 		$this->lang = $actualParams['lang'];
 	}
 
-	/**
-	 * Return HTML <img ... /> tag for the thumbnail, will include
-	 * width and height attributes and a blank alt text (as required).
-	 *
-	 * @param array $options Associative array of options. Boolean options
-	 *     should be indicated with a value of true for true, and false or
-	 *     absent for false.
-	 *
-	 *     alt          HTML alt attribute
-	 *     title        HTML title attribute
-	 *     desc-link    Boolean, show a description link
-	 *     file-link    Boolean, show a file download link
-	 *     valign       vertical-align property, if the output is an inline element
-	 *     img-class    Class applied to the \<img\> tag, if there is such a tag
-	 *     loading      Specify an explicit browser loading strategy for images and iframes.
-	 *     desc-query   String, description link query params
-	 *     override-width     Override width attribute. Should generally not set
-	 *     override-height    Override height attribute. Should generally not set
-	 *     no-dimensions      Boolean, skip width and height attributes (useful if
-	 *                        set in CSS)
-	 *     custom-url-link    Custom URL to link to
-	 *     custom-title-link  Custom Title object to link to
-	 *     custom-title-link-query Querystring parameters array, for custom-title-link
-	 *     custom-target-link Value of the target attribute, for custom-url-link
-	 *     parser-extlink-*   Attributes added by parser for external links:
-	 *          parser-extlink-rel: add rel="nofollow"
-	 *          parser-extlink-target: link target, but overridden by custom-target-link
-	 *     magnify-resource   To set the HTML resource attribute, when necessary
-	 *
-	 * For images, desc-link and file-link are implemented as a click-through. For
-	 * sounds and videos, they may be displayed in other ways.
-	 *
-	 * @return string
-	 */
-	public function toHtml( $options = [] ) {
+	/** @inheritDoc */
+	public function getAttribs( array $options = [] ): array {
 		$services = MediaWikiServices::getInstance();
 		$mainConfig = $services->getMainConfig();
 		$nativeImageLazyLoading = $mainConfig->get( MainConfigNames::NativeImageLazyLoading );
-		$enableLegacyMediaDOM = $mainConfig->get( MainConfigNames::ParserEnableLegacyMediaDOM );
 
-		if ( func_num_args() === 2 ) {
-			throw new InvalidArgumentException( __METHOD__ . ' called in the old style' );
-		}
-
-		$query = $options['desc-query'] ?? '';
-
-		$attribs = [];
+		$attribs = parent::getAttribs( $options );
 
 		// An empty alt indicates an image is not a key part of the content and
 		// that non-visual browsers may omit it from rendering.  Only set the
@@ -149,7 +97,6 @@ class ThumbnailImage extends MediaTransformOutput {
 		// Description links get the mw-file-description class and link
 		// to the file description page, making the resource redundant
 		if (
-			!$enableLegacyMediaDOM &&
 			isset( $options['magnify-resource'] ) &&
 			!( $options['desc-link'] ?? false )
 		) {
@@ -157,13 +104,91 @@ class ThumbnailImage extends MediaTransformOutput {
 		}
 
 		$attribs += [
-			'src' => $this->url,
+			'src' => $this->getUrl(),
 			'decoding' => 'async',
 		];
 
 		if ( $options['loading'] ?? $nativeImageLazyLoading ) {
 			$attribs['loading'] = $options['loading'] ?? 'lazy';
 		}
+
+		if ( empty( $options['no-dimensions'] ) ) {
+			$attribs['width'] = $this->width;
+			$attribs['height'] = $this->height;
+		}
+		$style = '';
+		if ( !empty( $options['valign'] ) ) {
+			$style .= "vertical-align: {$options['valign']};";
+		}
+		if ( !empty( $options['style'] ) ) {
+			$style .= $options['style'];
+		}
+		$style = trim( $style );
+		if ( $style ) {
+			$attribs['style'] = $style;
+		}
+		if ( !empty( $options['img-class'] ) ) {
+			$attribs['class'] = $options['img-class'];
+		}
+		if ( isset( $options['override-height'] ) ) {
+			$attribs['height'] = $options['override-height'];
+		}
+		if ( isset( $options['override-width'] ) ) {
+			$attribs['width'] = $options['override-width'];
+		}
+
+		// Additional densities for responsive images, if specified.
+		// If any of these urls is the same as src url, it'll be excluded.
+		$responsiveUrls = array_diff( $this->responsiveUrls, [ $this->getUrl() ] );
+		if ( $responsiveUrls ) {
+			$attribs['srcset'] = Html::srcSet( $responsiveUrls );
+		}
+
+		return $attribs;
+	}
+
+	/**
+	 * Return HTML `<img ... />` tag for the thumbnail, will include
+	 * width and height attributes and a blank alt text (as required).
+	 *
+	 * @param array $options Associative array of options. Boolean options
+	 *   should be indicated with a value of true for true, and false or
+	 *   absent for false.
+	 *
+	 *   - alt        : HTML alt attribute
+	 *   - title      : HTML title attribute
+	 *   - desc-link  : Boolean, show a description link
+	 *   - file-link  : Boolean, show a file download link
+	 *   - valign     : vertical-align property, if the output is an inline element
+	 *   - img-class  : Class applied to the `<img>` tag, if there is such a tag
+	 *   - loading    : Specify an explicit browser loading strategy for images and iframes.
+	 *   - desc-query : String, description link query params
+	 *   - override-width   : Override width attribute. Should generally not set
+	 *   - override-height  : Override height attribute. Should generally not set
+	 *   - no-dimensions    : Boolean, skip width and height attributes (useful if
+	 *                      : set in CSS)
+	 *   - custom-url-link  : Custom URL to link to
+	 *   - custom-title-link : Custom Title object to link to
+	 *   - custom-title-link-query : Querystring parameters array, for custom-title-link
+	 *   - custom-target-link : Value of the target attribute, for custom-url-link
+	 *   - parser-extlink-* : Attributes added by parser for external links:
+	 *       -  parser-extlink-rel: add rel="nofollow"
+	 *       -  parser-extlink-target: link target, but overridden by custom-target-link
+	 *   - magnify-resource : To set the HTML resource attribute, when necessary
+	 *
+	 * For images, desc-link and file-link are implemented as a click-through. For
+	 * sounds and videos, they may be displayed in other ways.
+	 *
+	 * @return string
+	 */
+	public function toHtml( $options = [] ) {
+		if ( func_num_args() === 2 ) {
+			throw new InvalidArgumentException( __METHOD__ . ' called in the old style' );
+		}
+
+		$query = $options['desc-query'] ?? '';
+
+		$attribs = $this->getAttribs( $options );
 
 		if ( !empty( $options['custom-url-link'] ) ) {
 			$linkAttribs = [ 'href' => $options['custom-url-link'] ];
@@ -195,41 +220,17 @@ class ThumbnailImage extends MediaTransformOutput {
 		} else {
 			$linkAttribs = false;
 			if ( !empty( $options['title'] ) ) {
-				if ( $enableLegacyMediaDOM ) {
-					$attribs['title'] = $options['title'];
-				} else {
-					$linkAttribs = [ 'title' => $options['title'] ];
-				}
+				$linkAttribs = [ 'title' => $options['title'] ];
 			}
 		}
 
-		if ( empty( $options['no-dimensions'] ) ) {
-			$attribs['width'] = $this->width;
-			$attribs['height'] = $this->height;
-		}
-		if ( !empty( $options['valign'] ) ) {
-			$attribs['style'] = "vertical-align: {$options['valign']}";
-		}
-		if ( !empty( $options['img-class'] ) ) {
-			$attribs['class'] = $options['img-class'];
-		}
-		if ( isset( $options['override-height'] ) ) {
-			$attribs['height'] = $options['override-height'];
-		}
-		if ( isset( $options['override-width'] ) ) {
-			$attribs['width'] = $options['override-width'];
-		}
-
-		// Additional densities for responsive images, if specified.
-		// If any of these urls is the same as src url, it'll be excluded.
-		$responsiveUrls = array_diff( $this->responsiveUrls, [ $this->url ] );
-		if ( $responsiveUrls ) {
-			$attribs['srcset'] = Html::srcSet( $responsiveUrls );
-		}
-
+		$services = MediaWikiServices::getInstance();
 		( new HookRunner( $services->getHookContainer() ) )
 			->onThumbnailBeforeProduceHTML( $this, $attribs, $linkAttribs );
 
-		return $this->linkWrap( $linkAttribs, Xml::element( 'img', $attribs ) );
+		return $this->linkWrap( $linkAttribs, Html::element( 'img', $attribs ) );
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ThumbnailImage::class, 'ThumbnailImage' );

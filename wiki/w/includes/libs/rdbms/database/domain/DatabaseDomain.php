@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms;
@@ -76,13 +62,9 @@ class DatabaseDomain implements Stringable {
 	 * @param DatabaseDomain|string $domain Result of DatabaseDomain::toString()
 	 * @return DatabaseDomain
 	 */
-	public static function newFromId( $domain ): self {
+	public static function newFromId( DatabaseDomain|string $domain ): self {
 		if ( $domain instanceof self ) {
 			return $domain;
-		}
-
-		if ( !is_string( $domain ) ) {
-			throw new InvalidArgumentException( "Domain must be a string or " . __CLASS__ );
 		}
 
 		$parts = explode( '-', $domain );
@@ -199,18 +181,12 @@ class DatabaseDomain implements Stringable {
 		return $this->prefix;
 	}
 
-	/**
-	 * @return string
-	 */
 	public function getId(): string {
 		$this->equivalentString ??= $this->convertToString();
 
 		return $this->equivalentString;
 	}
 
-	/**
-	 * @return string
-	 */
 	private function convertToString(): string {
 		$parts = [ (string)$this->database ];
 		if ( $this->schema !== null ) {

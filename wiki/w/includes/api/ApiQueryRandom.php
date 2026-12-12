@@ -3,26 +3,13 @@
 /**
  * Copyright © 2008 Brent Garber
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
+use MediaWiki\Content\ContentHandlerFactory;
 use MediaWiki\Title\Title;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
@@ -34,7 +21,11 @@ use Wikimedia\ParamValidator\TypeDef\IntegerDef;
  */
 class ApiQueryRandom extends ApiQueryGeneratorBase {
 
-	public function __construct( ApiQuery $query, string $moduleName ) {
+	public function __construct(
+		ApiQuery $query,
+		string $moduleName,
+		private readonly ContentHandlerFactory $contentHandlerFactory,
+	) {
 		parent::__construct( $query, $moduleName, 'rn' );
 	}
 
@@ -42,6 +33,7 @@ class ApiQueryRandom extends ApiQueryGeneratorBase {
 		$this->run();
 	}
 
+	/** @inheritDoc */
 	public function executeGenerator( $resultPageSet ) {
 		$this->run( $resultPageSet );
 	}
@@ -74,10 +66,22 @@ class ApiQueryRandom extends ApiQueryGeneratorBase {
 		} elseif ( $resultPageSet === null ) {
 			$this->addFields( [ 'page_is_redirect' ] );
 		}
+
+		$db = $this->getDB();
+		if ( isset( $params['minsize'] ) ) {
+			$this->addWhere( $db->expr( 'page_len', '>=', (int)$params['minsize'] ) );
+		}
+		if ( isset( $params['maxsize'] ) ) {
+			$this->addWhere( $db->expr( 'page_len', '<=', (int)$params['maxsize'] ) );
+		}
+
+		if ( isset( $params['contentmodel'] ) ) {
+			$this->addWhereFld( 'page_content_model', $params['contentmodel'] );
+		}
+
 		$this->addOption( 'LIMIT', $limit + 1 );
 
 		if ( $start !== null ) {
-			$db = $this->getDB();
 			if ( $startId > 0 ) {
 				$this->addWhere( $db->buildComparison( '>=', [
 					'page_random' => $start,
@@ -90,7 +94,7 @@ class ApiQueryRandom extends ApiQueryGeneratorBase {
 			}
 		}
 		if ( $end !== null ) {
-			$this->addWhere( $this->getDB()->expr( 'page_random', '<', $end ) );
+			$this->addWhere( $db->expr( 'page_random', '<', $end ) );
 		}
 		$this->addOption( 'ORDER BY', [ 'page_random', 'page_id' ] );
 
@@ -135,7 +139,7 @@ class ApiQueryRandom extends ApiQueryGeneratorBase {
 	public function run( $resultPageSet = null ) {
 		$params = $this->extractRequestParams();
 
-		// Since 'filterredir" will always be set in $params, we have to dig
+		// Since 'filterredir' will always be set in $params, we have to dig
 		// into the WebRequest to see if it was actually passed.
 		$request = $this->getMain()->getRequest();
 		if ( $request->getCheck( $this->encodeParamName( 'filterredir' ) ) ) {
@@ -187,10 +191,12 @@ class ApiQueryRandom extends ApiQueryGeneratorBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		return 'public';
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'namespace' => [
@@ -200,6 +206,15 @@ class ApiQueryRandom extends ApiQueryGeneratorBase {
 			'filterredir' => [
 				ParamValidator::PARAM_TYPE => [ 'all', 'redirects', 'nonredirects' ],
 				ParamValidator::PARAM_DEFAULT => 'nonredirects', // for BC
+			],
+			'minsize' => [
+				ParamValidator::PARAM_TYPE => 'integer',
+			],
+			'maxsize' => [
+				ParamValidator::PARAM_TYPE => 'integer',
+			],
+			'contentmodel' => [
+				ParamValidator::PARAM_TYPE => $this->contentHandlerFactory->getContentModels(),
 			],
 			'redirect' => [
 				ParamValidator::PARAM_DEPRECATED => true,
@@ -218,15 +233,19 @@ class ApiQueryRandom extends ApiQueryGeneratorBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&list=random&rnnamespace=0&rnlimit=2'
 				=> 'apihelp-query+random-example-simple',
 			'action=query&generator=random&grnnamespace=0&grnlimit=2&prop=info'
 				=> 'apihelp-query+random-example-generator',
+			'action=query&list=random&rnnamespace=0&rnlimit=1&minsize=500'
+				=> 'apihelp-query+random-example-minsize',
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Random';
 	}

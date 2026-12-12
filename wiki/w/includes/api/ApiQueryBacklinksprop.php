@@ -4,27 +4,16 @@
  *
  * Copyright © 2014 Wikimedia Foundation and contributors
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @since 1.24
  */
 
 namespace MediaWiki\Api;
 
+use MediaWiki\Deferred\LinksUpdate\ImageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\PageLinksTable;
+use MediaWiki\Deferred\LinksUpdate\TemplateLinksTable;
 use MediaWiki\Linker\LinksMigration;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Title\Title;
@@ -59,9 +48,10 @@ class ApiQueryBacklinksprop extends ApiQueryGeneratorBase {
 			'code' => 'lh',
 			'prefix' => 'pl',
 			'linktable' => 'pagelinks',
-			'indexes' => [ 'pl_namespace', 'pl_backlinks_namespace' ],
+			'index' => 'pl_backlinks_namespace_target_id',
 			'from_namespace' => true,
 			'showredirects' => true,
+			'virtualdomain' => PageLinksTable::VIRTUAL_DOMAIN,
 		],
 		'transcludedin' => [
 			'code' => 'ti',
@@ -69,34 +59,33 @@ class ApiQueryBacklinksprop extends ApiQueryGeneratorBase {
 			'linktable' => 'templatelinks',
 			'from_namespace' => true,
 			'showredirects' => true,
+			'virtualdomain' => TemplateLinksTable::VIRTUAL_DOMAIN,
 		],
 		'fileusage' => [
 			'code' => 'fu',
 			'prefix' => 'il',
 			'linktable' => 'imagelinks',
-			'indexes' => [ 'il_to', 'il_backlinks_namespace' ],
+			'index' => 'il_backlinks_namespace_target_id',
 			'from_namespace' => true,
-			'to_namespace' => NS_FILE,
 			'exampletitle' => 'File:Example.jpg',
 			'showredirects' => true,
+			'virtualdomain' => ImageLinksTable::VIRTUAL_DOMAIN,
 		],
 	];
-
-	private LinksMigration $linksMigration;
 
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
-		LinksMigration $linksMigration
+		private readonly LinksMigration $linksMigration,
 	) {
 		parent::__construct( $query, $moduleName, self::$settings[$moduleName]['code'] );
-		$this->linksMigration = $linksMigration;
 	}
 
 	public function execute() {
 		$this->run();
 	}
 
+	/** @inheritDoc */
 	public function executeGenerator( $resultPageSet ) {
 		$this->run( $resultPageSet );
 	}
@@ -107,7 +96,10 @@ class ApiQueryBacklinksprop extends ApiQueryGeneratorBase {
 	private function run( ?ApiPageSet $resultPageSet = null ) {
 		$settings = self::$settings[$this->getModuleName()];
 
+		$domain = $settings['virtualdomain'] ?? false;
+		$this->setVirtualDomain( $domain );
 		$db = $this->getDB();
+
 		$params = $this->extractRequestParams();
 		$prop = array_fill_keys( $params['prop'], true );
 
@@ -124,25 +116,22 @@ class ApiQueryBacklinksprop extends ApiQueryGeneratorBase {
 
 		// Determine our fields to query on
 		$p = $settings['prefix'];
-		$hasNS = !isset( $settings['to_namespace'] );
-		if ( $hasNS ) {
-			if ( isset( $this->linksMigration::$mapping[$settings['linktable']] ) ) {
-				[ $bl_namespace, $bl_title ] = $this->linksMigration->getTitleFields( $settings['linktable'] );
-			} else {
-				$bl_namespace = "{$p}_namespace";
-				$bl_title = "{$p}_title";
-			}
-		} else {
-			// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
-			$bl_namespace = $settings['to_namespace'];
-			$bl_title = "{$p}_to";
 
+		if ( isset( $this->linksMigration::$mapping[$settings['linktable']] ) ) {
+			[ $bl_namespace, $bl_title ] = $this->linksMigration->getTitleFields( $settings['linktable'] );
+		} else {
+			$bl_namespace = "{$p}_namespace";
+			$bl_title = "{$p}_title";
+		}
+		$bl_from = "{$p}_from";
+
+		$hasNS = !is_int( $bl_namespace );
+		if ( !$hasNS ) {
 			$titles = array_filter( $titles, static function ( $t ) use ( $bl_namespace ) {
 				return $t->getNamespace() === $bl_namespace;
 			} );
 			$map = array_intersect_key( $map, [ $bl_namespace => true ] );
 		}
-		$bl_from = "{$p}_from";
 
 		if ( !$titles ) {
 			return; // nothing to do
@@ -196,19 +185,11 @@ class ApiQueryBacklinksprop extends ApiQueryGeneratorBase {
 		}
 
 		// Populate the rest of the query
-		[ $idxNoFromNS, $idxWithFromNS ] = $settings['indexes'] ?? [ '', '' ];
-		// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 		if ( isset( $this->linksMigration::$mapping[$settings['linktable']] ) ) {
-			// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 			$queryInfo = $this->linksMigration->getQueryInfo( $settings['linktable'] );
-			$this->addTables( array_merge( [ 'page' ], $queryInfo['tables'] ) );
+			$this->addTables( [ 'page', ...$queryInfo['tables'] ] );
 			$this->addJoinConds( $queryInfo['joins'] );
-			// TODO: Move to links migration
-			if ( in_array( 'linktarget', $queryInfo['tables'] ) ) {
-				$idxWithFromNS .= '_target_id';
-			}
 		} else {
-			// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 			$this->addTables( [ $settings['linktable'], 'page' ] );
 		}
 		$this->addWhere( "$bl_from = page_id" );
@@ -271,19 +252,12 @@ class ApiQueryBacklinksprop extends ApiQueryGeneratorBase {
 		// MySQL's optimizer chokes if we have too many values in "$bl_title IN
 		// (...)" and chooses the wrong index, so specify the correct index to
 		// use for the query. See T139056 for details.
-		if ( !empty( $settings['indexes'] ) ) {
-			if (
-				$params['namespace'] !== null &&
-				count( $params['namespace'] ) == 1 &&
-				!empty( $settings['from_namespace'] )
-			) {
-				// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
-				$this->addOption( 'USE INDEX', [ $settings['linktable'] => $idxWithFromNS ] );
-				// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
-			} elseif ( !isset( $this->linksMigration::$mapping[$settings['linktable']] ) ) {
-				// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
-				$this->addOption( 'USE INDEX', [ $settings['linktable'] => $idxNoFromNS ] );
-			}
+		if ( array_key_exists( 'index', $settings ) &&
+			$params['namespace'] !== null &&
+			count( $params['namespace'] ) == 1 &&
+			!empty( $settings['from_namespace'] )
+		) {
+			$this->addOption( 'USE INDEX', [ $settings['linktable'] => $settings['index'] ] );
 		}
 
 		$this->addOption( 'LIMIT', $params['limit'] + 1 );
@@ -318,6 +292,7 @@ class ApiQueryBacklinksprop extends ApiQueryGeneratorBase {
 				if ( $fld_pageid ) {
 					$vals['pageid'] = (int)$row->page_id;
 				}
+				// @phan-suppress-next-line PhanPossiblyUndeclaredVariable set when used
 				if ( $fld_title ) {
 					ApiQueryBase::addTitleInfo( $vals,
 						Title::makeTitle( $row->page_namespace, $row->page_title )
@@ -359,7 +334,7 @@ class ApiQueryBacklinksprop extends ApiQueryGeneratorBase {
 		}
 	}
 
-	private function setContinue( $row, $sortby ) {
+	private function setContinue( \stdClass $row, array $sortby ) {
 		$cont = [];
 		foreach ( $sortby as $field => $v ) {
 			$cont[] = $row->$field;
@@ -367,10 +342,12 @@ class ApiQueryBacklinksprop extends ApiQueryGeneratorBase {
 		$this->setContinueEnumParameter( 'continue', implode( '|', $cont ) );
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		return 'public';
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		$settings = self::$settings[$this->getModuleName()];
 
@@ -439,6 +416,7 @@ class ApiQueryBacklinksprop extends ApiQueryGeneratorBase {
 		return $ret;
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		$settings = self::$settings[$this->getModuleName()];
 		$name = $this->getModuleName();
@@ -454,6 +432,7 @@ class ApiQueryBacklinksprop extends ApiQueryGeneratorBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		$name = ucfirst( $this->getModuleName() );
 		return "https://www.mediawiki.org/wiki/Special:MyLanguage/API:{$name}";

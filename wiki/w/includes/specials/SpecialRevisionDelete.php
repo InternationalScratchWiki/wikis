@@ -1,44 +1,29 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use ErrorPageError;
-use File;
-use LogEventsList;
-use LogPage;
 use MediaWiki\CommentStore\CommentStore;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Exception\PermissionsError;
+use MediaWiki\Exception\UserBlockedError;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
+use MediaWiki\Logging\LogEventsList;
+use MediaWiki\Logging\LogPage;
 use MediaWiki\Permissions\PermissionManager;
 use MediaWiki\Revision\RevisionRecord;
+use MediaWiki\RevisionDelete\RevDelList;
+use MediaWiki\RevisionDelete\RevisionDeleter;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\SpecialPage\UnlistedSpecialPage;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
-use MediaWiki\Xml\Xml;
-use PermissionsError;
-use RepoGroup;
-use RevDelList;
-use RevisionDeleter;
-use UserBlockedError;
 
 /**
  * Special page allowing users with the appropriate permissions to view
@@ -83,9 +68,6 @@ class SpecialRevisionDelete extends UnlistedSpecialPage {
 	/** @var string */
 	private $otherReason;
 
-	private PermissionManager $permissionManager;
-	private RepoGroup $repoGroup;
-
 	/**
 	 * UI labels for each type.
 	 */
@@ -127,23 +109,19 @@ class SpecialRevisionDelete extends UnlistedSpecialPage {
 		],
 	];
 
-	/**
-	 * @inheritDoc
-	 *
-	 * @param PermissionManager $permissionManager
-	 * @param RepoGroup $repoGroup
-	 */
-	public function __construct( PermissionManager $permissionManager, RepoGroup $repoGroup ) {
+	public function __construct(
+		private readonly PermissionManager $permissionManager,
+		private readonly RepoGroup $repoGroup,
+	) {
 		parent::__construct( 'Revisiondelete' );
-
-		$this->permissionManager = $permissionManager;
-		$this->repoGroup = $repoGroup;
 	}
 
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$this->useTransactionalTimeLimit();
 
@@ -202,7 +180,9 @@ class SpecialRevisionDelete extends UnlistedSpecialPage {
 		);
 
 		# We need a target page!
-		if ( $this->targetObj === null ) {
+		if ( $this->targetObj === null ||
+			( $this->typeName !== 'logging' && !$this->targetObj->canExist() )
+		) {
 			$output->addWikiMsg( 'undelete-header' );
 
 			return;
@@ -350,6 +330,11 @@ class SpecialRevisionDelete extends UnlistedSpecialPage {
 	 * @param string $archiveName
 	 */
 	protected function tryShowFile( $archiveName ) {
+		if ( $this->targetObj->getNamespace() !== NS_FILE ) {
+			$this->getOutput()->addWikiMsg( 'revdelete-no-file' );
+
+			return;
+		}
 		$repo = $this->repoGroup->getLocalRepo();
 		$oimage = $repo->newFromArchiveName( $this->targetObj, $archiveName );
 		$oimage->load();
@@ -382,7 +367,7 @@ class SpecialRevisionDelete extends UnlistedSpecialPage {
 							'token' => $user->getEditToken( $archiveName ),
 						] )
 					],
-					Xml::submitButton( $this->msg( 'revdelete-show-file-submit' )->text() )
+					Html::submitButton( $this->msg( 'revdelete-show-file-submit' )->text() )
 				)
 			);
 
@@ -435,9 +420,7 @@ class SpecialRevisionDelete extends UnlistedSpecialPage {
 		$numRevisions = 0;
 		// Live revisions...
 		$list = $this->getList();
-		for ( $list->reset(); $list->current(); $list->next() ) {
-			$item = $list->current();
-
+		foreach ( $list as $item ) {
 			if ( !$item->canView() ) {
 				if ( !$this->submitClicked ) {
 					throw new PermissionsError( 'suppressrevision' );
@@ -555,7 +538,7 @@ class SpecialRevisionDelete extends UnlistedSpecialPage {
 					[],
 					[ 'action' => 'edit' ]
 				);
-				$htmlForm->setPostHtml( Xml::tags( 'p', [ 'class' => 'mw-revdel-editreasons' ], $link ) );
+				$htmlForm->setPostHtml( Html::rawElement( 'p', [ 'class' => 'mw-revdel-editreasons' ], $link ) );
 			}
 			$out->addHTML( $htmlForm->getHTML( false ) );
 		}
@@ -704,6 +687,7 @@ class SpecialRevisionDelete extends UnlistedSpecialPage {
 		// Messages: revdelete-failure, logdelete-failure
 		$out = $this->getOutput();
 		$out->setPageTitleMsg( $this->msg( 'actionfailed' ) );
+		$out->addModuleStyles( 'mediawiki.codex.messagebox.styles' );
 		$out->addHTML(
 			Html::errorBox(
 				$out->parseAsContent(
@@ -747,13 +731,16 @@ class SpecialRevisionDelete extends UnlistedSpecialPage {
 		);
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'pagetools';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialRevisionDelete::class, 'SpecialRevisionDelete' );
+// @codeCoverageIgnoreEnd

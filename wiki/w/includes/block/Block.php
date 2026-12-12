@@ -1,21 +1,7 @@
 <?php
 
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -23,6 +9,7 @@ namespace MediaWiki\Block;
 
 use MediaWiki\CommentStore\CommentStoreComment;
 use MediaWiki\DAO\WikiAwareEntity;
+use MediaWiki\Page\PageIdentity;
 use MediaWiki\User\UserIdentity;
 
 /**
@@ -50,7 +37,6 @@ interface Block extends WikiAwareEntity {
 	public const TYPE_IP = 2;
 	public const TYPE_RANGE = 3;
 	public const TYPE_AUTO = 4;
-	public const TYPE_ID = 5;
 
 	/**
 	 * Map block types to strings, to allow convenient logging.
@@ -60,7 +46,6 @@ interface Block extends WikiAwareEntity {
 		self::TYPE_IP => 'ip',
 		self::TYPE_RANGE => 'range',
 		self::TYPE_AUTO => 'autoblock',
-		self::TYPE_ID => 'id',
 	];
 
 	/**
@@ -97,6 +82,27 @@ interface Block extends WikiAwareEntity {
 	public function getReasonComment(): CommentStoreComment;
 
 	/**
+	 * Get the target as an object.
+	 *
+	 * For autoblocks this can be either the IP address or the autoblock ID
+	 * depending on how the block was loaded. Use getRedactedTarget() to safely
+	 * get a target for display.
+	 *
+	 * @since 1.44
+	 * @return BlockTarget|null
+	 */
+	public function getTarget(): ?BlockTarget;
+
+	/**
+	 * Get the target, with the IP address hidden behind an AutoBlockTarget
+	 * if the block is an autoblock.
+	 *
+	 * @since 1.44
+	 * @return BlockTarget|null
+	 */
+	public function getRedactedTarget(): ?BlockTarget;
+
+	/**
 	 * Get the UserIdentity identifying the blocked user,
 	 * if the target is indeed a user (that is, if getType() returns TYPE_USER).
 	 *
@@ -130,8 +136,16 @@ interface Block extends WikiAwareEntity {
 	public function getExpiry(): string;
 
 	/**
+	 * Is the block indefinite (with no fixed expiry)?
+	 *
+	 * @since 1.44
+	 * @return bool
+	 */
+	public function isIndefinite(): bool;
+
+	/**
 	 * Get the type of target for this particular block.
-	 * @return int|null Block::TYPE_ constant, will never be TYPE_ID
+	 * @return int|null Block::TYPE_ constant
 	 */
 	public function getType(): ?int;
 
@@ -161,6 +175,13 @@ interface Block extends WikiAwareEntity {
 	public function isCreateAccountBlocked(): bool;
 
 	/**
+	 * Get the flag indicating whether this block blocks the target from
+	 * sending emails. (Note that the flag may be overridden depending on
+	 * global configs.)
+	 */
+	public function isEmailBlocked(): bool;
+
+	/**
 	 * Get whether the block is a hard block (affects logged-in users on a given IP/range).
 	 *
 	 * Note that temporary users are not considered logged-in here - they are always blocked
@@ -180,4 +201,14 @@ interface Block extends WikiAwareEntity {
 	 * @return Block[]
 	 */
 	public function toArray(): array;
+
+	/**
+	 * Returns whether the block prevents user talk page access. If this returns true, the user
+	 * will be unable to make any changes to their user talk page for the duration of the block.
+	 *
+	 * @param PageIdentity|null $usertalk The user's user talk page. If null,
+	 *  and if the target is a User, the target's userpage is used
+	 */
+	public function appliesToUsertalk( ?PageIdentity $usertalk = null ): bool;
+
 }

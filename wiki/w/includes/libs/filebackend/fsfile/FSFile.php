@@ -2,29 +2,15 @@
 /**
  * Non-directory file on the file system.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup FileBackend
  */
 
 namespace Wikimedia\FileBackend\FSFile;
 
-use Wikimedia\AtEase\AtEase;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Class representing a non-directory file on the file system
@@ -71,24 +57,20 @@ class FSFile {
 	 * @return int|bool
 	 */
 	public function getSize() {
-		AtEase::suppressWarnings();
-		$size = filesize( $this->path );
-		AtEase::restoreWarnings();
-
-		return $size;
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		return @filesize( $this->path );
 	}
 
 	/**
 	 * Get the file's last-modified timestamp
 	 *
-	 * @return string|bool TS_MW timestamp or false on failure
+	 * @return string|bool TS::MW timestamp or false on failure
 	 */
 	public function getTimestamp() {
-		AtEase::suppressWarnings();
-		$timestamp = filemtime( $this->path );
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$timestamp = @filemtime( $this->path );
 		if ( $timestamp !== false ) {
-			$timestamp = ConvertibleTimestamp::convert( TS_MW, $timestamp );
+			$timestamp = ConvertibleTimestamp::convert( TS::MW, $timestamp );
 		}
 
 		return $timestamp;
@@ -125,7 +107,7 @@ class FSFile {
 			# logical MIME type
 			$info['mime'] = $mime;
 
-			if ( strpos( $mime, '/' ) !== false ) {
+			if ( str_contains( $mime, '/' ) ) {
 				[ $info['major_mime'], $info['minor_mime'] ] = explode( '/', $mime, 2 );
 			} else {
 				[ $info['major_mime'], $info['minor_mime'] ] = [ $mime, 'unknown' ];
@@ -150,16 +132,15 @@ class FSFile {
 	 * @return array
 	 */
 	public static function placeholderProps() {
-		$info = [];
-		$info['fileExists'] = false;
-		$info['size'] = 0;
-		$info['file-mime'] = null;
-		$info['major_mime'] = null;
-		$info['minor_mime'] = null;
-		$info['mime'] = null;
-		$info['sha1'] = '';
-
-		return $info;
+		return [
+			'fileExists' => false,
+			'size' => 0,
+			'file-mime' => null,
+			'major_mime' => null,
+			'minor_mime' => null,
+			'mime' => null,
+			'sha1' => '',
+		];
 	}
 
 	/**
@@ -177,9 +158,8 @@ class FSFile {
 			return $this->sha1Base36;
 		}
 
-		AtEase::suppressWarnings();
-		$this->sha1Base36 = sha1_file( $this->path );
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$this->sha1Base36 = @sha1_file( $this->path );
 
 		if ( $this->sha1Base36 !== false ) {
 			$this->sha1Base36 = \Wikimedia\base_convert( $this->sha1Base36, 16, 36, 31 );
@@ -191,10 +171,13 @@ class FSFile {
 	/**
 	 * Get the final file extension from a file system path
 	 *
+	 * @deprecated since 1.47, use {@link FileBackend::extensionFromPath} instead
 	 * @param string $path
 	 * @return string
 	 */
 	public static function extensionFromPath( $path ) {
+		wfDeprecated( __METHOD__, '1.47' );
+
 		$i = strrpos( $path, '.' );
 
 		return strtolower( $i ? substr( $path, $i + 1 ) : '' );

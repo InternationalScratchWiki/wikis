@@ -2,31 +2,15 @@
 /**
  * Copyright © 2007 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use Article;
-use MediaWiki\Cache\LinkBatchFactory;
-use MediaWiki\Cache\LinkCache;
 use MediaWiki\CommentFormatter\CommentFormatter;
 use MediaWiki\Content\Content;
+use MediaWiki\Content\ContentSerializationException;
 use MediaWiki\Content\IContentHandlerFactory;
 use MediaWiki\Content\Renderer\ContentRenderer;
 use MediaWiki\Content\Transform\ContentTransformer;
@@ -34,36 +18,41 @@ use MediaWiki\Context\DerivativeContext;
 use MediaWiki\EditPage\EditPage;
 use MediaWiki\Json\FormatJson;
 use MediaWiki\Json\JsonCodec;
+use MediaWiki\Language\LanguageNameUtils;
 use MediaWiki\Language\RawMessage;
-use MediaWiki\Languages\LanguageNameUtils;
 use MediaWiki\Message\Message;
 use MediaWiki\Output\OutputPage;
+use MediaWiki\Page\Article;
+use MediaWiki\Page\LinkBatchFactory;
+use MediaWiki\Page\LinkCache;
 use MediaWiki\Page\PageReference;
+use MediaWiki\Page\WikiPage;
 use MediaWiki\Page\WikiPageFactory;
 use MediaWiki\Parser\Parser;
 use MediaWiki\Parser\ParserFactory;
 use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Parser\ParserOutput;
 use MediaWiki\Parser\ParserOutputFlags;
+use MediaWiki\Parser\ParserOutputLinkTypes;
 use MediaWiki\PoolCounter\PoolCounterWorkViaCallback;
 use MediaWiki\Request\FauxRequest;
 use MediaWiki\Revision\RevisionLookup;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\SlotRecord;
+use MediaWiki\Skin\Skin;
+use MediaWiki\Skin\SkinFactory;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleFormatter;
 use MediaWiki\Title\TitleValue;
 use MediaWiki\User\TempUser\TempUserCreator;
 use MediaWiki\User\UserFactory;
+use MediaWiki\User\UserIdentity;
 use MediaWiki\Utils\UrlUtils;
 use MediaWiki\WikiMap\WikiMap;
-use MWContentSerializationException;
-use Skin;
-use SkinFactory;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\EnumDef;
+use Wikimedia\Parsoid\Core\LinkTarget as ParsoidLinkTarget;
 use Wikimedia\Parsoid\Core\TOCData;
-use WikiPage;
 
 /**
  * @ingroup API
@@ -82,60 +71,27 @@ class ApiParse extends ApiBase {
 	private bool $contentIsDeleted = false;
 	private bool $contentIsSuppressed = false;
 
-	private RevisionLookup $revisionLookup;
-	private SkinFactory $skinFactory;
-	private LanguageNameUtils $languageNameUtils;
-	private LinkBatchFactory $linkBatchFactory;
-	private LinkCache $linkCache;
-	private IContentHandlerFactory $contentHandlerFactory;
-	private ParserFactory $parserFactory;
-	private WikiPageFactory $wikiPageFactory;
-	private ContentTransformer $contentTransformer;
-	private CommentFormatter $commentFormatter;
-	private ContentRenderer $contentRenderer;
-	private TempUserCreator $tempUserCreator;
-	private UserFactory $userFactory;
-	private UrlUtils $urlUtils;
-	private TitleFormatter $titleFormatter;
-	private JsonCodec $jsonCodec;
-
 	public function __construct(
 		ApiMain $main,
 		string $action,
-		RevisionLookup $revisionLookup,
-		SkinFactory $skinFactory,
-		LanguageNameUtils $languageNameUtils,
-		LinkBatchFactory $linkBatchFactory,
-		LinkCache $linkCache,
-		IContentHandlerFactory $contentHandlerFactory,
-		ParserFactory $parserFactory,
-		WikiPageFactory $wikiPageFactory,
-		ContentRenderer $contentRenderer,
-		ContentTransformer $contentTransformer,
-		CommentFormatter $commentFormatter,
-		TempUserCreator $tempUserCreator,
-		UserFactory $userFactory,
-		UrlUtils $urlUtils,
-		TitleFormatter $titleFormatter,
-		JsonCodec $jsonCodec
+		private readonly RevisionLookup $revisionLookup,
+		private readonly SkinFactory $skinFactory,
+		private readonly LanguageNameUtils $languageNameUtils,
+		private readonly LinkBatchFactory $linkBatchFactory,
+		private readonly LinkCache $linkCache,
+		private readonly IContentHandlerFactory $contentHandlerFactory,
+		private readonly ParserFactory $parserFactory,
+		private readonly WikiPageFactory $wikiPageFactory,
+		private readonly ContentRenderer $contentRenderer,
+		private readonly ContentTransformer $contentTransformer,
+		private readonly CommentFormatter $commentFormatter,
+		private readonly TempUserCreator $tempUserCreator,
+		private readonly UserFactory $userFactory,
+		private readonly UrlUtils $urlUtils,
+		private readonly TitleFormatter $titleFormatter,
+		private readonly JsonCodec $jsonCodec,
 	) {
 		parent::__construct( $main, $action );
-		$this->revisionLookup = $revisionLookup;
-		$this->skinFactory = $skinFactory;
-		$this->languageNameUtils = $languageNameUtils;
-		$this->linkBatchFactory = $linkBatchFactory;
-		$this->linkCache = $linkCache;
-		$this->contentHandlerFactory = $contentHandlerFactory;
-		$this->parserFactory = $parserFactory;
-		$this->wikiPageFactory = $wikiPageFactory;
-		$this->contentRenderer = $contentRenderer;
-		$this->contentTransformer = $contentTransformer;
-		$this->commentFormatter = $commentFormatter;
-		$this->tempUserCreator = $tempUserCreator;
-		$this->userFactory = $userFactory;
-		$this->urlUtils = $urlUtils;
-		$this->titleFormatter = $titleFormatter;
-		$this->jsonCodec = $jsonCodec;
 	}
 
 	private function getPoolKey(): string {
@@ -153,7 +109,7 @@ class ApiParse extends ApiBase {
 		PageReference $page,
 		?RevisionRecord $revision,
 		ParserOptions $popts
-	) {
+	): ParserOutput {
 		$worker = new PoolCounterWorkViaCallback( 'ApiParser', $this->getPoolKey(),
 			[
 				'doWork' => function () use ( $content, $page, $revision, $popts ) {
@@ -161,7 +117,7 @@ class ApiParse extends ApiBase {
 						$content, $page, $revision, $popts
 					);
 				},
-				'error' => function () {
+				'error' => function (): never {
 					$this->dieWithError( 'apierror-concurrency-limit' );
 				},
 			]
@@ -169,7 +125,7 @@ class ApiParse extends ApiBase {
 		return $worker->execute();
 	}
 
-	private function getUserForPreview() {
+	private function getUserForPreview(): UserIdentity {
 		$user = $this->getUser();
 		if ( $this->tempUserCreator->shouldAutoCreate( $user, 'edit' ) ) {
 			return $this->userFactory->newUnsavedTempUser(
@@ -179,9 +135,10 @@ class ApiParse extends ApiBase {
 		return $user;
 	}
 
+	/** @return ParserOutput|false */
 	private function getPageParserOutput(
 		WikiPage $page,
-		$revId,
+		?int $revId,
 		ParserOptions $popts,
 		bool $suppressCache
 	) {
@@ -190,7 +147,7 @@ class ApiParse extends ApiBase {
 				'doWork' => static function () use ( $page, $revId, $popts, $suppressCache ) {
 					return $page->getParserOutput( $popts, $revId, $suppressCache );
 				},
-				'error' => function () {
+				'error' => function (): never {
 					$this->dieWithError( 'apierror-concurrency-limit' );
 				},
 			]
@@ -340,7 +297,7 @@ class ApiParse extends ApiBase {
 					$this->dieWithError( [ 'apierror-nosuchrevid', $revid ] );
 				}
 				$pTitleObj = $titleObj;
-				$titleObj = Title::newFromLinkTarget( $rev->getPageAsLinkTarget() );
+				$titleObj = Title::newFromPageIdentity( $rev->getPage() );
 				if ( $titleProvided ) {
 					if ( !$titleObj->equals( $pTitleObj ) ) {
 						$this->addWarning( [ 'apierror-revwrongpage', $rev->getId(),
@@ -394,7 +351,7 @@ class ApiParse extends ApiBase {
 
 			try {
 				$this->content = $contentHandler->unserializeContent( $text, $format );
-			} catch ( MWContentSerializationException $ex ) {
+			} catch ( ContentSerializationException $ex ) {
 				$this->dieWithException( $ex, [
 					'wrap' => ApiMessage::create( 'apierror-contentserializationexception', 'parseerror' )
 				] );
@@ -477,7 +434,6 @@ class ApiParse extends ApiBase {
 			// - Hook: LanguageLinks
 			// - Hook: SkinSubPageSubtitle
 			// - Hook: OutputPageParserOutput
-			// - Hook: OutputPageMakeCategoryLinks
 			// - Hook: OutputPageRenderCategoryLink
 			// - Hook: OutputPageBeforeHTML
 			// HACK Adding the 'mobileformat' parameter *also* enables the skin, for compatibility with legacy
@@ -511,7 +467,9 @@ class ApiParse extends ApiBase {
 			// Required for subtitle to appear
 			$outputPage->setArticleFlag( true );
 
-			$outputPage->addParserOutputMetadata( $p_result );
+			// Some hooks are conditional on categories
+			$outputPage->addCategoryLinks( $p_result->getCategoryMap() );
+
 			if ( $this->content ) {
 				$outputPage->addContentOverride( $titleObj, $this->content );
 			}
@@ -521,8 +479,6 @@ class ApiParse extends ApiBase {
 				// Based on OutputPage::output()
 				$outputPage->loadSkinModules( $skin );
 			}
-
-			$this->getHookRunner()->onApiParseMakeOutputPage( $this, $outputPage );
 		}
 
 		if ( $oldid !== null ) {
@@ -533,7 +489,8 @@ class ApiParse extends ApiBase {
 			$result_array['redirects'] = $redirValues;
 		}
 
-		if ( isset( $prop['text'] ) ) {
+		// Parsoid displaytitle is set during the postprocessing pipeline
+		if ( isset( $prop['text'] ) || isset( $prop['displaytitle'] ) ) {
 			$skin = $context ? $context->getSkin() : null;
 			$skinOptions = $skin ? $skin->getOptions() : [
 				'toc' => true,
@@ -542,23 +499,36 @@ class ApiParse extends ApiBase {
 			// TODO T371022 it should be reasonably straightforward to move this to a clone, but it requires
 			// careful checking of the clone and of what happens on the boundary of OutputPage. Leaving this as
 			// "getText-equivalent" for now; will fix in a later, independent patch.
-			$oldText = $p_result->getRawText();
-			$result_array['text'] = $p_result->runOutputPipeline( $popts, [
+			$oldText = $p_result->getContentHolderText();
+			$newText = $p_result->runOutputPipeline( $popts, [
+				// This will have side effects on $p_result (T371022)
 				'allowClone' => false,
 				'allowTOC' => !$params['disabletoc'],
 				'injectTOC' => $skinOptions['toc'],
-				'enableSectionEditLinks' => !$params['disableeditsection'],
 				'wrapperDivClass' => $params['wrapoutputclass'],
 				'deduplicateStyles' => !$params['disablestylededuplication'],
 				'userLang' => $context ? $context->getLanguage() : null,
 				'skin' => $skin,
 				'includeDebugInfo' => !$params['disablepp'] && !$params['disablelimitreport']
 			] )->getContentHolderText();
-			$p_result->setRawText( $oldText );
-			$result_array[ApiResult::META_BC_SUBELEMENTS][] = 'text';
-			if ( $context ) {
-				$this->getHookRunner()->onOutputPageBeforeHTML( $context->getOutput(), $result_array['text'] );
+			$p_result->setContentHolderText( $oldText );
+			if ( isset( $prop['text'] ) ) {
+				$result_array['text'] = $newText;
+				$result_array[ApiResult::META_BC_SUBELEMENTS][] = 'text';
 			}
+		}
+
+		if ( $outputPage ) {
+			// This needs to happen after running the OutputTransform pipeline so that the metadata inserted by
+			// the pipeline is also added to the OutputPage
+			$outputPage->addParserOutputMetadata( $p_result );
+
+			// Run this after OutputPageParserOutput, in the same order as OutputPage::addParserOutput()
+			if ( isset( $result_array['text'] ) ) {
+				$this->getHookRunner()->onOutputPageBeforeHTML( $outputPage, $result_array['text'] );
+			}
+
+			$this->getHookRunner()->onApiParseMakeOutputPage( $this, $outputPage );
 		}
 
 		if ( $params['summary'] !== null ||
@@ -569,15 +539,29 @@ class ApiParse extends ApiBase {
 		}
 
 		if ( isset( $prop['langlinks'] ) ) {
-			if ( $skin ) {
+			if ( $outputPage ) {
 				$langlinks = $outputPage->getLanguageLinks();
 			} else {
-				$langlinks = $p_result->getLanguageLinks();
+				$langlinks = array_map(
+					static fn ( $item ) => $item['link'],
+					$p_result->getLinkList( ParserOutputLinkTypes::LANGUAGE )
+				);
 				// The deprecated 'effectivelanglinks' option pre-dates OutputPage
 				// support via 'useskin'. If not already applied, then run just this
 				// one hook of OutputPage::addParserOutputMetadata here.
 				if ( $params['effectivelanglinks'] ) {
+					# for compatibility with old hook, convert to string[]
+					$compat = [];
+					foreach ( $langlinks as $link ) {
+						$s = $link->getInterwiki() . ':' . $link->getText();
+						if ( $link->hasFragment() ) {
+							$s .= '#' . $link->getFragment();
+						}
+						$compat[] = $s;
+					}
+					$langlinks = $compat;
 					$linkFlags = [];
+					sort( $langlinks );
 					$this->getHookRunner()->onLanguageLinks( $titleObj, $langlinks, $linkFlags );
 				}
 			}
@@ -592,17 +576,18 @@ class ApiParse extends ApiBase {
 			$result_array[ApiResult::META_BC_SUBELEMENTS][] = 'categorieshtml';
 		}
 		if ( isset( $prop['links'] ) ) {
-			$result_array['links'] = $this->formatLinks( $p_result->getLinks() );
+
+			$result_array['links'] = $this->formatLinks( $p_result->getLinkList( ParserOutputLinkTypes::LOCAL ) );
 		}
 		if ( isset( $prop['templates'] ) ) {
-			$result_array['templates'] = $this->formatLinks( $p_result->getTemplates() );
+			$result_array['templates'] = $this->formatLinks(
+				$p_result->getLinkList( ParserOutputLinkTypes::TEMPLATE )
+			);
 		}
 		if ( isset( $prop['images'] ) ) {
-			// Cast image links to string since PHP coerces numeric string array keys to numbers
-			// (T346265).
 			$result_array['images'] = array_map(
-				fn ( $link ) => (string)$link,
-				array_keys( $p_result->getImages() )
+				static fn ( $item ) => $item['link']->getDBkey(),
+				$p_result->getLinkList( ParserOutputLinkTypes::MEDIA )
 			);
 		}
 		if ( isset( $prop['externallinks'] ) ) {
@@ -616,18 +601,38 @@ class ApiParse extends ApiBase {
 				$p_result->getTOCData(), TOCData::class
 			);
 		}
+		if ( isset( $prop['parseroutput'] ) ) {
+			$result_array['parseroutput'] = $this->jsonCodec->toJsonArray(
+				$p_result, ParserOutput::class
+			);
+		}
 		if ( isset( $prop['sections'] ) || isset( $prop['tocdata'] ) ) {
 			$result_array['showtoc'] = $p_result->getOutputFlag( ParserOutputFlags::SHOW_TOC );
 		}
-		if ( isset( $prop['parsewarnings'] ) ) {
-			$result_array['parsewarnings'] = $p_result->getWarnings();
-		}
-		if ( isset( $prop['parsewarningshtml'] ) ) {
-			$warnings = $p_result->getWarnings();
-			$warningsHtml = array_map( static function ( $warning ) {
-				return ( new RawMessage( '$1', [ $warning ] ) )->parse();
-			}, $warnings );
-			$result_array['parsewarningshtml'] = $warningsHtml;
+		if ( isset( $prop['parsewarnings'] ) || isset( $prop['parsewarningshtml'] ) ) {
+			$warningMsgs = array_map(
+				static fn ( $mv ) => Message::newFromSpecifier( $mv )
+					->page( $titleObj )
+					// Note that we use ContentLanguage here
+					->inContentLanguage(),
+				$p_result->getWarningMsgs()
+			);
+			if ( $warningMsgs === [] ) {
+				// Backward compatibility with cached ParserOutput from
+				// MW <= 1.45 which didn't store the MessageValues (T343048)
+				$warningMsgs = array_map(
+					static fn ( $warning ) => new RawMessage( '$1', [ $warning ] ),
+					$p_result->getWarnings()
+				);
+			}
+			if ( isset( $prop['parsewarnings'] ) ) {
+				$warnings = array_map( static fn ( $msg ) => $msg->text(), $warningMsgs );
+				$result_array['parsewarnings'] = $warnings;
+			}
+			if ( isset( $prop['parsewarningshtml'] ) ) {
+				$warningsHtml = array_map( static fn ( $msg ) => $msg->parse(), $warningMsgs );
+				$result_array['parsewarningshtml'] = $warningsHtml;
+			}
 		}
 
 		if ( isset( $prop['displaytitle'] ) ) {
@@ -642,7 +647,7 @@ class ApiParse extends ApiBase {
 		}
 
 		if ( isset( $prop['headitems'] ) ) {
-			if ( $skin ) {
+			if ( $outputPage ) {
 				$result_array['headitems'] = $this->formatHeadItems( $outputPage->getHeadItemsArray() );
 			} else {
 				$result_array['headitems'] = $this->formatHeadItems( $p_result->getHeadItems() );
@@ -655,7 +660,7 @@ class ApiParse extends ApiBase {
 		}
 
 		if ( isset( $prop['modules'] ) ) {
-			if ( $skin ) {
+			if ( $outputPage ) {
 				$result_array['modules'] = $outputPage->getModules();
 				// Deprecated since 1.32 (T188689)
 				$result_array['modulescripts'] = [];
@@ -670,12 +675,13 @@ class ApiParse extends ApiBase {
 
 		if ( isset( $prop['jsconfigvars'] ) ) {
 			$showStrategyKeys = (bool)( $params['showstrategykeys'] );
-			$jsconfigvars = $skin ? $outputPage->getJsConfigVars() : $p_result->getJsConfigVars( $showStrategyKeys );
+			$jsconfigvars = $outputPage ? $outputPage->getJsConfigVars() :
+				$p_result->getJsConfigVars( $showStrategyKeys );
 			$result_array['jsconfigvars'] = ApiResult::addMetadataToResultVars( $jsconfigvars );
 		}
 
 		if ( isset( $prop['encodedjsconfigvars'] ) ) {
-			$jsconfigvars = $skin ? $outputPage->getJsConfigVars() : $p_result->getJsConfigVars();
+			$jsconfigvars = $outputPage ? $outputPage->getJsConfigVars() : $p_result->getJsConfigVars();
 			$result_array['encodedjsconfigvars'] = FormatJson::encode(
 				$jsconfigvars,
 				false,
@@ -699,7 +705,11 @@ class ApiParse extends ApiBase {
 		}
 
 		if ( isset( $prop['iwlinks'] ) ) {
-			$result_array['iwlinks'] = $this->formatIWLinks( $p_result->getInterwikiLinks() );
+			$links = array_map(
+				static fn ( $item ) => $item['link'],
+				$p_result->getLinkList( ParserOutputLinkTypes::INTERWIKI )
+			);
+			$result_array['iwlinks'] = $this->formatIWLinks( $links );
 		}
 
 		if ( isset( $prop['wikitext'] ) ) {
@@ -772,8 +782,6 @@ class ApiParse extends ApiBase {
 	 * @return array [ ParserOptions, ScopedCallback, bool $suppressCache ]
 	 */
 	private function makeParserOptions( WikiPage $pageObj, array $params ) {
-		$popts = $pageObj->makeParserOptions( $this->getContext() );
-		$popts->setRenderReason( 'api-parse' );
 		if ( $params['usearticle'] ) {
 			# T349037: The ArticleParserOptions hook should be broadened to take
 			# a WikiPage (aka $pageObj) instead of an Article.  But for now
@@ -781,8 +789,12 @@ class ApiParse extends ApiBase {
 			$article = Article::newFromWikiPage( $pageObj, $this->getContext() );
 			# Allow extensions to vary parser options used for article rendering,
 			# in the same way Article does
-			$this->getHookRunner()->onArticleParserOptions( $article, $popts );
+			$popts = $article->getParserOptions();
+		} else {
+			$popts = $pageObj->makeParserOptions( $this->getContext() );
 		}
+		// Overwrite render reason
+		$popts->setRenderReason( 'api-parse' );
 		return $this->tweakParserOptions( $popts, $pageObj->getTitle(), $params );
 	}
 
@@ -802,8 +814,14 @@ class ApiParse extends ApiBase {
 		if ( $params['wrapoutputclass'] !== '' ) {
 			$popts->setWrapOutputClass( $params['wrapoutputclass'] );
 		}
-		if ( $params['parsoid'] ) {
-			$popts->setUseParsoid();
+		if ( $params['parsoid'] || $params['parser'] === 'parsoid' ) {
+			$popts->setUseParsoid( true );
+		}
+		if ( $params['parser'] === 'legacy' ) {
+			$popts->setUseParsoid( false );
+		}
+		if ( $params['disableeditsection'] ) {
+			$popts->setSuppressSectionEditLinks();
 		}
 
 		$reset = null;
@@ -898,7 +916,6 @@ class ApiParse extends ApiBase {
 			$this->dieWithError( [ 'apierror-sectionsnotsupported-what', $what ], 'nosuchsection' );
 		}
 
-		// @phan-suppress-next-line PhanTypeMismatchReturnNullable T240141
 		return $section;
 	}
 
@@ -919,21 +936,34 @@ class ApiParse extends ApiBase {
 			}
 			if ( $summary !== '' ) {
 				$summary = $this->msg( 'newsectionsummary' )
-					->rawParams( $this->parserFactory->getMainInstance()->stripSectionName( $summary ) )
+					->plaintextParams( $this->parserFactory->getMainInstance()->stripSectionName( $summary ) )
 					->inContentLanguage()->text();
 			}
 		}
 		return $this->commentFormatter->format( $summary, $title, $this->section === 'new' );
 	}
 
-	private function formatLangLinks( $links ) {
+	/**
+	 * @param string[]|ParsoidLinkTarget[] $links
+	 * @return array
+	 */
+	private function formatLangLinks( $links ): array {
 		$result = [];
 		foreach ( $links as $link ) {
 			$entry = [];
-			[ $lang, $titleWithFrag ] = explode( ':', $link, 2 );
-			[ $title, $frag ] = array_pad( explode( '#', $titleWithFrag, 2 ), 2, '' );
-			$title = TitleValue::tryNew( NS_MAIN, $title, $frag, $lang );
-			$title = $title ? Title::newFromLinkTarget( $title ) : null;
+			if ( is_string( $link ) ) {
+				[ $lang, $titleWithFrag ] = explode( ':', $link, 2 );
+				[ $title, $frag ] = array_pad( explode( '#', $titleWithFrag, 2 ), 2, '' );
+				$title = TitleValue::tryNew( NS_MAIN, $title, $frag, $lang );
+			} else {
+				$title = $link;
+				$lang = $link->getInterwiki();
+				$titleWithFrag = $link->getText();
+				if ( $link->hasFragment() ) {
+					$titleWithFrag .= '#' . $link->getFragment();
+				}
+			}
+			$title = Title::castFromLinkTarget( $title );
 
 			$entry['lang'] = $lang;
 			if ( $title ) {
@@ -955,7 +985,7 @@ class ApiParse extends ApiBase {
 		return $result;
 	}
 
-	private function formatCategoryLinks( $links ) {
+	private function formatCategoryLinks( array $links ): array {
 		$result = [];
 
 		if ( !$links ) {
@@ -1002,42 +1032,41 @@ class ApiParse extends ApiBase {
 		return $result;
 	}
 
-	private function formatLinks( $links ) {
+	/**
+	 * @param list<array{link:ParsoidLinkTarget,pageid?:int}> $links
+	 * @return array
+	 */
+	private function formatLinks( array $links ): array {
 		$result = [];
-		foreach ( $links as $ns => $nslinks ) {
-			foreach ( $nslinks as $title => $id ) {
-				$entry = [];
-				$entry['ns'] = $ns;
-				ApiResult::setContentValue( $entry, 'title', Title::makeTitle( $ns, $title )->getFullText() );
-				$entry['exists'] = $id != 0;
-				$result[] = $entry;
-			}
+		foreach ( $links as [ 'link' => $link, 'pageid' => $id ] ) {
+			$entry = [];
+			$entry['ns'] = $link->getNamespace();
+			ApiResult::setContentValue( $entry, 'title', Title::newFromLinkTarget( $link )->getFullText() );
+			$entry['exists'] = $id != 0;
+			$result[] = $entry;
 		}
 
 		return $result;
 	}
 
-	private function formatIWLinks( $iw ) {
+	private function formatIWLinks( array $iw ): array {
 		$result = [];
-		foreach ( $iw as $prefix => $titles ) {
-			foreach ( $titles as $title => $_ ) {
-				$entry = [];
-				$entry['prefix'] = $prefix;
-
-				$title = Title::newFromText( "{$prefix}:{$title}" );
-				if ( $title ) {
-					$entry['url'] = (string)$this->urlUtils->expand( $title->getFullURL(), PROTO_CURRENT );
-				}
+		foreach ( $iw as $linkTarget ) {
+			$entry = [];
+			$entry['prefix'] = $linkTarget->getInterwiki();
+			$title = Title::newFromLinkTarget( $linkTarget );
+			if ( $title ) {
+				$entry['url'] = (string)$this->urlUtils->expand( $title->getFullURL(), PROTO_CURRENT );
 
 				ApiResult::setContentValue( $entry, 'title', $title->getFullText() );
-				$result[] = $entry;
 			}
+			$result[] = $entry;
 		}
 
 		return $result;
 	}
 
-	private function formatHeadItems( $headItems ) {
+	private function formatHeadItems( array $headItems ): array {
 		$result = [];
 		foreach ( $headItems as $tag => $content ) {
 			$entry = [];
@@ -1049,7 +1078,7 @@ class ApiParse extends ApiBase {
 		return $result;
 	}
 
-	private function formatLimitReportData( $limitReportData ) {
+	private function formatLimitReportData( array $limitReportData ): array {
 		$result = [];
 
 		foreach ( $limitReportData as $name => $value ) {
@@ -1066,7 +1095,7 @@ class ApiParse extends ApiBase {
 		return $result;
 	}
 
-	private function setIndexedTagNames( &$array, $mapping ) {
+	private function setIndexedTagNames( array &$array, array $mapping ) {
 		foreach ( $mapping as $key => $name ) {
 			if ( isset( $array[$key] ) ) {
 				ApiResult::setIndexedTagName( $array[$key], $name );
@@ -1074,6 +1103,7 @@ class ApiParse extends ApiBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'title' => null,
@@ -1121,6 +1151,7 @@ class ApiParse extends ApiBase {
 					'properties',
 					'limitreportdata',
 					'limitreporthtml',
+					'parseroutput',
 					'parsetree',
 					'parsewarnings',
 					'parsewarningshtml',
@@ -1131,11 +1162,29 @@ class ApiParse extends ApiBase {
 				],
 				EnumDef::PARAM_DEPRECATED_VALUES => [
 					'headitems' => 'apiwarn-deprecation-parse-headitems',
+					// deprecated since 1.46: T319141
+					'sections' => [ 'apiwarn-deprecation-withreplacement', 'prop=sections', 'prop=tocdata' ],
+				],
+				EnumDef::PARAM_INTERNAL_VALUES => [
+					'parseroutput' => true, // since 1.47: T428786
 				],
 			],
 			'wrapoutputclass' => 'mw-parser-output',
 			'usearticle' => false, // since 1.43
-			'parsoid' => false, // since 1.41
+			'parsoid' => [ // since 1.41
+				ParamValidator::PARAM_TYPE => 'boolean',
+				ParamValidator::PARAM_DEFAULT => false,
+				ParamValidator::PARAM_DEPRECATED => true,
+			],
+			'parser' => [ // since 1.45
+				ParamValidator::PARAM_TYPE => [
+					'parsoid',
+					'default',
+					'legacy'
+				],
+				ParamValidator::PARAM_DEFAULT => 'default',
+				ApiBase::PARAM_HELP_MSG_PER_VALUE => [],
+			],
 			'pst' => false,
 			'onlypst' => false,
 			'effectivelanglinks' => [
@@ -1178,6 +1227,7 @@ class ApiParse extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=parse&page=Project:Sandbox'
@@ -1191,6 +1241,7 @@ class ApiParse extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Parsing_wikitext';
 	}

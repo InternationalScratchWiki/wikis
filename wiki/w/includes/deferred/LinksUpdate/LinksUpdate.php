@@ -2,33 +2,22 @@
 /**
  * Updater for link tracking tables after a page edit.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Deferred\LinksUpdate;
 
 use InvalidArgumentException;
-use Job;
 use MediaWiki\Cache\BacklinkCache;
+use MediaWiki\DB\WriteDuplicator;
 use MediaWiki\Deferred\AutoCommitUpdate;
 use MediaWiki\Deferred\DataUpdate;
 use MediaWiki\Deferred\DeferredUpdates;
+use MediaWiki\Deferred\TransactionRoundAwareUpdate;
 use MediaWiki\HookContainer\ProtectedHookAccessorTrait;
+use MediaWiki\JobQueue\Job;
+use MediaWiki\JobQueue\Jobs\RefreshLinksJob;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
@@ -39,7 +28,6 @@ use MediaWiki\Parser\ParserOutput;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserIdentity;
-use RefreshLinksJob;
 use RuntimeException;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDatabase;
@@ -49,11 +37,11 @@ use Wikimedia\ScopedCallback;
 /**
  * Class the manages updates of *_link tables as well as similar extension-managed tables
  *
- * @note: LinksUpdate is managed by DeferredUpdates::execute(). Do not run this in a transaction.
+ * @note LinksUpdate is managed by DeferredUpdates::execute(). Do not run this in a transaction.
  *
  * See docs/deferred.txt
  */
-class LinksUpdate extends DataUpdate {
+class LinksUpdate extends DataUpdate implements TransactionRoundAwareUpdate {
 	use ProtectedHookAccessorTrait;
 
 	/** @var int Page ID of the article linked from */
@@ -85,7 +73,8 @@ class LinksUpdate extends DataUpdate {
 	/** @var LinksTableGroup */
 	private $tableFactory;
 
-	private IConnectionProvider $connectionProvider;
+	private IConnectionProvider $dbProvider;
+	private WriteDuplicator $linkWriteDuplicator;
 
 	/**
 	 * @param PageIdentity $page The page we're updating
@@ -120,9 +109,11 @@ class LinksUpdate extends DataUpdate {
 		);
 		// TODO: this does not have to be called in LinksDeletionUpdate
 		$this->tableFactory->setParserOutput( $parserOutput );
-		$this->connectionProvider = $services->getDBLoadBalancerFactory();
+		$this->dbProvider = $services->getDBLoadBalancerFactory();
+		$this->linkWriteDuplicator = $services->getLinkWriteDuplicator();
 	}
 
+	/** @inheritDoc */
 	public function setTransactionTicket( $ticket ) {
 		parent::setTransactionTicket( $ticket );
 		$this->tableFactory->setTransactionTicket( $ticket );
@@ -131,8 +122,6 @@ class LinksUpdate extends DataUpdate {
 	/**
 	 * Notify LinksUpdate that a move has just been completed and set the
 	 * original title
-	 *
-	 * @param PageReference $oldPage
 	 */
 	public function setMoveDetails( PageReference $oldPage ) {
 		$this->tableFactory->setMoveDetails( $oldPage );
@@ -176,7 +165,7 @@ class LinksUpdate extends DataUpdate {
 		if ( $this->ticket ) {
 			// Make sure all links update threads see the changes of each other.
 			// This handles the case when updates have to batched into several COMMITs.
-			$scopedLock = self::acquirePageLock( $this->getDB(), $this->mId );
+			$scopedLock = self::acquirePageLock( $this->mId );
 			if ( !$scopedLock ) {
 				throw new RuntimeException( "Could not acquire lock for page ID '{$this->mId}'." );
 			}
@@ -200,16 +189,16 @@ class LinksUpdate extends DataUpdate {
 	/**
 	 * Acquire a session-level lock for performing link table updates for a page on a DB
 	 *
-	 * @param IDatabase $dbw
 	 * @param int $pageId
 	 * @param string $why One of (job, atomicity)
-	 * @return ScopedCallback|null
-	 * @since 1.27
+	 * @internal
 	 */
-	public static function acquirePageLock( IDatabase $dbw, $pageId, $why = 'atomicity' ) {
-		$key = "{$dbw->getDomainID()}:LinksUpdate:$why:pageid:$pageId"; // per-wiki
-		$scopedLock = $dbw->getScopedLockAndFlush( $key, __METHOD__, 15 );
-		if ( !$scopedLock ) {
+	#[\NoDiscard]
+	public static function acquirePageLock( $pageId, $why = 'atomicity' ): ?ScopedCallback {
+		$key = "LinksUpdate:$why:pageid:$pageId";
+		$lockManager = MediaWikiServices::getInstance()->getLockManager();
+		$unlocker = $lockManager->scopedLock( $key, 1 );
+		if ( !$unlocker ) {
 			$logger = LoggerFactory::getInstance( 'SecondaryDataUpdate' );
 			$logger->info( "Could not acquire lock '{key}' for page ID '{page_id}'.", [
 				'key' => $key,
@@ -217,8 +206,7 @@ class LinksUpdate extends DataUpdate {
 			] );
 			return null;
 		}
-
-		return $scopedLock;
+		return $unlocker;
 	}
 
 	protected function doIncrementalUpdate() {
@@ -352,14 +340,6 @@ class LinksUpdate extends DataUpdate {
 	}
 
 	/**
-	 * Return the list of images used as generated by the parser
-	 * @return array
-	 */
-	public function getImages() {
-		return $this->getParserOutput()->getImages();
-	}
-
-	/**
 	 * Set the RevisionRecord corresponding to this LinksUpdate
 	 *
 	 * @since 1.35
@@ -398,52 +378,19 @@ class LinksUpdate extends DataUpdate {
 		return $this->user;
 	}
 
-	/**
-	 * @return PageLinksTable
-	 */
 	protected function getPageLinksTable(): PageLinksTable {
 		// @phan-suppress-next-line PhanTypeMismatchReturnSuperType
 		return $this->tableFactory->get( 'pagelinks' );
 	}
 
-	/**
-	 * @return ExternalLinksTable
-	 */
 	protected function getExternalLinksTable(): ExternalLinksTable {
 		// @phan-suppress-next-line PhanTypeMismatchReturnSuperType
 		return $this->tableFactory->get( 'externallinks' );
 	}
 
-	/**
-	 * @return PagePropsTable
-	 */
 	protected function getPagePropsTable(): PagePropsTable {
 		// @phan-suppress-next-line PhanTypeMismatchReturnSuperType
 		return $this->tableFactory->get( 'page_props' );
-	}
-
-	/**
-	 * Fetch page links added by this LinksUpdate.  Only available after the update is complete.
-	 *
-	 * @since 1.22
-	 * @deprecated since 1.38 use getPageReferenceIterator() or getPageReferenceArray(), hard-deprecated since 1.43
-	 * @return Title[] Array of Titles
-	 */
-	public function getAddedLinks() {
-		wfDeprecated( __METHOD__, '1.43' );
-		return $this->getPageLinksTable()->getTitleArray( LinksTable::INSERTED );
-	}
-
-	/**
-	 * Fetch page links removed by this LinksUpdate.  Only available after the update is complete.
-	 *
-	 * @since 1.22
-	 * @deprecated since 1.38 use getPageReferenceIterator() or getPageReferenceArray(), hard-deprecated since 1.43
-	 * @return Title[] Array of Titles
-	 */
-	public function getRemovedLinks() {
-		wfDeprecated( __METHOD__, '1.43' );
-		return $this->getPageLinksTable()->getTitleArray( LinksTable::DELETED );
 	}
 
 	/**
@@ -470,7 +417,7 @@ class LinksUpdate extends DataUpdate {
 	 * Fetch page properties added by this LinksUpdate.
 	 * Only available after the update is complete.
 	 * @since 1.28
-	 * @return null|array
+	 * @return array<string,string>
 	 */
 	public function getAddedProperties() {
 		return $this->getPagePropsTable()->getAssocArray( LinksTable::INSERTED );
@@ -480,7 +427,7 @@ class LinksUpdate extends DataUpdate {
 	 * Fetch page properties removed by this LinksUpdate.
 	 * Only available after the update is complete.
 	 * @since 1.28
-	 * @return null|array
+	 * @return array<string,string>
 	 */
 	public function getRemovedProperties() {
 		return $this->getPagePropsTable()->getAssocArray( LinksTable::DELETED );
@@ -493,11 +440,11 @@ class LinksUpdate extends DataUpdate {
 	 * @since 1.38
 	 * @param string $tableName The name of any table that links to local titles
 	 * @param int $setType One of:
-	 *    - LinksTable::INSERTED: The inserted links
-	 *    - LinksTable::DELETED: The deleted links
-	 *    - LinksTable::CHANGED: Both the inserted and deleted links
-	 *    - LinksTable::OLD: The old set of links, loaded before the update
-	 *    - LinksTable::NEW: The new set of links from the ParserOutput
+	 *   - LinksTable::INSERTED: The inserted links
+	 *   - LinksTable::DELETED: The deleted links
+	 *   - LinksTable::CHANGED: Both the inserted and deleted links
+	 *   - LinksTable::OLD: The old set of links, loaded before the update
+	 *   - LinksTable::NEW: The new set of links from the ParserOutput
 	 * @return iterable<PageReferenceValue>
 	 * @phan-return \Traversable
 	 */
@@ -531,11 +478,14 @@ class LinksUpdate extends DataUpdate {
 		if ( $this->mId ) {
 			// The link updates made here only reflect the freshness of the parser output
 			$timestamp = $this->mParserOutput->getCacheTime();
-			$this->getDB()->newUpdateQueryBuilder()
+			$update = $this->getDB()->newUpdateQueryBuilder()
 				->update( 'page' )
 				->set( [ 'page_links_updated' => $this->getDB()->timestamp( $timestamp ) ] )
 				->where( [ 'page_id' => $this->mId ] )
-				->caller( __METHOD__ )->execute();
+				->caller( __METHOD__ );
+			$update->execute();
+
+			$this->linkWriteDuplicator->duplicate( $update );
 		}
 	}
 
@@ -544,7 +494,7 @@ class LinksUpdate extends DataUpdate {
 	 */
 	protected function getDB() {
 		if ( !$this->db ) {
-			$this->db = $this->connectionProvider->getPrimaryDatabase();
+			$this->db = $this->dbProvider->getPrimaryDatabase();
 		}
 
 		return $this->db;
@@ -558,5 +508,10 @@ class LinksUpdate extends DataUpdate {
 	 */
 	public function isRecursive() {
 		return $this->mRecursive;
+	}
+
+	/** @inheritDoc */
+	public function getTransactionRoundRequirement() {
+		return self::TRX_ROUND_ABSENT;
 	}
 }

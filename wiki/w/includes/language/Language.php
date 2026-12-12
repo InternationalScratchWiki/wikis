@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -34,10 +20,10 @@ namespace MediaWiki\Language;
 use CLDRPluralRuleParser\Evaluator;
 use DateTime;
 use DateTimeImmutable;
+use DateTimeInterface;
 use DateTimeZone;
 use InvalidArgumentException;
 use Locale;
-use LocalisationCache;
 use MediaWiki\Config\Config;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\HookContainer\HookContainer;
@@ -46,9 +32,6 @@ use MediaWiki\Html\Html;
 use MediaWiki\Json\FormatJson;
 use MediaWiki\Languages\Data\NormalizeAr;
 use MediaWiki\Languages\Data\NormalizeMl;
-use MediaWiki\Languages\LanguageConverterFactory;
-use MediaWiki\Languages\LanguageFallback;
-use MediaWiki\Languages\LanguageNameUtils;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
@@ -62,12 +45,15 @@ use MediaWiki\Utils\MWTimestamp;
 use MediaWiki\Xml\XmlSelect;
 use NumberFormatter;
 use RuntimeException;
-use StringUtils;
 use UtfNormal\Validator as UtfNormalValidator;
-use Wikimedia\Assert\Assert;
-use Wikimedia\AtEase\AtEase;
 use Wikimedia\Bcp47Code\Bcp47Code;
 use Wikimedia\DebugInfo\DebugInfoTrait;
+use Wikimedia\Message\MessageParam;
+use Wikimedia\Message\MessageSpecifier;
+use Wikimedia\ReplacementArray;
+use Wikimedia\StringUtils\StringUtils;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Base class for language-specific code.
@@ -79,8 +65,7 @@ use Wikimedia\DebugInfo\DebugInfoTrait;
 class Language implements Bcp47Code {
 	use DebugInfoTrait;
 
-	/** @var string */
-	public $mCode;
+	public string $mCode;
 
 	/**
 	 * @deprecated since 1.35, use LocalisationCache with custom language config
@@ -118,58 +103,13 @@ class Language implements Bcp47Code {
 	private $transformData = [];
 
 	/**
-	 * @var NamespaceInfo
-	 * @noVarDump
-	 */
-	private $namespaceInfo;
-
-	/**
-	 * @var LocalisationCache
-	 * @noVarDump
-	 */
-	private $localisationCache;
-
-	/**
-	 * @var LanguageNameUtils
-	 * @noVarDump
-	 */
-	private $langNameUtils;
-
-	/**
-	 * @var LanguageFallback
-	 * @noVarDump
-	 */
-	private $langFallback;
-
-	/**
 	 * @var array[]|null
 	 * @noVarDump
 	 */
 	private $grammarTransformCache;
 
-	/**
-	 * @var LanguageConverterFactory
-	 * @noVarDump
-	 */
-	private $converterFactory;
-
-	/**
-	 * @var HookContainer
-	 * @noVarDump
-	 */
-	private $hookContainer;
-
-	/**
-	 * @var HookRunner
-	 * @noVarDump
-	 */
-	private $hookRunner;
-
-	/**
-	 * @var Config
-	 * @noVarDump
-	 */
-	private $config;
+	/** @noVarDump */
+	private HookRunner $hookRunner;
 
 	/**
 	 * @var array|null
@@ -299,6 +239,27 @@ class Language implements Bcp47Code {
 	 */
 	public static $durationIntervals = self::DURATION_INTERVALS;
 
+	/** Map of (time unit => relative datetime specifier) */
+	private const DEADLINE_DATE_SPEC_BY_UNIT = [
+		'Y' => 'first day of January next year midnight',
+		'M' => 'first day of next month midnight',
+		'W' => 'monday next week midnight',
+		'D' => 'next day midnight',
+		// Note that this may be before the current time, in which case
+		// we advance by a calendar year; the ISOY is actually 1 week past
+		// this, since dec 28 is always in "the last week of the ISO year".
+		'ISOY' => 'december 28 midnight',
+		// Note that this may be before the current time, in which case 'D'
+		// is used.
+		'AM' => 'today noon',
+		// Note that this relative datetime specifier does not zero out
+		// minutes/seconds, but we will do so manually in
+		// ::computeUnitTimestampDeadline() when given the unit 'H'/'m'/'s'
+		'H' => 'next hour',
+		'm' => 'next minute',
+		's' => 'next second',
+	];
+
 	/**
 	 * Unicode directional formatting characters
 	 */
@@ -307,6 +268,8 @@ class Language implements Bcp47Code {
 	private const LRE = "\u{202A}"; // U+202A LEFT-TO-RIGHT EMBEDDING
 	private const RLE = "\u{202B}"; // U+202B RIGHT-TO-LEFT EMBEDDING
 	private const PDF = "\u{202C}"; // U+202C POP DIRECTIONAL FORMATTING
+	// https://en.wikipedia.org/wiki/Arabic_letter_mark (Unicode 6.3.0)
+	private const ALM = "\u{061C}"; // U+061C ARABIC LETTER MARK
 
 	/**
 	 * Directionality test regex for embedBidi(). Matches the first strong directionality codepoint:
@@ -326,77 +289,29 @@ class Language implements Bcp47Code {
 	// @codeCoverageIgnoreEnd
 
 	/**
-	 * @internal Calling this directly is deprecated. Use LanguageFactory instead.
-	 *
-	 * @param string|null $code Which code to use. Passing null is deprecated in 1.35, hard-deprecated since 1.43.
-	 * @param NamespaceInfo|null $namespaceInfo
-	 * @param LocalisationCache|null $localisationCache
-	 * @param LanguageNameUtils|null $langNameUtils
-	 * @param LanguageFallback|null $langFallback
-	 * @param LanguageConverterFactory|null $converterFactory
-	 * @param HookContainer|null $hookContainer
-	 * @param Config|null $config
+	 * @internal Use LanguageFactory instead.
 	 */
 	public function __construct(
-		$code = null,
-		?NamespaceInfo $namespaceInfo = null,
-		?LocalisationCache $localisationCache = null,
-		?LanguageNameUtils $langNameUtils = null,
-		?LanguageFallback $langFallback = null,
-		?LanguageConverterFactory $converterFactory = null,
-		?HookContainer $hookContainer = null,
-		?Config $config = null
+		string $code,
+		/** @noVarDump */
+		private readonly NamespaceInfo $namespaceInfo,
+		/** @noVarDump */
+		private LocalisationCache $localisationCache,
+		/** @noVarDump */
+		private readonly LanguageNameUtils $langNameUtils,
+		/** @noVarDump */
+		private readonly LanguageFallback $langFallback,
+		/** @noVarDump */
+		private readonly LanguageConverterFactory $converterFactory,
+		/** @noVarDump */
+		private readonly HookContainer $hookContainer,
+		/** @noVarDump */
+		private readonly Config $config,
+		/** @noVarDump */
+		private readonly LeximorphFactory $leximorphFactory,
 	) {
-		if ( !func_num_args() ) {
-			// Old calling convention, deprecated
-			wfDeprecatedMsg(
-				__METHOD__ . ' without providing all services is deprecated',
-				'1.35'
-			);
-			if ( static::class === 'Language' ) {
-				$this->mCode = 'en';
-			} else {
-				$this->mCode = str_replace( '_', '-', strtolower( substr( static::class, 8 ) ) );
-			}
-
-			$services = MediaWikiServices::getInstance();
-			$this->namespaceInfo = $services->getNamespaceInfo();
-			$this->localisationCache = $services->getLocalisationCache();
-			$this->langNameUtils = $services->getLanguageNameUtils();
-			$this->langFallback = $services->getLanguageFallback();
-			$this->converterFactory = $services->getLanguageConverterFactory();
-			$this->hookContainer = $services->getHookContainer();
-			$this->hookRunner = new HookRunner( $this->hookContainer );
-			$this->config = $services->getMainConfig();
-			return;
-		}
-
-		Assert::parameter( $code !== null, '$code',
-			'Parameters cannot be null unless all are omitted' );
-		Assert::parameter( $namespaceInfo !== null, '$namespaceInfo',
-			'Parameters cannot be null unless all are omitted' );
-		Assert::parameter( $localisationCache !== null, '$localisationCache',
-			'Parameters cannot be null unless all are omitted' );
-		Assert::parameter( $langNameUtils !== null, '$langNameUtils',
-			'Parameters cannot be null unless all are omitted' );
-		Assert::parameter( $langFallback !== null, '$langFallback',
-			'Parameters cannot be null unless all are omitted' );
-		Assert::parameter( $converterFactory !== null, '$converterFactory',
-			'Parameters cannot be null unless all are omitted' );
-		Assert::parameter( $hookContainer !== null, '$hookContainer',
-			'Parameters cannot be null unless all are omitted' );
-		Assert::parameter( $config !== null, '$config',
-			'Parameters cannot be null unless all are omitted' );
-
 		$this->mCode = $code;
-		$this->namespaceInfo = $namespaceInfo;
-		$this->localisationCache = $localisationCache;
-		$this->langNameUtils = $langNameUtils;
-		$this->langFallback = $langFallback;
-		$this->converterFactory = $converterFactory;
-		$this->hookContainer = $hookContainer;
 		$this->hookRunner = new HookRunner( $hookContainer );
-		$this->config = $config;
 	}
 
 	/**
@@ -416,8 +331,9 @@ class Language implements Bcp47Code {
 	}
 
 	/**
-	 * Returns an array of localised namespaces indexed by their numbers. If the namespace is not
-	 * available in localised form, it will be included in English.
+	 * Returns an array of localised namespaces (with underscores, without considering language
+	 * variants) indexed by their numbers. If the namespace is not available in localised form, it
+	 * will be included in English.
 	 *
 	 * @return array<int,string> List of localized namespace names, indexed by numeric namespace ID.
 	 */
@@ -480,10 +396,13 @@ class Language implements Bcp47Code {
 	}
 
 	/**
-	 * A convenience function that returns getNamespaces() with spaces instead of underscores
-	 * in values. Useful for producing output to be displayed e.g. in `<select>` forms.
+	 * A convenience function that returns {@see getNamespaces} with spaces instead of underscores
+	 * in values.
 	 *
-	 * @return string[]
+	 * NOTE: This is not suitable for UI text, as language variants of namespace names defined via
+	 * system messages are ignored. Use {@see LanguageConverter::convertNamespace} instead.
+	 *
+	 * @return array<int,string>
 	 */
 	public function getFormattedNamespaces() {
 		$ns = $this->getNamespaces();
@@ -749,7 +668,9 @@ class Language implements Bcp47Code {
 	 * Gets the Message object from this language. Only for use inside this class.
 	 *
 	 * @param string $msg Message name
-	 * @param mixed ...$params Message parameters
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param MessageParam|MessageSpecifier|string|int|float|list<MessageParam|MessageSpecifier|string|int|float> ...$params
+	 *   See Message::params()
 	 * @return Message
 	 */
 	protected function msg( $msg, ...$params ) {
@@ -819,6 +740,23 @@ class Language implements Bcp47Code {
 	}
 
 	/**
+	 * Create a DateTime object, if it doesn't already exist.
+	 *
+	 * @param DateTime|false|null &$dateTimeObj
+	 * @param string $ts
+	 * @param DateTimeZone|false|null $zone
+	 * @return DateTime
+	 */
+	private static function dateTimeObj( &$dateTimeObj, $ts, $zone ): DateTime {
+		if ( !$dateTimeObj ) {
+			$dateTimeObj = DateTime::createFromFormat(
+				'YmdHis', $ts, $zone ?: new DateTimeZone( 'UTC' )
+			);
+		}
+		return $dateTimeObj;
+	}
+
+	/**
 	 * Pass through the result from $dateTimeObj->format()
 	 *
 	 * @param DateTime|false|null &$dateTimeObj
@@ -828,12 +766,7 @@ class Language implements Bcp47Code {
 	 * @return string
 	 */
 	private static function dateTimeObjFormat( &$dateTimeObj, $ts, $zone, $code ) {
-		if ( !$dateTimeObj ) {
-			$dateTimeObj = DateTime::createFromFormat(
-				'YmdHis', $ts, $zone ?: new DateTimeZone( 'UTC' )
-			);
-		}
-		return $dateTimeObj->format( $code );
+		return self::dateTimeObj( $dateTimeObj, $ts, $zone )->format( $code );
 	}
 
 	/**
@@ -899,7 +832,7 @@ class Language implements Bcp47Code {
 	 *      01234567890123
 	 * @param DateTimeZone|null $zone Timezone of $ts
 	 * @param int|null &$ttl The amount of time (in seconds) the output may be cached for.
-	 * Only makes sense if $ts is the current time.
+	 *   Only makes sense if $ts is the current time.
 	 * @todo handling of "o" format character for Iranian, Hebrew, Hijri & Thai?
 	 *
 	 * @return string
@@ -1341,17 +1274,21 @@ class Language implements Bcp47Code {
 			}
 		}
 
+		if ( $ttl !== 'unused' ) {
+			// Ensure $dateTimeObj is set.
+			self::dateTimeObj( $dateTimeObj, $ts, $zone );
+		}
+		'@phan-var DateTime $dateTimeObj';
 		if ( $ttl === 'unused' ) {
 			// No need to calculate the TTL, the caller won't use it anyway.
 		} elseif ( $usedSecond ) {
-			$ttl = 1;
+			$ttl = self::computeUnitTimestampDeadline( $dateTimeObj, 's' );
 		} elseif ( $usedMinute ) {
-			$ttl = 60 - (int)substr( $ts, 12, 2 );
+			$ttl = self::computeUnitTimestampDeadline( $dateTimeObj, 'm' );
 		} elseif ( $usedHour ) {
-			$ttl = 3600 - (int)substr( $ts, 10, 2 ) * 60 - (int)substr( $ts, 12, 2 );
+			$ttl = self::computeUnitTimestampDeadline( $dateTimeObj, 'H' );
 		} elseif ( $usedAMPM ) {
-			$ttl = 43200 - ( (int)substr( $ts, 8, 2 ) % 12 ) * 3600 -
-				(int)substr( $ts, 10, 2 ) * 60 - (int)substr( $ts, 12, 2 );
+			$ttl = self::computeUnitTimestampDeadline( $dateTimeObj, 'AM' );
 		} elseif (
 			$usedDay ||
 			$usedHebrewMonth ||
@@ -1364,49 +1301,30 @@ class Language implements Bcp47Code {
 		) {
 			// @todo Someone who understands the non-Gregorian calendars
 			// should write proper logic for them so that they don't need purged every day.
-			$ttl = 86400 - (int)substr( $ts, 8, 2 ) * 3600 -
-				(int)substr( $ts, 10, 2 ) * 60 - (int)substr( $ts, 12, 2 );
+			$ttl = self::computeUnitTimestampDeadline( $dateTimeObj, 'D' );
 		} else {
 			$possibleTtls = [];
-			$timeRemainingInDay = 86400 - (int)substr( $ts, 8, 2 ) * 3600 -
-				(int)substr( $ts, 10, 2 ) * 60 - (int)substr( $ts, 12, 2 );
 			if ( $usedWeek ) {
 				$possibleTtls[] =
-					( 7 - (int)self::dateTimeObjFormat( $dateTimeObj, $ts, $zone, 'N' ) ) * 86400 +
-					$timeRemainingInDay;
+					self::computeUnitTimestampDeadline( $dateTimeObj, 'W' );
 			} elseif ( $usedISOYear ) {
 				// December 28th falls on the last ISO week of the year, every year.
 				// The last ISO week of a year can be 52 or 53.
-				$lastWeekOfISOYear = (int)DateTime::createFromFormat(
-					'Ymd',
-					(int)substr( $ts, 0, 4 ) . '1228',
-					$zone ?: new DateTimeZone( 'UTC' )
-				)->format( 'W' );
-				$currentISOWeek = (int)self::dateTimeObjFormat( $dateTimeObj, $ts, $zone, 'W' );
-				$weeksRemaining = $lastWeekOfISOYear - $currentISOWeek;
-				$timeRemainingInWeek =
-					( 7 - (int)self::dateTimeObjFormat( $dateTimeObj, $ts, $zone, 'N' ) ) * 86400
-					+ $timeRemainingInDay;
-				$possibleTtls[] = $weeksRemaining * 604800 + $timeRemainingInWeek;
+				$possibleTtls[] =
+					self::computeUnitTimestampDeadline( $dateTimeObj, 'ISOY' );
 			}
 
 			if ( $usedMonth ) {
 				$possibleTtls[] =
-					( (int)self::dateTimeObjFormat( $dateTimeObj, $ts, $zone, 't' ) -
-						(int)substr( $ts, 6, 2 ) ) * 86400
-					+ $timeRemainingInDay;
+					self::computeUnitTimestampDeadline( $dateTimeObj, 'M' );
 			} elseif ( $usedYear ) {
 				$possibleTtls[] =
-					( (int)self::dateTimeObjFormat( $dateTimeObj, $ts, $zone, 'L' ) + 364 -
-						(int)self::dateTimeObjFormat( $dateTimeObj, $ts, $zone, 'z' ) ) * 86400
-					+ $timeRemainingInDay;
+					self::computeUnitTimestampDeadline( $dateTimeObj, 'Y' );
 			} elseif ( $usedIsLeapYear ) {
 				$year = (int)substr( $ts, 0, 4 );
-				$timeRemainingInYear =
-					( (int)self::dateTimeObjFormat( $dateTimeObj, $ts, $zone, 'L' ) + 364 -
-						(int)self::dateTimeObjFormat( $dateTimeObj, $ts, $zone, 'z' ) ) * 86400
-					+ $timeRemainingInDay;
 				$mod = $year % 4;
+				$timeRemainingInYear =
+					self::computeUnitTimestampDeadline( $dateTimeObj, 'Y' );
 				if ( $mod || ( !( $year % 100 ) && $year % 400 ) ) {
 					// this isn't a leap year. see when the next one starts
 					$nextCandidate = $year - $mod + 4;
@@ -1429,6 +1347,65 @@ class Language implements Bcp47Code {
 		}
 
 		return $s;
+	}
+
+	/**
+	 * Compute a cache expiry to account for a dynamic timestamp displayed in output
+	 *
+	 * @param DateTimeInterface $date Current timestamp with the display timezone
+	 * @param string $unit The unit the timestamp is expressed in; one of ("Y", "M", "W", "D", "H", "ISOY" or "AM")
+	 * @return int TTL in seconds, staggered and limited to prevent expiry
+	 *  stampedes.
+	 * @since 1.46
+	 */
+	public static function computeUnitTimestampDeadline(
+		DateTimeInterface $date,
+		string $unit
+	): int {
+		// Ensure we don't mutate our argument
+		$date = DateTimeImmutable::createFromInterface( $date );
+		$tsUnix = $date->getTimestamp();
+
+		$date = $date->modify( self::DEADLINE_DATE_SPEC_BY_UNIT[$unit] );
+		if ( $unit === 'AM' ) {
+			if ( $date->getTimestamp() <= $tsUnix ) {
+				$date = $date->modify( self::DEADLINE_DATE_SPEC_BY_UNIT['D'] );
+			}
+		} elseif ( $unit === 'ISOY' ) {
+			// December 28th falls on the last ISO week of the year, every year.
+			// but we could be in the same, next, or previous ISO year as
+			// December 28 of this calendar year.
+			// Compute all three and use the first which is in the future.
+			$lastYear = $date->modify(
+				'december 28 midnight last year'
+			)->modify( 'monday next week midnight' );
+			$nextYear = $date->modify(
+				'december 28 midnight next year'
+			)->modify( 'monday next week midnight' );
+			// Advance to first week of next ISO year
+			$date = $date->modify( 'monday next week midnight' );
+			if ( $lastYear->getTimestamp() > $tsUnix ) {
+				$date = $lastYear;
+			} elseif ( $date->getTimestamp() <= $tsUnix ) {
+				$date = $nextYear;
+			}
+		} elseif ( $unit === 'H' ) {
+			// Zero out the minutes/seconds
+			$date = $date->setTime( intval( $date->format( 'H' ), 10 ), 0, 0 );
+		} elseif ( $unit === 'm' ) {
+			// Zero out the seconds
+			$date = $date->setTime( intval( $date->format( 'H' ), 10 ),
+									intval( $date->format( 'i' ), 10 ), 0 );
+		} elseif ( $unit === 's' ) {
+			// Zero out the fractional seconds
+			$date = $date->setTime( intval( $date->format( 'H' ), 10 ),
+									intval( $date->format( 'i' ), 10 ),
+									intval( $date->format( 's' ), 10 ) );
+		} else {
+			$date = $date->setTime( 0, 0, 0 );
+		}
+		$deadlineUnix = (int)$date->format( 'U' );
+		return $deadlineUnix - $tsUnix;
 	}
 
 	/**
@@ -2004,17 +1981,20 @@ class Language implements Bcp47Code {
 	 * as used by the client-side mediawiki.DateFormatter.
 	 *
 	 * @param string $format
+	 * @param array $options Optional options array. If 'includeRange' is set to true,
+	 *   the returned array will include a 'rangePattern' key.
 	 * @return array An associative array with the following keys:
 	 *   - pattern: A string with parameters surrounded by braces, like {year},
-	 *       where the parameter names are those returned by Intl.DateTimeFormat.formatToParts(),
-	 *       with a few custom extensions, specifically:
-	 *       - mwMonth: The month name message text
-	 *       - mwMonthGen: The genitive month name message text
-	 *       - mwMonthAbbrev:  The abbreviated month name message text
+	 *     where the parameter names are those returned by Intl.DateTimeFormat.formatToParts(),
+	 *     with a few custom extensions, specifically:
+	 *     - mwMonth: The month name message text
+	 *     - mwMonthGen: The genitive month name message text
+	 *     - mwMonthAbbrev:  The abbreviated month name message text
 	 *   - locale: A fixed locale to override the default one
 	 *   - options: Associative options to pass to the Intl.DateTimeFormat constructor
+	 *   - rangePattern: Only included if 'includeRange' option is set to true
 	 */
-	private function convertDateFormatToJs( $format ) {
+	private function convertDateFormatToJs( $format, $options = [] ) {
 		// CLDR calendar IDs by format code
 		$calendars = [
 			'j' => 'hebrew',
@@ -2353,11 +2333,40 @@ class Language implements Bcp47Code {
 		}
 		$mwOpts['options'] = $intlOpts;
 		$mwOpts['pattern'] = $s;
+		if ( isset( $options['includeRange'] ) && $options['includeRange'] ) {
+			$mwOpts['rangePattern'] = $this->convertJsRangePattern( $s );
+		}
 		if ( $unsupported ) {
 			$mwOpts['error'] = 'Unsupported format code(s): ' .
 				implode( ', ', $unsupported );
 		}
 		return $mwOpts;
+	}
+
+	/**
+	 * Generate a client-side range pattern by duplicating tokens for start
+	 * and end dates, joined with an en-dash separator.
+	 *
+	 * @param string $pattern
+	 * @return string
+	 */
+	private function convertJsRangePattern( $pattern ) {
+		if ( $pattern === '' ) {
+			return '';
+		}
+
+		$start = preg_replace_callback(
+			'/\{(\w+)}/',
+			static fn ( $matches ) => '{' . $matches[1] . '1}',
+			$pattern
+		);
+		$end = preg_replace_callback(
+			'/\{(\w+)}/',
+			static fn ( $matches ) => '{' . $matches[1] . '2}',
+			$pattern
+		);
+
+		return "{$start} – {$end}";
 	}
 
 	/**
@@ -2449,7 +2458,7 @@ class Language implements Bcp47Code {
 
 	/**
 	 * @param string $ts The time format which needs to be turned into a
-	 *   date('YmdHis') format with wfTimestamp(TS_MW,$ts)
+	 *   date('YmdHis') format with wfTimestamp(TS::MW,$ts)
 	 * @param bool $adj Whether to adjust the time output according to the
 	 *   user configured offset ($timecorrection)
 	 * @param mixed $format True to use user's date format preference
@@ -2458,7 +2467,7 @@ class Language implements Bcp47Code {
 	 * @return string
 	 */
 	public function date( $ts, $adj = false, $format = true, $timecorrection = false ) {
-		$ts = wfTimestamp( TS_MW, $ts );
+		$ts = wfTimestamp( TS::MW, $ts );
 		if ( $adj ) {
 			$ts = $this->userAdjust( $ts, $timecorrection );
 		}
@@ -2468,7 +2477,7 @@ class Language implements Bcp47Code {
 
 	/**
 	 * @param string $ts The time format which needs to be turned into a
-	 *   date('YmdHis') format with wfTimestamp(TS_MW,$ts)
+	 *   date('YmdHis') format with wfTimestamp(TS::MW,$ts)
 	 * @param bool $adj Whether to adjust the time output according to the
 	 *   user configured offset ($timecorrection)
 	 * @param mixed $format True to use user's date format preference
@@ -2477,7 +2486,7 @@ class Language implements Bcp47Code {
 	 * @return string
 	 */
 	public function time( $ts, $adj = false, $format = true, $timecorrection = false ) {
-		$ts = wfTimestamp( TS_MW, $ts );
+		$ts = wfTimestamp( TS::MW, $ts );
 		if ( $adj ) {
 			$ts = $this->userAdjust( $ts, $timecorrection );
 		}
@@ -2487,7 +2496,7 @@ class Language implements Bcp47Code {
 
 	/**
 	 * @param string $ts The time format which needs to be turned into a
-	 *   date('YmdHis') format with wfTimestamp(TS_MW,$ts)
+	 *   date('YmdHis') format with wfTimestamp(TS::MW,$ts)
 	 * @param bool $adj Whether to adjust the time output according to the
 	 *   user configured offset ($timecorrection)
 	 * @param mixed $format What date format to return the result in; if it's false output the
@@ -2497,7 +2506,7 @@ class Language implements Bcp47Code {
 	 * @return string
 	 */
 	public function timeanddate( $ts, $adj = false, $format = true, $timecorrection = false ) {
-		$ts = wfTimestamp( TS_MW, $ts );
+		$ts = wfTimestamp( TS::MW, $ts );
 		if ( $adj ) {
 			$ts = $this->userAdjust( $ts, $timecorrection );
 		}
@@ -2549,8 +2558,13 @@ class Language implements Bcp47Code {
 		$sortedTimestamps = [ $timestamp1, $timestamp2 ];
 		sort( $sortedTimestamps );
 
-		$date1 = ( new DateTimeImmutable() )->setTimestamp( $sortedTimestamps[0] );
-		$date2 = ( new DateTimeImmutable() )->setTimestamp( $sortedTimestamps[1] );
+		$tz = new DateTimeZone( 'UTC' );
+		$date1 = ( new DateTimeImmutable() )
+			->setTimezone( $tz )
+			->setTimestamp( $sortedTimestamps[0] );
+		$date2 = ( new DateTimeImmutable() )
+			->setTimezone( $tz )
+			->setTimestamp( $sortedTimestamps[1] );
 
 		$interval = $date1->diff( $date2 );
 
@@ -2610,7 +2624,7 @@ class Language implements Bcp47Code {
 	 */
 	public function getDurationIntervals( $seconds, array $chosenIntervals = [] ) {
 		if ( !$chosenIntervals ) {
-			// Default intervals. Do not include `months` as they were not part of the origional default implementaiton
+			// Default intervals. Do not include `months` as they were not part of the original default implementation
 			$chosenIntervals = [
 				'millennia',
 				'centuries',
@@ -2625,13 +2639,12 @@ class Language implements Bcp47Code {
 
 		$intervals = array_intersect_key( self::DURATION_INTERVALS,
 			array_fill_keys( $chosenIntervals, true ) );
-		$sortedNames = array_keys( $intervals );
-		$smallestInterval = array_pop( $sortedNames );
+		$smallestInterval = array_key_last( $intervals );
 
 		$segments = [];
 
 		foreach ( $intervals as $name => $length ) {
-			$value = floor( $seconds / $length );
+			$value = (int)( $seconds / $length );
 
 			if ( $value > 0 || ( $name == $smallestInterval && !$segments ) ) {
 				$seconds -= $value * $length;
@@ -2647,7 +2660,7 @@ class Language implements Bcp47Code {
 	 *
 	 * @param string $type Can be 'date', 'time' or 'both'
 	 * @param string $ts The time format which needs to be turned into a
-	 *   date('YmdHis') format with wfTimestamp(TS_MW,$ts)
+	 *   date('YmdHis') format with wfTimestamp(TS::MW,$ts)
 	 * @param UserIdentity $user User used to get preferences for timezone and format
 	 * @param array $options Array, can contain the following keys:
 	 *   - 'timecorrection': time correction, can have the following values:
@@ -2662,7 +2675,7 @@ class Language implements Bcp47Code {
 	 * @return string
 	 */
 	private function internalUserTimeAndDate( $type, $ts, UserIdentity $user, array $options ) {
-		$ts = wfTimestamp( TS_MW, $ts );
+		$ts = wfTimestamp( TS::MW, $ts );
 		$options += [ 'timecorrection' => true, 'format' => true ];
 		if ( $options['timecorrection'] !== false ) {
 			if ( $options['timecorrection'] === true ) {
@@ -2691,7 +2704,7 @@ class Language implements Bcp47Code {
 	 * the given user.
 	 *
 	 * @param mixed $ts Mixed: the time format which needs to be turned into a
-	 *   date('YmdHis') format with wfTimestamp(TS_MW,$ts)
+	 *   date('YmdHis') format with wfTimestamp(TS::MW,$ts)
 	 * @param UserIdentity $user User used to get preferences for timezone and format
 	 * @param array $options Array, can contain the following keys:
 	 *   - 'timecorrection': time correction, can have the following values:
@@ -2714,7 +2727,7 @@ class Language implements Bcp47Code {
 	 * the given user.
 	 *
 	 * @param mixed $ts The time format which needs to be turned into a
-	 *   date('YmdHis') format with wfTimestamp(TS_MW,$ts)
+	 *   date('YmdHis') format with wfTimestamp(TS::MW,$ts)
 	 * @param UserIdentity $user User used to get preferences for timezone and format
 	 * @param array $options Array, can contain the following keys:
 	 *   - 'timecorrection': time correction, can have the following values:
@@ -2737,7 +2750,7 @@ class Language implements Bcp47Code {
 	 * the given user.
 	 *
 	 * @param mixed $ts The time format which needs to be turned into a
-	 *   date('YmdHis') format with wfTimestamp(TS_MW,$ts)
+	 *   date('YmdHis') format with wfTimestamp(TS::MW,$ts)
 	 * @param UserIdentity $user User used to get preferences for timezone and format
 	 * @param array $options Array, can contain the following keys:
 	 *   - 'timecorrection': time correction, can have the following values:
@@ -2824,18 +2837,18 @@ class Language implements Bcp47Code {
 			 * @todo FIXME: Add better handling of future timestamps.
 			 */
 			$format = $this->getDateFormatString( 'both', $user->getDatePreference() ?: 'default' );
-			$ts = $this->sprintfDate( $format, $ts->getTimestamp( TS_MW ) );
+			$ts = $this->sprintfDate( $format, $ts->getTimestamp( TS::MW ) );
 		} elseif (
 			$days > 5 &&
 			$ts->timestamp->format( 'Y' ) !== $relativeTo->timestamp->format( 'Y' )
 		) {
 			// Timestamps are in different years and more than 5 days apart: use full date
 			$format = $this->getDateFormatString( 'date', $user->getDatePreference() ?: 'default' );
-			$ts = $this->sprintfDate( $format, $ts->getTimestamp( TS_MW ) );
+			$ts = $this->sprintfDate( $format, $ts->getTimestamp( TS::MW ) );
 		} elseif ( $days > 5 ) {
 			// Timestamps are in same year and more than 5 days ago: show day and month only.
 			$format = $this->getDateFormatString( 'pretty', $user->getDatePreference() ?: 'default' );
-			$ts = $this->sprintfDate( $format, $ts->getTimestamp( TS_MW ) );
+			$ts = $this->sprintfDate( $format, $ts->getTimestamp( TS::MW ) );
 		} elseif ( $days > 1 ) {
 			// Timestamp within the past 5 days: show the day of the week and time
 			$format = $this->getDateFormatString( 'time', $user->getDatePreference() ?: 'default' );
@@ -2843,19 +2856,19 @@ class Language implements Bcp47Code {
 			// The following messages are used here:
 			// * sunday-at, monday-at, tuesday-at, wednesday-at, thursday-at, friday-at, saturday-at
 			$ts = $this->msg( "$weekday-at" )
-				->params( $this->sprintfDate( $format, $ts->getTimestamp( TS_MW ) ) )
+				->params( $this->sprintfDate( $format, $ts->getTimestamp( TS::MW ) ) )
 				->text();
 		} elseif ( $days == 1 ) {
 			// Timestamp was yesterday: say 'yesterday' and the time.
 			$format = $this->getDateFormatString( 'time', $user->getDatePreference() ?: 'default' );
 			$ts = $this->msg( 'yesterday-at' )
-				->params( $this->sprintfDate( $format, $ts->getTimestamp( TS_MW ) ) )
+				->params( $this->sprintfDate( $format, $ts->getTimestamp( TS::MW ) ) )
 				->text();
 		} elseif ( $diff->h > 1 || ( $diff->h == 1 && $diff->i > 30 ) ) {
 			// Timestamp was today, but more than 90 minutes ago: say 'today' and the time.
 			$format = $this->getDateFormatString( 'time', $user->getDatePreference() ?: 'default' );
 			$ts = $this->msg( 'today-at' )
-				->params( $this->sprintfDate( $format, $ts->getTimestamp( TS_MW ) ) )
+				->params( $this->sprintfDate( $format, $ts->getTimestamp( TS::MW ) ) )
 				->text();
 
 		// From here on in, the timestamp was soon enough ago so that we can simply say
@@ -2935,10 +2948,8 @@ class Language implements Bcp47Code {
 		# *input* string. We just ignore those too.
 		# REF: https://bugs.php.net/bug.php?id=37166
 		# REF: https://phabricator.wikimedia.org/T18885
-		AtEase::suppressWarnings();
-		$text = iconv( $in, $out . '//IGNORE', $string );
-		AtEase::restoreWarnings();
-		return $text;
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		return @iconv( $in, $out . '//IGNORE', $string );
 	}
 
 	/**
@@ -3226,20 +3237,34 @@ class Language implements Bcp47Code {
 	}
 
 	/**
-	 * Get the first character of a string.
+	 * Get the first logical "character" of a string.
+	 *
+	 * This is used for the section headers of categories. The
+	 * first "character" might not actually be the first character
+	 * of the string. Hangul will be broken apart and in some cases
+	 * it will be the first grapheme cluster instead of first
+	 * unicode character.
 	 *
 	 * @param string $s
 	 * @return string
 	 */
 	public function firstChar( $s ) {
 		$firstChar = mb_substr( $s, 0, 1 );
-
-		if ( $firstChar === '' || strlen( $firstChar ) != 3 ) {
+		if ( $firstChar === '' || strlen( $firstChar ) < 3 ) {
 			return $firstChar;
 		}
 
-		// Break down Hangul syllables to grab the first jamo
 		$code = mb_ord( $firstChar );
+		// If emoji, include combining characters.
+		if (
+			( $code >= 0x2600 && $code <= 0x27BF ) ||
+			( $code >= 0x1F1E6 && $code <= 0x1F1FF ) ||
+			( $code >= 0x1F300 && $code <= 0x1FAFF )
+		) {
+			return grapheme_substr( $s, 0, 1 );
+		}
+
+		// Otherwise, break down Hangul syllables to grab the first jamo
 		if ( $code < 0xac00 || $code >= 0xd7a4 ) {
 			return $firstChar;
 		} elseif ( $code < 0xb098 ) {
@@ -3464,9 +3489,12 @@ class Language implements Bcp47Code {
 	}
 
 	/**
-	 * Get special page names, as an associative array
-	 *   canonical name => array of valid names, including aliases
-	 * @return string[][]
+	 * Get all aliases for all special pages. Includes aliases from the fallback localisation(s).
+	 * These always include the aliases from MessagesEn.php. May contain duplicates. The first
+	 * listed alias is the default special page name users see.
+	 *
+	 * @return array<string,list<string>> Maps canonical identifiers to lists of aliases, where the
+	 *  first is the default name
 	 */
 	public function getSpecialPageAliases() {
 		// Cache aliases because it may be slow to load them
@@ -3481,8 +3509,10 @@ class Language implements Bcp47Code {
 	 *
 	 * @param string $text The text to be emphasized.
 	 * @return string
+	 * @deprecated since 1.46, use CSS instead
 	 */
 	public function emphasize( $text ) {
+		wfDeprecated( __METHOD__, '1.46' );
 		return "<em>$text</em>";
 	}
 
@@ -3507,7 +3537,7 @@ class Language implements Bcp47Code {
 	 * @return string
 	 */
 	public function formatNum( $number ) {
-		return $this->formatNumInternal( $number, false, false );
+		return $this->formatNumInternal( $number, false );
 	}
 
 	/**
@@ -3515,11 +3545,10 @@ class Language implements Bcp47Code {
 	 *
 	 * @param string|int|float $number Expected to be a pre-formatted (e.g. leading zeros, number
 	 *  of decimal places) numeric string. Any non-string will be cast to string.
-	 * @param bool $noTranslate Whether to translate digits and separators
 	 * @param bool $noSeparators Whether to add separators
 	 * @return string
 	 */
-	private function formatNumInternal( $number, bool $noTranslate, bool $noSeparators ): string {
+	private function formatNumInternal( $number, bool $noSeparators ): string {
 		// From PHP 8.5, we can't cast NAN to string, and since the method
 		// accepts float, there's no way to exclude NAN, which is subtype.
 		// So handle it explicitly.
@@ -3550,8 +3579,8 @@ class Language implements Bcp47Code {
 			// numbers in the string. Don't split on NAN/INF in this legacy
 			// case as they are likely to be found embedded inside non-numeric
 			// text.
-			return preg_replace_callback( "/{$validNumberRe}/", function ( $m )  use ( $noTranslate, $noSeparators ) {
-				return $this->formatNumInternal( $m[0], $noTranslate, $noSeparators );
+			return preg_replace_callback( "/{$validNumberRe}/", function ( $m )  use ( $noSeparators ) {
+				return $this->formatNumInternal( $m[0], $noSeparators );
 			}, $number );
 		}
 
@@ -3577,15 +3606,11 @@ class Language implements Bcp47Code {
 				// enough.  We still need to do decimal separator
 				// transformation, though. For example, 1234.56 becomes 1234,56
 				// in pl with $minimumGroupingDigits = 2.
-				if ( !$noTranslate ) {
-					$number = strtr( $number, $separatorTransformTable ?: [] );
-				}
+				$number = strtr( $number, $separatorTransformTable ?: [] );
 			} elseif ( $number === '-0' ) {
 				// Special case to ensure we don't lose the minus sign by
 				// converting to an int.
-				if ( !$noTranslate ) {
-					$number = strtr( $number, $separatorTransformTable ?: [] );
-				}
+				$number = strtr( $number, $separatorTransformTable ?: [] );
 			} else {
 				// NumberFormatter supports separator transformation,
 				// but it does not know all languages MW
@@ -3593,16 +3618,7 @@ class Language implements Bcp47Code {
 				// customisation. So manually set it.
 				$fmt = clone $fmt;
 
-				if ( $noTranslate ) {
-					$fmt->setSymbol(
-						NumberFormatter::DECIMAL_SEPARATOR_SYMBOL,
-						'.'
-					);
-					$fmt->setSymbol(
-						NumberFormatter::GROUPING_SEPARATOR_SYMBOL,
-						','
-					);
-				} elseif ( $separatorTransformTable ) {
+				if ( $separatorTransformTable ) {
 					$fmt->setSymbol(
 						NumberFormatter::DECIMAL_SEPARATOR_SYMBOL,
 						$separatorTransformTable[ '.' ] ?? '.'
@@ -3626,29 +3642,25 @@ class Language implements Bcp47Code {
 			}
 		}
 
-		if ( !$noTranslate ) {
-			if ( $this->config->get( MainConfigNames::TranslateNumerals ) ) {
-				// This is often unnecessary: PHP's NumberFormatter will often
-				// do the digit transform itself (T267614)
-				$s = $this->digitTransformTable();
-				if ( $s ) {
-					$number = strtr( $number, $s );
-				}
+		if ( $this->config->get( MainConfigNames::TranslateNumerals ) ) {
+			// This is often unnecessary: PHP's NumberFormatter will often
+			// do the digit transform itself (T267614)
+			$s = $this->digitTransformTable();
+			if ( $s ) {
+				$number = strtr( $number, $s );
 			}
-			# T10327: Make our formatted numbers prettier by using a
-			# proper Unicode 'minus' character.
-			$number = strtr( $number, [ '-' => "\u{2212}" ] );
 		}
+		# T10327: Make our formatted numbers prettier by using a
+		# proper Unicode 'minus' character.
+		$number = strtr( $number, [ '-' => "\u{2212}" ] );
 
 		// Remove any LRM or RLM characters generated from NumberFormatter,
 		// since directionality is handled outside of this context.
-		// Similarly remove \u61C, the "Arabic Letter mark" (unicode 6.3.0)
-		// https://en.wikipedia.org/wiki/Arabic_letter_mark
-		// which is added starting PHP 7.3+
+		// Similarly remove \u61C (ALM) which is added starting PHP 7.3+
 		return strtr( $number, [
-			"\u{200E}" => '', // LRM
-			"\u{200F}" => '', // RLM
-			"\u{061C}" => '', // ALM
+			self::LRM => '',
+			self::RLM => '',
+			self::ALM => '',
 		] );
 	}
 
@@ -3661,7 +3673,7 @@ class Language implements Bcp47Code {
 	 * @return string
 	 */
 	public function formatNumNoSeparators( $number ) {
-		return $this->formatNumInternal( $number, false, true );
+		return $this->formatNumInternal( $number, true );
 	}
 
 	/**
@@ -3726,8 +3738,6 @@ class Language implements Bcp47Code {
 	 * For example, Polish has minimumGroupingDigits = 2, which with a grouping
 	 * size of 3 causes 4-digit numbers to be written like 9999, but 5-digit
 	 * numbers are written like "10 000".
-	 *
-	 * @return int
 	 */
 	public function minimumGroupingDigits(): int {
 		return $this->localisationCache->getItem( $this->mCode, 'minimumGroupingDigits' ) ?? 1;
@@ -3741,6 +3751,8 @@ class Language implements Bcp47Code {
 	 * @param string[] $list
 	 * @param-taint $list tainted
 	 * @return string
+	 * @return-taint none Pretend that no part of the return value is HTML-escaped, even though we
+	 *   escape the glue messages just-in-case, to avoid SecurityCheck-DoubleEscaped warnings
 	 */
 	public function listToText( array $list ) {
 		$itemCount = count( $list );
@@ -3767,8 +3779,10 @@ class Language implements Bcp47Code {
 	 * @param string[] $list Array of strings to put in a comma list
 	 * @param-taint $list tainted
 	 * @return string
+	 * @return-taint none Pretend that no part of the return value is HTML-escaped, even though we
+	 *   escape the glue messages just-in-case, to avoid SecurityCheck-DoubleEscaped warnings
 	 */
-	public function commaList( array $list ) {
+	public function commaList( array $list ): string {
 		return implode(
 			$this->msg( 'comma-separator' )->escaped(),
 			$list
@@ -3781,8 +3795,10 @@ class Language implements Bcp47Code {
 	 * @param string[] $list Array of strings to put in a semicolon list
 	 * @param-taint $list tainted
 	 * @return string
+	 * @return-taint none Pretend that no part of the return value is HTML-escaped, even though we
+	 *   escape the glue messages just-in-case, to avoid SecurityCheck-DoubleEscaped warnings
 	 */
-	public function semicolonList( array $list ) {
+	public function semicolonList( array $list ): string {
 		return implode(
 			$this->msg( 'semicolon-separator' )->escaped(),
 			$list
@@ -3794,8 +3810,10 @@ class Language implements Bcp47Code {
 	 * @param string[] $list Array of strings to put in a pipe list
 	 * @param-taint $list tainted
 	 * @return string
+	 * @return-taint none Pretend that no part of the return value is HTML-escaped, even though we
+	 *   escape the glue messages just-in-case, to avoid SecurityCheck-DoubleEscaped warnings
 	 */
-	public function pipeList( array $list ) {
+	public function pipeList( array $list ): string {
 		return implode(
 			$this->msg( 'pipe-separator' )->escaped(),
 			$list
@@ -3928,7 +3946,7 @@ class Language implements Bcp47Code {
 	 */
 	protected function removeBadCharLast( $string ) {
 		if ( $string != '' ) {
-			$char = ord( $string[strlen( $string ) - 1] );
+			$char = ord( substr( $string, -1 ) );
 			$m = [];
 			if ( $char >= 0xc0 ) {
 				# We got the first byte only of a multibyte char; remove it.
@@ -4132,6 +4150,11 @@ class Language implements Bcp47Code {
 			return $grammarForms[$this->getCode()][$case][$word];
 		}
 
+		$manager = $this->leximorphFactory->getManager( $this );
+		if ( $manager ) {
+			return $manager->getGrammar()->process( $word, $case, $grammarForms );
+		}
+
 		$grammarTransformations = $this->getGrammarTransformations();
 
 		if ( isset( $grammarTransformations[$case] ) ) {
@@ -4198,6 +4221,11 @@ class Language implements Bcp47Code {
 	 * @since 1.28
 	 */
 	public function getGrammarTransformations() {
+		$provider = $this->leximorphFactory->getProvider( $this );
+		if ( $provider ) {
+			return $provider->getGrammarTransformationsProvider()->getTransformations();
+		}
+
 		global $IP;
 		if ( $this->grammarTransformCache !== null ) {
 			return $this->grammarTransformCache;
@@ -4238,6 +4266,12 @@ class Language implements Bcp47Code {
 		if ( !count( $forms ) ) {
 			return '';
 		}
+
+		$manager = $this->leximorphFactory->getManager( $this );
+		if ( $manager ) {
+			return $manager->getGender()->process( $gender, $forms );
+		}
+
 		$forms = $this->preConvertPlural( $forms, 2 );
 		if ( $gender === 'male' ) {
 			return $forms[0];
@@ -4264,6 +4298,11 @@ class Language implements Bcp47Code {
 	 * @return string Correct form of plural for $count in this language
 	 */
 	public function convertPlural( $count, $forms ) {
+		$manager = $this->leximorphFactory->getManager( $this );
+		if ( $manager ) {
+			return $manager->getPlural()->process( $count, $forms );
+		}
+
 		// Handle explicit n=pluralform cases
 		$forms = $this->handleExplicitPluralForms( $count, $forms );
 		if ( is_string( $forms ) ) {
@@ -4329,6 +4368,11 @@ class Language implements Bcp47Code {
 	 * @since 1.43
 	 */
 	public function getFormalityIndex(): int {
+		$provider = $this->leximorphFactory->getProvider( $this );
+		if ( $provider ) {
+			return $provider->getFormalityIndexProvider()->getFormalityIndex();
+		}
+
 		return $this->localisationCache->getItem( $this->mCode, 'formalityIndex' ) ?? 0;
 	}
 
@@ -4355,6 +4399,11 @@ class Language implements Bcp47Code {
 	 * @return string Text, wrapped in LRE...PDF or RLE...PDF or nothing
 	 */
 	public function embedBidi( $text = '' ) {
+		$manager = $this->leximorphFactory->getManager( $this );
+		if ( $manager ) {
+			return $manager->getBidi()->process( $text );
+		}
+
 		$dir = self::strongDirFromContent( $text );
 		if ( $dir === 'ltr' ) {
 			// Wrap in LEFT-TO-RIGHT EMBEDDING ... POP DIRECTIONAL FORMATTING
@@ -4375,16 +4424,11 @@ class Language implements Bcp47Code {
 	 * @since 1.42
 	 * @param bool $includeOther Whether to include the 'other' option in the list of
 	 *     suggestions
-	 * @return string[]
+	 * @return array<string,string>
 	 */
-	public function getBlockDurations( $includeOther = true ): array {
-		$msg = $this->msg( 'ipboptions' )->text();
-
-		if ( $msg == '-' ) {
-			return [];
-		}
-
-		$a = XmlSelect::parseOptionsMessage( $msg );
+	public function getBlockDurations( bool $includeOther = true ): array {
+		$msg = $this->msg( 'ipboptions' );
+		$a = $msg->isDisabled() ? [] : XmlSelect::parseOptionsMessage( $msg->text() );
 
 		if ( $a && $includeOther ) {
 			// If options exist, add other to the end instead of the beginning (which
@@ -4403,6 +4447,7 @@ class Language implements Bcp47Code {
 	 * match up with it.
 	 *
 	 * @param string $str The validated block duration in English
+	 * @param-taint $str tainted
 	 * @param UserIdentity|null $user User to use timezone from or null for the context user
 	 * @param int $now Current timestamp, for formatting relative block durations
 	 * @return string Somehow translated block duration
@@ -4436,6 +4481,13 @@ class Language implements Bcp47Code {
 				// wfTimestamp() handles 0 as current time instead of epoch.
 				$time = '19700101000000';
 			}
+
+			// Return the timestamp as-is if it is in an unknown format to ConvertibleTimestamp (T354663)
+			$time = ConvertibleTimestamp::convert( TS::MW, $time );
+			if ( $time === false ) {
+				return $str;
+			}
+
 			if ( $user ) {
 				return $this->userTimeAndDate( $time, $user );
 			}
@@ -4500,10 +4552,8 @@ class Language implements Bcp47Code {
 	 *
 	 * NOTE: The return value of this function is NOT HTML-safe and must be escaped with
 	 * htmlspecialchars() or similar
-	 *
-	 * @return string
 	 */
-	public function getCode() {
+	public function getCode(): string {
 		return $this->mCode;
 	}
 
@@ -4576,7 +4626,7 @@ class Language implements Bcp47Code {
 	 * @return string
 	 */
 	private function fixVariableInNamespace( $talk ) {
-		if ( strpos( $talk, '$1' ) === false ) {
+		if ( !str_contains( $talk, '$1' ) ) {
 			return $talk;
 		}
 
@@ -4600,7 +4650,7 @@ class Language implements Bcp47Code {
 	 * Decode an expiry (block, protection, etc.) which has come from the DB
 	 *
 	 * @param string $expiry Database expiry String
-	 * @param true|int $format True to process using language functions, or TS_ constant
+	 * @param true|int|TS $format True to process using language functions, or TS:: constant
 	 *     to return the expiry in a given timestamp
 	 * @param string $infinity If $format is not true, use this string for infinite expiry
 	 * @param UserIdentity|null $user If $format is true, use this user for date format
@@ -4860,7 +4910,7 @@ class Language implements Bcp47Code {
 			}
 			// @suppress PhanParamTooFew Phan thinks this always requires 3 parameters, that's wrong
 			return new NumberFormatter( $code, NumberFormatter::DECIMAL );
-		} catch ( \ValueError $_ ) {
+		} catch ( \ValueError ) {
 			// Value Errors are thrown since php8.4 for invalid locales
 			return null;
 		}
@@ -4873,6 +4923,11 @@ class Language implements Bcp47Code {
 	 * @return array<int,string> Associative array with plural form, and plural rule as key-value pairs
 	 */
 	public function getCompiledPluralRules() {
+		$provider = $this->leximorphFactory->getProvider( $this );
+		if ( $provider ) {
+			return $provider->getPluralProvider()->getCompiledPluralRules();
+		}
+
 		$pluralRules =
 			$this->localisationCache->getItem( strtolower( $this->mCode ), 'compiledPluralRules' );
 		if ( !$pluralRules ) {
@@ -4917,6 +4972,11 @@ class Language implements Bcp47Code {
 	 * @return array<int,string> Associative array with plural form number and plural rule type as key-value pairs
 	 */
 	public function getPluralRuleTypes() {
+		$provider = $this->leximorphFactory->getProvider( $this );
+		if ( $provider ) {
+			return $provider->getPluralProvider()->getPluralRuleTypes();
+		}
+
 		$pluralRuleTypes =
 			$this->localisationCache->getItem( strtolower( $this->mCode ), 'pluralRuleTypes' );
 		if ( !$pluralRuleTypes ) {
@@ -4939,6 +4999,11 @@ class Language implements Bcp47Code {
 	 * @return int The index number of the plural rule
 	 */
 	public function getPluralRuleIndexNumber( $number ) {
+		$provider = $this->leximorphFactory->getProvider( $this );
+		if ( $provider ) {
+			return $provider->getPluralProvider()->getPluralRuleIndexNumber( $number );
+		}
+
 		$pluralRules = $this->getCompiledPluralRules();
 		return Evaluator::evaluateCompiled( $number, $pluralRules );
 	}
@@ -4953,6 +5018,11 @@ class Language implements Bcp47Code {
 	 * @return string The name of the plural rule type, e.g., one, two, few, many
 	 */
 	public function getPluralRuleType( $number ) {
+		$provider = $this->leximorphFactory->getProvider( $this );
+		if ( $provider ) {
+			return $provider->getPluralProvider()->getPluralRuleType( $number );
+		}
+
 		$index = $this->getPluralRuleIndexNumber( $number );
 		$pluralRuleTypes = $this->getPluralRuleTypes();
 		return $pluralRuleTypes[$index] ?? 'other';
@@ -5012,13 +5082,18 @@ class Language implements Bcp47Code {
 
 	/**
 	 * @internal For DateFormatterConfig
-	 * @return array
+	 * @return array<string,array>
 	 */
 	public function getJsDateFormats() {
 		$jsLcFormats = $this->localisationCache->getItem( $this->mCode, 'jsDateFormats' );
 		$phpLcFormats = $this->localisationCache->getItem( $this->mCode, 'dateFormats' );
 
-		$styles = $this->getDatePreferences() ?: [ $this->getDefaultDateFormat() ];
+		$styles = $this->getDatePreferences() ?: [];
+		$default = $this->getDefaultDateFormat();
+		// Always include the default style
+		if ( !in_array( $default, $styles, true ) ) {
+			$styles[] = $default;
+		}
 		$results = [];
 		foreach ( $styles as $style ) {
 			if ( $style === 'default' ) {
@@ -5047,7 +5122,9 @@ class Language implements Bcp47Code {
 				}
 
 				$jsFormat = $this->convertDateFormatToJs(
-					$this->getDateFormatString( $resolvedType, $resolvedStyle ) );
+					$this->getDateFormatString( $resolvedType, $resolvedStyle ),
+					[ 'includeRange' => true ]
+				);
 				if ( isset( $jsLcFormats[$resolvedKey] ) ) {
 					$results[$key] = array_merge_recursive( $jsFormat, $jsLcFormats[$resolvedKey] );
 				} else {

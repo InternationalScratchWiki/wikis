@@ -1,24 +1,16 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\JobQueue\Jobs;
+
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\File\LocalFile;
+use MediaWiki\JobQueue\Job;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Media\MediaTransformError;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
@@ -34,6 +26,7 @@ class ThumbnailRenderJob extends Job {
 		parent::__construct( 'ThumbnailRender', $title, $params );
 	}
 
+	/** @inheritDoc */
 	public function run() {
 		$uploadThumbnailRenderMethod = MediaWikiServices::getInstance()
 			->getMainConfig()->get( MainConfigNames::UploadThumbnailRenderMethod );
@@ -81,6 +74,7 @@ class ThumbnailRenderJob extends Job {
 	 */
 	protected function hitThumbUrl( LocalFile $file, $transformParams ) {
 		$config = MediaWikiServices::getInstance()->getMainConfig();
+		$urlUtils = MediaWikiServices::getInstance()->getUrlUtils();
 		$uploadThumbnailRenderHttpCustomHost =
 			$config->get( MainConfigNames::UploadThumbnailRenderHttpCustomHost );
 		$uploadThumbnailRenderHttpCustomDomain =
@@ -102,7 +96,7 @@ class ThumbnailRenderJob extends Job {
 		}
 
 		if ( $uploadThumbnailRenderHttpCustomDomain ) {
-			$parsedUrl = wfGetUrlUtils()->parse( $thumbUrl );
+			$parsedUrl = $urlUtils->parse( $thumbUrl );
 
 			if ( !isset( $parsedUrl['path'] ) || $parsedUrl['path'] === '' ) {
 				$this->setLastError( __METHOD__ . ": invalid thumb URL: $thumbUrl" );
@@ -147,12 +141,12 @@ class ThumbnailRenderJob extends Job {
 		return false;
 	}
 
-	private function maybeEnqueueNextPage( $transformParams ) {
+	private function maybeEnqueueNextPage( array $transformParams ) {
 		if (
 			( $this->params['enqueueNextPage'] ?? false ) &&
 			( $transformParams['page'] ?? 0 ) < ( $this->params['pageLimit'] ?? 0 )
 		) {
-			$transformParams['page'] += 1;
+			$transformParams['page']++;
 			$job = new ThumbnailRenderJob(
 				$this->getTitle(),
 				[
@@ -178,3 +172,6 @@ class ThumbnailRenderJob extends Job {
 		return false;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ThumbnailRenderJob::class, 'ThumbnailRenderJob' );

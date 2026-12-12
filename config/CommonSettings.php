@@ -64,6 +64,10 @@ $wgHashedUploadDirectory = $swgDB[$wiki]['uploadHashing'];
 $wgJobRunRate = 0.0;// 0.25;
 $wgRunJobsAsync = true;
 
+// Many of our extensions do not support Parsoid yet.
+// added Dec 2026 by Kenny2scratch
+$wgUseParsoidParser = false;
+
 // manually set search type because it defaults to dummy for some reason
 // added Oct 25, 2020 by Kenny2scratch
 $wgSearchType = 'SearchMySQL';

@@ -2,29 +2,19 @@
 /**
  * Formatter for delete log entries.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author Niklas Laxström
  * @license GPL-2.0-or-later
  * @since 1.22
  */
 
+namespace MediaWiki\Logging;
+
 use MediaWiki\Api\ApiResult;
+use MediaWiki\Message\Message;
 use MediaWiki\Revision\RevisionRecord;
+use MediaWiki\RevisionDelete\RevisionDeleter;
 use MediaWiki\SpecialPage\SpecialPage;
 
 /**
@@ -99,7 +89,7 @@ class DeleteLogFormatter extends LogFormatter {
 				foreach ( $extra as $v ) {
 					$changes[] = $this->msg( $v )->plain();
 				}
-				$changeText = $this->context->getLanguage()->listToText( $changes );
+				$changeText = Message::listParam( $changes );
 
 				$newParams = array_slice( $params, 0, 3 );
 				$newParams[3] = $changeText;
@@ -125,7 +115,7 @@ class DeleteLogFormatter extends LogFormatter {
 							->numParams( $count )->plain();
 					}
 				}
-				$params[3] = $this->context->getLanguage()->listToText( $countList );
+				$params[3] = Message::listParam( $countList );
 			}
 		}
 
@@ -133,7 +123,7 @@ class DeleteLogFormatter extends LogFormatter {
 		return $this->parsedParametersDeleteLog;
 	}
 
-	protected function parseBitField( $string ) {
+	protected function parseBitField( string $string ): int {
 		// Input is like ofield=2134 or just the number
 		if ( strpos( $string, 'field=' ) === 1 ) {
 			[ , $field ] = explode( '=', $string );
@@ -144,6 +134,7 @@ class DeleteLogFormatter extends LogFormatter {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getActionLinks() {
 		$linkRenderer = $this->getLinkRenderer();
 		if ( !$this->context->getAuthority()->isAllowed( 'deletedhistory' )
@@ -256,6 +247,7 @@ class DeleteLogFormatter extends LogFormatter {
 		}
 	}
 
+	/** @inheritDoc */
 	protected function getParametersForApi() {
 		$entry = $this->entry;
 		$params = [];
@@ -323,6 +315,7 @@ class DeleteLogFormatter extends LogFormatter {
 		return $params;
 	}
 
+	/** @inheritDoc */
 	public function formatParametersForApi() {
 		$ret = parent::formatParametersForApi();
 		if ( isset( $ret['ids'] ) ) {
@@ -331,3 +324,6 @@ class DeleteLogFormatter extends LogFormatter {
 		return $ret;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( DeleteLogFormatter::class, 'DeleteLogFormatter' );

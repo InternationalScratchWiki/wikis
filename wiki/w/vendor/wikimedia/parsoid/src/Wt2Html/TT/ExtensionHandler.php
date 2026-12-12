@@ -4,30 +4,32 @@ declare( strict_types = 1 );
 namespace Wikimedia\Parsoid\Wt2Html\TT;
 
 use Wikimedia\Assert\Assert;
-use Wikimedia\Assert\UnreachableException;
 use Wikimedia\Parsoid\Config\SiteConfig;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
+use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\Ext\ExtensionError;
 use Wikimedia\Parsoid\Ext\ExtensionTag;
 use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
+use Wikimedia\Parsoid\Fragments\WikitextPFragment;
 use Wikimedia\Parsoid\NodeData\DataMw;
 use Wikimedia\Parsoid\NodeData\DataMwError;
 use Wikimedia\Parsoid\Tokens\Token;
+use Wikimedia\Parsoid\Tokens\XMLTagTk;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PipelineUtils;
 use Wikimedia\Parsoid\Utils\TokenUtils;
 use Wikimedia\Parsoid\Utils\Utils;
 use Wikimedia\Parsoid\Utils\WTUtils;
-use Wikimedia\Parsoid\Wt2Html\TokenTransformManager;
+use Wikimedia\Parsoid\Wt2Html\TokenHandlerPipeline;
 
-class ExtensionHandler extends TokenHandler {
+class ExtensionHandler extends XMLTagBasedHandler {
 
-	public function __construct( TokenTransformManager $manager, array $options ) {
+	public function __construct( TokenHandlerPipeline $manager, array $options ) {
 		parent::__construct( $manager, $options );
 	}
 
-	private static function normalizeExtOptions( array $options ): array {
+	private static function normalizeExtOptions( array $options, string $defaultNorm, array $exceptions ): array {
 		// Mimics Sanitizer::decodeTagAttributes from the PHP parser
 		//
 		// Extension options should always be interpreted as plain text. The
@@ -40,82 +42,96 @@ class ExtensionHandler extends TokenHandler {
 			// string, as it can be a token stream if the parser has recognized it
 			// as a directive.
 			$v = $o->vsrc ?? TokenUtils::tokensToString( $o->v, false, [ 'includeEntities' => true ] );
-			// Normalize whitespace in extension attribute values
-			// FIXME: If the option is parsed as wikitext, this normalization
-			// can mess with src offsets.
-			$o->v = trim( preg_replace( '/[\t\r\n ]+/', ' ', $v ) );
+
+			if ( is_string( $o->k ) ) {
+				$normalizeFlag = $exceptions[$o->k] ?? $defaultNorm;
+			} else {
+				$normalizeFlag = $defaultNorm;
+			}
+
+			// Let extensions decide which format they want their options in; by default they are interpreted as
+			// with normalized spaces and trimmed.
+			if ( $normalizeFlag === 'keepspaces' ) {
+				$o->v = $v;
+			} elseif ( $normalizeFlag === 'trim' ) {
+				$o->v = trim( $v );
+			} else {
+				$o->v = trim( preg_replace( '/[\r\n\t ]+/', ' ', $v ) );
+			}
+
 			// Decode character references
 			$o->v = Utils::decodeWtEntities( $o->v );
 		}
 		return $options;
 	}
 
-	private function onExtension( Token $token ): TokenHandlerResult {
+	/**
+	 * @return array<string|Token>
+	 */
+	private function onExtension( Token $token ): array {
 		$env = $this->env;
 		$siteConfig = $env->getSiteConfig();
-		$pageConfig = $env->getPageConfig();
 		$extensionName = $token->getAttributeV( 'name' );
 		$extConfig = $env->getSiteConfig()->getExtTagConfig( $extensionName );
 
-		$metrics = $siteConfig->metrics();
-		if ( $metrics ) {
-			// Track uses of extensions
-			$wiki = $siteConfig->iwp();
-			$ns = $env->getContextTitle()->getNamespace();
-			if ( $ns === 0 ) {
-				// Article space
-				$nsName = 'main';
-			} elseif ( $siteConfig->namespaceIsTalk( $ns ) ) {
-				// Any talk namespace
-				$nsName = 'talk';
-			} else {
-				// Everything else
-				$nsName = "ns-$ns";
-			}
-			$metrics->increment( "extension.{$wiki}.{$nsName}.{$extensionName}" );
-			$siteConfig->incrementCounter( "extension_total", [
-				"wiki" => $wiki,
-				"namespace" => $nsName,
-				"name" => $extensionName,
-			] );
+		// Track uses of extensions
+		$wiki = $siteConfig->iwp();
+		$ns = $env->getContextTitle()->getNamespace();
+		if ( $ns === 0 ) {
+			// Article space
+			$nsName = 'main';
+		} elseif ( $siteConfig->namespaceIsTalk( $ns ) ) {
+			// Any talk namespace
+			$nsName = 'talk';
+		} else {
+			// Everything else
+			$nsName = "ns-$ns";
 		}
+		$siteConfig->incrementCounter( "extension_total", [
+			"wiki" => $wiki,
+			"namespace" => $nsName,
+			"name" => $extensionName,
+		] );
 
 		$nativeExt = $siteConfig->getExtTagImpl( $extensionName );
-		$cachedExpansion = $env->extensionCache[$token->dataParsoid->src] ?? null;
-
 		$options = $token->getAttributeV( 'options' );
-		$token->setAttribute( 'options', self::normalizeExtOptions( $options ) );
+		$normalizeFlag = $extConfig['options']['wt2html']['attributeWSNormalizationDefault'] ?? 'normalize';
+		$normalizeExceptions = $extConfig['options']['wt2html']['attributeWSNormalization'] ?? [];
+		$token->setAttribute( 'options', self::normalizeExtOptions( $options, $normalizeFlag, $normalizeExceptions ) );
 
 		// Call after normalizing extension options, since that can affect the result
 		$dataMw = Utils::getExtArgInfo( $token );
 
+		$extApi = new ParsoidExtensionAPI( $env, [
+			'wt2html' => [
+				'frame' => $this->manager->getFrame(),
+				'parseOpts' => $this->options,
+				'extTag' => new ExtensionTag( $token ),
+			],
+		] );
 		if ( $nativeExt !== null ) {
 			$extArgs = $token->getAttributeV( 'options' );
-			$extApi = new ParsoidExtensionAPI( $env, [
-				'wt2html' => [
-					'frame' => $this->manager->getFrame(),
-					'parseOpts' => $this->options,
-					'extTag' => new ExtensionTag( $token ),
-				],
-			] );
 			try {
 				$extSrc = $dataMw->body->extsrc ?? '';
 				if ( !( $extConfig['options']['hasWikitextInput'] ?? true ) ) {
 					$extSrc = $this->stripAnnotations( $extSrc, $env->getSiteConfig() );
 				}
 				$domFragment = $nativeExt->sourceToDom(
-					$extApi, $extSrc ?? '', $extArgs
+					$extApi, $extSrc, $extArgs
 				);
 				$errors = $extApi->getErrors();
 				if ( $extConfig['options']['wt2html']['customizesDataMw'] ?? false ) {
 					$firstNode = $domFragment->firstChild;
-					DOMUtils::assertElt( $firstNode );
+					'@phan-var Element $firstNode'; // @var Element $firstNode
 					$dataMw = DOMDataUtils::getDataMw( $firstNode );
 				}
 			} catch ( ExtensionError $e ) {
 				$domFragment = WTUtils::createInterfaceI18nFragment(
-					$env->topLevelDoc, $e->err->key, $e->err->params ?: null
+					$env->getTopLevelDoc(), $e->err->key, $e->err->params ?: null
 				);
+				$i18nFrag = $domFragment->firstChild;
+				'@phan-var Element $i18nFrag'; // @var Element $firstNode
+				$i18nFrag->setAttribute( 'class', 'error' );
 				$errors = [ $e->err ];
 				// FIXME: Should we include any errors collected
 				// from $extApi->getErrors() here?  Also, what's the correct $dataMw
@@ -127,44 +143,48 @@ class ExtensionHandler extends TokenHandler {
 					$toks = $this->onDocumentFragment(
 						$token, $domFragment, $dataMw, $errors
 					);
-					return new TokenHandlerResult( $toks );
+					return $toks;
 				} else {
 					// The extension dropped this instance completely (!!)
 					// Should be a rarity and presumably the extension
 					// knows what it is doing. Ex: nested refs are dropped
 					// in some scenarios.
-					return new TokenHandlerResult( [] );
+					return [];
 				}
 			}
 			// Fall through: this extension is electing not to use
 			// a custom sourceToDom method (by returning false from
 			// sourceToDom).
 		}
-
-		if ( $cachedExpansion ) {
-			// WARNING: THIS HAS BEEN UNUSED SINCE 2015, SEE T98995.
-			// THIS CODE WAS WRITTEN BUT APPARENTLY NEVER TESTED.
-			// NO WARRANTY.  MAY HALT AND CATCH ON FIRE.
-			throw new UnreachableException( 'Should not be here!' );
-			/*
-			$toks = PipelineUtils::encapsulateExpansionHTML(
-				$env, $token, $cachedExpansion, [ 'fromCache' => true ]
+		$extSrc = $token->getAttributeV( 'source' );
+		if ( str_contains( $extSrc, PipelineUtils::PARSOID_FRAGMENT_PREFIX ) ) {
+			// Convert to pFragments; this is a bit hacky
+			$pieces = preg_split(
+				'/(' . preg_quote( PipelineUtils::PARSOID_FRAGMENT_PREFIX, '/' ) . '\d+}})/',
+				$extSrc, -1, PREG_SPLIT_DELIM_CAPTURE
 			);
-			*/
-		} else {
-			$start = microtime( true );
-			$domFragment = PipelineUtils::fetchHTML( $env, $token->getAttributeV( 'source' ) );
-			if ( $env->profiling() ) {
-				$profile = $env->getCurrentProfile();
-				$profile->bumpMWTime( "Extension", 1000 * ( microtime( true ) - $start ), "api" );
-				$profile->bumpCount( "Extension" );
+			for ( $i = 1; $i < count( $pieces ); $i += 2 ) {
+				$pieces[$i] = $env->getPFragment( $pieces[$i] );
 			}
-			if ( !$domFragment ) {
-				$domFragment = DOMUtils::parseHTMLToFragment( $env->topLevelDoc, '' );
-			}
-			$toks = $this->onDocumentFragment( $token, $domFragment, $dataMw, [] );
+			$extSrc = WikitextPFragment::newFromSplitWt( $pieces, null, unsafeConcat: true );
 		}
-		return new TokenHandlerResult( $toks );
+
+		$start = hrtime( true );
+		$domFragment = PipelineUtils::parseToHTML(
+			$env,
+			$extSrc,
+			$this->manager->getFrame(),
+			$extApi,
+		);
+		if ( $env->profiling() ) {
+			$profile = $env->getCurrentProfile();
+			$profile->bumpMWTime( "Extension", hrtime( true ) - $start, "api" );
+			$profile->bumpCount( "Extension" );
+		}
+		if ( !$domFragment ) {
+			$domFragment = DOMUtils::parseHTMLToFragment( $env->getTopLevelDoc(), '' );
+		}
+		return $this->onDocumentFragment( $token, $domFragment, $dataMw, [] );
 	}
 
 	/**
@@ -174,7 +194,7 @@ class ExtensionHandler extends TokenHandler {
 	 * @param DocumentFragment $domFragment
 	 * @param DataMw $dataMw
 	 * @param list<DataMwError> $errors
-	 * @return array
+	 * @return array<string|Token>
 	 */
 	private function onDocumentFragment(
 		Token $extToken, DocumentFragment $domFragment, DataMw $dataMw,
@@ -218,19 +238,19 @@ class ExtensionHandler extends TokenHandler {
 		if ( $extensionName !== 'nowiki' ) {
 			if ( !$domFragment->hasChildNodes() ) {
 				// RT extensions expanding to nothing.
-				$domFragment->appendChild(
-					$domFragment->ownerDocument->createElement( 'link' )
-				);
+				$link = $domFragment->ownerDocument->createElement( 'link' );
+				DOMDataUtils::getDataParsoid( $link )->getTemp()->empty = true;
+				$domFragment->appendChild( $link );
 			}
 
 			// Wrap the top-level nodes so that we have a firstNode element
 			// to annotate with the typeof and to apply about ids.
-			PipelineUtils::addSpanWrappers( $domFragment->childNodes );
+			PipelineUtils::addSpanWrappers( DOMUtils::childNodes( $domFragment ) );
 
 			// Now get the firstNode
 			$firstNode = $domFragment->firstChild;
 
-			DOMUtils::assertElt( $firstNode );
+			'@phan-var Element $firstNode'; // @var Element $firstNode
 
 			// Adds the wrapper attributes to the first element
 			DOMUtils::addTypeOf( $firstNode, "mw:Extension/{$extensionName}" );
@@ -275,7 +295,7 @@ class ExtensionHandler extends TokenHandler {
 	/**
 	 * @inheritDoc
 	 */
-	public function onTag( Token $token ): ?TokenHandlerResult {
+	public function onTag( XMLTagTk $token ): ?array {
 		return $token->getName() === 'extension' ? $this->onExtension( $token ) : null;
 	}
 
@@ -284,7 +304,7 @@ class ExtensionHandler extends TokenHandler {
 
 		$res = $s;
 		foreach ( $annotationStrippers as $annotationStripper ) {
-			$res = $annotationStripper->stripAnnotations( $s );
+			$res = $annotationStripper->stripAnnotations( $res );
 		}
 		return $res;
 	}

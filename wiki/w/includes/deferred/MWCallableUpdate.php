@@ -23,8 +23,8 @@ class MWCallableUpdate
 
 	/**
 	 * @param callable $callback One of the following:
-	 *    - A Closure callback that takes the caller name as its argument
-	 *    - A non-Closure callback that takes no arguments
+	 *  - A Closure callback that takes the caller name as its argument
+	 *  - A non-Closure callback that takes no arguments
 	 * @param string $fname Calling method @phan-mandatory-param
 	 * @param IDatabase|IDatabase[] $dependeeDbws DB handles which might have pending writes
 	 *  upon which this update depends. If any of the handles already has an open transaction,
@@ -42,7 +42,7 @@ class MWCallableUpdate
 		$dependeeDbws = is_array( $dependeeDbws ) ? $dependeeDbws : [ $dependeeDbws ];
 		foreach ( $dependeeDbws as $dbw ) {
 			if ( $dbw->trxLevel() ) {
-				$dbw->onTransactionResolution( [ $this, 'cancelOnRollback' ], $fname );
+				$dbw->onTransactionResolution( $this->cancelOnRollback( ... ), $fname );
 			}
 		}
 	}
@@ -67,6 +67,7 @@ class MWCallableUpdate
 		}
 	}
 
+	/** @inheritDoc */
 	public function getOrigin() {
 		return $this->fname;
 	}
@@ -78,6 +79,7 @@ class MWCallableUpdate
 		$this->trxRoundRequirement = $mode;
 	}
 
+	/** @inheritDoc */
 	public function getTransactionRoundRequirement() {
 		return $this->trxRoundRequirement;
 	}

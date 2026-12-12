@@ -15,7 +15,7 @@ class HttpAcceptParser {
 	/**
 	 * Parse media types from an Accept header and sort them by q-factor.
 	 *
-	 * Note that his was mostly ported from,
+	 * Note that this was mostly ported from
 	 * https://github.com/arlolra/negotiator/blob/full-parse-access/lib/mediaType.js
 	 *
 	 * @param string $accept
@@ -27,7 +27,8 @@ class HttpAcceptParser {
 	 *  - params: (array)
 	 */
 	public function parseAccept( $accept ): array {
-		$accepts = explode( ',', $accept );  // FIXME: Allow commas in quotes
+		// FIXME: Allow commas in quotes
+		$accepts = explode( ',', $accept );
 		$ret = [];
 
 		foreach ( $accepts as $i => $a ) {
@@ -38,7 +39,8 @@ class HttpAcceptParser {
 			$q = 1;
 			$params = [];
 			if ( isset( $matches[3] ) ) {
-				$kvps = explode( ';', $matches[3] );  // FIXME: Allow semi-colon in quotes
+				// FIXME: Allow semi-colon in quotes
+				$kvps = explode( ';', $matches[3] );
 				foreach ( $kvps as $kv ) {
 					$kvArray = explode( '=', trim( $kv ), 2 );
 					if ( count( $kvArray ) != 2 ) {
@@ -48,10 +50,11 @@ class HttpAcceptParser {
 					$key = strtolower( trim( $key ) );
 					$val = trim( $val );
 					if ( $key === 'q' ) {
-						$q = (float)$val;  // FIXME: Spec is stricter about this
+						// FIXME: Spec is stricter about this
+						$q = (float)$val;
 					} else {
-						if ( $val && $val[0] === '"' && $val[ strlen( $val ) - 1 ] === '"' ) {
-							$val = substr( $val, 1, strlen( $val ) - 2 );
+						if ( $val && $val[0] === '"' && str_ends_with( $val, '"' ) ) {
+							$val = substr( $val, 1, -1 );
 						}
 						$params[$key] = $val;
 					}
@@ -67,15 +70,10 @@ class HttpAcceptParser {
 		}
 
 		// Sort list. First by q values, then by order
-		usort( $ret, static function ( $a, $b ) {
-			if ( $b['q'] > $a['q'] ) {
-				return 1;
-			} elseif ( $b['q'] === $a['q'] ) {
-				return $a['i'] - $b['i'];
-			} else {
-				return -1;
-			}
-		} );
+		usort( $ret, static fn ( $a, $b ) =>
+			$b['q'] <=> $a['q'] ?:
+			$a['i'] <=> $b['i']
+		);
 
 		return $ret;
 	}

@@ -1,29 +1,15 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use ILocalizedException;
 use InvalidArgumentException;
+use MediaWiki\Exception\ILocalizedException;
+use MediaWiki\Exception\MWException;
 use MediaWiki\Status\Status;
-use MWException;
 use StatusValue;
 use Stringable;
 use Throwable;
@@ -41,11 +27,8 @@ class ApiUsageException extends MWException implements Stringable, ILocalizedExc
 
 	/** @var string|null */
 	protected $modulePath;
-	/** @var StatusValue */
-	protected $status;
 
 	/**
-	 *
 	 * @stable to call
 	 * @param ApiBase|null $module API module responsible for the error, if known
 	 * @param StatusValue $status Status holding errors
@@ -53,14 +36,16 @@ class ApiUsageException extends MWException implements Stringable, ILocalizedExc
 	 * @param Throwable|null $previous Previous exception
 	 */
 	public function __construct(
-		?ApiBase $module, StatusValue $status, $httpCode = 0, ?Throwable $previous = null
+		?ApiBase $module,
+		protected readonly StatusValue $status,
+		$httpCode = 0,
+		?Throwable $previous = null,
 	) {
 		if ( $status->isOK() ) {
 			throw new InvalidArgumentException( __METHOD__ . ' requires a fatal Status' );
 		}
 
-		$this->modulePath = $module ? $module->getModulePath() : null;
-		$this->status = $status;
+		$this->modulePath = $module?->getModulePath();
 
 		// Bug T46111: Messages in the log files should be in English and not
 		// customized by the local wiki.
@@ -76,11 +61,10 @@ class ApiUsageException extends MWException implements Stringable, ILocalizedExc
 	 * @param array|null $data See ApiMessage::create()
 	 * @param int $httpCode HTTP error code to use
 	 * @param Throwable|null $previous Previous exception
-	 * @return static
 	 */
 	public static function newWithMessage(
 		?ApiBase $module, $msg, $code = null, $data = null, $httpCode = 0, ?Throwable $previous = null
-	) {
+	): static {
 		return new static(
 			$module,
 			StatusValue::newFatal( ApiMessage::create( $msg, $code, $data ) ),

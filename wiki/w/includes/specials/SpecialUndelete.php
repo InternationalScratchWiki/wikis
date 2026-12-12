@@ -1,49 +1,42 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use ArchivedFile;
-use ChangesList;
-use ChangeTags;
-use ErrorPageError;
-use File;
-use LocalRepo;
-use LogEventsList;
-use LogPage;
-use MediaWiki\Cache\LinkBatch;
-use MediaWiki\Cache\LinkBatchFactory;
+use MediaWiki\ChangeTags\ChangeTagsFormatter;
 use MediaWiki\CommentFormatter\CommentFormatter;
 use MediaWiki\CommentStore\CommentStore;
 use MediaWiki\Content\IContentHandlerFactory;
 use MediaWiki\Content\TextContent;
 use MediaWiki\Context\DerivativeContext;
+use MediaWiki\EditPage\DataStashTrait;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Exception\PermissionsError;
+use MediaWiki\Exception\UserBlockedError;
+use MediaWiki\FileRepo\File\ArchivedFile;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\LocalRepo;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\Html\Html;
 use MediaWiki\Linker\Linker;
 use MediaWiki\Linker\LinkTarget;
+use MediaWiki\Logging\LogEventsList;
+use MediaWiki\Logging\LogPage;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Message\Message;
+use MediaWiki\Page\LinkBatch;
+use MediaWiki\Page\LinkBatchFactory;
+use MediaWiki\Page\PageArchive;
 use MediaWiki\Page\UndeletePage;
 use MediaWiki\Page\UndeletePageFactory;
 use MediaWiki\Page\WikiPageFactory;
+use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Permissions\PermissionManager;
+use MediaWiki\Permissions\PermissionStatus;
+use MediaWiki\RecentChanges\ChangesList;
 use MediaWiki\Revision\ArchivedRevisionLookup;
 use MediaWiki\Revision\RevisionAccessException;
 use MediaWiki\Revision\RevisionArchiveRecord;
@@ -51,15 +44,15 @@ use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\RevisionRenderer;
 use MediaWiki\Revision\RevisionStore;
 use MediaWiki\Revision\SlotRecord;
+use MediaWiki\Search\SearchEngineFactory;
 use MediaWiki\SpecialPage\SpecialPage;
-use MediaWiki\Status\Status;
 use MediaWiki\Storage\NameTableAccessException;
 use MediaWiki\Storage\NameTableStore;
 use MediaWiki\Title\Title;
 use MediaWiki\User\Options\UserOptionsLookup;
 use MediaWiki\User\User;
+use MediaWiki\User\UserIdentityValue;
 use MediaWiki\Watchlist\WatchlistManager;
-use MediaWiki\Xml\Xml;
 use OOUI\ActionFieldLayout;
 use OOUI\ButtonInputWidget;
 use OOUI\CheckboxInputWidget;
@@ -73,14 +66,10 @@ use OOUI\Layout;
 use OOUI\PanelLayout;
 use OOUI\TextInputWidget;
 use OOUI\Widget;
-use PageArchive;
-use PermissionsError;
-use RepoGroup;
-use SearchEngineFactory;
-use UserBlockedError;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDBAccessObject;
 use Wikimedia\Rdbms\IResultWrapper;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Special page allowing users with the appropriate permissions to view
@@ -89,6 +78,7 @@ use Wikimedia\Rdbms\IResultWrapper;
  * @ingroup SpecialPage
  */
 class SpecialUndelete extends SpecialPage {
+	use DataStashTrait;
 
 	/**
 	 * Limit of revisions (Page history) to display.
@@ -142,79 +132,103 @@ class SpecialUndelete extends SpecialPage {
 	 */
 	private $mSearchPrefix;
 
-	private PermissionManager $permissionManager;
-	private RevisionStore $revisionStore;
-	private RevisionRenderer $revisionRenderer;
-	private IContentHandlerFactory $contentHandlerFactory;
-	private NameTableStore $changeTagDefStore;
-	private LinkBatchFactory $linkBatchFactory;
-	private LocalRepo $localRepo;
-	private IConnectionProvider $dbProvider;
-	private UserOptionsLookup $userOptionsLookup;
-	private WikiPageFactory $wikiPageFactory;
-	private SearchEngineFactory $searchEngineFactory;
-	private UndeletePageFactory $undeletePageFactory;
-	private ArchivedRevisionLookup $archivedRevisionLookup;
-	private CommentFormatter $commentFormatter;
-	private WatchlistManager $watchlistManager;
+	private bool $reauthInProgress = false;
 
-	/**
-	 * @param PermissionManager $permissionManager
-	 * @param RevisionStore $revisionStore
-	 * @param RevisionRenderer $revisionRenderer
-	 * @param IContentHandlerFactory $contentHandlerFactory
-	 * @param NameTableStore $changeTagDefStore
-	 * @param LinkBatchFactory $linkBatchFactory
-	 * @param RepoGroup $repoGroup
-	 * @param IConnectionProvider $dbProvider
-	 * @param UserOptionsLookup $userOptionsLookup
-	 * @param WikiPageFactory $wikiPageFactory
-	 * @param SearchEngineFactory $searchEngineFactory
-	 * @param UndeletePageFactory $undeletePageFactory
-	 * @param ArchivedRevisionLookup $archivedRevisionLookup
-	 * @param CommentFormatter $commentFormatter
-	 * @param WatchlistManager $watchlistManager
-	 */
+	private ?string $reauthOperation = null;
+
+	private LocalRepo $localRepo;
+
 	public function __construct(
-		PermissionManager $permissionManager,
-		RevisionStore $revisionStore,
-		RevisionRenderer $revisionRenderer,
-		IContentHandlerFactory $contentHandlerFactory,
-		NameTableStore $changeTagDefStore,
-		LinkBatchFactory $linkBatchFactory,
+		private readonly PermissionManager $permissionManager,
+		private readonly RevisionStore $revisionStore,
+		private readonly RevisionRenderer $revisionRenderer,
+		private readonly IContentHandlerFactory $contentHandlerFactory,
+		private readonly NameTableStore $changeTagDefStore,
+		private readonly LinkBatchFactory $linkBatchFactory,
 		RepoGroup $repoGroup,
-		IConnectionProvider $dbProvider,
-		UserOptionsLookup $userOptionsLookup,
-		WikiPageFactory $wikiPageFactory,
-		SearchEngineFactory $searchEngineFactory,
-		UndeletePageFactory $undeletePageFactory,
-		ArchivedRevisionLookup $archivedRevisionLookup,
-		CommentFormatter $commentFormatter,
-		WatchlistManager $watchlistManager
+		private readonly IConnectionProvider $dbProvider,
+		private readonly UserOptionsLookup $userOptionsLookup,
+		private readonly WikiPageFactory $wikiPageFactory,
+		private readonly SearchEngineFactory $searchEngineFactory,
+		private readonly UndeletePageFactory $undeletePageFactory,
+		private readonly ArchivedRevisionLookup $archivedRevisionLookup,
+		private readonly CommentFormatter $commentFormatter,
+		private readonly WatchlistManager $watchlistManager,
+		private readonly ChangeTagsFormatter $changeTagsFormatter,
 	) {
-		parent::__construct( 'Undelete', 'deletedhistory' );
-		$this->permissionManager = $permissionManager;
-		$this->revisionStore = $revisionStore;
-		$this->revisionRenderer = $revisionRenderer;
-		$this->contentHandlerFactory = $contentHandlerFactory;
-		$this->changeTagDefStore = $changeTagDefStore;
-		$this->linkBatchFactory = $linkBatchFactory;
+		parent::__construct( 'Undelete' );
 		$this->localRepo = $repoGroup->getLocalRepo();
-		$this->dbProvider = $dbProvider;
-		$this->userOptionsLookup = $userOptionsLookup;
-		$this->wikiPageFactory = $wikiPageFactory;
-		$this->searchEngineFactory = $searchEngineFactory;
-		$this->undeletePageFactory = $undeletePageFactory;
-		$this->archivedRevisionLookup = $archivedRevisionLookup;
-		$this->commentFormatter = $commentFormatter;
-		$this->watchlistManager = $watchlistManager;
 	}
 
+	/** @inheritDoc */
+	public function getRestriction(): string {
+		return 'deletedhistory';
+	}
+
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
 
-	private function loadRequest( $par ) {
+	public function getTitle(): Title {
+		return $this->mTargetObj
+			? $this->getPageTitle( $this->mTargetObj->getPrefixedText() )
+			: $this->getPageTitle();
+	}
+
+	private function getStashKeyForTitle( Title $title ): string {
+		return $this->getName() . ':' . $title->getPrefixedDBkey();
+	}
+
+	/**
+	 * Parse a set of submitted form-field values into member state.
+	 * Shared by loadRequest (regular POST) and handleRetrievedData
+	 */
+	private function parseSubmittedFormFields( array $values ): void {
+		$commentList = $values['wpCommentList'] ?? 'other';
+		$comment = $values['wpComment'] ?? '';
+		if ( $commentList === 'other' ) {
+			$this->mComment = $comment;
+		} elseif ( $comment !== '' ) {
+			$this->mComment = $commentList
+				. $this->msg( 'colon-separator' )->inContentLanguage()->text()
+				. $comment;
+		} else {
+			$this->mComment = $commentList;
+		}
+
+		$this->mUnsuppress = !empty( $values['wpUnsuppress'] )
+			&& $this->permissionManager->userHasRight( $this->getUser(), 'suppressrevision' );
+		// A browser sends a checkbox only if the user selects it. Older form HTML
+		// sends an empty value, so accept the key alone.
+		$this->mUndeleteTalk = array_key_exists( 'undeletetalk', $values );
+
+		$timestamps = [];
+		$this->mFileVersions = [];
+		foreach ( $values as $key => $val ) {
+			$matches = [];
+			if ( preg_match( '/^ts(\d{14})$/', $key, $matches ) ) {
+				$timestamps[] = $matches[1];
+			} elseif ( preg_match( '/^fileid(\d+)$/', $key, $matches ) ) {
+				$this->mFileVersions[] = (int)$matches[1];
+			}
+		}
+		rsort( $timestamps );
+		$this->mTargetTimestamp = $timestamps;
+	}
+
+	/**
+	 * Restore submitted undelete form state from the stash on the reauth return trip.
+	 */
+	protected function handleRetrievedData( array $data ): void {
+		$this->parseSubmittedFormFields( $data );
+		if ( $this->mAllowed ) {
+			$this->mAction = 'submit';
+			$this->mRestore = true;
+		}
+	}
+
+	private function loadRequest( ?string $par ) {
 		$request = $this->getRequest();
 		$user = $this->getUser();
 
@@ -233,7 +247,7 @@ class SpecialUndelete extends SpecialPage {
 
 		$this->mSearchPrefix = $request->getText( 'prefix' );
 		$time = $request->getVal( 'timestamp' );
-		$this->mTimestamp = $time ? wfTimestamp( TS_MW, $time ) : '';
+		$this->mTimestamp = $time ? wfTimestamp( TS::MW, $time ) : '';
 		$this->mFilename = $request->getVal( 'file' );
 
 		$posted = $request->wasPosted() &&
@@ -245,20 +259,10 @@ class SpecialUndelete extends SpecialPage {
 		$this->mDiff = $request->getCheck( 'diff' );
 		$this->mDiffOnly = $request->getBool( 'diffonly',
 			$this->userOptionsLookup->getOption( $this->getUser(), 'diffonly' ) );
-		$commentList = $request->getText( 'wpCommentList', 'other' );
-		$comment = $request->getText( 'wpComment' );
-		if ( $commentList === 'other' ) {
-			$this->mComment = $comment;
-		} elseif ( $comment !== '' ) {
-			$this->mComment = $commentList . $this->msg( 'colon-separator' )->inContentLanguage()->text() . $comment;
-		} else {
-			$this->mComment = $commentList;
-		}
-		$this->mUnsuppress = $request->getVal( 'wpUnsuppress' ) &&
-			$this->permissionManager->userHasRight( $user, 'suppressrevision' );
 		$this->mToken = $request->getVal( 'token' );
-		$this->mUndeleteTalk = $request->getCheck( 'undeletetalk' );
 		$this->mHistoryOffset = $request->getVal( 'historyoffset' );
+
+		$this->parseSubmittedFormFields( $request->getValues() );
 
 		if ( $this->isAllowed( 'undelete' ) ) {
 			$this->mAllowed = true; // user can restore
@@ -272,23 +276,6 @@ class SpecialUndelete extends SpecialPage {
 			$this->mCanView = false;
 			$this->mTimestamp = '';
 			$this->mRestore = false;
-		}
-
-		if ( $this->mRestore || $this->mInvert ) {
-			$timestamps = [];
-			$this->mFileVersions = [];
-			foreach ( $request->getValues() as $key => $val ) {
-				$matches = [];
-				if ( preg_match( '/^ts(\d{14})$/', $key, $matches ) ) {
-					$timestamps[] = $matches[1];
-				}
-
-				if ( preg_match( '/^fileid(\d+)$/', $key, $matches ) ) {
-					$this->mFileVersions[] = intval( $matches[1] );
-				}
-			}
-			rsort( $timestamps );
-			$this->mTargetTimestamp = $timestamps;
 		}
 	}
 
@@ -313,8 +300,9 @@ class SpecialUndelete extends SpecialPage {
 		}
 	}
 
+	/** @inheritDoc */
 	public function userCanExecute( User $user ) {
-		return $this->isAllowed( $this->mRestriction, $user );
+		return $this->isAllowed( $this->getRestriction(), $user );
 	}
 
 	/**
@@ -341,8 +329,18 @@ class SpecialUndelete extends SpecialPage {
 		if ( !$this->userCanExecute( $user ) ) {
 			$this->displayRestrictionError();
 		}
+
+		// Capture whether an undelete on this target would require reauth, so
+		// the form can show a lock icon on the submit button.
+		if ( $this->mTargetObj !== null ) {
+			$status = $this->permissionManager->getPermissionStatus(
+				'undelete', $user, $this->mTargetObj, PermissionManager::RIGOR_FULL
+			);
+			$this->reauthOperation = $status->getReauthOperation();
+		}
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$this->useTransactionalTimeLimit();
 
@@ -356,6 +354,8 @@ class SpecialUndelete extends SpecialPage {
 		$this->checkPermissions(); // Needs to be after mTargetObj is set
 
 		$out = $this->getOutput();
+		// This page uses Html::warningBox and Html::errorBox
+		$out->addModuleStyles( 'mediawiki.codex.messagebox.styles' );
 
 		if ( $this->mTargetObj === null ) {
 			$out->addWikiMsg( 'undelete-header' );
@@ -376,6 +376,17 @@ class SpecialUndelete extends SpecialPage {
 		}
 
 		$this->getSkin()->setRelevantTitle( $this->mTargetObj );
+
+		// Resume from a stashed submit after reauth. Must come before the
+		// dispatch below, since the return trip is a GET with no form fields.
+		$this->setStashKey( $this->getStashKeyForTitle( $this->mTargetObj ) );
+		if ( $this->retrieveStashedData() ) {
+			$this->undelete();
+			if ( !$this->reauthInProgress ) {
+				$this->destroyStashedData();
+			}
+			return;
+		}
 
 		if ( $this->mTimestamp !== '' ) {
 			$this->showRevision( $this->mTimestamp );
@@ -413,7 +424,8 @@ class SpecialUndelete extends SpecialPage {
 	 * redirect the request
 	 */
 	private function redirectToRevDel() {
-		$revisions = [];
+		$revisionIds = [];
+		$fileArchiveIds = [];
 
 		foreach ( $this->getRequest()->getValues() as $key => $val ) {
 			$matches = [];
@@ -421,19 +433,51 @@ class SpecialUndelete extends SpecialPage {
 				$revisionRecord = $this->archivedRevisionLookup
 					->getRevisionRecordByTimestamp( $this->mTargetObj, $matches[1] );
 				if ( $revisionRecord ) {
-					// Can return null
-					$revisions[ $revisionRecord->getId() ] = 1;
+					$revisionIds[] = (int)$revisionRecord->getId();
 				}
+			} elseif ( preg_match( '/^fileid(\d+)$/', $key, $matches ) ) {
+				$fileArchiveIds[] = (int)$matches[1];
 			}
 		}
 
+		$hasRevisions = count( $revisionIds ) > 0;
+		$hasFiles = count( $fileArchiveIds ) > 0;
+
+		// Check selection validity, see if mixed or nothing selected
+		if ( $hasRevisions && $hasFiles ) {
+			$this->renderUndeleteSelectionError( 'mixed' );
+			return;
+		} elseif ( !$hasRevisions && !$hasFiles ) {
+			$this->renderUndeleteSelectionError( 'none' );
+			return;
+		}
+
+		// Exp. assoc array of id => 1 (ids[123]=1)
+		$idsForQuery = $hasFiles
+			? array_fill_keys( $fileArchiveIds, 1 )
+			: array_fill_keys( $revisionIds, 1 );
+
 		$query = [
-			'type' => 'revision',
-			'ids' => $revisions,
+			'type' => $hasFiles ? 'filearchive' : 'revision',
+			'ids' => $idsForQuery,
 			'target' => $this->mTargetObj->getPrefixedText()
 		];
+
 		$url = SpecialPage::getTitleFor( 'Revisiondelete' )->getFullURL( $query );
 		$this->getOutput()->redirect( $url );
+	}
+
+	/**
+	 * Render a clearer error box for undelete selection problems
+	 *
+	 * @param string $case 'mixed' = both page and file selected, 'none' = nothing selected
+	 */
+	private function renderUndeleteSelectionError( string $case ): void {
+		$msg = $case === 'mixed'
+			? $this->msg( 'undelete-error-mixed' )
+			: $this->msg( 'undelete-error-none' );
+
+		$this->getOutput()->addHTML( Html::errorBox( $msg->parse() ) );
 	}
 
 	private function showSearchForm() {
@@ -487,12 +531,12 @@ class SpecialUndelete extends SpecialPage {
 		);
 
 		$out->addHTML(
-			new PanelLayout( [
+			( new PanelLayout( [
 				'expanded' => false,
 				'padded' => true,
 				'framed' => true,
 				'content' => $form,
-			] )
+			] ) )->toString()
 		);
 
 		# List undeletable articles
@@ -565,7 +609,7 @@ class SpecialUndelete extends SpecialPage {
 		return true;
 	}
 
-	private function showRevision( $timestamp ) {
+	private function showRevision( string $timestamp ) {
 		if ( !preg_match( '/[0-9]{14}/', $timestamp ) ) {
 			return;
 		}
@@ -602,7 +646,7 @@ class SpecialUndelete extends SpecialPage {
 
 		if ( $revRecord->isDeleted( RevisionRecord::DELETED_TEXT ) ) {
 			// Used in wikilinks, should not contain whitespaces
-			$titleText = $this->mTargetObj->getPrefixedDBkey();
+			$titleText = $this->mTargetObj->getPrefixedURL();
 			if ( !$revRecord->userCan( RevisionRecord::DELETED_TEXT, $this->getAuthority() ) ) {
 				$msg = $revRecord->isDeleted( RevisionRecord::DELETED_RESTRICTED )
 					? [ 'rev-suppressed-text-permission', $titleText ]
@@ -663,7 +707,7 @@ class SpecialUndelete extends SpecialPage {
 				RevisionRecord::FOR_THIS_USER,
 				$user
 			);
-		} catch ( RevisionAccessException $e ) {
+		} catch ( RevisionAccessException ) {
 			$content = null;
 		}
 
@@ -712,7 +756,7 @@ class SpecialUndelete extends SpecialPage {
 		if ( $this->mPreview || !$isText ) {
 			// NOTE: non-text content has no source view, so always use rendered preview
 
-			$popts = $out->parserOptions();
+			$popts = ParserOptions::newFromContext( $this->getContext() );
 
 			try {
 				$rendered = $this->revisionRenderer->getRenderedRevision(
@@ -726,10 +770,13 @@ class SpecialUndelete extends SpecialPage {
 				// at the beginning of this method.
 				$pout = $rendered->getRevisionParserOutput();
 
-				$out->addParserOutput( $pout, [
-					'enableSectionEditLinks' => false,
-				] );
-			} catch ( RevisionAccessException $e ) {
+				$popts->setSuppressSectionEditLinks();
+				$out->addParserOutput( $pout, $popts );
+				// The deleted revision is not the current revision of a page.
+				// Remove its timestamp, so the footer does not show it as the
+				// "last edited" time.
+				$out->getMetadata()->setRevisionTimestamp( null );
+			} catch ( RevisionAccessException ) {
 			}
 		}
 
@@ -740,7 +787,8 @@ class SpecialUndelete extends SpecialPage {
 			'@phan-var TextContent $content';
 			// TODO: MCR: make this work for multiple slots
 			// source view for textual content
-			$sourceView = Xml::element( 'textarea', [
+			$sourceView = Html::element( 'textarea', [
+				'class' => 'mw-undelete-textarea',
 				'readonly' => 'readonly',
 				'cols' => 80,
 				'rows' => 25
@@ -763,20 +811,20 @@ class SpecialUndelete extends SpecialPage {
 
 		$out->addHTML(
 			$sourceView .
-				Xml::openElement( 'div', [
+				Html::openElement( 'div', [
 					'style' => 'clear: both' ] ) .
-				Xml::openElement( 'form', [
+				Html::openElement( 'form', [
 					'method' => 'post',
 					'action' => $this->getPageTitle()->getLocalURL( [ 'action' => 'submit' ] ) ] ) .
-				Xml::element( 'input', [
+				Html::element( 'input', [
 					'type' => 'hidden',
 					'name' => 'target',
 					'value' => $this->mTargetObj->getPrefixedDBkey() ] ) .
-				Xml::element( 'input', [
+				Html::element( 'input', [
 					'type' => 'hidden',
 					'name' => 'timestamp',
 					'value' => $timestamp ] ) .
-				Xml::element( 'input', [
+				Html::element( 'input', [
 					'type' => 'hidden',
 					'name' => 'wpEditToken',
 					'value' => $user->getEditToken() ] ) .
@@ -787,8 +835,8 @@ class SpecialUndelete extends SpecialPage {
 						] )
 					] )
 				) .
-				Xml::closeElement( 'form' ) .
-				Xml::closeElement( 'div' )
+				Html::closeElement( 'form' ) .
+				Html::closeElement( 'div' )
 		);
 	}
 
@@ -803,7 +851,7 @@ class SpecialUndelete extends SpecialPage {
 		RevisionRecord $previousRevRecord,
 		RevisionRecord $currentRevRecord
 	) {
-		$currentTitle = Title::newFromLinkTarget( $currentRevRecord->getPageAsLinkTarget() );
+		$currentTitle = Title::newFromPageIdentity( $currentRevRecord->getPage() );
 
 		$diffContext = new DerivativeContext( $this->getContext() );
 		$diffContext->setTitle( $currentTitle );
@@ -824,7 +872,19 @@ class SpecialUndelete extends SpecialPage {
 			$this->diffHeader( $currentRevRecord, 'n' )
 		);
 
-		$this->getOutput()->addHTML( "<div>$formattedDiff</div>\n" );
+		if ( $formattedDiff === false ) {
+			if ( $diffEngine->hasSuppressedRevision() ) {
+				$error = 'rev-suppressed-no-diff';
+			} elseif ( $diffEngine->hasDeletedRevision() ) {
+				$error = 'rev-deleted-no-diff';
+			} else {
+				// Something else went wrong when loading the diff - at least explain that something was wrong ...
+				$error = 'undelete-error-loading-diff';
+			}
+			$this->getOutput()->addHTML( $this->msg( $error )->parse() );
+		} else {
+			$this->getOutput()->addHTML( "<div>$formattedDiff</div>\n" );
+		}
 	}
 
 	/**
@@ -838,7 +898,7 @@ class SpecialUndelete extends SpecialPage {
 			$targetPage = $this->getPageTitle();
 			$targetQuery = [
 				'target' => $this->mTargetObj->getPrefixedText(),
-				'timestamp' => wfTimestamp( TS_MW, $revRecord->getTimestamp() )
+				'timestamp' => wfTimestamp( TS::MW, $revRecord->getTimestamp() )
 			];
 		} else {
 			// Revision in the revision table, viewable by oldid
@@ -855,7 +915,7 @@ class SpecialUndelete extends SpecialPage {
 			$rdel = " $rdel";
 		}
 
-		$minor = $revRecord->isMinor() ? ChangesList::flag( 'minor' ) : '';
+		$minor = $revRecord->isMinor() ? ChangesList::flag( 'minor', $this->getContext() ) : '';
 
 		$dbr = $this->dbProvider->getReplicaDatabase();
 		$tagIds = $dbr->newSelectQueryBuilder()
@@ -867,12 +927,16 @@ class SpecialUndelete extends SpecialPage {
 		foreach ( $tagIds as $tagId ) {
 			try {
 				$tags[] = $this->changeTagDefStore->getName( (int)$tagId );
-			} catch ( NameTableAccessException $exception ) {
+			} catch ( NameTableAccessException ) {
 				continue;
 			}
 		}
 		$tags = implode( ',', $tags );
-		$tagSummary = ChangeTags::formatSummaryRow( $tags, 'deleteddiff', $this->getContext() );
+		$tagSummary = $this->changeTagsFormatter->formatTagsAsSummaryList(
+			$tags,
+			$this->getContext(),
+			$this->getAuthority()
+		);
 		$asof = $this->getLinkRenderer()->makeLink(
 			$targetPage,
 			$this->msg(
@@ -930,7 +994,7 @@ class SpecialUndelete extends SpecialPage {
 						'token' => $user->getEditToken( $key ),
 					] ),
 				],
-				Xml::submitButton( $this->msg( 'undelete-show-file-submit' )->text() )
+				Html::submitButton( $this->msg( 'undelete-show-file-submit' )->text() )
 			)
 		);
 	}
@@ -954,21 +1018,12 @@ class SpecialUndelete extends SpecialPage {
 		$this->localRepo->streamFileWithStatus( $path );
 	}
 
-	/**
-	 * @param LinkBatch $batch
-	 * @param IResultWrapper $revisions
-	 */
 	private function addRevisionsToBatch( LinkBatch $batch, IResultWrapper $revisions ) {
 		foreach ( $revisions as $row ) {
-			$batch->add( NS_USER, $row->ar_user_text );
-			$batch->add( NS_USER_TALK, $row->ar_user_text );
+			$batch->addUser( new UserIdentityValue( (int)$row->ar_user, $row->ar_user_text ) );
 		}
 	}
 
-	/**
-	 * @param LinkBatch $batch
-	 * @param IResultWrapper $files
-	 */
 	private function addFilesToBatch( LinkBatch $batch, IResultWrapper $files ) {
 		foreach ( $files as $row ) {
 			$batch->add( NS_USER, $row->fa_user_text );
@@ -988,12 +1043,13 @@ class SpecialUndelete extends SpecialPage {
 		} else {
 			$extraConds = [];
 		}
-		$revisions = $this->archivedRevisionLookup->listRevisions(
+		$revisions = $this->archivedRevisionLookup->listArchivedRevisions(
 			$this->mTargetObj,
+			$this->getAuthority(),
 			$extraConds,
 			self::REVISION_HISTORY_LIMIT + 1
 		);
-		$batch = $this->linkBatchFactory->newLinkBatch();
+		$batch = $this->linkBatchFactory->newLinkBatch()->setCaller( __METHOD__ );
 		$this->addRevisionsToBatch( $batch, $revisions );
 		$batch->execute();
 		$out->addHTML( $this->formatRevisionHistory( $revisions ) );
@@ -1019,12 +1075,17 @@ class SpecialUndelete extends SpecialPage {
 		$firstRev = $this->revisionStore->getFirstRevision( $this->mTargetObj );
 		$earliestLiveTime = $firstRev ? $firstRev->getTimestamp() : null;
 
+		$sizes = [];
+		foreach ( $revisions as $rev ) {
+			$sizes[$rev->ar_rev_id] = $rev->ar_len;
+		}
+
 		$revisions->rewind();
 		for ( $i = 0; $i < $displayCount; $i++ ) {
 			$row = $revisions->fetchObject();
 			// The $remaining parameter controls diff links and so must
 			// include the undisplayed row beyond the display limit.
-			$history .= $this->formatRevisionRow( $row, $earliestLiveTime, $numRevisions - $i );
+			$history .= $this->formatRevisionRow( $row, $earliestLiveTime, $numRevisions - $i, $sizes );
 		}
 		$history .= Html::closeElement( 'ul' );
 		return $history;
@@ -1039,6 +1100,8 @@ class SpecialUndelete extends SpecialPage {
 			$out->addModuleStyles( 'mediawiki.special' );
 		}
 		$out->addModuleStyles( 'mediawiki.interface.helpers.styles' );
+		$out->addModuleStyles( 'mediawiki.special.changeslist' );
+
 		$out->wrapWikiMsg(
 			"<div class='mw-undelete-pagetitle'>\n$1\n</div>\n",
 			[ 'undeletepagetitle', wfEscapeWikiText( $this->mTargetObj->getPrefixedText() ) ]
@@ -1058,10 +1121,10 @@ class SpecialUndelete extends SpecialPage {
 		$out->addHTML( Html::closeElement( 'div' ) );
 
 		# List all stored revisions
-		$revisions = $this->archivedRevisionLookup->listRevisions(
+		$revisions = $this->archivedRevisionLookup->listArchivedRevisions(
 			$this->mTargetObj,
-			[],
-			self::REVISION_HISTORY_LIMIT + 1
+			$this->getAuthority(),
+			limit: self::REVISION_HISTORY_LIMIT + 1
 		);
 		$files = $archive->listFiles();
 		$numRevisions = $revisions->numRows();
@@ -1071,7 +1134,7 @@ class SpecialUndelete extends SpecialPage {
 
 		# Batch existence check on user and talk pages
 		if ( $haveRevisions || $haveFiles ) {
-			$batch = $this->linkBatchFactory->newLinkBatch();
+			$batch = $this->linkBatchFactory->newLinkBatch()->setCaller( __METHOD__ );
 			$this->addRevisionsToBatch( $batch, $revisions );
 			if ( $haveFiles ) {
 				// @phan-suppress-next-line PhanTypeMismatchArgumentNullable -- $files is non-null
@@ -1094,12 +1157,12 @@ class SpecialUndelete extends SpecialPage {
 
 		# Show relevant lines from the deletion log:
 		$deleteLogPage = new LogPage( 'delete' );
-		$out->addHTML( Xml::element( 'h2', null, $deleteLogPage->getName()->text() ) . "\n" );
+		$out->addHTML( Html::element( 'h2', [], $deleteLogPage->getName()->text() ) . "\n" );
 		LogEventsList::showLogExtract( $out, 'delete', $this->mTargetObj );
 		# Show relevant lines from the suppression log:
 		$suppressLogPage = new LogPage( 'suppress' );
 		if ( $this->permissionManager->userHasRight( $this->getUser(), 'suppressionlog' ) ) {
-			$out->addHTML( Xml::element( 'h2', null, $suppressLogPage->getName()->text() ) . "\n" );
+			$out->addHTML( Html::element( 'h2', [], $suppressLogPage->getName()->text() ) . "\n" );
 			LogEventsList::showLogExtract( $out, 'suppress', $this->mTargetObj );
 		}
 
@@ -1117,11 +1180,11 @@ class SpecialUndelete extends SpecialPage {
 				$dropdownComment .= "\n" . $this->msg( 'undelete-comment-dropdown-unsuppress' )
 					->page( $this->mTargetObj )->inContentLanguage()->text();
 			}
-			$options = Xml::listDropdownOptions(
+			$options = Html::listDropdownOptions(
 				$dropdownComment,
 				[ 'other' => $this->msg( 'undeletecommentotherlist' )->text() ]
 			);
-			$options = Xml::listDropdownOptionsOoui( $options );
+			$options = Html::listDropdownOptionsOoui( $options );
 
 			$fields[] = new FieldLayout(
 				new DropdownInputWidget( [
@@ -1195,6 +1258,7 @@ class SpecialUndelete extends SpecialPage {
 					new CheckboxInputWidget( [
 						'name' => 'undeletetalk',
 						'inputId' => 'mw-undelete-undeletetalk',
+						'value' => '1',
 						'selected' => false,
 					] ),
 					[
@@ -1215,7 +1279,9 @@ class SpecialUndelete extends SpecialPage {
 								'label' => $this->msg( 'undeletebtn' )->text(),
 								'flags' => [ 'primary', 'progressive' ],
 								'type' => 'submit',
-							] ),
+							] + ( $this->reauthOperation !== null
+								? $this->getReauthLockButtonAttribs()
+								: [] ) ),
 							new ButtonInputWidget( [
 								'name' => 'invert',
 								'inputId' => 'mw-undelete-invert',
@@ -1271,18 +1337,18 @@ class SpecialUndelete extends SpecialPage {
 		}
 
 		$history = '';
-		$history .= Xml::element( 'h2', null, $this->msg( 'history' )->text() ) . "\n";
+		$history .= Html::element( 'h2', [], $this->msg( 'history' )->text() ) . "\n";
 
 		if ( $haveRevisions ) {
 			# Show the page's stored (deleted) history
 
-			if ( $this->permissionManager->userHasRight( $this->getUser(), 'deleterevision' ) ) {
+			if ( $this->mAllowed && $this->permissionManager->userHasRight( $this->getUser(), 'deleterevision' ) ) {
 				$history .= Html::element(
 					'button',
 					[
 						'name' => 'revdel',
 						'type' => 'submit',
-						'class' => 'deleterevision-log-submit mw-log-deleterevision-button'
+						'class' => [ 'deleterevision-log-submit', 'mw-log-deleterevision-button' ]
 					],
 					$this->msg( 'showhideselectedversions' )->text()
 				) . "\n";
@@ -1291,22 +1357,18 @@ class SpecialUndelete extends SpecialPage {
 			$history .= $this->formatRevisionHistory( $revisions );
 
 			if ( $showLoadMore ) {
-				$history .=
-					Html::openElement( 'div' ) .
-					Html::element(
-						'span',
-						[ 'id' => 'mw-load-more-revisions' ],
+				$history .= Html::rawElement( 'div', [],
+					Html::element( 'span', [ 'id' => 'mw-load-more-revisions' ],
 						$this->msg( 'undelete-load-more-revisions' )->text()
-					) .
-					Html::closeElement( 'div' ) .
-					"\n";
+					)
+				) . "\n";
 			}
 		} else {
 			$out->addWikiMsg( 'nohistory' );
 		}
 
 		if ( $haveFiles ) {
-			$history .= Xml::element( 'h2', null, $this->msg( 'filehist' )->text() ) . "\n";
+			$history .= Html::element( 'h2', [], $this->msg( 'filehist' )->text() ) . "\n";
 			$history .= Html::openElement( 'ul', [ 'class' => 'mw-undelete-revlist' ] );
 			foreach ( $files as $row ) {
 				$history .= $this->formatFileRow( $row );
@@ -1328,11 +1390,16 @@ class SpecialUndelete extends SpecialPage {
 		} else {
 			$out->addHTML( $history );
 		}
-
-		return true;
 	}
 
-	protected function formatRevisionRow( $row, $earliestLiveTime, $remaining ) {
+	/**
+	 * @param \stdClass $row
+	 * @param string|null $earliestLiveTime
+	 * @param int $remaining
+	 * @param array<int,int> $sizes
+	 * @return string
+	 */
+	protected function formatRevisionRow( $row, $earliestLiveTime, $remaining, $sizes ) {
 		$revRecord = $this->revisionStore->newRevisionFromArchiveRow(
 				$row,
 				IDBAccessObject::READ_NORMAL,
@@ -1340,17 +1407,17 @@ class SpecialUndelete extends SpecialPage {
 			);
 
 		$revTextSize = '';
-		$ts = wfTimestamp( TS_MW, $row->ar_timestamp );
+		$ts = wfTimestamp( TS::MW, $row->ar_timestamp );
 		// Build checkboxen...
 		if ( $this->mAllowed ) {
 			if ( $this->mInvert ) {
 				if ( in_array( $ts, $this->mTargetTimestamp ) ) {
-					$checkBox = Xml::check( "ts$ts" );
+					$checkBox = Html::check( "ts$ts" );
 				} else {
-					$checkBox = Xml::check( "ts$ts", true );
+					$checkBox = Html::check( "ts$ts", true );
 				}
 			} else {
-				$checkBox = Xml::check( "ts$ts" );
+				$checkBox = Html::check( "ts$ts" );
 			}
 		} else {
 			$checkBox = '';
@@ -1389,12 +1456,15 @@ class SpecialUndelete extends SpecialPage {
 		$userLink = Linker::revUserTools( $revRecord );
 
 		// Minor edit
-		$minor = $revRecord->isMinor() ? ChangesList::flag( 'minor' ) : '';
+		$minor = $revRecord->isMinor() ? ChangesList::flag( 'minor', $this->getContext() ) : '';
 
 		// Revision text size
 		$size = $row->ar_len;
 		if ( $size !== null ) {
 			$revTextSize = Linker::formatRevisionSize( $size );
+			$prevSize = $sizes[$row->ar_parent_id ?? 0] ?? 0;
+			$sDiff = ChangesList::showCharacterDifference( $prevSize, $size, $this->getContext() );
+			$revTextSize = "$revTextSize $sDiff";
 		}
 
 		// Edit summary
@@ -1402,14 +1472,12 @@ class SpecialUndelete extends SpecialPage {
 
 		// Tags
 		$attribs = [];
-		[ $tagSummary, $classes ] = ChangeTags::formatSummaryRow(
+		[ $tagSummary, $classes ] = $this->changeTagsFormatter->formatTagsAsSummaryList(
 			$row->ts_tags,
-			'deletedhistory',
-			$this->getContext()
+			$this->getContext(),
+			$this->getAuthority()
 		);
-		if ( $classes ) {
-			$attribs['class'] = implode( ' ', $classes );
-		}
+		$attribs['class'] = $classes;
 
 		$revisionRow = $this->msg( 'undelete-revision-row2' )
 			->rawParams(
@@ -1424,18 +1492,18 @@ class SpecialUndelete extends SpecialPage {
 			)
 			->escaped();
 
-		return Xml::tags( 'li', $attribs, $revisionRow ) . "\n";
+		return Html::rawElement( 'li', $attribs, $revisionRow ) . "\n";
 	}
 
-	private function formatFileRow( $row ) {
+	private function formatFileRow( \stdClass $row ): string {
 		$file = ArchivedFile::newFromRow( $row );
-		$ts = wfTimestamp( TS_MW, $row->fa_timestamp );
+		$ts = wfTimestamp( TS::MW, $row->fa_timestamp );
 		$user = $this->getUser();
 
 		$checkBox = '';
 		if ( $this->mCanView && $row->fa_storage_key ) {
 			if ( $this->mAllowed ) {
-				$checkBox = Xml::check( 'fileid' . $row->fa_id );
+				$checkBox = Html::check( 'fileid' . $row->fa_id );
 			}
 			$key = urlencode( $row->fa_storage_key );
 			$pageLink = $this->getFileLink( $file, $this->getPageTitle(), $ts, $key );
@@ -1564,10 +1632,9 @@ class SpecialUndelete extends SpecialPage {
 	private function getFileUser( $file ) {
 		$uploader = $file->getUploader( File::FOR_THIS_USER, $this->getAuthority() );
 		if ( !$uploader ) {
-			return Html::rawElement(
-				'span',
+			return Html::element( 'span',
 				[ 'class' => 'history-deleted' ],
-				$this->msg( 'rev-deleted-user' )->escaped()
+				$this->msg( 'rev-deleted-user' )->text()
 			);
 		}
 
@@ -1596,10 +1663,9 @@ class SpecialUndelete extends SpecialPage {
 			return Html::rawElement(
 				'span',
 				[ 'class' => 'history-deleted' ],
-				Html::rawElement(
-					'span',
+				Html::element( 'span',
 					[ 'class' => 'comment' ],
-					$this->msg( 'rev-deleted-comment' )->escaped()
+					$this->msg( 'rev-deleted-comment' )->text()
 				)
 			);
 		}
@@ -1619,6 +1685,8 @@ class SpecialUndelete extends SpecialPage {
 	}
 
 	private function undelete() {
+		$this->reauthInProgress = false;
+
 		if ( $this->getConfig()->get( MainConfigNames::UploadMaintenance )
 			&& $this->mTargetObj->getNamespace() === NS_FILE
 		) {
@@ -1643,15 +1711,19 @@ class SpecialUndelete extends SpecialPage {
 			->undeleteIfAllowed( $this->mComment );
 
 		if ( !$status->isGood() ) {
+			if ( $status instanceof PermissionStatus && $status->getReauthOperation() !== null ) {
+				$this->setStashKey( $this->getStashKeyForTitle( $this->mTargetObj ) );
+				$queryParams = $this->stashDataOnPost();
+				$this->doReauthRedirect( $status, $queryParams, 'undelete' );
+				$this->reauthInProgress = true;
+				return;
+			}
 			$out->setPageTitleMsg( $this->msg( 'undelete-error' ) );
-			$out->wrapWikiTextAsInterface(
-				'error',
-				Status::wrap( $status )->getWikiText(
-					'cannotundelete',
-					'cannotundelete',
-					$this->getLanguage()
-				)
-			);
+			foreach ( $status->getMessages() as $msg ) {
+				$out->addHTML( Html::errorBox(
+					$this->msg( $msg )->parse()
+				) );
+			}
 			return;
 		}
 
@@ -1690,13 +1762,16 @@ class SpecialUndelete extends SpecialPage {
 		return $this->prefixSearchString( $search, $limit, $offset, $this->searchEngineFactory );
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'pagetools';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialUndelete::class, 'SpecialUndelete' );
+// @codeCoverageIgnoreEnd

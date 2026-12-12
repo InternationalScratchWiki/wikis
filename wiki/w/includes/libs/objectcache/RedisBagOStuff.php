@@ -1,28 +1,17 @@
 <?php
+
+// @phan-file-suppress PhanTypeComparisonFromArray It's unclear whether exec() can return false
+
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\ObjectCache;
 
-use ArrayUtils;
 use Exception;
 use Redis;
 use RedisException;
+use Wikimedia\ArrayUtils\ArrayUtils;
 
 /**
  * Store data in Redis.
@@ -37,7 +26,6 @@ use RedisException;
  *
  * @ingroup Cache
  * @ingroup Redis
- * @phan-file-suppress PhanTypeComparisonFromArray It's unclear whether exec() can return false
  */
 class RedisBagOStuff extends MediumSpecificBagOStuff {
 	/** @var RedisConnectionPool */
@@ -68,6 +56,9 @@ class RedisBagOStuff extends MediumSpecificBagOStuff {
 	 *     clear text. Optional, if it is unspecified, no AUTH command will be
 	 *     sent.
 	 *
+	 *   - prefix: A prefix that is transparently inserted before all keys.
+	 *     Optional, default is to not add any additional prefixes.
+	 *
 	 *   - automaticFailover: If this is false, then each key will be mapped to
 	 *     a single server, and if that server is down, any requests for that key
 	 *     will fail. If this is true, a connection failure will cause the client
@@ -81,7 +72,7 @@ class RedisBagOStuff extends MediumSpecificBagOStuff {
 	public function __construct( $params ) {
 		parent::__construct( $params );
 		$redisConf = [ 'serializer' => 'none' ]; // manage that in this class
-		foreach ( [ 'connectTimeout', 'persistent', 'password' ] as $opt ) {
+		foreach ( [ 'connectTimeout', 'persistent', 'password', 'prefix' ] as $opt ) {
 			if ( isset( $params[$opt] ) ) {
 				$redisConf[$opt] = $params[$opt];
 			}
@@ -99,6 +90,7 @@ class RedisBagOStuff extends MediumSpecificBagOStuff {
 		$this->attrMap[self::ATTR_DURABILITY] = self::QOS_DURABILITY_DISK;
 	}
 
+	/** @inheritDoc */
 	protected function doGet( $key, $flags = 0, &$casToken = null ) {
 		$getToken = ( $casToken === self::PASS_BY_REF );
 		$casToken = null;
@@ -134,6 +126,7 @@ class RedisBagOStuff extends MediumSpecificBagOStuff {
 		return $value;
 	}
 
+	/** @inheritDoc */
 	protected function doSet( $key, $value, $exptime = 0, $flags = 0 ) {
 		$conn = $this->getConnection( $key );
 		if ( !$conn ) {
@@ -163,6 +156,7 @@ class RedisBagOStuff extends MediumSpecificBagOStuff {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	protected function doDelete( $key, $flags = 0 ) {
 		$conn = $this->getConnection( $key );
 		if ( !$conn ) {
@@ -185,6 +179,7 @@ class RedisBagOStuff extends MediumSpecificBagOStuff {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	protected function doGetMulti( array $keys, $flags = 0 ) {
 		$blobsFound = [];
 
@@ -239,6 +234,7 @@ class RedisBagOStuff extends MediumSpecificBagOStuff {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	protected function doSetMulti( array $data, $exptime = 0, $flags = 0 ) {
 		$ttl = $this->getExpirationAsTTL( $exptime );
 		$op = $ttl ? 'setex' : 'set';
@@ -284,6 +280,7 @@ class RedisBagOStuff extends MediumSpecificBagOStuff {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	protected function doDeleteMulti( array $keys, $flags = 0 ) {
 		[ $keysByServer, $connByServer, $result ] = $this->getConnectionsForKeys( $keys );
 		foreach ( $keysByServer as $server => $batchKeys ) {
@@ -317,6 +314,7 @@ class RedisBagOStuff extends MediumSpecificBagOStuff {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	public function doChangeTTLMulti( array $keys, $exptime, $flags = 0 ) {
 		$relative = $this->isRelativeExpiration( $exptime );
 		$op = ( $exptime == self::TTL_INDEFINITE )
@@ -359,6 +357,7 @@ class RedisBagOStuff extends MediumSpecificBagOStuff {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	protected function doAdd( $key, $value, $exptime = 0, $flags = 0 ) {
 		$conn = $this->getConnection( $key );
 		if ( !$conn ) {
@@ -387,6 +386,7 @@ class RedisBagOStuff extends MediumSpecificBagOStuff {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	protected function doIncrWithInit( $key, $exptime, $step, $init, $flags ) {
 		$conn = $this->getConnection( $key );
 		if ( !$conn ) {
@@ -420,6 +420,7 @@ LUA;
 		return $result;
 	}
 
+	/** @inheritDoc */
 	protected function doChangeTTL( $key, $exptime, $flags ) {
 		$conn = $this->getConnection( $key );
 		if ( !$conn ) {

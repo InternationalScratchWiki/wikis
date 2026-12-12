@@ -1,26 +1,23 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\JobQueue;
+
+use InvalidArgumentException;
+use LogicException;
+use MediaWiki\JobQueue\Exceptions\JobQueueConnectionError;
+use MediaWiki\JobQueue\Exceptions\JobQueueError;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\WikiMap\WikiMap;
 use Psr\Log\LoggerInterface;
+use Redis;
+use RedisException;
+use stdClass;
+use UnexpectedValueException;
+use Wikimedia\Iterators\MappedIterator;
 use Wikimedia\ObjectCache\RedisConnectionPool;
 use Wikimedia\ObjectCache\RedisConnRef;
 
@@ -63,7 +60,7 @@ use Wikimedia\ObjectCache\RedisConnRef;
  *
  * This class requires Redis 2.6 or later as it uses Lua scripting for fast atomic operations.
  * Additionally, it should be noted that redis has different persistence modes, such
- * as rdb snapshots, journaling, or no persistence. Appropriate configuration should be
+ * as rdb snapshots, journalling, or no persistence. Appropriate configuration should be
  * made on the servers based on what queues are using it and what tolerance they have.
  *
  * @since 1.22
@@ -109,14 +106,17 @@ class JobQueueRedis extends JobQueue {
 		$this->logger = LoggerFactory::getInstance( 'redis' );
 	}
 
+	/** @inheritDoc */
 	protected function supportedOrders() {
 		return [ 'timestamp', 'fifo' ];
 	}
 
+	/** @inheritDoc */
 	protected function optimalOrder() {
 		return 'fifo';
 	}
 
+	/** @inheritDoc */
 	protected function supportsDelayedJobs() {
 		return true;
 	}
@@ -202,7 +202,7 @@ class JobQueueRedis extends JobQueue {
 		$items = []; // (job ID => job fields map)
 		foreach ( $jobs as $job ) {
 			$item = $this->getNewJobFields( $job );
-			if ( strlen( $item['sha1'] ) ) { // hash identifier => de-duplicate
+			if ( $item['sha1'] !== '' ) { // hash identifier => de-duplicate
 				$items[$item['sha1']] = $item;
 			} else {
 				$items[$item['uuid']] = $item;
@@ -291,22 +291,22 @@ class JobQueueRedis extends JobQueue {
 				pushed = pushed + 1
 			end
 		end
-		-- Mark this queue as having jobs
-		redis.call('sAdd',kQwJobs,queueId)
+		if pushed > 0 then
+			-- Mark this queue as having jobs
+			redis.call('sAdd',kQwJobs,queueId)
+		end
 		return pushed
 LUA;
 		return $conn->luaEval( $script,
-			array_merge(
-				[
-					$this->getQueueKey( 'l-unclaimed' ), # KEYS[1]
-					$this->getQueueKey( 'h-sha1ById' ), # KEYS[2]
-					$this->getQueueKey( 'h-idBySha1' ), # KEYS[3]
-					$this->getQueueKey( 'z-delayed' ), # KEYS[4]
-					$this->getQueueKey( 'h-data' ), # KEYS[5]
-					$this->getGlobalKey( 's-queuesWithJobs' ), # KEYS[6]
-				],
-				$args
-			),
+			[
+				$this->getQueueKey( 'l-unclaimed' ), # KEYS[1]
+				$this->getQueueKey( 'h-sha1ById' ), # KEYS[2]
+				$this->getQueueKey( 'h-idBySha1' ), # KEYS[3]
+				$this->getQueueKey( 'z-delayed' ), # KEYS[4]
+				$this->getQueueKey( 'h-data' ), # KEYS[5]
+				$this->getGlobalKey( 's-queuesWithJobs' ), # KEYS[6]
+				...$args
+			],
 			6 # number of first argument(s) that are keys
 		);
 	}
@@ -517,7 +517,7 @@ LUA;
 
 	/**
 	 * @see JobQueue::getAllQueuedJobs()
-	 * @return Iterator<RunnableJob>
+	 * @return \Iterator<RunnableJob>
 	 * @throws JobQueueError
 	 */
 	public function getAllQueuedJobs() {
@@ -533,7 +533,7 @@ LUA;
 
 	/**
 	 * @see JobQueue::getAllDelayedJobs()
-	 * @return Iterator<RunnableJob>
+	 * @return \Iterator<RunnableJob>
 	 * @throws JobQueueError
 	 */
 	public function getAllDelayedJobs() {
@@ -549,7 +549,7 @@ LUA;
 
 	/**
 	 * @see JobQueue::getAllAcquiredJobs()
-	 * @return Iterator<RunnableJob>
+	 * @return \Iterator<RunnableJob>
 	 * @throws JobQueueError
 	 */
 	public function getAllAcquiredJobs() {
@@ -565,7 +565,7 @@ LUA;
 
 	/**
 	 * @see JobQueue::getAllAbandonedJobs()
-	 * @return Iterator<RunnableJob>
+	 * @return \Iterator<RunnableJob>
 	 * @throws JobQueueError
 	 */
 	public function getAllAbandonedJobs() {
@@ -596,14 +596,17 @@ LUA;
 		);
 	}
 
+	/** @inheritDoc */
 	public function getCoalesceLocationInternal() {
 		return "RedisServer:" . $this->server;
 	}
 
+	/** @inheritDoc */
 	protected function doGetSiblingQueuesWithJobs( array $types ) {
 		return array_keys( array_filter( $this->doGetSiblingQueueSizes( $types ) ) );
 	}
 
+	/** @inheritDoc */
 	protected function doGetSiblingQueueSizes( array $types ) {
 		$sizes = []; // (type => size)
 		$types = array_values( $types ); // reindex
@@ -698,7 +701,7 @@ LUA;
 			// Additional job metadata
 			'uuid' => $this->idGenerator->newRawUUIDv4(),
 			'sha1' => $job->ignoreDuplicates()
-				? Wikimedia\base_convert( sha1( serialize( $job->getDeduplicationInfo() ) ), 16, 36, 31 )
+				? \Wikimedia\base_convert( sha1( serialize( $job->getDeduplicationInfo() ) ), 16, 36, 31 )
 				: '',
 			'timestamp' => time() // UNIX timestamp
 		];
@@ -743,10 +746,10 @@ LUA;
 	 * @return array|false Unserialized version of $blob or false
 	 */
 	protected function unserialize( $blob ) {
-		$fields = unserialize( $blob );
+		$fields = unserialize( $blob, [ 'allowed_classes' => [ stdClass::class ] ] );
 		if ( is_object( $fields ) ) {
 			if ( $fields->enc === 'gzip' && function_exists( 'gzinflate' ) ) {
-				$fields = unserialize( gzinflate( $fields->blob ) );
+				$fields = unserialize( gzinflate( $fields->blob ), [ 'allowed_classes' => false ] );
 			} else {
 				$fields = false;
 			}
@@ -828,3 +831,6 @@ LUA;
 		return implode( ':', array_map( 'rawurlencode', $parts ) );
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( JobQueueRedis::class, 'JobQueueRedis' );

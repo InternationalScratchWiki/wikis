@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -30,32 +16,24 @@ use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\LikeValue;
 use Wikimedia\Rdbms\SelectQueryBuilder;
 
+/**
+ * @ingroup User
+ */
 class UserSelectQueryBuilder extends SelectQueryBuilder {
-
-	/** @var ActorStore */
-	private $actorStore;
-	private TempUserConfig $tempUserConfig;
-	private HideUserUtils $hideUserUtils;
 
 	private bool $userJoined = false;
 
 	/**
 	 * @internal
-	 * @param IReadableDatabase $db
-	 * @param ActorStore $actorStore
-	 * @param TempUserConfig $tempUserConfig
 	 */
 	public function __construct(
 		IReadableDatabase $db,
-		ActorStore $actorStore,
-		TempUserConfig $tempUserConfig,
-		HideUserUtils $hideUserUtils
+		private readonly ActorStore $actorStore,
+		private readonly TempUserConfig $tempUserConfig,
+		private readonly HideUserUtils $hideUserUtils,
 	) {
 		parent::__construct( $db );
 
-		$this->actorStore = $actorStore;
-		$this->tempUserConfig = $tempUserConfig;
-		$this->hideUserUtils = $hideUserUtils;
 		$this->table( 'actor' );
 	}
 
@@ -82,7 +60,7 @@ class UserSelectQueryBuilder extends SelectQueryBuilder {
 	}
 
 	/**
-	 * Find by provided user names.
+	 * Find by provided usernames.
 	 *
 	 * @param string|string[] $userNames
 	 * @return UserSelectQueryBuilder
@@ -97,7 +75,7 @@ class UserSelectQueryBuilder extends SelectQueryBuilder {
 	}
 
 	/**
-	 * Find by provided user names.
+	 * Find by provided usernames.
 	 * @deprecated since 1.37, use whereUserNames instead
 	 * @param string|string[] $userNames
 	 * @return UserSelectQueryBuilder
@@ -182,8 +160,6 @@ class UserSelectQueryBuilder extends SelectQueryBuilder {
 
 	/**
 	 * Only return registered users.
-	 *
-	 * @return UserSelectQueryBuilder
 	 */
 	public function registered(): self {
 		$this->conds( $this->db->expr( 'actor_user', '!=', null ) );
@@ -192,8 +168,6 @@ class UserSelectQueryBuilder extends SelectQueryBuilder {
 
 	/**
 	 * Only return anonymous users.
-	 *
-	 * @return UserSelectQueryBuilder
 	 */
 	public function anon(): self {
 		$this->conds( [ 'actor_user' => null ] );
@@ -202,10 +176,11 @@ class UserSelectQueryBuilder extends SelectQueryBuilder {
 
 	/**
 	 * Only return named users.
-	 *
-	 * @return UserSelectQueryBuilder
 	 */
 	public function named(): self {
+		// All named accounts must be registered
+		$this->registered();
+
 		if ( !$this->tempUserConfig->isKnown() ) {
 			// nothing to do: getMatchCondition throws if temp accounts aren't known
 			return $this;
@@ -216,8 +191,6 @@ class UserSelectQueryBuilder extends SelectQueryBuilder {
 
 	/**
 	 * Only return temp users
-	 *
-	 * @return UserSelectQueryBuilder
 	 */
 	public function temp(): self {
 		if ( !$this->tempUserConfig->isKnown() ) {
@@ -246,8 +219,6 @@ class UserSelectQueryBuilder extends SelectQueryBuilder {
 
 	/**
 	 * Fetch a single UserIdentity that matches specified criteria.
-	 *
-	 * @return UserIdentity|null
 	 */
 	public function fetchUserIdentity(): ?UserIdentity {
 		$this->fields( [ 'actor_id', 'actor_name', 'actor_user' ] );
@@ -274,7 +245,7 @@ class UserSelectQueryBuilder extends SelectQueryBuilder {
 	}
 
 	/**
-	 * Returns an array of user names matching the query.
+	 * Returns an array of usernames matching the query.
 	 *
 	 * @return string[]
 	 */

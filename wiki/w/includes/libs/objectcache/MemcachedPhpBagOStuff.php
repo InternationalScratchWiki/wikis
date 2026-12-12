@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\ObjectCache;
@@ -60,6 +46,7 @@ class MemcachedPhpBagOStuff extends MemcachedBagOStuff {
 		$this->client->set_debug( true );
 	}
 
+	/** @inheritDoc */
 	protected function doGet( $key, $flags = 0, &$casToken = null ) {
 		$getToken = ( $casToken === self::PASS_BY_REF );
 		$casToken = null;
@@ -70,61 +57,66 @@ class MemcachedPhpBagOStuff extends MemcachedBagOStuff {
 		$res = $getToken // @phan-suppress-next-line PhanTypeMismatchArgument False positive
 			? $this->client->get( $routeKey, $casToken ) : $this->client->get( $routeKey );
 
-		if ( $this->client->_last_cmd_status !== self::ERR_NONE ) {
+		if ( $this->client->_last_cmd_status !== BagOStuff::ERR_NONE ) {
 			$this->setLastError( $this->client->_last_cmd_status );
 		}
 
 		return $res;
 	}
 
+	/** @inheritDoc */
 	protected function doSet( $key, $value, $exptime = 0, $flags = 0 ) {
 		$routeKey = $this->validateKeyAndPrependRoute( $key );
 
 		$res = $this->client->set( $routeKey, $value, $this->fixExpiry( $exptime ) );
 
-		if ( $this->client->_last_cmd_status !== self::ERR_NONE ) {
+		if ( $this->client->_last_cmd_status !== BagOStuff::ERR_NONE ) {
 			$this->setLastError( $this->client->_last_cmd_status );
 		}
 
 		return $res;
 	}
 
+	/** @inheritDoc */
 	protected function doDelete( $key, $flags = 0 ) {
 		$routeKey = $this->validateKeyAndPrependRoute( $key );
 
 		$res = $this->client->delete( $routeKey );
 
-		if ( $this->client->_last_cmd_status !== self::ERR_NONE ) {
+		if ( $this->client->_last_cmd_status !== BagOStuff::ERR_NONE ) {
 			$this->setLastError( $this->client->_last_cmd_status );
 		}
 
 		return $res;
 	}
 
+	/** @inheritDoc */
 	protected function doAdd( $key, $value, $exptime = 0, $flags = 0 ) {
 		$routeKey = $this->validateKeyAndPrependRoute( $key );
 
 		$res = $this->client->add( $routeKey, $value, $this->fixExpiry( $exptime ) );
 
-		if ( $this->client->_last_cmd_status !== self::ERR_NONE ) {
+		if ( $this->client->_last_cmd_status !== BagOStuff::ERR_NONE ) {
 			$this->setLastError( $this->client->_last_cmd_status );
 		}
 
 		return $res;
 	}
 
+	/** @inheritDoc */
 	protected function doCas( $casToken, $key, $value, $exptime = 0, $flags = 0 ) {
 		$routeKey = $this->validateKeyAndPrependRoute( $key );
 
 		$res = $this->client->cas( $casToken, $routeKey, $value, $this->fixExpiry( $exptime ) );
 
-		if ( $this->client->_last_cmd_status !== self::ERR_NONE ) {
+		if ( $this->client->_last_cmd_status !== BagOStuff::ERR_NONE ) {
 			$this->setLastError( $this->client->_last_cmd_status );
 		}
 
 		return $res;
 	}
 
+	/** @inheritDoc */
 	protected function doIncrWithInitAsync( $key, $exptime, $step, $init ) {
 		$routeKey = $this->validateKeyAndPrependRoute( $key );
 		$watchPoint = $this->watchErrors();
@@ -134,6 +126,7 @@ class MemcachedPhpBagOStuff extends MemcachedBagOStuff {
 		return !$this->getLastError( $watchPoint );
 	}
 
+	/** @inheritDoc */
 	protected function doIncrWithInitSync( $key, $exptime, $step, $init ) {
 		$routeKey = $this->validateKeyAndPrependRoute( $key );
 
@@ -152,18 +145,20 @@ class MemcachedPhpBagOStuff extends MemcachedBagOStuff {
 		return $newValue;
 	}
 
+	/** @inheritDoc */
 	protected function doChangeTTL( $key, $exptime, $flags ) {
 		$routeKey = $this->validateKeyAndPrependRoute( $key );
 
 		$res = $this->client->touch( $routeKey, $this->fixExpiry( $exptime ) );
 
-		if ( $this->client->_last_cmd_status !== self::ERR_NONE ) {
+		if ( $this->client->_last_cmd_status !== BagOStuff::ERR_NONE ) {
 			$this->setLastError( $this->client->_last_cmd_status );
 		}
 
 		return $res;
 	}
 
+	/** @inheritDoc */
 	protected function doGetMulti( array $keys, $flags = 0 ) {
 		$routeKeys = [];
 		foreach ( $keys as $key ) {
@@ -177,17 +172,19 @@ class MemcachedPhpBagOStuff extends MemcachedBagOStuff {
 			$res[$this->stripRouteFromKey( $routeKey )] = $value;
 		}
 
-		if ( $this->client->_last_cmd_status !== self::ERR_NONE ) {
+		if ( $this->client->_last_cmd_status !== BagOStuff::ERR_NONE ) {
 			$this->setLastError( $this->client->_last_cmd_status );
 		}
 
 		return $res;
 	}
 
+	/** @inheritDoc */
 	protected function serialize( $value ) {
 		return is_int( $value ) ? $value : $this->client->serialize( $value );
 	}
 
+	/** @inheritDoc */
 	protected function unserialize( $value ) {
 		return $this->isInteger( $value ) ? (int)$value : $this->client->unserialize( $value );
 	}

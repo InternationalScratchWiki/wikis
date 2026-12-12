@@ -2,27 +2,20 @@
 /**
  * A class to check request restrictions expressed as a JSON object
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
+ * @license GPL-2.0-or-later
+ * @file
  */
 
+namespace MediaWiki\Utils;
+
+use InvalidArgumentException;
 use MediaWiki\Json\FormatJson;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
+use StatusValue;
+use Stringable;
 use Wikimedia\IPSet;
 use Wikimedia\IPUtils;
 
@@ -193,3 +186,6 @@ class MWRestrictions implements Stringable {
 		return in_array( Title::newFromLinkTarget( $target )->getPrefixedText(), $pagesNormalized, true );
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( MWRestrictions::class, 'MWRestrictions' );

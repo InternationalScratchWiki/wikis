@@ -1,31 +1,18 @@
 <?php
 
+namespace MediaWiki\Media;
+
 /**
  * Base class for the output of file transformation methods.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
 
-use MediaWiki\MainConfigNames;
-use MediaWiki\MediaWikiServices;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\Html\Html;
 use MediaWiki\Status\Status;
-use MediaWiki\Xml\Xml;
 use Wikimedia\FileBackend\FileBackend;
 use Wikimedia\FileBackend\HTTPFileStreamer;
 
@@ -103,7 +90,13 @@ abstract class MediaTransformOutput {
 	 * @return string|false The thumbnail URL
 	 */
 	public function getUrl() {
-		return $this->url;
+		if ( $this->url === false ) {
+			return false;
+		}
+
+		return $this->getFile()->appendRequestProvenance( $this->url, [
+			'format' => 'thumbnail',
+		] );
 	}
 
 	/**
@@ -129,19 +122,30 @@ abstract class MediaTransformOutput {
 	}
 
 	/**
+	 * Return extra attributes that should be present on the media
+	 * tag in the HTML.  Takes the same option array as ::toHtml()
+	 * (and should be used by the implementation of ::toHtml()).
+	 * @param array $options See options parameter of ::toHtml()
+	 * @return array An attribute array
+	 */
+	public function getAttribs( array $options = [] ): array {
+		return [];
+	}
+
+	/**
 	 * Fetch HTML for this transform output
 	 *
 	 * @param array $options Associative array of options. Boolean options
-	 *     should be indicated with a value of true for true, and false or
-	 *     absent for false.
+	 *   should be indicated with a value of true for true, and false or
+	 *   absent for false.
 	 *
-	 *     alt          Alternate text or caption
-	 *     desc-link    Boolean, show a description link
-	 *     file-link    Boolean, show a file download link
-	 *     custom-url-link    Custom URL to link to
-	 *     custom-title-link  Custom Title object to link to
-	 *     valign       vertical-align property, if the output is an inline element
-	 *     img-class    Class applied to the "<img>" tag, if there is such a tag
+	 *   - alt        : Alternate text or caption
+	 *   - desc-link  : Boolean, show a description link
+	 *   - file-link  : Boolean, show a file download link
+	 *   - custom-url-link   : Custom URL to link to
+	 *   - custom-title-link : Custom Title object to link to
+	 *   - valign     : vertical-align property, if the output is an inline element
+	 *   - img-class  : Class applied to the `<img>` tag, if there is such a tag
 	 *
 	 * For images, desc-link and file-link are implemented as a click-through. For
 	 * sounds and videos, they may be displayed in other ways.
@@ -197,16 +201,18 @@ abstract class MediaTransformOutput {
 		}
 
 		if ( $this->path === null ) {
-			return $this->file->getLocalRefPath(); // assume thumb was not scaled
+			// assume thumb was not scaled
+			return $this->file->getLocalRefPath();
 		}
 		if ( FileBackend::isStoragePath( $this->path ) ) {
 			$be = $this->file->getRepo()->getBackend();
-			// The temp file will be process cached by FileBackend
+			// The temp file is process-cached by FileBackend
 			$fsFile = $be->getLocalReference( [ 'src' => $this->path ] );
 
 			return $fsFile ? $fsFile->getPath() : false;
 		}
-		return $this->path; // may return false
+		// may return false
+		return $this->path;
 	}
 
 	/**
@@ -229,26 +235,28 @@ abstract class MediaTransformOutput {
 					[ 'src' => $this->path, 'headers' => $headers, ]
 				)
 			);
-		} else {
-			$streamer = new HTTPFileStreamer(
-				$this->getLocalCopyPath(),
-				$repo ? $repo->getBackend()->getStreamerOptions() : []
-			);
-
-			$success = $streamer->stream( $headers );
-			return $success ? Status::newGood()
-				: Status::newFatal( 'backend-fail-stream', $this->path );
 		}
+
+		$streamer = new HTTPFileStreamer(
+			$this->getLocalCopyPath(),
+			$repo ? $repo->getBackend()->getStreamerOptions() : []
+		);
+
+		$success = $streamer->stream( $headers );
+
+		return $success ? Status::newGood()
+			: Status::newFatal( 'backend-fail-stream', $this->path );
 	}
 
 	/**
 	 * Stream the file if there were no errors
 	 *
-	 * @deprecated since 1.26, use streamFileWithStatus
+	 * @deprecated since 1.26, use streamFileWithStatus; hard-deprecated since 1.47
 	 * @param array $headers Additional HTTP headers to send on success
 	 * @return bool Success
 	 */
 	public function streamFile( $headers = [] ) {
+		wfDeprecated( __METHOD__, '1.26' );
 		return $this->streamFileWithStatus( $headers )->isOK();
 	}
 
@@ -262,14 +270,9 @@ abstract class MediaTransformOutput {
 	 */
 	protected function linkWrap( $linkAttribs, $contents ) {
 		if ( isset( $linkAttribs['href'] ) ) {
-			return Xml::tags( 'a', $linkAttribs, $contents );
+			return Html::rawElement( 'a', $linkAttribs, $contents );
 		}
-		$parserEnableLegacyMediaDOM = MediaWikiServices::getInstance()
-			->getMainConfig()->get( MainConfigNames::ParserEnableLegacyMediaDOM );
-		if ( $parserEnableLegacyMediaDOM ) {
-			return $contents;
-		}
-		return Xml::tags( 'span', $linkAttribs ?: null, $contents );
+		return Html::rawElement( 'span', $linkAttribs ?: [], $contents );
 	}
 
 	/**
@@ -296,15 +299,8 @@ abstract class MediaTransformOutput {
 
 		$attribs = [
 			'href' => $this->file->getTitle()->getLocalURL( $query ),
+			'class' => 'mw-file-description',
 		];
-
-		$parserEnableLegacyMediaDOM = MediaWikiServices::getInstance()
-			->getMainConfig()->get( MainConfigNames::ParserEnableLegacyMediaDOM );
-		if ( $parserEnableLegacyMediaDOM ) {
-			$attribs['class'] = 'image';
-		} else {
-			$attribs['class'] = 'mw-file-description';
-		}
 
 		if ( $title ) {
 			$attribs['title'] = $title;
@@ -313,3 +309,6 @@ abstract class MediaTransformOutput {
 		return $attribs;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( MediaTransformOutput::class, 'MediaTransformOutput' );

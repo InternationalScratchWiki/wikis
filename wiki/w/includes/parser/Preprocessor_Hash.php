@@ -2,21 +2,7 @@
 /**
  * Preprocessor using PHP arrays
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Parser
  */
@@ -126,6 +112,7 @@ class Preprocessor_Hash extends Preprocessor {
 		return $this->configurationHash;
 	}
 
+	/** @inheritDoc */
 	public function preprocessToObj( $text, $flags = 0 ) {
 		if ( $this->disableLangConversion ) {
 			// Language conversions are globally disabled; implicitly set flag
@@ -166,6 +153,7 @@ class Preprocessor_Hash extends Preprocessor {
 	 * @return array JSON-serializable document object model array
 	 */
 	private function buildDomTreeArrayFromText( $text, $flags ) {
+		$textStartsInSOLState = $flags & self::START_IN_SOL_STATE;
 		$forInclusion = ( $flags & self::DOM_FOR_INCLUSION );
 		$langConversionDisabled = ( $flags & self::DOM_LANG_CONVERSION_DISABLED );
 
@@ -623,7 +611,7 @@ class Preprocessor_Hash extends Preprocessor {
 					: strspn( $text, $curChar, $i );
 
 				$savedPrefix = '';
-				$lineStart = $i > 0 && $text[$i - 1] === "\n";
+				$lineStart = ( $i === 0 ) ? $textStartsInSOLState : ( $text[$i - 1] === "\n" );
 
 				if ( $curChar === "-{" && $count > $curLen ) {
 					// -{ => {{ transition because rightmost wins
@@ -728,7 +716,7 @@ class Preprocessor_Hash extends Preprocessor {
 					$children[] = $titleNode;
 					$argIndex = 1;
 					foreach ( $parts as $part ) {
-						if ( isset( $part->eqpos ) ) {
+						if ( $part->eqpos !== null ) {
 							$equalsNode = $part->out[$part->eqpos];
 							$nameNode = [ 'name', array_slice( $part->out, 0, $part->eqpos ) ];
 							$valueNode = [ 'value', array_slice( $part->out, $part->eqpos + 1 ) ];
@@ -820,7 +808,7 @@ class Preprocessor_Hash extends Preprocessor {
 		return [ [ 'root', $stack->rootAccum ] ];
 	}
 
-	private static function addLiteral( array &$accum, $text ) {
+	private static function addLiteral( array &$accum, string $text ) {
 		$n = count( $accum );
 		if ( $n && is_string( $accum[$n - 1] ) ) {
 			$accum[$n - 1] .= $text;

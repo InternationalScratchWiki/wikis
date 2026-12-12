@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Logging\Hook;
 
-use ManualLogEntry;
+use MediaWiki\Logging\ManualLogEntry;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -23,3 +23,6 @@ interface ManualLogEntryBeforePublishHook {
 	 */
 	public function onManualLogEntryBeforePublish( $logEntry ): void;
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ManualLogEntryBeforePublishHook::class, 'MediaWiki\\Hook\\ManualLogEntryBeforePublishHook' );

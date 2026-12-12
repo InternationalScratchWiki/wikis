@@ -10,10 +10,6 @@ use Stringable;
  *
  * Message parameter classes are pure value objects and are safely newable.
  *
- * When using the deprecated ParamType::OBJECT, the parameter value
- * should be (de)serializable, otherwise (de)serialization of the
- * ScalarParam object will fail.
- *
  * @newable
  */
 class ScalarParam extends MessageParam {
@@ -23,31 +19,31 @@ class ScalarParam extends MessageParam {
 	 *
 	 * @stable to call.
 	 *
-	 * @param string $type One of the ParamType constants.
-	 *   Using ParamType::OBJECT is deprecated since 1.43.
+	 * @param string|ParamType $type One of the ParamType constants.
 	 * @param string|int|float|MessageSpecifier|Stringable $value
 	 */
-	public function __construct( $type, $value ) {
-		if ( !in_array( $type, ParamType::cases() ) ) {
-			throw new InvalidArgumentException( '$type must be one of the ParamType constants' );
+	public function __construct( string|ParamType $type, $value ) {
+		if ( is_string( $type ) ) {
+			wfDeprecated( __METHOD__ . ' with string type', '1.45' );
+			$type = ParamType::from( $type );
 		}
 		if ( $type === ParamType::LIST ) {
 			throw new InvalidArgumentException(
 				'ParamType::LIST cannot be used with ScalarParam; use ListParam instead'
 			);
 		}
-		if ( $type === ParamType::OBJECT ) {
-			wfDeprecatedMsg( 'Using ParamType::OBJECT was deprecated in MediaWiki 1.43', '1.43' );
-		} elseif ( $value instanceof MessageSpecifier ) {
+		if ( $value instanceof MessageSpecifier ) {
 			// Ensure that $this->value is JSON-serializable, even if $value is not
-			// (but don't do it when using ParamType::OBJECT, since those objects may not expect it)
 			$value = MessageValue::newFromSpecifier( $value );
 		} elseif ( is_object( $value ) && $value instanceof Stringable ) {
 			$value = (string)$value;
 		} elseif ( !is_string( $value ) && !is_numeric( $value ) ) {
 			$valType = get_debug_type( $value );
 			if ( $value === null || is_bool( $value ) ) {
-				wfDeprecatedMsg( "Using $valType as message parameter was deprecated in MediaWiki 1.43", '1.43' );
+				trigger_error(
+					"Using $valType as a message parameter was deprecated in MediaWiki 1.43",
+					E_USER_DEPRECATED
+				);
 				$value = (string)$value;
 			} else {
 				throw new InvalidArgumentException(
@@ -60,20 +56,31 @@ class ScalarParam extends MessageParam {
 		$this->value = $value;
 	}
 
-	public function dump() {
+	public function dump(): string {
 		if ( $this->value instanceof MessageValue ) {
 			$contents = $this->value->dump();
 		} else {
 			$contents = htmlspecialchars( (string)$this->value );
 		}
-		return "<{$this->type}>" . $contents . "</{$this->type}>";
+		return "<{$this->type->value}>" . $contents . "</{$this->type->value}>";
+	}
+
+	public function isSameAs( MessageParam $mp ): bool {
+		if ( !( $mp instanceof ScalarParam && $this->type === $mp->type ) ) {
+			return false;
+		}
+		if ( $this->value instanceof MessageValue ) {
+			return $mp->value instanceof MessageValue &&
+				$this->value->isSameAs( $mp->value );
+		}
+		return $this->value === $mp->value;
 	}
 
 	public function toJsonArray(): array {
 		// WARNING: When changing how this class is serialized, follow the instructions
 		// at <https://www.mediawiki.org/wiki/Manual:Parser_cache/Serialization_compatibility>!
 		return [
-			$this->type => $this->value,
+			$this->type->value => $this->value,
 		];
 	}
 
@@ -91,9 +98,10 @@ class ScalarParam extends MessageParam {
 		if ( count( $json ) !== 1 ) {
 			throw new InvalidArgumentException( 'Invalid format' );
 		}
-		// Use a dummy loop to get the first (and only) key/value pair in the array.
-		foreach ( $json as $type => $value ) {
-			return new self( $type, $value );
-		}
+
+		$type = key( $json );
+		$value = current( $json );
+
+		return new self( ParamType::from( $type ), $value );
 	}
 }

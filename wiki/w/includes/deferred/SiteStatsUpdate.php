@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -106,19 +92,27 @@ class SiteStatsUpdate implements DeferrableUpdate, MergeableUpdate {
 
 	public function doUpdate() {
 		$services = MediaWikiServices::getInstance();
-		$metric = $services->getStatsFactory()->getCounter( 'site_stats_total' );
-		$shards = $services->getMainConfig()->get( MainConfigNames::MultiShardSiteStats ) ?
-			self::SHARDS_ON : self::SHARDS_OFF;
+		$stats = $services->getStatsFactory();
+		$shards = $services->getMainConfig()->get( MainConfigNames::MultiShardSiteStats )
+			? self::SHARDS_ON
+			: self::SHARDS_OFF;
 
 		$deltaByType = [];
 		foreach ( self::COUNTERS as $type ) {
 			$delta = $this->$type;
-			if ( $delta !== 0 ) {
-				$metric->setLabel( 'engagement', $type )
-					->copyToStatsdAt( "site.$type" )
-					->incrementBy( $delta );
-			}
 			$deltaByType[$type] = $delta;
+
+			// T392258: This is an operational metric for site activity and server load,
+			// e.g. edit submissions and account creations.
+			// When MediaWiki adjusts the "total" downward, e.g. after a re-count or
+			// page deletion, we should ignore that. We have to anyway, as Prometheus
+			// requires counters to monotonically increase.
+			// https://prometheus.io/docs/concepts/metric_types/#counter
+			if ( $delta > 0 ) {
+				$stats->getCounter( 'site_stats_total' )
+					->setLabel( 'engagement', $type )
+					->incrementBy( (float)$delta );
+			}
 		}
 
 		( new AutoCommitUpdate(
@@ -158,7 +152,7 @@ class SiteStatsUpdate implements DeferrableUpdate, MergeableUpdate {
 					} else {
 						$dbw->newInsertQueryBuilder()
 							->insertInto( 'site_stats' )
-							->row( array_merge( [ 'ss_row_id' => $shard ], $initValues ) )
+							->row( $initValues + [ 'ss_row_id' => $shard ] )
 							->onDuplicateKeyUpdate()
 							->uniqueIndexFields( [ 'ss_row_id' ] )
 							->set( $set )
@@ -180,15 +174,16 @@ class SiteStatsUpdate implements DeferrableUpdate, MergeableUpdate {
 		$services = MediaWikiServices::getInstance();
 		$config = $services->getMainConfig();
 
+		$rcl = $services->getRecentChangeLookup();
 		$dbr = $services->getConnectionProvider()->getReplicaDatabase( false, 'vslow' );
-		# Get non-bot users than did some recent action other than making accounts.
+		# Get non-bot users that did some recent action other than making accounts.
 		# If account creation is included, the number gets inflated ~20+ fold on enwiki.
 		$activeUsers = $dbr->newSelectQueryBuilder()
 			->select( 'COUNT(DISTINCT rc_actor)' )
 			->from( 'recentchanges' )
 			->join( 'actor', 'actor', 'actor_id=rc_actor' )
 			->where( [
-				$dbr->expr( 'rc_type', '!=', RC_EXTERNAL ), // Exclude external (Wikidata)
+				$dbr->expr( 'rc_source', '=', $rcl->getPrimarySources() ),
 				$dbr->expr( 'actor_user', '!=', null ),
 				$dbr->expr( 'rc_bot', '=', 0 ),
 				$dbr->expr( 'rc_log_type', '!=', 'newusers' )->or( 'rc_log_type', '=', null ),

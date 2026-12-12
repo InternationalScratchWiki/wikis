@@ -1,23 +1,14 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\JobQueue\Utils;
+
+use MediaWiki\JobQueue\Job;
+use MediaWiki\JobQueue\Jobs\HTMLCacheUpdateJob;
+use MediaWiki\JobQueue\Jobs\RefreshLinksJob;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageIdentity;
 
@@ -78,13 +69,13 @@ class BacklinkJobUtils {
 	 * $opts includes:
 	 *   - params : extra job parameters to include in each job
 	 *
-	 * @param Job $job
+	 * @param RefreshLinksJob|HTMLCacheUpdateJob $job
 	 * @param int $bSize BacklinkCache partition size; usually $wgUpdateRowsPerJob
 	 * @param int $cSize Max titles per leaf job; Usually 1 or a modest value
 	 * @param array $opts Optional parameter map
 	 * @return Job[]
 	 */
-	public static function partitionBacklinkJob( Job $job, $bSize, $cSize, $opts = [] ) {
+	public static function partitionBacklinkJob( RefreshLinksJob|HTMLCacheUpdateJob $job, $bSize, $cSize, $opts = [] ) {
 		$class = get_class( $job );
 		$title = $job->getTitle();
 		$params = $job->getParams();
@@ -152,3 +143,6 @@ class BacklinkJobUtils {
 		return $jobs;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( BacklinkJobUtils::class, 'BacklinkJobUtils' );

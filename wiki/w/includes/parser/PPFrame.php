@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Parser
  */
@@ -36,7 +22,6 @@ interface PPFrame {
 	public const NO_IGNORE = 8;
 	public const RECOVER_COMMENTS = 16;
 	public const NO_TAGS = 32;
-	public const PROCESS_NOWIKI = 64;
 
 	public const RECOVER_ORIG = self::NO_ARGS | self::NO_TEMPLATES | self::NO_IGNORE |
 		self::RECOVER_COMMENTS | self::NO_TAGS;
@@ -186,6 +171,7 @@ interface PPFrame {
 	 * It is not relevant to caching the entire rendered output of a page.
 	 *
 	 * @return int|null
+	 * @deprecated since 1.46, use ParserOutput::getCacheExpiry()
 	 */
 	public function getTTL();
 
@@ -197,6 +183,9 @@ interface PPFrame {
 	 *
 	 * @see self::getTTL()
 	 * @param int $ttl
+	 * @deprecated since 1.44; does not affect cache expiry in practice,
+	 *   and is unused in core code. Use ParserOutput::updateCacheExpiry()
+	 *   instead.
 	 */
 	public function setTTL( $ttl );
 

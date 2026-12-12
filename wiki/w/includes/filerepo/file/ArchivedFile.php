@@ -1,32 +1,26 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-use MediaWiki\FileRepo\File\FileSelectQueryBuilder;
+namespace MediaWiki\FileRepo\File;
+
+use BadMethodCallException;
+use MediaWiki\FileRepo\LocalRepo;
+use MediaWiki\Media\MediaHandler;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserIdentity;
+use RuntimeException;
+use stdClass;
+use UnexpectedValueException;
 use Wikimedia\Rdbms\Blob;
 use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\SelectQueryBuilder;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Deleted file in the 'filearchive' table.
@@ -68,13 +62,13 @@ class ArchivedFile {
 	/** @var int File size in bytes */
 	private $size;
 
-	/** @var int Size in bytes */
+	/** @var int Bitdepth */
 	private $bits;
 
-	/** @var int Width */
+	/** @var int */
 	private $width;
 
-	/** @var int Height */
+	/** @var int */
 	private $height;
 
 	/** @var array Unserialized metadata */
@@ -320,7 +314,7 @@ class ArchivedFile {
 		$this->user = $services->getUserFactory()
 			->newFromAnyId( $row->fa_user, $row->fa_user_text, $row->fa_actor );
 		$this->timestamp = $row->fa_timestamp;
-		$this->deleted = $row->fa_deleted;
+		$this->deleted = (int)$row->fa_deleted;
 		if ( isset( $row->fa_sha1 ) ) {
 			$this->sha1 = $row->fa_sha1;
 		} else {
@@ -429,6 +423,7 @@ class ArchivedFile {
 	 * @return string
 	 */
 	public function getMetadata() {
+		wfDeprecated( __METHOD__, '1.37' ); // since 1.47
 		$data = $this->getMetadataArray();
 		if ( !$data ) {
 			return '';
@@ -582,7 +577,7 @@ class ArchivedFile {
 			}
 		} else {
 			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
-			$data = @unserialize( $metadataString );
+			$data = @unserialize( $metadataString, [ 'allowed_classes' => false ] );
 			if ( !is_array( $data ) ) {
 				// Legacy error encoding
 				$data = [ '_error' => $metadataString ];
@@ -605,7 +600,6 @@ class ArchivedFile {
 	}
 
 	/**
-	 * Return the bits of the image file, in bytes
 	 * @return int
 	 */
 	public function getBits() {
@@ -629,7 +623,7 @@ class ArchivedFile {
 	 * @return MediaHandler
 	 */
 	private function getHandler() {
-		if ( !isset( $this->handler ) ) {
+		if ( !$this->handler ) {
 			$this->handler = MediaHandler::getHandler( $this->getMimeType() );
 		}
 
@@ -643,7 +637,7 @@ class ArchivedFile {
 	 * @return int|false
 	 */
 	public function pageCount() {
-		if ( !isset( $this->pageCount ) ) {
+		if ( $this->pageCount === null ) {
 			// @FIXME: callers expect File objects
 			// @phan-suppress-next-line PhanTypeMismatchArgument
 			if ( $this->getHandler() && $this->handler->isMultiPage( $this ) ) {
@@ -676,7 +670,7 @@ class ArchivedFile {
 	public function getTimestamp() {
 		$this->load();
 
-		return wfTimestamp( TS_MW, $this->timestamp );
+		return wfTimestamp( TS::MW, $this->timestamp );
 	}
 
 	/**
@@ -738,9 +732,8 @@ class ArchivedFile {
 
 	/**
 	 * Returns the deletion bitfield
-	 * @return int
 	 */
-	public function getVisibility() {
+	public function getVisibility(): int {
 		$this->load();
 
 		return $this->deleted;
@@ -777,3 +770,6 @@ class ArchivedFile {
 		);
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ArchivedFile::class, 'ArchivedFile' );

@@ -2,21 +2,7 @@
 /**
  * Tag hooks provided by MediaWiki core
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Parser
  */
@@ -24,26 +10,14 @@
 namespace MediaWiki\Parser;
 
 use MediaWiki\Config\ServiceOptions;
-use MediaWiki\Html\Html;
-use MediaWiki\Language\LanguageCode;
-use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
-use StringUtils;
-use UnexpectedValueException;
 
 /**
  * Various tag hooks, registered in every Parser
  * @ingroup Parser
+ * @deprecated since 1.46, use the ParserCoreTagHooks service instead.
  */
 class CoreTagHooks {
-
-	/**
-	 * @internal
-	 */
-	public const REGISTER_OPTIONS = [
-		// See documentation for the corresponding config options
-		MainConfigNames::RawHtml,
-	];
 
 	/**
 	 * @param Parser $parser
@@ -51,18 +25,13 @@ class CoreTagHooks {
 	 *
 	 * @return void
 	 * @internal
+	 * @deprecated since 1.46; use the ParserCoreTagHooks service instead
 	 */
 	public static function register( Parser $parser, ServiceOptions $options ) {
-		$options->assertRequiredOptions( self::REGISTER_OPTIONS );
-		$rawHtml = $options->get( MainConfigNames::RawHtml );
-		$parser->setHook( 'pre', [ __CLASS__, 'pre' ] );
-		$parser->setHook( 'nowiki', [ __CLASS__, 'nowiki' ] );
-		$parser->setHook( 'gallery', [ __CLASS__, 'gallery' ] );
-		$parser->setHook( 'indicator', [ __CLASS__, 'indicator' ] );
-		$parser->setHook( 'langconvert', [ __CLASS__, 'langconvert' ] );
-		if ( $rawHtml ) {
-			$parser->setHook( 'html', [ __CLASS__, 'html' ] );
-		}
+		wfDeprecated( __METHOD__, '1.46' );
+		MediaWikiServices::getInstance()->getParserCoreTagHooks()->register(
+			$parser
+		);
 	}
 
 	/**
@@ -73,22 +42,18 @@ class CoreTagHooks {
 	 * @param ?string $content
 	 * @param array $attribs
 	 * @param Parser $parser
+	 * @param PPFrame $frame
 	 * @return string HTML
 	 * @internal
+	 * @deprecated since 1.46; use the ParserCoreTagHooks service instead
 	 */
-	public static function pre( ?string $content, array $attribs, Parser $parser ): string {
-		// Backwards-compatibility hack
-		$content = StringUtils::delimiterReplace( '<nowiki>', '</nowiki>', '$1', $content ?? '', 'i' );
-
-		$attribs = Sanitizer::validateTagAttributes( $attribs, 'pre' );
-		// We need to let both '"' and '&' through,
-		// for strip markers and entities respectively.
-		$content = str_replace(
-			[ '>', '<' ],
-			[ '&gt;', '&lt;' ],
-			$content
+	public static function pre(
+		?string $content, array $attribs, Parser $parser, PPFrame $frame
+	): string {
+		wfDeprecated( __METHOD__, '1.46' );
+		return MediaWikiServices::getInstance()->getParserCoreTagHooks()->pre(
+			$content, $attribs, $parser, $frame
 		);
-		return Html::rawElement( 'pre', $attribs, $content );
 	}
 
 	/**
@@ -100,33 +65,18 @@ class CoreTagHooks {
 	 *
 	 * Uses undocumented extended tag hook return values, introduced in r61913.
 	 *
-	 * @suppress SecurityCheck-XSS
 	 * @param ?string $content
 	 * @param array $attributes
 	 * @param Parser $parser
 	 * @return array|string Output of tag hook
 	 * @internal
+	 * @deprecated since 1.46; use the ParserCoreTagHooks service instead
 	 */
 	public static function html( ?string $content, array $attributes, Parser $parser ) {
-		$rawHtml = MediaWikiServices::getInstance()->getMainConfig()->get( MainConfigNames::RawHtml );
-		if ( $rawHtml ) {
-			if ( $parser->getOptions()->getAllowUnsafeRawHtml() ) {
-				return [ $content ?? '', 'markerType' => 'nowiki' ];
-			} else {
-				// In a system message where raw html is
-				// not allowed (but it is allowed in other
-				// contexts).
-				return Html::rawElement(
-					'span',
-					[ 'class' => 'error' ],
-					// Using ->text() not ->parse() as
-					// a paranoia measure against a loop.
-					$parser->msg( 'rawhtml-notallowed' )->escaped()
-				);
-			}
-		} else {
-			throw new UnexpectedValueException( '<html> extension tag encountered unexpectedly' );
-		}
+		wfDeprecated( __METHOD__, '1.46' );
+		return MediaWikiServices::getInstance()->getParserCoreTagHooks()->html(
+			$content, $attributes, $parser
+		);
 	}
 
 	/**
@@ -138,26 +88,19 @@ class CoreTagHooks {
 	 *
 	 * Uses custom html escaping which phan-taint-check won't recognize
 	 * hence we suppress the error.
-	 * @suppress SecurityCheck-XSS
 	 *
 	 * @param ?string $content
 	 * @param array $attributes
 	 * @param Parser $parser
 	 * @return array
 	 * @internal
+	 * @deprecated since 1.46; use the ParserCoreTagHooks service instead
 	 */
 	public static function nowiki( ?string $content, array $attributes, Parser $parser ): array {
-		$content = strtr( $content ?? '', [
-			// lang converter
-			'-{' => '-&#123;',
-			'}-' => '&#125;-',
-			// html tags
-			'<' => '&lt;',
-			'>' => '&gt;'
-			// Note: Both '"' and '&' are not converted.
-			// This allows strip markers and entities through.
-		] );
-		return [ $content, 'markerType' => 'nowiki' ];
+		wfDeprecated( __METHOD__, '1.46' );
+		return MediaWikiServices::getInstance()->getParserCoreTagHooks()->nowiki(
+			$content, $attributes, $parser
+		);
 	}
 
 	/**
@@ -175,9 +118,13 @@ class CoreTagHooks {
 	 * @param Parser $parser
 	 * @return string HTML
 	 * @internal
+	 * @deprecated since 1.46; use the ParserCoreTagHooks service instead
 	 */
 	public static function gallery( ?string $content, array $attributes, Parser $parser ): string {
-		return $parser->renderImageGallery( $content ?? '', $attributes );
+		wfDeprecated( __METHOD__, '1.46' );
+		return MediaWikiServices::getInstance()->getParserCoreTagHooks()->gallery(
+			$content, $attributes, $parser
+		);
 	}
 
 	/**
@@ -191,20 +138,13 @@ class CoreTagHooks {
 	 * @return string
 	 * @since 1.25
 	 * @internal
+	 * @deprecated since 1.46; use the ParserCoreTagHooks service instead
 	 */
 	public static function indicator( ?string $content, array $attributes, Parser $parser, PPFrame $frame ): string {
-		if ( !isset( $attributes['name'] ) || trim( $attributes['name'] ) === '' ) {
-			return '<span class="error">' .
-				$parser->msg( 'invalid-indicator-name' )->parse() .
-				'</span>';
-		}
-
-		$parser->getOutput()->setIndicator(
-			trim( $attributes['name'] ),
-			Parser::stripOuterParagraph( $parser->recursiveTagParseFully( $content ?? '', $frame ) )
+		wfDeprecated( __METHOD__, '1.46' );
+		return MediaWikiServices::getInstance()->getParserCoreTagHooks()->indicator(
+			$content, $attributes, $parser, $frame
 		);
-
-		return '';
 	}
 
 	/**
@@ -214,43 +154,15 @@ class CoreTagHooks {
 	 * @param array $attributes
 	 * @param Parser $parser
 	 * @param PPFrame $frame
-	 * @return string
+	 * @return array
 	 * @since 1.36
 	 * @internal
+	 * @deprecated since 1.46; use the ParserCoreTagHooks service instead
 	 */
-	public static function langconvert( ?string $content, array $attributes, Parser $parser, PPFrame $frame ): string {
-		if ( isset( $attributes['from'] ) && isset( $attributes['to'] ) ) {
-			$fromArg = trim( $attributes['from'] );
-			$toArg = trim( $attributes['to'] );
-			$fromLangCode = explode( '-', $fromArg )[0];
-			if ( $fromLangCode && $fromLangCode === explode( '-', $toArg )[0] ) {
-				$lang = MediaWikiServices::getInstance()->getLanguageFactory()
-					->getLanguage( $fromLangCode );
-				$converter = MediaWikiServices::getInstance()->getLanguageConverterFactory()
-					->getLanguageConverter( $lang );
-
-				# ensure that variants are available,
-				# and the variants are valid BCP 47 codes
-				if ( $converter->hasVariants()
-					&& strcasecmp( $fromArg, LanguageCode::bcp47( $fromArg ) ) === 0
-					&& strcasecmp( $toArg, LanguageCode::bcp47( $toArg ) ) === 0
-				) {
-					$toVariant = $converter->validateVariant( $toArg );
-
-					if ( $toVariant ) {
-						return $converter->autoConvert(
-							$parser->recursiveTagParse( $content ?? '', $frame ),
-							$toVariant
-						);
-					}
-				}
-			}
-		}
-
-		return Html::rawElement(
-			'span',
-			[ 'class' => 'error' ],
-			$parser->msg( 'invalid-langconvert-attrs' )->parse()
+	public static function langconvert( ?string $content, array $attributes, Parser $parser, PPFrame $frame ): array {
+		wfDeprecated( __METHOD__, '1.46' );
+		return MediaWikiServices::getInstance()->getParserCoreTagHooks()->langconvert(
+			$content, $attributes, $parser, $frame
 		);
 	}
 

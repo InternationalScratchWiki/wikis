@@ -4,7 +4,6 @@ declare( strict_types = 1 );
 namespace Wikimedia\Parsoid\Logger;
 
 use Wikimedia\Parsoid\Config\Env;
-use Wikimedia\Parsoid\Utils\Timing;
 use Wikimedia\Parsoid\Utils\TokenUtils;
 
 /**
@@ -30,17 +29,15 @@ class LintLogger {
 	 *
 	 * @param Env $env
 	 * @param array &$lints
-	 * @param string $from
-	 * @param string $to
+	 * @param ('byte'|'ucs2'|'char') $from
+	 * @param ('byte'|'ucs2'|'char') $to
 	 */
 	public static function convertDSROffsets(
 		Env $env, array &$lints, string $from = 'byte', string $to = 'ucs2'
 	): void {
-		$metrics = $env->getSiteConfig()->metrics();
-		$timer = null;
-		if ( $metrics ) {
-			$timer = Timing::start( $metrics );
-		}
+		// Note that Env::recordLint() validates that all of our DSRs use
+		// this source.
+		$source = $env->topFrame->getSource();
 
 		// Accumulate offsets + convert widths to pseudo-offsets
 		$offsets = [];
@@ -62,7 +59,7 @@ class LintLogger {
 			}
 		}
 
-		TokenUtils::convertOffsets( $env->topFrame->getSrcText(), $from, $to, $offsets );
+		TokenUtils::convertOffsets( $source->getSrcText(), $from, $to, $offsets );
 
 		// Undo the conversions of dsr[2], dsr[3]
 		foreach ( $lints as &$lint ) {
@@ -74,13 +71,9 @@ class LintLogger {
 				$dsr[3] = $dsr[1] - $dsr[3];
 			}
 		}
-
-		if ( $metrics ) {
-			$timer->end( "lint.offsetconversion" );
-		}
 	}
 
-	public function logLintOutput() {
+	public function logLintOutput(): void {
 		$env = $this->env;
 
 		// We only want to send to the MW API if this was a request to parse

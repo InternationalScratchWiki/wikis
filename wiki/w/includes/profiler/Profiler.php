@@ -1,26 +1,16 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Profiler;
+
 use MediaWiki\Logger\LoggerFactory;
+use MediaWiki\Profiler\Output\ProfilerOutput;
 use MediaWiki\WikiMap\WikiMap;
 use Psr\Log\LoggerInterface;
+use UnexpectedValueException;
 use Wikimedia\Rdbms\TransactionProfiler;
 
 /**
@@ -111,15 +101,6 @@ abstract class Profiler {
 	}
 
 	/**
-	 * @deprecated since 1.41, unused. Can override this base class.
-	 * @param string $id
-	 */
-	public function setProfileID( $id ) {
-		wfDeprecated( __METHOD__, '1.41' );
-		$this->profileID = $id;
-	}
-
-	/**
 	 * @return string
 	 */
 	public function getProfileID() {
@@ -137,6 +118,7 @@ abstract class Profiler {
 	 * @param string $section
 	 * @since 1.25
 	 */
+	#[\NoDiscard]
 	abstract public function scopedProfileIn( $section ): ?SectionProfileCallback;
 
 	/**
@@ -171,7 +153,7 @@ abstract class Profiler {
 			// The class may be specified as either the full class name (for
 			// example, 'ProfilerOutputStats') or (for backward compatibility)
 			// the trailing portion of the class name (for example, 'stats').
-			$outputClass = strpos( $outputType, 'ProfilerOutput' ) === false
+			$outputClass = !str_contains( $outputType, 'ProfilerOutput' )
 				? 'ProfilerOutput' . ucfirst( $outputType )
 				: $outputType;
 			if ( !class_exists( $outputClass ) ) {
@@ -272,19 +254,6 @@ abstract class Profiler {
 	}
 
 	/**
-	 * Whether appending profiles is allowed.
-	 *
-	 * @deprecated since 1.41. Unused.
-	 *
-	 * @since 1.34
-	 * @return bool
-	 */
-	public function getAllowOutput() {
-		wfDeprecated( __METHOD__, '1.41' );
-		return $this->allowOutput;
-	}
-
-	/**
 	 * Get the aggregated inclusive profiling data for each method
 	 *
 	 * The percent time for each time is based on the current "total" time
@@ -319,3 +288,6 @@ abstract class Profiler {
 	 */
 	abstract public function getOutput();
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( Profiler::class, 'Profiler' );

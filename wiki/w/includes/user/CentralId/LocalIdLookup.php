@@ -1,22 +1,6 @@
 <?php
 /**
- * A central user id lookup service implementation
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -43,42 +27,44 @@ use Wikimedia\Rdbms\IDBAccessObject;
  */
 class LocalIdLookup extends CentralIdLookup {
 
-	private IConnectionProvider $dbProvider;
-	private HideUserUtils $hideUserUtils;
+	public const PROVIDER_ID = 'local';
 
-	/** @var string|null */
-	private $sharedDB;
+	private readonly ?string $sharedDB;
 
 	/** @var string[] */
-	private $sharedTables;
+	private readonly array $sharedTables;
 
 	/** @var string[] */
-	private $localDatabases;
+	private readonly array $localDatabases;
 
-	/**
-	 * @param Config $config
-	 * @param IConnectionProvider $dbProvider
-	 * @param HideUserUtils $hideUserUtils
-	 */
 	public function __construct(
 		Config $config,
-		IConnectionProvider $dbProvider,
-		HideUserUtils $hideUserUtils
+		private readonly IConnectionProvider $dbProvider,
+		private readonly HideUserUtils $hideUserUtils,
 	) {
 		$this->sharedDB = $config->get( MainConfigNames::SharedDB );
 		$this->sharedTables = $config->get( MainConfigNames::SharedTables );
 		$this->localDatabases = $config->get( MainConfigNames::LocalDatabases );
-		$this->dbProvider = $dbProvider;
-		$this->hideUserUtils = $hideUserUtils;
 	}
 
+	/** @inheritDoc */
 	public function isAttached( UserIdentity $user, $wikiId = UserIdentity::LOCAL ): bool {
 		// If the user has no ID, it can't be attached
 		if ( !$user->isRegistered() ) {
 			return false;
 		}
 
-		// Easy case, we're checking locally
+		return $this->isWikiSharingOurUsers( $wikiId );
+	}
+
+	/**
+	 * Check if the specified wiki shares a user table with the current wiki
+	 *
+	 * @param string|false $wikiId
+	 * @return bool
+	 */
+	private function isWikiSharingOurUsers( $wikiId ) {
+		// Easy case, the local wiki
 		if ( !$wikiId || WikiMap::isCurrentWikiId( $wikiId ) ) {
 			return true;
 		}
@@ -90,6 +76,7 @@ class LocalIdLookup extends CentralIdLookup {
 			in_array( $wikiId, $this->localDatabases, true );
 	}
 
+	/** @inheritDoc */
 	public function lookupCentralIds(
 		array $idToName, $audience = self::AUDIENCE_PUBLIC, $flags = IDBAccessObject::READ_NORMAL
 	): array {
@@ -117,11 +104,20 @@ class LocalIdLookup extends CentralIdLookup {
 		return $idToName;
 	}
 
-	public function lookupUserNames(
-		array $nameToId, $audience = self::AUDIENCE_PUBLIC, $flags = IDBAccessObject::READ_NORMAL
+	/** @inheritDoc */
+	public function lookupUserNamesWithFilter(
+		array $nameToId, $filter, $audience = self::AUDIENCE_PUBLIC,
+		$flags = IDBAccessObject::READ_NORMAL,
+		$wikiId = UserIdentity::LOCAL
 	): array {
 		if ( !$nameToId ) {
 			return [];
+		}
+		if ( ( $filter === self::FILTER_ATTACHED || $filter === self::FILTER_OWNED )
+			&& !$this->isWikiSharingOurUsers( $wikiId )
+		) {
+			// No users pass the filter
+			return $nameToId;
 		}
 
 		$audience = $this->checkAudience( $audience );
@@ -144,6 +140,13 @@ class LocalIdLookup extends CentralIdLookup {
 
 		return $nameToId;
 	}
+
+	/** @inheritDoc */
+	public function getScope(): string {
+		return $this->getProviderId() . ':'
+			. strtr( $this->sharedDB ?? WikiMap::getCurrentWikiId(), [ ':' => '-' ] );
+	}
+
 }
 
 /** @deprecated class alias since 1.41 */

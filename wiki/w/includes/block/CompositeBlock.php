@@ -2,21 +2,7 @@
 /**
  * Class for blocks composed from multiple blocks.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -24,6 +10,7 @@ namespace MediaWiki\Block;
 
 use InvalidArgumentException;
 use MediaWiki\Message\Message;
+use MediaWiki\Page\PageIdentity;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserIdentity;
 
@@ -57,7 +44,7 @@ class CompositeBlock extends AbstractBlock {
 			throw new InvalidArgumentException( 'No blocks given' );
 		}
 		return new self( [
-			'address' => $originalBlocks[0]->target,
+			'target' => $originalBlocks[0]->target,
 			'reason' => new Message( 'blockedtext-composite-reason' ),
 			'originalBlocks' => $originalBlocks,
 		] );
@@ -82,6 +69,7 @@ class CompositeBlock extends AbstractBlock {
 		$this->originalBlocks = $options[ 'originalBlocks' ];
 
 		$this->setHideName( $this->propHasValue( 'hideName', true ) );
+		$this->setHideBlock( $this->propHasValue( 'hideBlock', true ) );
 		$this->isHardblock( $this->propHasValue( 'isHardblock', true ) );
 		$this->isSitewide( $this->propHasValue( 'isSitewide', true ) );
 		$this->isEmailBlocked( $this->propHasValue( 'blockEmail', true ) );
@@ -220,7 +208,7 @@ class CompositeBlock extends AbstractBlock {
 	/**
 	 * @inheritDoc
 	 */
-	public function appliesToUsertalk( ?Title $usertalk = null ) {
+	public function appliesToUsertalk( ?PageIdentity $usertalk = null ): bool {
 		return $this->methodReturnsValue( __FUNCTION__, true, $usertalk );
 	}
 
@@ -243,6 +231,13 @@ class CompositeBlock extends AbstractBlock {
 	 */
 	public function appliesToPage( $pageId ) {
 		return $this->methodReturnsValue( __FUNCTION__, true, $pageId );
+	}
+
+	/**
+	 * @inheritDoc
+	 */
+	public function appliesToCreatePageInNamespace( int $ns ): bool {
+		return $this->methodReturnsValue( __FUNCTION__, true, $ns );
 	}
 
 	/**

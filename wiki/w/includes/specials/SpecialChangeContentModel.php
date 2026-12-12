@@ -2,69 +2,51 @@
 
 namespace MediaWiki\Specials;
 
-use ErrorPageError;
-use LogEventsList;
-use LogPage;
 use MediaWiki\Collation\CollationFactory;
 use MediaWiki\CommentStore\CommentStore;
 use MediaWiki\Content\ContentHandler;
 use MediaWiki\Content\IContentHandlerFactory;
+use MediaWiki\EditPage\DataStashTrait;
 use MediaWiki\EditPage\SpamChecker;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Exception\PermissionsError;
+use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\Language\RawMessage;
+use MediaWiki\Logging\LogEventsList;
+use MediaWiki\Logging\LogPage;
 use MediaWiki\Page\ContentModelChangeFactory;
 use MediaWiki\Page\WikiPageFactory;
+use MediaWiki\Permissions\PermissionManager;
 use MediaWiki\Revision\RevisionLookup;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\SlotRecord;
+use MediaWiki\Search\SearchEngineFactory;
 use MediaWiki\SpecialPage\FormSpecialPage;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
-use MediaWiki\Xml\Xml;
-use SearchEngineFactory;
+use StatusValue;
 
 /**
  * @ingroup SpecialPage
  */
 class SpecialChangeContentModel extends FormSpecialPage {
+	use DataStashTrait;
 
-	private IContentHandlerFactory $contentHandlerFactory;
-	private ContentModelChangeFactory $contentModelChangeFactory;
-	private SpamChecker $spamChecker;
-	private RevisionLookup $revisionLookup;
-	private WikiPageFactory $wikiPageFactory;
-	private SearchEngineFactory $searchEngineFactory;
-	private CollationFactory $collationFactory;
-
-	/**
-	 * @param IContentHandlerFactory $contentHandlerFactory
-	 * @param ContentModelChangeFactory $contentModelChangeFactory
-	 * @param SpamChecker $spamChecker
-	 * @param RevisionLookup $revisionLookup
-	 * @param WikiPageFactory $wikiPageFactory
-	 * @param SearchEngineFactory $searchEngineFactory
-	 * @param CollationFactory $collationFactory
-	 */
 	public function __construct(
-		IContentHandlerFactory $contentHandlerFactory,
-		ContentModelChangeFactory $contentModelChangeFactory,
-		SpamChecker $spamChecker,
-		RevisionLookup $revisionLookup,
-		WikiPageFactory $wikiPageFactory,
-		SearchEngineFactory $searchEngineFactory,
-		CollationFactory $collationFactory
+		private readonly IContentHandlerFactory $contentHandlerFactory,
+		private readonly ContentModelChangeFactory $contentModelChangeFactory,
+		private readonly SpamChecker $spamChecker,
+		private readonly RevisionLookup $revisionLookup,
+		private readonly WikiPageFactory $wikiPageFactory,
+		private readonly SearchEngineFactory $searchEngineFactory,
+		private readonly CollationFactory $collationFactory,
+		private readonly PermissionManager $permissionManager,
 	) {
-		parent::__construct( 'ChangeContentModel', 'editcontentmodel' );
-
-		$this->contentHandlerFactory = $contentHandlerFactory;
-		$this->contentModelChangeFactory = $contentModelChangeFactory;
-		$this->spamChecker = $spamChecker;
-		$this->revisionLookup = $revisionLookup;
-		$this->wikiPageFactory = $wikiPageFactory;
-		$this->searchEngineFactory = $searchEngineFactory;
-		$this->collationFactory = $collationFactory;
+		parent::__construct( 'ChangeContentModel' );
 	}
 
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
@@ -81,22 +63,78 @@ class SpecialChangeContentModel extends FormSpecialPage {
 	 */
 	private $oldRevision;
 
+	private string $oldContentModel;
+
+	private bool $titleExisted;
+
+	private string $newContentModel;
+
+	private ?array $stashedData = null;
+
+	private bool $reauthInProgress = false;
+
+	private ?string $reauthOperation = null;
+
+	protected function getTitle(): Title {
+		return $this->title
+			? $this->getPageTitle( $this->title->getPrefixedText() )
+			: $this->getPageTitle();
+	}
+
+	private function getStashKeyForTitle( Title $title ): string {
+		return $this->getName() . ':' . $title->getPrefixedDBkey();
+	}
+
+	protected function handleRetrievedData( array $data ): void {
+		$this->stashedData = $data;
+	}
+
+	/** @inheritDoc */
 	protected function setParameter( $par ) {
 		$par = $this->getRequest()->getVal( 'pagetitle', $par );
 		$title = Title::newFromText( $par );
-		if ( $title ) {
+		if ( $title && $title->canExist() ) {
 			$this->title = $title;
 			$this->par = $title->getPrefixedText();
 		} else {
-			$this->par = '';
+			// Let the title field report pages that can't exist, such as special pages (T444618)
+			$this->par = $title ? $title->getPrefixedText() : '';
 		}
 	}
 
+	/** @inheritDoc */
+	public function execute( $par ) {
+		$this->setParameter( $par );
+		if ( $this->title ) {
+			$this->setStashKey( $this->getStashKeyForTitle( $this->title ) );
+			if ( $this->retrieveStashedData() ) {
+				$this->setHeaders();
+				$this->outputHeader();
+				$this->checkExecutePermissions( $this->getUser() );
+
+				$result = $this->onSubmit( $this->stashedData );
+				if ( $this->reauthInProgress ) {
+					return;
+				}
+				$this->destroyStashedData();
+				if ( $result === true || ( $result instanceof StatusValue && $result->isGood() ) ) {
+					$this->onSuccess();
+				} else {
+					$this->getForm()->prepareForm()->displayForm( $result );
+				}
+				return;
+			}
+		}
+
+		parent::execute( $par );
+	}
+
+	/** @inheritDoc */
 	protected function postHtml() {
 		$text = '';
 		if ( $this->title ) {
 			$contentModelLogPage = new LogPage( 'contentmodel' );
-			$text = Xml::element( 'h2', null, $contentModelLogPage->getName()->text() );
+			$text = Html::element( 'h2', [], $contentModelLogPage->getName()->text() );
 			$out = '';
 			LogEventsList::showLogExtract( $out, 'contentmodel', $this->title );
 			$text .= $out;
@@ -104,6 +142,7 @@ class SpecialChangeContentModel extends FormSpecialPage {
 		return $text;
 	}
 
+	/** @inheritDoc */
 	protected function getDisplayFormat() {
 		return 'ooui';
 	}
@@ -113,19 +152,52 @@ class SpecialChangeContentModel extends FormSpecialPage {
 
 		if ( $this->title ) {
 			$form->setFormIdentifier( 'modelform' );
+			if ( $this->title->exists() ) {
+				// T120576
+				$form->setSubmitTextMsg( 'changecontentmodel-submit' );
+			} else {
+				$form->setSubmitTextMsg( 'changecontentmodel-create-submit' );
+			}
+			$this->getOutput()->addBacklinkSubtitle( $this->title );
+
+			if ( $this->reauthOperation !== null ) {
+				$form->setSubmitLockIcon();
+			}
 		} else {
 			$form->setFormIdentifier( 'titleform' );
-		}
-
-		// T120576
-		$form->setSubmitTextMsg( 'changecontentmodel-submit' );
-
-		if ( $this->title ) {
-			$this->getOutput()->addBacklinkSubtitle( $this->title );
+			// T120576
+			$form->setSubmitTextMsg( 'changecontentmodel-submit' );
 		}
 	}
 
-	public function validateTitle( $title ) {
+	/** @inheritDoc */
+	public function checkPermissions() {
+		$user = $this->getUser();
+		if ( $this->title ) {
+			$perm = $this->title->exists() ? 'editcontentmodel' : 'createwithcontentmodel';
+			$status = $this->permissionManager->getPermissionStatus(
+				$perm,
+				$user,
+				$this->title,
+				PermissionManager::RIGOR_FULL
+			);
+			if ( $status->hasMessagesExcept() ) {
+				throw new PermissionsError( $perm, $status );
+			}
+			$this->reauthOperation = $status->getReauthOperation();
+		} elseif ( !$this->permissionManager->userHasAnyRight( $user, 'editcontentmodel', 'createwithcontentmodel' ) ) {
+			// The intended use case of this special page is to change the content model of an existing page
+			// nothing stops you from creating a new page with it but that's a hack so display the permission error
+			// for editing an existing page's content model if you can't do either
+			throw new PermissionsError( 'editcontentmodel' );
+		}
+	}
+
+	/**
+	 * @param string $title
+	 * @return string|bool
+	 */
+	private function validateTitle( $title ) {
 		// Already validated by HTMLForm, but if not, throw
 		// an exception instead of a fatal
 		$titleObj = Title::newFromTextThrow( $title );
@@ -144,6 +216,24 @@ class SpecialChangeContentModel extends FormSpecialPage {
 		return true;
 	}
 
+	/** @inheritDoc */
+	protected function preHtml() {
+		if ( $this->title ) {
+			// Checking permissions is handled by checkPermissions above
+			if ( $this->title->exists() ) {
+				$msg = $this->msg( 'changecontentmodel-editing', $this->title->getPrefixedText() );
+			} else {
+				$msg = $this->msg( 'changecontentmodel-create', $this->title->getPrefixedText() );
+			}
+		} elseif ( !$this->permissionManager->userHasRight( $this->getUser(), 'editcontentmodel' ) ) {
+			$msg = $this->msg( 'changecontentmodel-create-only' );
+		} else {
+			$msg = $this->msg( 'changecontentmodel-edit' );
+		}
+		return $msg->parseAsBlock();
+	}
+
+	/** @inheritDoc */
 	protected function getFormFields() {
 		$fields = [
 			'pagetitle' => [
@@ -152,7 +242,9 @@ class SpecialChangeContentModel extends FormSpecialPage {
 				'name' => 'pagetitle',
 				'default' => $this->par,
 				'label-message' => 'changecontentmodel-title-label',
-				'validation-callback' => [ $this, 'validateTitle' ],
+				'validation-callback' => $this->validateTitle( ... ),
+				// If you need to enter a non-existing page then don't show autocomplete for existing ones ...
+				'suggestions' => $this->permissionManager->userHasRight( $this->getUser(), 'editcontentmodel' ),
 			],
 		];
 		if ( $this->title ) {
@@ -232,8 +324,13 @@ class SpecialChangeContentModel extends FormSpecialPage {
 		return $options;
 	}
 
+	/** @inheritDoc */
 	public function onSubmit( array $data ) {
+		$this->reauthInProgress = false;
 		$this->title = Title::newFromText( $data['pagetitle'] );
+		$this->titleExisted = $this->title->exists();
+		$this->oldContentModel = $this->title->getContentModel();
+		$this->newContentModel = $data['model'];
 		$page = $this->wikiPageFactory->newFromTitle( $this->title );
 
 		$changer = $this->contentModelChangeFactory->newContentModelChange(
@@ -244,6 +341,13 @@ class SpecialChangeContentModel extends FormSpecialPage {
 
 		$permissionStatus = $changer->authorizeChange();
 		if ( !$permissionStatus->isGood() ) {
+			if ( $permissionStatus->getReauthOperation() !== null ) {
+				$this->setStashKey( $this->getStashKeyForTitle( $this->title ) );
+				$queryParams = $this->stashDataOnPost();
+				$this->doReauthRedirect( $permissionStatus, $queryParams, 'changecontentmodel' );
+				$this->reauthInProgress = true;
+				return false;
+			}
 			$out = $this->getOutput();
 			$wikitext = $out->formatPermissionStatus( $permissionStatus );
 			// Hack to get our wikitext parsed
@@ -261,8 +365,20 @@ class SpecialChangeContentModel extends FormSpecialPage {
 
 	public function onSuccess() {
 		$out = $this->getOutput();
-		$out->setPageTitleMsg( $this->msg( 'changecontentmodel-success-title' ) );
-		$out->addWikiMsg( 'changecontentmodel-success-text', $this->title );
+		if ( $this->titleExisted ) {
+			$out->setPageTitleMsg( $this->msg( 'changecontentmodel-success-title' ) );
+			$out->addWikiMsg( 'changecontentmodel-success-text',
+				$this->title->getPrefixedText(),
+				ContentHandler::getLocalizedName( $this->oldContentModel, $this->getLanguage() ),
+				ContentHandler::getLocalizedName( $this->newContentModel, $this->getLanguage() )
+			);
+		} else {
+			$out->setPageTitleMsg( $this->msg( 'changecontentmodel-create-success-title' ) );
+			$out->addWikiMsg( 'changecontentmodel-create-success-text',
+				$this->title->getPrefixedText(),
+				ContentHandler::getLocalizedName( $this->newContentModel, $this->getLanguage() )
+			);
+		}
 	}
 
 	/**
@@ -277,10 +393,13 @@ class SpecialChangeContentModel extends FormSpecialPage {
 		return $this->prefixSearchString( $search, $limit, $offset, $this->searchEngineFactory );
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'pagetools';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialChangeContentModel::class, 'SpecialChangeContentModel' );
+// @codeCoverageIgnoreEnd

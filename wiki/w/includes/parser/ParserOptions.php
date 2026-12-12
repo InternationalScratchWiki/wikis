@@ -2,56 +2,66 @@
 /**
  * Options for the PHP parser
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Parser
  */
 
 namespace MediaWiki\Parser;
 
+use BackedEnum;
 use InvalidArgumentException;
 use LogicException;
 use MediaWiki\Content\Content;
 use MediaWiki\Context\IContextSource;
+use MediaWiki\Context\RequestContext;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Language\Language;
+use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\PageIdentity;
+use MediaWiki\Page\PageIdentityValue;
+use MediaWiki\Page\PageRecord;
 use MediaWiki\Revision\MutableRevisionRecord;
-use MediaWiki\Revision\SlotRecord;
+use MediaWiki\Skin\Skin;
 use MediaWiki\StubObject\StubObject;
 use MediaWiki\Title\Title;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityValue;
 use MediaWiki\Utils\MWTimestamp;
 use ReflectionClass;
+use UnitEnum;
 use Wikimedia\IPUtils;
+use Wikimedia\Parsoid\Core\LinkTarget as ParsoidLinkTarget;
 use Wikimedia\ScopedCallback;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * @brief Set options of the Parser
  *
  * How to add an option in core:
- *  1. Add it to one of the arrays in ParserOptions::setDefaults()
- *  2. If necessary, add an entry to ParserOptions::$inCacheKey
+ *  1. Add it to one of the arrays in ParserOptions::getDefaults() (see documentation there)
+ *  2. If necessary:
+ *    a. add an entry to ParserOptions::$initialCacheVaryingOptionsHash: this splits the cache on that option
+ *    b. add an entry to ParserOptions::$callbacks: this is used for pseudo-options that shouldn't be considered
+ *      to compute cacheability
+ *    c. add an entry to ParserOptions::$initialLazyOptions: this ensures that the option is only loaded on read.
+ *      The cacheability of these options is also determined by their usage during the parse and their presence
+ *      in the $initialCacheVaryingOptionsHash or $callbacks arrays.
+ *    Setting options that are not from (2a) or (2b) will make the parse uncacheable if they are actually used
+ *    during the parse in the (current default article parse) setup where option usage is recorded to determine
+ *    cacheability (see ::isSafeToCache() below for details.)
  *  3. Add a getter and setter in the section for that.
+ *     These should be typically be wrappers around getOption/setOption in order
+ *     to ensure that $this->optionUsed() gets invoked.
  *
  * How to add an option in an extension:
  *  1. Use the 'ParserOptionsRegister' hook to register it.
+ *     This callback will provide $defaults (step 1), $cacheVaryingOptionsHash (2a)
+ *     and $lazyOptions (2c) arrays which serve the same purpose as
+ *     for options defined in core.  It is not possible to add a pseudo-option
+ *     (2b) from an extension at this time.
  *  2. Where necessary, use $popt->getOption() and $popt->setOption()
  *     to access it.
  *
@@ -77,29 +87,54 @@ class ParserOptions {
 	 * @var callable[]
 	 */
 	private static $initialLazyOptions = [
-		'dateformat' => [ __CLASS__, 'initDateFormat' ],
-		'speculativeRevId' => [ __CLASS__, 'initSpeculativeRevId' ],
-		'speculativePageId' => [ __CLASS__, 'initSpeculativePageId' ],
+		'dateformat' => [ self::class, 'initDateFormat' ],
+		'speculativeRevId' => [ self::class, 'initSpeculativeRevId' ],
+		'speculativePageId' => [ self::class, 'initSpeculativePageId' ],
 	];
 
 	/**
-	 * Specify options that are included in the cache key
+	 * Specify options that are included in the cache key. This array is initially a copy of
+	 * $initialCacheVaryingOptionsHash, and is then modified by the ParserOptionsRegister hook.
+	 * If an option in this array has a value that differs from its defaults, said value is
+	 * added to the cache key and splits the cache accordingly.
 	 * @var array|null
 	 */
 	private static $cacheVaryingOptionsHash = null;
 
 	/**
-	 * Initial inCacheKey options (before hook)
+	 * Initial set of $cacheVaryingOptionsHash options (before hook)
 	 * @var array
 	 */
 	private static $initialCacheVaryingOptionsHash = [
 		'dateformat' => true,
-		'thumbsize' => true,
-		'printable' => true,
 		'userlang' => true,
 		'useParsoid' => true,
-		'suppressSectionEditLinks' => true,
 		'collapsibleSections' => true,
+		'postproc' => true,
+		'skin' => true,
+		'injectTOC' => true,
+		'enableSectionEditLinks' => true,
+		'variant' => true,
+	];
+
+	/**
+	 * List of "postprocessing options", excluded from most ParserOption
+	 * operations by default.
+	 * @var list<string>
+	 * @internal
+	 */
+	public static array $postprocOptions = [
+		'skin',
+		'allowTOC',
+		'injectTOC',
+		'includeDebugInfo',
+		'collapsibleSections',
+		'enableSectionEditLinks',
+		'wrapperDivClass',
+		'deduplicateStyles',
+		'unwrap',
+		'absoluteURLs',
+		'variant',
 	];
 
 	/**
@@ -183,7 +218,7 @@ class ParserOptions {
 	private function lazyLoadOption( $name ) {
 		$lazyOptions = self::getLazyOptions();
 		if ( isset( $lazyOptions[$name] ) && $this->options[$name] === null ) {
-			$this->options[$name] = call_user_func( $lazyOptions[$name], $this, $name );
+			$this->options[$name] = $lazyOptions[$name]( $this, $name );
 		}
 	}
 
@@ -331,7 +366,10 @@ class ParserOptions {
 	}
 
 	/**
-	 * Parsing an interface message?
+	 * Parsing an interface message in the user language?
+	 *
+	 * Note: use isMessage() to determine if we are parsing a message in any language.
+	 *
 	 * @return bool
 	 */
 	public function getInterfaceMessage() {
@@ -339,12 +377,33 @@ class ParserOptions {
 	}
 
 	/**
-	 * Parsing an interface message?
+	 * Parsing an interface message in the user language?
 	 * @param bool|null $x New value (null is no change)
 	 * @return bool Old value
 	 */
 	public function setInterfaceMessage( $x ) {
 		return $this->setOptionLegacy( 'interfaceMessage', $x );
+	}
+
+	/**
+	 * Parsing a message?
+	 *
+	 * @since 1.45
+	 * @return bool
+	 */
+	public function isMessage() {
+		return $this->getOption( 'isMessage' );
+	}
+
+	/**
+	 * Set whether we are parsing a message
+	 *
+	 * @since 1.45
+	 * @param bool $x
+	 * @return bool
+	 */
+	public function setIsMessage( $x ) {
+		return $this->setOption( 'isMessage', $x );
 	}
 
 	/**
@@ -559,20 +618,32 @@ class ParserOptions {
 	}
 
 	/**
-	 * Thumb size preferred by the user.
+	 * Get thumbnail size.
+	 *
 	 * @return int
+	 * @deprecated since 1.47; thumbnail resizing is handled client-side
+	 *  (T417514)
 	 */
 	public function getThumbSize() {
-		return $this->getOption( 'thumbsize' );
+		wfDeprecated( __METHOD__, '1.47' );
+		return MediaWikiServices::getInstance()
+			->getUserOptionsLookup()
+			->getDefaultOption( 'thumbsize' );
 	}
 
 	/**
 	 * Thumb size preferred by the user.
+	 *
+	 * This is ignored by the parser.
+	 *
 	 * @param int|null $x New value (null is no change)
 	 * @return int Old value
+	 * @deprecated since 1.47; thumbnail resizing is handled client-side
+	 *  (T417514)
 	 */
 	public function setThumbSize( $x ) {
-		return $this->setOptionLegacy( 'thumbsize', $x );
+		wfDeprecated( __METHOD__, '1.47' );
+		return $this->getThumbSize();
 	}
 
 	/**
@@ -580,7 +651,7 @@ class ParserOptions {
 	 * @return bool
 	 */
 	public function getIsPreview() {
-		return $this->getOption( 'isPreview' );
+		return $this->getOption( 'isPreview' ) || $this->getOption( 'isSectionPreview' );
 	}
 
 	/**
@@ -589,6 +660,9 @@ class ParserOptions {
 	 * @return bool Old value
 	 */
 	public function setIsPreview( $x ) {
+		if ( $x === false && ( $this->options['isSectionPreview'] ?? null ) === true ) {
+			$this->setOption( 'isSectionPreview', false );
+		}
 		return $this->setOptionLegacy( 'isPreview', $x );
 	}
 
@@ -606,24 +680,26 @@ class ParserOptions {
 	 * @return bool Old value
 	 */
 	public function setIsSectionPreview( $x ) {
+		if ( $x === true && ( $this->options['isPreview'] ?? null ) === false ) {
+			$this->setOption( 'isPreview', true );
+		}
 		return $this->setOptionLegacy( 'isSectionPreview', $x );
 	}
 
 	/**
-	 * Parsing the printable version of the page?
+	 * @deprecated since 1.47 No longer needed per T259141
 	 * @return bool
 	 */
 	public function getIsPrintable() {
-		return $this->getOption( 'printable' );
+		wfDeprecated( __METHOD__, '1.47' );
+		return false;
 	}
 
 	/**
-	 * Parsing the printable version of the page?
-	 * @param bool|null $x New value (null is no change)
-	 * @return bool Old value
+	 * @deprecated since 1.47 No longer needed per T259141
 	 */
 	public function setIsPrintable( $x ) {
-		return $this->setOptionLegacy( 'printable', $x );
+		wfDeprecated( __METHOD__, '1.47' );
 	}
 
 	/**
@@ -660,8 +736,26 @@ class ParserOptions {
 	 * @unstable
 	 * @since 1.41
 	 */
-	public function setUseParsoid() {
-		$this->setOption( 'useParsoid', true );
+	public function setUseParsoid( bool $value = true ) {
+		$this->setOption( 'useParsoid', $value );
+	}
+
+	/**
+	 * Select the parser configured by $wgUseParsoidLinksUpdate, for a parse
+	 * whose output updates the links tables and other derived page metadata.
+	 * When that setting is null, the useParsoid option is left unchanged.
+	 *
+	 * @see MainConfigSchema::UseParsoidLinksUpdate
+	 * @internal Temporary, for use while $wgUseParsoidLinksUpdate exists
+	 * @since 1.47
+	 */
+	public function setUseParsoidForLinksUpdate(): void {
+		$useParsoidLinksUpdate = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::UseParsoidLinksUpdate
+		);
+		if ( $useParsoidLinksUpdate !== null ) {
+			$this->setUseParsoid( $useParsoidLinksUpdate );
+		}
 	}
 
 	/**
@@ -804,7 +898,7 @@ class ParserOptions {
 	 * @return bool
 	 */
 	public function getSuppressSectionEditLinks() {
-		return $this->getOption( 'suppressSectionEditLinks' );
+		return !$this->getOption( 'enableSectionEditLinks' );
 	}
 
 	/**
@@ -814,7 +908,7 @@ class ParserOptions {
 	 * @since 1.42
 	 */
 	public function setSuppressSectionEditLinks() {
-		$this->setOption( 'suppressSectionEditLinks', true );
+		$this->setOption( 'enableSectionEditLinks', false );
 	}
 
 	/**
@@ -833,6 +927,31 @@ class ParserOptions {
 	 */
 	public function setCollapsibleSections(): void {
 		$this->setOption( 'collapsibleSections', true );
+	}
+
+	/**
+	 * Set the target language variant.  This is a postprocessing
+	 * option, and has an effect on Parsoid parses only.  `null`
+	 * means LanguageConverter should be bypassed, so `-{...}-`
+	 * constructs will not be filled in at all.  Setting the
+	 * variant to the base language will ensure that `-{...}-`
+	 * constructs will be processed, even though no text conversion
+	 * will occur.
+	 * @since 1.46
+	 */
+	public function setVariant( ?Language $variantLanguage ) {
+		$this->setOption( 'variant', $variantLanguage );
+	}
+
+	/**
+	 * Returns the target language variant, or null if no language
+	 * conversion is to be performed. This is a postprocessing
+	 * option, and has an effect on Parsoid parses only. `null`
+	 * means LanguageConverter should be bypassed.
+	 * @since 1.46
+	 */
+	public function getVariant(): ?Language {
+		return $this->getOption( 'variant' );
 	}
 
 	/**
@@ -892,8 +1011,7 @@ class ParserOptions {
 	}
 
 	/**
-	 * Callback for current revision fetching; first argument to call_user_func().
-	 * @internal
+	 * Callback to fetch the current revision
 	 * @since 1.35
 	 * @return callable
 	 */
@@ -902,7 +1020,7 @@ class ParserOptions {
 	}
 
 	/**
-	 * Callback for current revision fetching; first argument to call_user_func().
+	 * Callback to fetch the current revision
 	 * @internal
 	 * @since 1.35
 	 * @param callable|null $x New value
@@ -913,17 +1031,18 @@ class ParserOptions {
 	}
 
 	/**
-	 * Callback for template fetching; first argument to call_user_func().
-	 * @return callable
+	 * Callback to fetch a template
+	 * @see Parser::defaultFetchTemplate
+	 * @return callable(ParsoidLinkTarget,Parser|false):array
 	 */
 	public function getTemplateCallback() {
 		return $this->getOption( 'templateCallback' );
 	}
 
 	/**
-	 * Callback for template fetching; first argument to call_user_func().
-	 * @param callable|null $x New value (null is no change)
-	 * @return callable Old value
+	 * Set the callback to fetch a template
+	 * @param callable(ParsoidLinkTarget,Parser|false):array|null $x New value (null is no change)
+	 * @return callable(ParsoidLinkTarget,Parser|false):array Old value
 	 */
 	public function setTemplateCallback( $x ) {
 		return $this->setOptionLegacy( 'templateCallback', $x );
@@ -1009,10 +1128,10 @@ class ParserOptions {
 
 	/**
 	 * Timestamp used for {{CURRENTDAY}} etc.
-	 * @return string TS_MW timestamp
+	 * @return string TS::MW timestamp
 	 */
 	public function getTimestamp() {
-		if ( !isset( $this->mTimestamp ) ) {
+		if ( $this->mTimestamp === null ) {
 			$this->mTimestamp = wfTimestampNow();
 		}
 		return $this->mTimestamp;
@@ -1073,16 +1192,15 @@ class ParserOptions {
 	 * @param Language|null $lang
 	 */
 	public function __construct( UserIdentity $user, $lang = null ) {
-		if ( $lang === null ) {
-			global $wgLang;
-			StubObject::unstub( $wgLang );
-			$lang = $wgLang;
-		}
+		$lang ??= RequestContext::getMain()->getLanguage();
 		$this->initialiseFromUser( $user, $lang );
 	}
 
 	/**
 	 * Get a ParserOptions object for an anonymous user
+	 *
+	 * @todo Move to ParserFactory or create a ParserOptionsFactory
+	 *
 	 * @since 1.27
 	 * @return ParserOptions
 	 */
@@ -1093,8 +1211,9 @@ class ParserOptions {
 
 	/**
 	 * Get a ParserOptions object from a given user.
-	 * Language will be taken from $wgLang.
+	 * Language will be taken from main request context.
 	 *
+	 * @since 1.13
 	 * @param UserIdentity $user
 	 * @return ParserOptions
 	 */
@@ -1105,6 +1224,7 @@ class ParserOptions {
 	/**
 	 * Get a ParserOptions object from a given user and language
 	 *
+	 * @since 1.19
 	 * @param UserIdentity $user
 	 * @param Language $lang
 	 * @return ParserOptions
@@ -1116,6 +1236,7 @@ class ParserOptions {
 	/**
 	 * Get a ParserOptions object from a IContextSource object
 	 *
+	 * @since 1.19
 	 * @param IContextSource $context
 	 * @return ParserOptions
 	 */
@@ -1142,8 +1263,11 @@ class ParserOptions {
 	/**
 	 * Creates a "canonical" ParserOptions object
 	 *
-	 * For historical reasons, certain options have default values that are
-	 * different from the canonical values used for caching.
+	 * For historical reasons, certain options may have default values
+	 * that are different from the canonical values used for caching;
+	 * this is done to avoid expiring the entirety of an existing
+	 * ParserCache's contents in production when a default changes.
+	 * See the discussion in ::getDefaults() for more details.
 	 *
 	 * @since 1.30
 	 * @since 1.32 Added string and IContextSource as options for the first parameter
@@ -1179,7 +1303,7 @@ class ParserOptions {
 	 * @internal For testing
 	 */
 	public static function clearStaticCache() {
-		if ( !defined( 'MW_PHPUNIT_TEST' ) && !defined( 'MW_PARSER_TEST' ) ) {
+		if ( !defined( 'MW_PHPUNIT_TEST' ) ) {
 			throw new LogicException( __METHOD__ . ' is just for testing' );
 		}
 		self::$defaults = null;
@@ -1188,15 +1312,98 @@ class ParserOptions {
 	}
 
 	/**
-	 * Get default option values
-	 * @warning If you change the default for an existing option, all existing
-	 *  parser cache entries will be invalid. To avoid bugs, you'll need to handle
-	 *  that somehow (e.g. with the RejectParserCacheValue hook) because
-	 *  MediaWiki won't do it for you.
+	 * Get default option values.
+	 * @warning If you change the default for an existing option, existing
+	 *  parser cache entries will match even though they were generated with
+	 *  the old default value.  Usually this is a feature, since you don't
+	 *  want to invalidate the entire parser cache at once.  But to avoid bugs,
+	 *  you'll need to handle this somehow, either by tolerating the old
+	 *  value until the parser cache expires or by manually rejecting
+	 *  parser cache entries created with the old default (e.g. with the
+	 *  RejectParserCacheValue hook) although caution is warranted to avoid
+	 *  effectively invalidating the entire cache at once.
+	 *
+	 * The default core values are split in two general categories: static values,
+	 * defined in the first part of the method, and options that depend on the
+	 * configuration of the wiki, defined in the second part of the method. (This
+	 * also means that changing one of these options in the configuration of the wiki
+	 * comes with the risk of matching the old value in the cache until the cache
+	 * expires; again this is usually a good thing as it avoids invalidating
+	 * the entire cache at once when wiki configuration changes.)
+	 *
 	 * @return array
 	 */
 	private static function getDefaults() {
 		$services = MediaWikiServices::getInstance();
+
+		if ( self::$defaults === null ) {
+			// *UPDATE* ParserOptions::matches() if any of this changes as needed
+			// Options matching the defaults are not included in the
+			// ParserCache key.  This is done to allow adding new parser
+			// options without invalidating the entire ParserCache, as long
+			// as those options are set to the default value specified here.
+			// It also allows deliberately serving old data from the parser
+			// cache when a default value is updated, which avoids the
+			// performance hit of invalidating the entire cache at once, but
+			// beware that changing the defaults here will *not* mean that
+			// all entries fetched from the cache will have been generated
+			// with the new default, at least until the current parser cache
+			// expires.
+			self::$defaults = [
+				'dateformat' => null,
+				'interfaceMessage' => false,
+				'isMessage' => false,
+				'targetLanguage' => null,
+				'removeComments' => true,
+				'suppressTOC' => false,
+				'collapsibleSections' => false,
+				'enableLimitReport' => false,
+				'preSaveTransform' => true,
+				'isPreview' => false,
+				'isSectionPreview' => false,
+				'allowUnsafeRawHtml' => true,
+				'wrapclass' => 'mw-parser-output',
+				'currentRevisionRecordCallback' => self::getDefaultRevisionCallback(),
+				'templateCallback' => self::getDefaultTemplateCallback(),
+				'speculativeRevIdCallback' => null,
+				'speculativeRevId' => null,
+				'speculativePageIdCallback' => null,
+				'speculativePageId' => null,
+				'useParsoid' => false,
+				'postproc' => false,
+				// postproc options - if 'postproc' above is false, these are ignored
+				'skin' => null,
+				'allowTOC' => true,
+				'injectTOC' => true,
+				'includeDebugInfo' => true,
+				'enableSectionEditLinks' => true,
+				'wrapperDivClass' => 'mw-parser-output',
+				'deduplicateStyles' => true,
+				'unwrap' => false,
+				'absoluteURLs' => false,
+				'variant' => null,
+			];
+
+			self::$cacheVaryingOptionsHash = self::$initialCacheVaryingOptionsHash;
+			self::$lazyOptions = self::$initialLazyOptions;
+
+			$hookRunner = new HookRunner( $services->getHookContainer() );
+			$hookRunner->onParserOptionsRegister(
+				self::$defaults,
+				self::$cacheVaryingOptionsHash,
+				self::$lazyOptions,
+			);
+			$hookRunner->onParserOptionsDefaults(
+				self::$defaults,
+				self::$cacheVaryingOptionsHash,
+				self::$lazyOptions,
+				self::$postprocOptions,
+			);
+
+			ksort( self::$cacheVaryingOptionsHash );
+		}
+
+		// Unit tests depend on being able to modify the globals at will
 		$mainConfig = $services->getMainConfig();
 		$interwikiMagic = $mainConfig->get( MainConfigNames::InterwikiMagic );
 		$allowExternalImages = $mainConfig->get( MainConfigNames::AllowExternalImages );
@@ -1212,48 +1419,7 @@ class ParserOptions {
 		$expensiveParserFunctionLimit = $mainConfig->get( MainConfigNames::ExpensiveParserFunctionLimit );
 		$enableMagicLinks = $mainConfig->get( MainConfigNames::EnableMagicLinks );
 		$languageConverterFactory = $services->getLanguageConverterFactory();
-		$userOptionsLookup = $services->getUserOptionsLookup();
 		$contentLanguage = $services->getContentLanguage();
-
-		if ( self::$defaults === null ) {
-			// *UPDATE* ParserOptions::matches() if any of this changes as needed
-			self::$defaults = [
-				'dateformat' => null,
-				'interfaceMessage' => false,
-				'targetLanguage' => null,
-				'removeComments' => true,
-				'suppressTOC' => false,
-				'suppressSectionEditLinks' => false,
-				'collapsibleSections' => false,
-				'enableLimitReport' => false,
-				'preSaveTransform' => true,
-				'isPreview' => false,
-				'isSectionPreview' => false,
-				'printable' => false,
-				'allowUnsafeRawHtml' => true,
-				'wrapclass' => 'mw-parser-output',
-				'currentRevisionRecordCallback' => [ Parser::class, 'statelessFetchRevisionRecord' ],
-				'templateCallback' => [ Parser::class, 'statelessFetchTemplate' ],
-				'speculativeRevIdCallback' => null,
-				'speculativeRevId' => null,
-				'speculativePageIdCallback' => null,
-				'speculativePageId' => null,
-				'useParsoid' => false,
-			];
-
-			self::$cacheVaryingOptionsHash = self::$initialCacheVaryingOptionsHash;
-			self::$lazyOptions = self::$initialLazyOptions;
-
-			( new HookRunner( $services->getHookContainer() ) )->onParserOptionsRegister(
-				self::$defaults,
-				self::$cacheVaryingOptionsHash,
-				self::$lazyOptions
-			);
-
-			ksort( self::$cacheVaryingOptionsHash );
-		}
-
-		// Unit tests depend on being able to modify the globals at will
 		return self::$defaults + [
 			'interwikiMagic' => $interwikiMagic,
 			'allowExternalImages' => $allowExternalImages,
@@ -1279,9 +1445,37 @@ class ParserOptions {
 			'magicISBNLinks' => $enableMagicLinks['ISBN'] ?? false,
 			'magicPMIDLinks' => $enableMagicLinks['PMID'] ?? false,
 			'magicRFCLinks' => $enableMagicLinks['RFC'] ?? false,
-			'thumbsize' => $userOptionsLookup->getDefaultOption( 'thumbsize' ),
 			'userlang' => $contentLanguage,
 		];
+	}
+
+	/**
+	 * Resolve services necessary for template fetching and return a closure
+	 * which wraps them, to avoid service container access during parse.
+	 *
+	 * @return callable
+	 */
+	private static function getDefaultTemplateCallback() {
+		$services = MediaWikiServices::getInstance();
+		$revisionLookup = $services->getRevisionLookup();
+		$hookRunner = new HookRunner( $services->getHookContainer() );
+		$linkCache = $services->getLinkCache();
+		$shadowPageLoader = $services->getShadowPageLoader();
+		return static fn ( $link, $parser ) => Parser::defaultFetchTemplate(
+			$revisionLookup, $hookRunner, $linkCache, $shadowPageLoader, $link, $parser );
+	}
+
+	/**
+	 * Resolve services necessary for revision fetching and return a closure
+	 * which wraps them, to avoid service container access during parse.
+	 *
+	 * @return callable
+	 */
+	private static function getDefaultRevisionCallback() {
+		$services = MediaWikiServices::getInstance();
+		$revisionLookup = $services->getRevisionLookup();
+		return static fn ( $link, $parser = null )
+			=> Parser::defaultFetchRevisionRecord( $revisionLookup, $link, $parser );
 	}
 
 	/**
@@ -1297,10 +1491,10 @@ class ParserOptions {
 		$this->options = $this->nullifyLazyOption( self::getDefaults() );
 
 		$this->mUser = $user;
-		$services = MediaWikiServices::getInstance();
-		$optionsLookup = $services->getUserOptionsLookup();
-		$this->options['thumbsize'] = $optionsLookup->getOption( $user, 'thumbsize' );
 		$this->options['userlang'] = $lang;
+		$this->options['useParsoid'] = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::UseParsoidParser
+		);
 	}
 
 	/**
@@ -1358,7 +1552,7 @@ class ParserOptions {
 	 * @since 1.33
 	 */
 	public function matchesForCacheKey( ParserOptions $other ) {
-		foreach ( self::allCacheVaryingOptions() as $option ) {
+		foreach ( self::allCacheVaryingOptions( $this->shouldIncludePostproc() ) as $option ) {
 			// Populate any lazy options
 			$this->lazyLoadOption( $option );
 			$other->lazyLoadOption( $option );
@@ -1377,10 +1571,13 @@ class ParserOptions {
 	 * Registers a callback for tracking which ParserOptions which are used.
 	 *
 	 * @since 1.16
-	 * @param callable|null $callback
+	 * @param callable|null $callback New callback
+	 * @return callable|null The old callback, if any
 	 */
 	public function registerWatcher( $callback ) {
+		$oldCallback = $this->onAccessCallback;
 		$this->onAccessCallback = $callback;
+		return $oldCallback;
 	}
 
 	/**
@@ -1394,17 +1591,33 @@ class ParserOptions {
 	 */
 	private function optionUsed( $optionName ) {
 		if ( $this->onAccessCallback ) {
-			call_user_func( $this->onAccessCallback, $optionName );
+			( $this->onAccessCallback )( $optionName );
 		}
 	}
 
 	/**
 	 * Return all option keys that vary the options hash
 	 * @since 1.30
-	 * @return string[]
+	 * @param bool $includePostproc When false (the default) removes all
+	 *  options from self::$postprocOptions from the return value
+	 * @return list<string>
 	 */
-	public static function allCacheVaryingOptions() {
-		return array_keys( array_filter( self::getCacheVaryingOptionsHash() ) );
+	public static function allCacheVaryingOptions( bool $includePostproc = false ) {
+		$result = array_keys( array_filter( self::getCacheVaryingOptionsHash() ) );
+		if ( !$includePostproc ) {
+			$result = array_diff( $result, self::$postprocOptions );
+		}
+		return $result;
+	}
+
+	/**
+	 * Return all option keys that vary the options hash, including
+	 * postprocessing options if appropriate.
+	 * @since 1.46
+	 * @return list<string>
+	 */
+	public function allCacheVaryingOptionsWithPostproc() {
+		return self::allCacheVaryingOptions( $this->shouldIncludePostproc() );
 	}
 
 	/**
@@ -1421,8 +1634,16 @@ class ParserOptions {
 			return '';
 		} elseif ( $value instanceof Language ) {
 			return $value->getCode();
+		} elseif ( $value instanceof Skin ) {
+			return $value->getSkinName();
 		} elseif ( is_array( $value ) ) {
-			return '[' . implode( ',', array_map( [ $this, 'optionToString' ], $value ) ) . ']';
+			return '[' . implode( ',', array_map( $this->optionToString( ... ), $value ) ) . ']';
+		} elseif ( $value instanceof \Closure ) {
+			return (string)new \ReflectionFunction( $value );
+		} elseif ( $value instanceof BackedEnum ) {
+			return $value->value;
+		} elseif ( $value instanceof UnitEnum ) {
+			return $value->name;
 		} else {
 			return (string)$value;
 		}
@@ -1443,7 +1664,7 @@ class ParserOptions {
 	public function optionsHash( $forOptions, $title = null ) {
 		$renderHashAppend = MediaWikiServices::getInstance()->getMainConfig()->get( MainConfigNames::RenderHashAppend );
 
-		$inCacheKey = self::allCacheVaryingOptions();
+		$inCacheKey = self::allCacheVaryingOptions( $this->shouldIncludePostproc() );
 
 		// Resolve any lazy options
 		$lazyOpts = array_intersect( $forOptions,
@@ -1471,12 +1692,18 @@ class ParserOptions {
 
 		$confstr = $values ? implode( '!', $values ) : 'canonical';
 
-		// add in language specific options, if any
-		// @todo FIXME: This is just a way of retrieving the url/user preferred variant
+		// The legacy parser used a backdoor means of associating a language
+		// variant with the parse (and thus with the cache key).  For Parsoid
+		// variant is just an "ordinary" postprocessing option, and the
+		// backdoor method isn't needed.
 		$services = MediaWikiServices::getInstance();
-		$lang = $title ? $title->getPageLanguage() : $services->getContentLanguage();
-		$converter = $services->getLanguageConverterFactory()->getLanguageConverter( $lang );
-		$confstr .= $converter->getExtraHashOptions();
+		if ( !$this->options['useParsoid'] ) {
+			// Legacy Parser: add in language specific options, if any
+			// @todo FIXME: This is just a way of retrieving the url/user preferred variant
+			$lang = $title ? $title->getPageLanguage() : $services->getContentLanguage();
+			$converter = $services->getLanguageConverterFactory()->getLanguageConverter( $lang );
+			$confstr .= $converter->getExtraHashOptions();
+		}
 
 		$confstr .= $renderHashAppend;
 
@@ -1500,8 +1727,13 @@ class ParserOptions {
 	}
 
 	/**
-	 * Test whether these options are safe to cache
-	 * @param string[]|null $usedOptions the list of options actually used in the parse. Defaults to all options.
+	 * Test whether the set of provided options are safe to cache.
+	 * A set of options is safe to cache if it's composed of the following:
+	 * - options that are in the set of cache varying options (which split the cache)
+	 * - pseudo-options that are, in fact, callbacks (which are ignored for the cacheability computation)
+	 * - options that are neither, but whose value matches the default value defined for the option
+	 * @param string[]|null $usedOptions the list of options to check; typically the ones that are actually used
+	 * in the parse. Defaults to all options.
 	 * @return bool
 	 * @since 1.30
 	 */
@@ -1509,43 +1741,119 @@ class ParserOptions {
 		$defaults = self::getDefaults();
 		$inCacheKey = self::getCacheVaryingOptionsHash();
 		$usedOptions ??= array_keys( $this->options );
+		$config = MediaWikiServices::getInstance()->getMainConfig();
+		if ( $this->getUseParsoid() ) {
+			$usePostprocCache =
+				$config->get( MainConfigNames::UsePostprocCacheParsoid );
+		} else {
+			$usePostprocCache =
+				$config->get( MainConfigNames::UsePostprocCacheLegacy );
+		}
+		if ( !$usePostprocCache && $this->shouldIncludePostproc() ) {
+			return false;
+		}
+
+		$shouldSample = false;
+		$logger = null;
+		if ( !$this->shouldIncludePostproc() ) {
+			$usedOptions = array_diff( $usedOptions, self::$postprocOptions );
+		} else {
+			$shouldSample = true;
+		}
+
+		$safe = true;
 		foreach ( $usedOptions as $option ) {
 			if ( empty( $inCacheKey[$option] ) && empty( self::$callbacks[$option] ) ) {
 				$v = $this->optionToString( $this->options[$option] ?? null );
 				$d = $this->optionToString( $defaults[$option] ?? null );
 				if ( $v !== $d ) {
-					return false;
+					if ( $shouldSample && $logger === null ) {
+						$sampleRate = MediaWikiServices::getInstance()->getMainConfig()->get(
+							MainConfigNames::ParserOptionsLogUnsafeSampleRate
+						);
+						if ( $sampleRate && mt_rand( 1, $sampleRate ) === 1 ) {
+							$logger = LoggerFactory::getInstance( 'ParserOptions' );
+						} else {
+							$shouldSample = false;
+						}
+					}
+					if ( $logger ) {
+						// if we're logging, let's not stop at the first problem (which has a high chance of
+						// always being the same?) but let's gather some more data instead
+						$logger->debug(
+							__METHOD__ . ': Unsafe option {parseroption_name}; safe would be' .
+								'{default_parseroption_value}, got {actual_parseroption_value}',
+							[
+								'parseroption_name' => $option,
+								'default_parseroption_value' => $d,
+								'actual_parseroption_value' => $v
+							]
+						);
+						$safe = false;
+					} else {
+						// if we're not logging, we can stop here, no need to continue
+						return false;
+					}
 				}
 			}
 		}
-		return true;
+		return $safe;
 	}
 
 	/**
 	 * Sets a hook to force that a page exists, and sets a current revision callback to return
 	 * a revision with custom content when the current revision of the page is requested.
 	 *
-	 * @since 1.25
-	 * @param Title $title
+	 * @param PageIdentity $page
 	 * @param Content $content
 	 * @param UserIdentity $user The user that the fake revision is attributed to
-	 * @return ScopedCallback to unset the hook
+	 * @param int $currentRevId
+	 *
+	 * @internal since 1.44, this method is no longer considered safe to call
+	 * by extensions. It may be removed or changed in a backwards incompatible
+	 * way in 1.45 or later.
+	 *
+	 * @since 1.25
 	 */
-	public function setupFakeRevision( $title, $content, $user ) {
+	#[\NoDiscard]
+	public function setupFakeRevision( $page, $content, $user, $currentRevId = 0 ): ScopedCallback {
 		$oldCallback = $this->setCurrentRevisionRecordCallback(
-			static function (
-				$titleToCheck, $parser = null ) use ( $title, $content, $user, &$oldCallback
-			) {
-				if ( $titleToCheck->equals( $title ) ) {
-					$revRecord = new MutableRevisionRecord( $title );
-					$revRecord->setContent( SlotRecord::MAIN, $content )
+			function ( $titleToCheck, $parser = null )
+			use ( $page, $content, $user, $currentRevId, &$oldCallback )
+			{
+				if ( $titleToCheck->isSamePageAs( $page ) ) {
+					if ( $page->exists() ) {
+						$pageId = $page->getId();
+
+						if ( $currentRevId ) {
+							$parentRevision = $currentRevId;
+						} elseif ( $page instanceof Title ) {
+							$parentRevision = $page->getLatestRevID();
+						} elseif ( $page instanceof PageRecord ) {
+							$parentRevision = $page->getLatest();
+						} else {
+							$parentRevision = 0;
+						}
+					} else {
+						$pageId = $this->getSpeculativePageId() ?: 0;
+						$parentRevision = 0;
+						$page = new PageIdentityValue(
+							$pageId,
+							$page->getNamespace(),
+							$page->getDBkey(),
+							$page->getWikiId()
+						);
+					}
+
+					$revRecord = MutableRevisionRecord::newFromContent( $page, $content )
 						->setUser( $user )
-						->setTimestamp( MWTimestamp::now( TS_MW ) )
-						->setPageId( $title->getArticleID() )
-						->setParentId( $title->getLatestRevID() );
+						->setTimestamp( MWTimestamp::now( TS::MW ) )
+						->setId( 0 )
+						->setPageId( $pageId )
+						->setParentId( $parentRevision );
 					return $revRecord;
 				} else {
-					return call_user_func( $oldCallback, $titleToCheck, $parser );
+					return $oldCallback( $titleToCheck, $parser );
 				}
 			}
 		);
@@ -1553,19 +1861,19 @@ class ParserOptions {
 		$hookContainer = MediaWikiServices::getInstance()->getHookContainer();
 		$hookScope = $hookContainer->scopedRegister(
 			'TitleExists',
-			static function ( $titleToCheck, &$exists ) use ( $title ) {
-				if ( $titleToCheck->equals( $title ) ) {
+			static function ( Title $titleToCheck, &$exists ) use ( $page ) {
+				if ( $titleToCheck->isSamePageAs( $page ) ) {
 					$exists = true;
 				}
 			}
 		);
 
 		$linkCache = MediaWikiServices::getInstance()->getLinkCache();
-		$linkCache->clearBadLink( $title->getPrefixedDBkey() );
+		$linkCache->clearBadLink( $page );
 
-		return new ScopedCallback( function () use ( $title, $hookScope, $linkCache, $oldCallback ) {
+		return new ScopedCallback( function () use ( $page, $hookScope, $linkCache, $oldCallback ) {
 			ScopedCallback::consume( $hookScope );
-			$linkCache->clearLink( $title );
+			$linkCache->clearLink( $page );
 			$this->setCurrentRevisionRecordCallback( $oldCallback );
 		} );
 	}
@@ -1573,7 +1881,6 @@ class ParserOptions {
 	/**
 	 * Returns reason for rendering the content. This human-readable, intended for logging and debugging only.
 	 * Expected values include "edit", "view", "purge", "LinksUpdate", etc.
-	 * @return string
 	 */
 	public function getRenderReason(): string {
 		return $this->renderReason;
@@ -1582,10 +1889,50 @@ class ParserOptions {
 	/**
 	 * Sets reason for rendering the content. This human-readable, intended for logging and debugging only.
 	 * Expected values include "edit", "view", "purge", "LinksUpdate", etc.
-	 * @param string $renderReason
 	 */
 	public function setRenderReason( string $renderReason ): void {
 		$this->renderReason = $renderReason;
+	}
+
+	/**
+	 * Returns usage of postprocessing (and splits the cache accordingly)
+	 * @since 1.46
+	 * @unstable
+	 * @see shouldIncludePostproc for a non-cache-splitting alternative
+	 */
+	public function getPostproc(): bool {
+		return $this->getOption( 'postproc' );
+	}
+
+	/**
+	 * Indicates that these options should apply post-processing options, and ensures that the cache is split
+	 * accordingly.
+	 * @since 1.46
+	 * @unstable
+	 * @see setPostProc for a non-cache-splitting alternative
+	 */
+	public function enablePostproc(): void {
+		$this->setOption( 'postproc', true );
+		// make the option part of the used options, explicitly
+		$this->getOption( 'postproc' );
+	}
+
+	/**
+	 * Check if these options should apply post-processing.
+	 * Note that this bypasses the storage in used options (allowing for a check that doesn't touch the cache
+	 * key to be able to manipulate other options if needed)
+	 * @since 1.45
+	 * @unstable
+	 * @see getPostProc for a cache-splitting alternative
+	 */
+	private function shouldIncludePostproc(): bool {
+		return $this->options[ 'postproc' ];
+	}
+
+	public function clearPostproc(): ParserOptions {
+		$res = clone $this;
+		$res->setOption( 'postproc', false );
+		return $res;
 	}
 }
 

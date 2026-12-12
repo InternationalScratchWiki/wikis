@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @since 1.18
  *
  * @author Alexandre Emsenhuber
@@ -35,27 +21,24 @@ use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
 use MediaWiki\Output\OutputPage;
+use MediaWiki\Page\WikiPage;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Request\FauxRequest;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\Session\CsrfTokenSet;
-use MediaWiki\Session\PHPSessionHandler;
-use MediaWiki\Session\SessionManager;
-use MediaWiki\StubObject\StubGlobalUser;
+use MediaWiki\Skin\Skin;
 use MediaWiki\Title\Title;
 use MediaWiki\User\User;
 use MediaWiki\User\UserRigorOptions;
 use RuntimeException;
-use Skin;
-use Timing;
 use Wikimedia\Assert\Assert;
-use Wikimedia\AtEase\AtEase;
 use Wikimedia\Bcp47Code\Bcp47Code;
 use Wikimedia\IPUtils;
+use Wikimedia\Message\MessageParam;
 use Wikimedia\Message\MessageSpecifier;
 use Wikimedia\NonSerializable\NonSerializableTrait;
 use Wikimedia\ScopedCallback;
-use WikiPage;
+use Wikimedia\Timing\Timing;
 
 /**
  * Group all the pieces relevant to the context of a request into one instance
@@ -122,16 +105,20 @@ class RequestContext implements IContextSource, MutableContext {
 	 */
 	private $config;
 
-	/**
-	 * @var RequestContext|null
-	 */
-	private static $instance = null;
+	private static ?self $instance = null;
 
 	/**
 	 * Boolean flag to guard against recursion in getLanguage
 	 * @var bool
 	 */
 	private $languageRecursion = false;
+
+	/**
+	 * @var bool|null Boolean flag to indicate what the return value of {@link User::isSafeToLoad}
+	 *   was at the time that the result of {@link self::getLanguage} was cached. null if
+	 *   ::getLanguage has not been called yet or the value was set via ::setLanguage.
+	 */
+	private ?bool $langSetWhenUserWasSafeToLoad = null;
 
 	/** @var Skin|string|null */
 	private $skinFromHook;
@@ -142,9 +129,6 @@ class RequestContext implements IContextSource, MutableContext {
 	/** @var string|null */
 	private $skinName;
 
-	/**
-	 * @param Config $config
-	 */
 	public function setConfig( Config $config ) {
 		$this->config = $config;
 	}
@@ -160,9 +144,6 @@ class RequestContext implements IContextSource, MutableContext {
 		return $this->config;
 	}
 
-	/**
-	 * @param WebRequest $request
-	 */
 	public function setRequest( WebRequest $request ) {
 		$this->request = $request;
 	}
@@ -340,9 +321,6 @@ class RequestContext implements IContextSource, MutableContext {
 		}
 	}
 
-	/**
-	 * @param OutputPage $output
-	 */
 	public function setOutput( OutputPage $output ) {
 		$this->output = $output;
 	}
@@ -356,9 +334,6 @@ class RequestContext implements IContextSource, MutableContext {
 		return $this->output;
 	}
 
-	/**
-	 * @param User $user
-	 */
 	public function setUser( User $user ) {
 		$this->user = $user;
 		// Keep authority consistent
@@ -387,9 +362,13 @@ class RequestContext implements IContextSource, MutableContext {
 		return $this->user;
 	}
 
-	/**
-	 * @param Authority $authority
-	 */
+	public function hasUser(): bool {
+		if ( !defined( 'MW_PHPUNIT_TEST' ) ) {
+			throw new LogicException( __METHOD__ . '() should be called only from tests!' );
+		}
+		return $this->user !== null;
+	}
+
 	public function setAuthority( Authority $authority ) {
 		$this->authority = $authority;
 		// If needed, a User object is constructed from this authority
@@ -448,12 +427,18 @@ class RequestContext implements IContextSource, MutableContext {
 			$obj = MediaWikiServices::getInstance()->getLanguageFactory()->getLanguage( $language );
 			$this->lang = $obj;
 		}
+		$this->langSetWhenUserWasSafeToLoad = null;
 		OutputPage::resetOOUI();
 	}
 
 	/**
 	 * Get the Language object.
 	 * Initialization of user or request objects can depend on this.
+	 *
+	 * If {@link self::getUser} has {@link User::isSafeToLoad} return `false`, then
+	 * the language will be recached when {@link User::isSafeToLoad} returns `true`.
+	 * This behaviour will not occur if the language was set via {@link self::setLanguage}.
+	 *
 	 * @return Language
 	 * @throws LogicException
 	 * @since 1.19
@@ -463,19 +448,30 @@ class RequestContext implements IContextSource, MutableContext {
 			throw new LogicException( 'Recursion detected' );
 		}
 
-		if ( $this->lang === null ) {
-			$this->languageRecursion = true;
+		$this->languageRecursion = true;
 
-			try {
-				$request = $this->getRequest();
+		try {
+			// Generate the lang value if not generated, or if the current value was generated
+			// when User::isSafeToLoad returned false and ::isSafeToLoad now returns true.
+			if (
+				$this->lang === null ||
+				( $this->langSetWhenUserWasSafeToLoad === false && $this->getUser()->isSafeToLoad() )
+			) {
 				$user = $this->getUser();
+				$request = $this->getRequest();
 				$services = MediaWikiServices::getInstance();
 
 				// Optimisation: Avoid slow getVal(), this isn't user-generated content.
 				$code = $request->getRawVal( 'uselang' ) ?? 'user';
 				if ( $code === 'user' ) {
-					$userOptionsLookup = $services->getUserOptionsLookup();
-					$code = $userOptionsLookup->getOption( $user, 'language' );
+					// If the RequestContext user is not safe to load,
+					// then default to the site language as we cannot get user options
+					if ( $user->isSafeToLoad() ) {
+						$userOptionsLookup = $services->getUserOptionsLookup();
+						$code = $userOptionsLookup->getOption( $user, 'language' );
+					} else {
+						$code = $this->getConfig()->get( MainConfigNames::LanguageCode );
+					}
 				}
 
 				// There are certain characters we don't allow in language code strings,
@@ -493,6 +489,7 @@ class RequestContext implements IContextSource, MutableContext {
 
 				( new HookRunner( $services->getHookContainer() ) )->onUserGetLanguageObject( $user, $code, $this );
 
+				$this->langSetWhenUserWasSafeToLoad = $user->isSafeToLoad();
 				if ( $code === $this->getConfig()->get( MainConfigNames::LanguageCode ) ) {
 					$this->lang = $services->getContentLanguage();
 				} else {
@@ -500,9 +497,9 @@ class RequestContext implements IContextSource, MutableContext {
 						->getLanguage( $code );
 					$this->lang = $obj;
 				}
-			} finally {
-				$this->languageRecursion = false;
 			}
+		} finally {
+			$this->languageRecursion = false;
 		}
 
 		return $this->lang;
@@ -516,9 +513,6 @@ class RequestContext implements IContextSource, MutableContext {
 		return $this->getLanguage();
 	}
 
-	/**
-	 * @param Skin $skin
-	 */
 	public function setSkin( Skin $skin ) {
 		$this->skin = clone $skin;
 		$this->skin->setContext( $this );
@@ -605,7 +599,9 @@ class RequestContext implements IContextSource, MutableContext {
 	 *
 	 * @param string|string[]|MessageSpecifier $key Message key, or array of keys,
 	 *   or a MessageSpecifier.
-	 * @param mixed ...$params
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param MessageParam|MessageSpecifier|string|int|float|list<MessageParam|MessageSpecifier|string|int|float> ...$params
+	 *   See Message::params()
 	 * @return Message
 	 */
 	public function msg( $key, ...$params ) {
@@ -614,12 +610,9 @@ class RequestContext implements IContextSource, MutableContext {
 
 	/**
 	 * Get the RequestContext object associated with the main request
-	 *
-	 * @return RequestContext
 	 */
-	public static function getMain(): RequestContext {
+	public static function getMain(): self {
 		self::$instance ??= new self;
-
 		return self::$instance;
 	}
 
@@ -628,7 +621,7 @@ class RequestContext implements IContextSource, MutableContext {
 	 * and gives a warning to the log, to find places, where a context maybe is missing.
 	 *
 	 * @param string $func @phan-mandatory-param
-	 * @return RequestContext
+	 * @return self
 	 * @since 1.24
 	 */
 	public static function getMainAndWarn( $func = __METHOD__ ) {
@@ -642,7 +635,7 @@ class RequestContext implements IContextSource, MutableContext {
 	 * Resets singleton returned by getMain(). Should be called only from unit tests.
 	 */
 	public static function resetMain() {
-		if ( !defined( 'MW_PHPUNIT_TEST' ) && !defined( 'MW_PARSER_TEST' ) ) {
+		if ( !defined( 'MW_PHPUNIT_TEST' ) ) {
 			throw new LogicException( __METHOD__ . '() should be called only from unit tests!' );
 		}
 		self::$instance = null;
@@ -656,7 +649,7 @@ class RequestContext implements IContextSource, MutableContext {
 	 * @since 1.21
 	 */
 	public function exportSession() {
-		$session = SessionManager::getGlobalSession();
+		$session = $this->getRequest()->getSession();
 		return [
 			'ip' => $this->getRequest()->getIP(),
 			'headers' => $this->getRequest()->getAllHeaders(),
@@ -672,7 +665,7 @@ class RequestContext implements IContextSource, MutableContext {
 	/**
 	 * Import a client IP address, HTTP headers, user ID, and session ID
 	 *
-	 * This sets the current session, $wgUser, and $wgRequest from $params.
+	 * This sets the current session and $wgRequest from $params.
 	 * Once the return value falls out of scope, the old context is restored.
 	 * This method should only be called in contexts where there is no session
 	 * ID or end user receiving the response (CLI or HTTP job runners). This
@@ -680,26 +673,27 @@ class RequestContext implements IContextSource, MutableContext {
 	 * error conditions arise.
 	 *
 	 * This is useful when background scripts inherit context when acting on
-	 * behalf of a user. In general the 'sessionId' parameter should be set
+	 * behalf of a user. In general, the 'sessionId' parameter should be set
 	 * to an empty string unless session importing is *truly* needed. This
 	 * feature is somewhat deprecated.
 	 *
 	 * @param array $params Result of RequestContext::exportSession()
-	 * @return ScopedCallback
 	 * @since 1.21
 	 */
-	public static function importScopedSession( array $params ) {
-		if ( strlen( $params['sessionId'] ) &&
-			SessionManager::getGlobalSession()->isPersistent()
+	#[\NoDiscard]
+	public static function importScopedSession( array $params ): ScopedCallback {
+		if ( $params['sessionId'] !== '' &&
+			self::getMain()->getRequest()->getSession()->isPersistent()
 		) {
 			// Check to avoid sending random cookies for the wrong users.
-			// This method should only called by CLI scripts or by HTTP job runners.
+			// This method should only be called by CLI scripts or by HTTP job runners.
 			throw new BadMethodCallException( "Sessions can only be imported when none is active." );
 		} elseif ( !IPUtils::isValid( $params['ip'] ) ) {
 			throw new InvalidArgumentException( "Invalid client IP address '{$params['ip']}'." );
 		}
 
-		$userFactory = MediaWikiServices::getInstance()->getUserFactory();
+		$services = MediaWikiServices::getInstance();
+		$userFactory = $services->getUserFactory();
 
 		if ( $params['userId'] ) { // logged-in user
 			$user = $userFactory->newFromId( (int)$params['userId'] );
@@ -711,22 +705,15 @@ class RequestContext implements IContextSource, MutableContext {
 			$user = $userFactory->newFromName( $params['ip'], UserRigorOptions::RIGOR_NONE );
 		}
 
-		$importSessionFunc = static function ( User $user, array $params ) {
+		$importSessionFunc = static function ( User $user, array $params ) use ( $services ) {
 			global $wgRequest;
 
-			$context = RequestContext::getMain();
-
-			// Commit and close any current session
-			if ( PHPSessionHandler::isEnabled() ) {
-				session_write_close(); // persist
-				session_id( '' ); // detach
-				$_SESSION = []; // clear in-memory array
-			}
+			$context = self::getMain();
 
 			// Get new session, if applicable
 			$session = null;
-			if ( strlen( $params['sessionId'] ) ) { // don't make a new random ID
-				$manager = SessionManager::singleton();
+			if ( $params['sessionId'] !== '' ) { // don't make a new random ID
+				$manager = $services->getSessionManager();
 				$session = $manager->getSessionById( $params['sessionId'], true )
 					?: $manager->getEmptySession();
 			}
@@ -741,11 +728,6 @@ class RequestContext implements IContextSource, MutableContext {
 			// and caught (leaving the main context in a mixed state), there is no risk
 			// of the User object being attached to the wrong IP, headers, or session.
 			$context->setUser( $user );
-			StubGlobalUser::setUser( $context->getUser() ); // b/c
-			if ( $session && PHPSessionHandler::isEnabled() ) {
-				session_id( $session->getId() );
-				AtEase::quietCall( 'session_start' );
-			}
 			$request = new FauxRequest( [], false, $session );
 			$request->setIP( $params['ip'] );
 			foreach ( $params['headers'] as $name => $value ) {
@@ -769,8 +751,8 @@ class RequestContext implements IContextSource, MutableContext {
 				global $wgRequest;
 				$importSessionFunc( $oUser, $oParams );
 				// Restore the exact previous Request object (instead of leaving MediaWiki\Request\FauxRequest)
-				RequestContext::getMain()->setRequest( $oRequest );
-				$wgRequest = RequestContext::getMain()->getRequest(); // b/c
+				self::getMain()->setRequest( $oRequest );
+				$wgRequest = self::getMain()->getRequest(); // b/c
 			}
 		);
 	}
@@ -787,7 +769,7 @@ class RequestContext implements IContextSource, MutableContext {
 	 *
 	 * @param Title $title Title to use for the extraneous request
 	 * @param WebRequest|array $request A WebRequest or data to use for a MediaWiki\Request\FauxRequest
-	 * @return RequestContext
+	 * @return self
 	 */
 	public static function newExtraneousContext( Title $title, $request = [] ) {
 		$context = new self;

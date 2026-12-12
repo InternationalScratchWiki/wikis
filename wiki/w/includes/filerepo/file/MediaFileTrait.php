@@ -1,27 +1,16 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\FileRepo\File;
 
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\User\UserIdentity;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Trait for functionality related to media files
@@ -66,7 +55,7 @@ trait MediaFileTrait {
 				];
 			}
 			$responseFile['latest'] = [
-				'timestamp' => wfTimestamp( TS_ISO_8601, $file->getTimestamp() ),
+				'timestamp' => wfTimestamp( TS::ISO_8601, $file->getTimestamp() ),
 				'user' => $fileUser,
 			];
 
@@ -140,7 +129,11 @@ trait MediaFileTrait {
 	}
 
 	/**
-	 * Returns the corresponding $wgImageLimits entry for the selected user option
+	 * Returns the corresponding $wgImageLimits entry for the selected user option.
+	 *
+	 * This method uses the config and user option for the visual rendered size of
+	 * images on the screen, for display purposes.
+	 * For thumbnail physical sizing, use MediaFileTrait::getNormalizedThumbLimits().
 	 *
 	 * @param UserIdentity $user
 	 * @param string $optionName Name of a option to check, typically imagesize or thumbsize
@@ -166,4 +159,51 @@ trait MediaFileTrait {
 		// if nothing is set, fallback to a hardcoded default
 		return $imageLimits[$option] ?? [ 800, 600 ];
 	}
+
+	/**
+	 * Returns the corresponding thumbnail width for a given width,
+	 * based on the ThumbnailSteps config.
+	 *
+	 * This method should be used when calculating the physical
+	 * dimensions for thumbnails, to ensure that we use the same dimensions
+	 * as the thumbnail generator.
+	 * For display purposes, use MediaFileTrait::getImageLimitsFromOption().
+	 *
+	 * @param int $width Requested width
+	 * @return int[] Normalized width and height for the thumbnail
+	 * @since 1.47
+	 */
+	public static function getNormalizedThumbLimits( $width ) {
+		$thumbSteps = MediaWikiServices::getInstance()->getMainConfig()
+			->get( MainConfigNames::ThumbnailSteps );
+		if ( !is_array( $thumbSteps ) ) {
+			// If ThumbnailSteps is not set,
+			// fall back on the requested width
+			$thumbSteps = [ $width ];
+		}
+		sort( $thumbSteps, SORT_NUMERIC );
+
+		// Find the smallest thumbnail step that is at least as large
+		// as the requested width
+		foreach ( $thumbSteps as $thumbWidth ) {
+			if ( $thumbWidth >= $width ) {
+				return [ $thumbWidth, $thumbWidth ];
+			}
+		}
+
+		// if none was found to be at least as large,
+		// return the largest thumbnail step
+		$normalizedWidth = end( $thumbSteps );
+
+		if ( $normalizedWidth <= 0 ) {
+			// Sanity check: if the config is not set properly
+			// just return the original width.
+			return [ $width, $width ];
+		}
+
+		return [ $normalizedWidth, $normalizedWidth ];
+	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( MediaFileTrait::class, 'MediaFileTrait' );

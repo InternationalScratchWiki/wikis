@@ -1,33 +1,32 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Language;
+
 use CLDRPluralRuleParser\Error as CLDRPluralRuleError;
 use CLDRPluralRuleParser\Evaluator;
+use DOMDocument;
+use InvalidArgumentException;
+use LogicException;
 use MediaWiki\Config\ConfigException;
 use MediaWiki\Config\ServiceOptions;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Json\FormatJson;
-use MediaWiki\Languages\LanguageNameUtils;
+use MediaWiki\Language\Dependency\CacheDependency;
+use MediaWiki\Language\Dependency\ConstantDependency;
+use MediaWiki\Language\Dependency\FileDependency;
+use MediaWiki\Language\Dependency\MainConfigDependency;
 use MediaWiki\MainConfigNames;
+use MediaWiki\MediaWikiServices;
 use Psr\Log\LoggerInterface;
+use RuntimeException;
+use UnexpectedValueException;
+use Wikimedia\Leximorph\Provider as LeximorphProvider;
+use Wikimedia\Leximorph\Provider\PluralRules as LeximorphPluralRulesProvider;
 
 /**
  * Caching for the contents of localisation files.
@@ -46,10 +45,7 @@ use Psr\Log\LoggerInterface;
  * @ingroup Language
  */
 class LocalisationCache {
-	public const VERSION = 5;
-
-	/** @var ServiceOptions */
-	private $options;
+	public const VERSION = 7;
 
 	/**
 	 * True if re-caching should only be done on an explicit call to recache().
@@ -77,16 +73,9 @@ class LocalisationCache {
 	 */
 	protected $sourceLanguage = [];
 
-	/** @var LCStore */
-	private $store;
-	/** @var LoggerInterface */
-	private $logger;
-	/** @var HookRunner */
-	private $hookRunner;
+	private HookRunner $hookRunner;
 	/** @var callable[] See comment for parameter in constructor */
 	private $clearStoreCallbacks;
-	/** @var LanguageNameUtils */
-	private $langNameUtils;
 
 	/**
 	 * A 2-d associative array, code/key, where presence indicates that the item
@@ -124,6 +113,12 @@ class LocalisationCache {
 	 * @var array<string,string>
 	 */
 	private $shallowFallbacks = [];
+
+	/**
+	 * @var string[][] language codes to fall back to, in order, when the store
+	 *                 allows for cheap multiple queries
+	 */
+	private $fallbackCodes = [];
 
 	/**
 	 * An array where the keys are codes that have been re-cached by this instance.
@@ -241,6 +236,11 @@ class LocalisationCache {
 	 */
 	private const PRELOADED_KEYS = [ 'dateFormats', 'namespaceNames' ];
 
+	/**
+	 * Keys which are per-language metadata, not to be merged.
+	 */
+	private const META_KEYS = [ 'deps', 'list', 'preload' ];
+
 	private const PLURAL_FILES = [
 		// Load CLDR plural rules
 		MW_INSTALL_PATH . '/languages/data/plurals.xml',
@@ -273,6 +273,13 @@ class LocalisationCache {
 	private static $pluralRuleTypes = null;
 
 	/**
+	 * An array mapping language code to the reason isExpire( $code ) returned true
+	 *
+	 * @var array<string,string>
+	 */
+	private $expiredReason = [];
+
+	/**
 	 * Return a suitable LCStore as specified by the given configuration.
 	 *
 	 * @since 1.34
@@ -281,25 +288,35 @@ class LocalisationCache {
 	 * @return LCStore
 	 */
 	public static function getStoreFromConf( array $conf, $fallbackCacheDir ): LCStore {
-		$storeArg = [];
-		$storeArg['directory'] =
-			$conf['storeDirectory'] ?: $fallbackCacheDir;
+		$storeArg = [
+			'directory' => $conf['storeDirectory'] ?: $fallbackCacheDir,
+		];
 
-		if ( !empty( $conf['storeClass'] ) ) {
-			$storeClass = $conf['storeClass'];
-		} elseif ( $conf['store'] === 'files' || $conf['store'] === 'file' ||
-			( $conf['store'] === 'detect' && $storeArg['directory'] )
-		) {
-			$storeClass = LCStoreCDB::class;
-		} elseif ( $conf['store'] === 'db' || $conf['store'] === 'detect' ) {
-			$storeClass = LCStoreDB::class;
-			$storeArg['server'] = $conf['storeServer'] ?? [];
-		} elseif ( $conf['store'] === 'array' ) {
-			$storeClass = LCStoreStaticArray::class;
-		} else {
-			throw new ConfigException(
-				'Please set $wgLocalisationCacheConf[\'store\'] to something sensible.'
-			);
+		// Custom classes are supported. For core builtins, short names are stable (since 1.23).
+		$storeClass = match ( $conf['storeClass'] ) {
+			'LCStoreCDB' => LCStoreCDB::class,
+			'LCStoreDB' => LCStoreDB::class,
+			'LCStoreNull' => LCStoreNull::class,
+			'LCStoreStaticArray' => LCStoreStaticArray::class,
+			default => $conf['storeClass'],
+		};
+		if ( !$storeClass ) {
+			if (
+				$conf['store'] === 'files'
+				|| $conf['store'] === 'file'
+				|| ( $conf['store'] === 'detect' && $storeArg['directory'] )
+			) {
+				$storeClass = LCStoreCDB::class;
+			} elseif ( $conf['store'] === 'db' || $conf['store'] === 'detect' ) {
+				$storeClass = LCStoreDB::class;
+				$storeArg['server'] = $conf['storeServer'] ?? [];
+			} elseif ( $conf['store'] === 'array' ) {
+				$storeClass = LCStoreStaticArray::class;
+			} else {
+				throw new ConfigException(
+					'Please set $wgLocalisationCacheConf[\'store\'] to something sensible.'
+				);
+			}
 		}
 
 		return new $storeClass( $storeArg );
@@ -315,6 +332,7 @@ class LocalisationCache {
 		MainConfigNames::ExtensionMessagesFiles,
 		MainConfigNames::MessagesDirs,
 		MainConfigNames::TranslationAliasesDirs,
+		MainConfigNames::UseLeximorph,
 	];
 
 	/**
@@ -331,20 +349,16 @@ class LocalisationCache {
 	 * @param HookContainer $hookContainer
 	 */
 	public function __construct(
-		ServiceOptions $options,
-		LCStore $store,
-		LoggerInterface $logger,
+		private readonly ServiceOptions $options,
+		private LCStore $store,
+		private readonly LoggerInterface $logger,
 		array $clearStoreCallbacks,
-		LanguageNameUtils $langNameUtils,
-		HookContainer $hookContainer
+		private readonly LanguageNameUtils $langNameUtils,
+		HookContainer $hookContainer,
 	) {
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
 
-		$this->options = $options;
-		$this->store = $store;
-		$this->logger = $logger;
 		$this->clearStoreCallbacks = $clearStoreCallbacks;
-		$this->langNameUtils = $langNameUtils;
 		$this->hookRunner = new HookRunner( $hookContainer );
 
 		// Keep this separate from $this->options so that it can be mutable
@@ -500,10 +514,51 @@ class LocalisationCache {
 				$this->loadSubitem( $code, $key, $subkey );
 			}
 		} else {
-			$this->data[$code][$key] = $this->store->get( $code, $key );
+			$this->data[$code][$key] = $this->getFromStore( $code, $key );
 		}
 
 		$this->loadedItems[$code][$key] = true;
+	}
+
+	/**
+	 * Get a key from the store and, if active, merge data
+	 * from fallback languages.
+	 *
+	 * @return mixed
+	 */
+	private function getFromStore( string $code, string $key ) {
+		if ( $this->store->lateFallback() ) {
+			$result = null;
+			foreach ( $this->getFallbackCodes( $code ) as $langCode ) {
+				$value = $this->store->get( $langCode, $key );
+				$this->mergeItem( $key, $result, $value );
+				if ( in_array( $key, self::META_KEYS ) ) {
+					break;
+				}
+				if ( is_string( $result ) ) {
+					// No need to do merges or look further
+					break;
+				}
+			}
+			return $result;
+		}
+		return $this->store->get( $code, $key );
+	}
+
+	/**
+	 * Get the set of language codes, including the current language code and any fallbacks
+	 * to read from in order. If fallbacks are disabled this is just the current code.
+	 * @param string $code
+	 * @return string[]
+	 */
+	protected function getFallbackCodes( string $code ): array {
+		if ( !array_key_exists( $code, $this->fallbackCodes ) ) {
+			$this->fallbackCodes[$code] = [
+				$code,
+				...MediaWikiServices::getInstance()->getLanguageFallback()->getAll( $code )
+			];
+		}
+		return $this->fallbackCodes[$code];
 	}
 
 	/**
@@ -537,7 +592,7 @@ class LocalisationCache {
 			return;
 		}
 
-		$value = $this->store->get( $code, "$key:$subkey" );
+		$value = $this->getFromStore( $code, "$key:$subkey" );
 		if ( $value !== null && in_array( $key, self::SOURCE_PREFIX_KEYS ) ) {
 			[
 				$this->sourceLanguage[$code][$key][$subkey],
@@ -561,28 +616,41 @@ class LocalisationCache {
 		if ( $this->options->get( 'forceRecache' ) && !isset( $this->recachedLangs[$code] ) ) {
 			$this->logger->debug( __METHOD__ . "($code): forced reload" );
 
+			$this->expiredReason[$code] = "Forced rebuild requested";
 			return true;
 		}
 
-		$deps = $this->store->get( $code, 'deps' );
-		$keys = $this->store->get( $code, 'list' );
-		$preload = $this->store->get( $code, 'preload' );
+		$deps = $this->getFromStore( $code, 'deps' );
+		$keys = $this->getFromStore( $code, 'list' );
+		$preload = $this->getFromStore( $code, 'preload' );
 		// Different keys may expire separately for some stores
 		if ( $deps === null || $keys === null || $preload === null ) {
 			$this->logger->debug( __METHOD__ . "($code): cache missing, need to make one" );
 
+			$this->expiredReason[$code] = "No existing cache";
 			return true;
 		}
+
+		$expiredReason = '';
+
+		$collectExpiredReason = static function ( $reason ) use ( &$expiredReason ) {
+			$expiredReason = $reason;
+		};
 
 		foreach ( $deps as $dep ) {
 			// Because we're unserializing stuff from cache, we
 			// could receive objects of classes that don't exist
 			// anymore (e.g., uninstalled extensions)
 			// When this happens, always expire the cache
-			if ( !$dep instanceof CacheDependency || $dep->isExpired() ) {
+			if ( !$dep instanceof CacheDependency ) {
+				$this->expiredReason[$code] = get_class( $dep ) . " is not a subtype of CacheDependency";
+				return true;
+			}
+
+			if ( $dep->isExpired( $collectExpiredReason ) ) {
 				$this->logger->debug( __METHOD__ . "($code): cache for $code expired due to " .
 					get_class( $dep ) );
-
+				$this->expiredReason[$code] = $expiredReason;
 				return true;
 			}
 		}
@@ -591,85 +659,97 @@ class LocalisationCache {
 	}
 
 	/**
-	 * Initialise a language in this object. Rebuild the cache if necessary.
+	 * Returns a string describing the reason a call to isExpired ( $code ) returned true.
 	 *
 	 * @param string $code
+	 * @return string|null
 	 */
-	private function initLanguage( $code ) {
-		if ( isset( $this->initialisedLangs[$code] ) ) {
-			return;
-		}
+	public function getExpiredReason( $code ) {
+		return $this->expiredReason[$code] ?? null;
+	}
 
-		$this->initialisedLangs[$code] = true;
-
-		# If the code is of the wrong form for a Messages*.php file, do a shallow fallback
-		if ( !$this->langNameUtils->isValidBuiltInCode( $code ) ) {
-			$this->initShallowFallback( $code, 'en' );
-
-			return;
-		}
-
-		# Re-cache the data if necessary
-		if ( !$this->manualRecache && $this->isExpired( $code ) ) {
-			if ( $this->langNameUtils->isSupportedLanguage( $code ) ) {
-				$this->recache( $code );
-			} elseif ( $code === 'en' ) {
-				throw new RuntimeException( 'MessagesEn.php is missing.' );
-			} else {
-				$this->initShallowFallback( $code, 'en' );
-			}
-
-			return;
-		}
-
-		# Preload some stuff
-		$preload = $this->getItem( $code, 'preload' );
-		if ( $preload === null ) {
-			if ( $this->manualRecache ) {
-				// No Messages*.php file. Do shallow fallback to en.
-				if ( $code === 'en' ) {
-					throw new RuntimeException( 'No localisation cache found for English. ' .
-						'Please run maintenance/rebuildLocalisationCache.php.' );
-				}
-				$this->initShallowFallback( $code, 'en' );
-
-				return;
-			} else {
-				throw new RuntimeException( 'Invalid or missing localisation cache.' );
-			}
-		}
-
-		foreach ( self::SOURCE_PREFIX_KEYS as $key ) {
-			if ( !isset( $preload[$key] ) ) {
+	/**
+	 * Initialise a language in this object. Rebuild the cache if necessary.
+	 *
+	 * @param string $langCode
+	 */
+	private function initLanguage( $langCode ) {
+		foreach ( array_reverse( $this->getFallbackCodes( $langCode ) ) as $code ) {
+			if ( isset( $this->initialisedLangs[$code] ) ) {
 				continue;
 			}
-			foreach ( $preload[$key] as $subkey => $value ) {
-				if ( $value !== null ) {
-					[
-						$this->sourceLanguage[$code][$key][$subkey],
-						$preload[$key][$subkey]
-					] = explode( self::SOURCEPREFIX_SEPARATOR, $value, 2 );
+
+			$this->initialisedLangs[$code] = true;
+
+			# If the code is of the wrong form for a Messages*.php file, do a shallow fallback
+			if ( !$this->langNameUtils->isValidBuiltInCode( $code ) ) {
+				$this->initShallowFallback( $code, 'en' );
+
+				continue;
+			}
+
+			# Re-cache the data if necessary
+			if ( !$this->manualRecache && $this->isExpired( $code ) ) {
+				if ( $this->langNameUtils->isSupportedLanguage( $code ) ) {
+					$this->recache( $code );
+				} elseif ( $code === 'en' ) {
+					throw new RuntimeException( 'MessagesEn.php is missing.' );
 				} else {
-					$preload[$key][$subkey] = null;
+					$this->initShallowFallback( $code, 'en' );
+				}
+
+				continue;
+			}
+
+			# Preload some stuff
+			$preload = $this->getItem( $code, 'preload' );
+			if ( $preload === null ) {
+				if ( $this->manualRecache ) {
+					// No Messages*.php file. Do shallow fallback to en.
+					if ( $code === 'en' ) {
+						throw new RuntimeException( 'No localisation cache found for English. ' .
+							'Please run maintenance/rebuildLocalisationCache.php.' );
+					}
+					$this->initShallowFallback( $code, 'en' );
+
+					break;
+				} else {
+					throw new RuntimeException( 'Invalid or missing localisation cache.' );
 				}
 			}
-		}
 
-		if ( isset( $this->data[$code] ) ) {
-			foreach ( $preload as $key => $value ) {
-				// @phan-suppress-next-line PhanTypeArraySuspiciousNullable -- see isset() above
-				$this->mergeItem( $key, $this->data[$code][$key], $value );
+			foreach ( self::SOURCE_PREFIX_KEYS as $key ) {
+				if ( !isset( $preload[$key] ) ) {
+					continue;
+				}
+				foreach ( $preload[$key] as $subkey => $value ) {
+					if ( $value !== null ) {
+						[
+							$this->sourceLanguage[$code][$key][$subkey],
+							$preload[$key][$subkey]
+						] = explode( self::SOURCEPREFIX_SEPARATOR, $value, 2 );
+					} else {
+						$preload[$key][$subkey] = null;
+					}
+				}
 			}
-		} else {
-			$this->data[$code] = $preload;
-		}
-		foreach ( $preload as $key => $item ) {
-			if ( in_array( $key, self::SPLIT_KEYS ) ) {
-				foreach ( $item as $subkey => $subitem ) {
-					$this->loadedSubitems[$code][$key][$subkey] = true;
+
+			if ( isset( $this->data[$code] ) ) {
+				foreach ( $preload as $key => $value ) {
+					// @phan-suppress-next-line PhanTypeArraySuspiciousNullable -- see isset() above
+					$this->mergeItem( $key, $this->data[$code][$key], $value );
 				}
 			} else {
-				$this->loadedItems[$code][$key] = true;
+				$this->data[$code] = $preload;
+			}
+			foreach ( $preload as $key => $item ) {
+				if ( in_array( $key, self::SPLIT_KEYS ) ) {
+					foreach ( $item as $subkey => $subitem ) {
+						$this->loadedSubitems[$code][$key][$subkey] = true;
+					}
+				} else {
+					$this->loadedItems[$code][$key] = true;
+				}
 			}
 		}
 	}
@@ -704,12 +784,14 @@ class LocalisationCache {
 			foreach ( self::ALL_KEYS as $key ) {
 				// Not all keys are set in language files, so
 				// check they exist first
+				// @phan-suppress-next-line MediaWikiNoIssetIfDefined  May be set in the included file
 				if ( isset( $$key ) ) {
 					$data[$key] = $$key;
 				}
 			}
 		} elseif ( $_fileType == 'extension' ) {
 			foreach ( self::ALL_EXCEPT_CORE_ONLY_KEYS as $key ) {
+				// @phan-suppress-next-line MediaWikiNoIssetIfDefined  May be set in the included file
 				if ( isset( $$key ) ) {
 					$data[$key] = $$key;
 				}
@@ -887,20 +969,31 @@ class LocalisationCache {
 	 * @return array
 	 */
 	private function readPluralFilesAndRegisterDeps( $code, &$deps ) {
-		$data = [
-			// Load CLDR plural rules for JavaScript
-			'pluralRules' => $this->getPluralRules( $code ),
-			// And for PHP
-			'compiledPluralRules' => $this->getCompiledPluralRules( $code ),
-			// Load plural rule types
-			'pluralRuleTypes' => $this->getPluralRuleTypes( $code ),
-		];
+		if ( $this->isLeximorphEnabled() ) {
+			$provider = ( new LeximorphProvider( $code, $this->logger ) )->getPluralProvider();
+			$pluralRules = $provider->getPluralRules();
+			$compiledPluralRules = $provider->getCompiledPluralRules();
+			$pluralRuleTypes = $provider->getPluralRuleTypes();
+			$depFiles = LeximorphPluralRulesProvider::PLURAL_FILES;
+		} else {
+			$pluralRules = $this->getPluralRules( $code );
+			$compiledPluralRules = $this->getCompiledPluralRules( $code );
+			$pluralRuleTypes = $this->getPluralRuleTypes( $code );
+			$depFiles = self::PLURAL_FILES;
+		}
 
-		foreach ( self::PLURAL_FILES as $fileName ) {
+		foreach ( $depFiles as $fileName ) {
 			$deps[] = new FileDependency( $fileName );
 		}
 
-		return $data;
+		return [
+			// Load CLDR plural rules for JavaScript
+			'pluralRules' => $pluralRules,
+			// And for PHP
+			'compiledPluralRules' => $compiledPluralRules,
+			// Load plural rule types
+			'pluralRuleTypes' => $pluralRuleTypes,
+		];
 	}
 
 	/**
@@ -933,10 +1026,6 @@ class LocalisationCache {
 		}
 	}
 
-	/**
-	 * @param array &$value
-	 * @param array $fallbackValue
-	 */
 	private function mergeMagicWords( array &$value, array $fallbackValue ): void {
 		foreach ( $fallbackValue as $magicName => $fallbackInfo ) {
 			if ( !isset( $value[$magicName] ) ) {
@@ -966,13 +1055,22 @@ class LocalisationCache {
 
 		return [
 			'core' => "$IP/languages/i18n",
+			'botpasswords' => "$IP/languages/i18n/botpasswords",
 			'codex' => "$IP/languages/i18n/codex",
+			'datetime' => "$IP/languages/i18n/datetime",
 			'exif' => "$IP/languages/i18n/exif",
+			'languageconverter' => "$IP/languages/i18n/languageconverter",
+			'interwiki' => "$IP/languages/i18n/interwiki",
 			'preferences' => "$IP/languages/i18n/preferences",
-			'api' => "$IP/includes/api/i18n",
+			'userrights' => "$IP/languages/i18n/userrights",
+
+			'nontranslatable' => "$IP/languages/i18n/nontranslatable",
+
+			'api' => "$IP/includes/Api/i18n",
 			'rest' => "$IP/includes/Rest/i18n",
 			'oojs-ui' => "$IP/resources/lib/ooui/i18n",
 			'paramvalidator' => "$IP/includes/libs/ParamValidator/i18n",
+			'installer' => "$IP/includes/Installer/i18n",
 		] + $this->options->get( MainConfigNames::MessagesDirs );
 	}
 
@@ -1007,7 +1105,7 @@ class LocalisationCache {
 		}
 
 		# Fill in the fallback if it's not there already
-		// @phan-suppress-next-line PhanSuspiciousValueComparison
+		// @phan-suppress-next-line PhanRedundantValueComparison
 		if ( ( $coreData['fallback'] === null || $coreData['fallback'] === false ) && $code === 'en' ) {
 			$coreData['fallback'] = false;
 			$coreData['originalFallbackSequence'] = $coreData['fallbackSequence'] = [];
@@ -1082,11 +1180,18 @@ class LocalisationCache {
 		$this->coreDataLoaded[$code] = false;
 		$this->loadCoreData( $code );
 		$coreData = $this->data[$code];
-		// @phan-suppress-next-line PhanTypeArraySuspiciousNullable -- guaranteed by loadCoreData()
 		$deps = $coreData['deps'];
 		$coreData += $this->readPluralFilesAndRegisterDeps( $code, $deps );
 
-		$codeSequence = array_merge( [ $code ], $coreData['fallbackSequence'] );
+		if ( $this->store->lateFallback() ) {
+			// This LCStore can handle multiple queries efficiently and
+			// requests to merge fallback languages at read time.
+			$codeSequence = [ $code ];
+		} else {
+			// Our LCStore prefers to cache pre-combined data with all
+			// the fallback paths filled out to reduce query count.
+			$codeSequence = [ $code, ...$coreData['fallbackSequence'] ];
+		}
 		$messageDirs = $this->getMessagesDirs();
 		$translationAliasesDirs = $this->options->get( MainConfigNames::TranslationAliasesDirs );
 
@@ -1231,17 +1336,23 @@ class LocalisationCache {
 			new MainConfigDependency( MainConfigNames::ExtensionMessagesFiles );
 		$deps['wgMessagesDirs'] =
 			new MainConfigDependency( MainConfigNames::MessagesDirs );
+		$deps['wgUseLeximorph'] =
+			new MainConfigDependency( MainConfigNames::UseLeximorph );
 		$deps['version'] = new ConstantDependency( self::class . '::VERSION' );
 
 		# Add dependencies to the cache entry
 		$allData['deps'] = $deps;
 
 		# Replace spaces with underscores in namespace names
-		$allData['namespaceNames'] = str_replace( ' ', '_', $allData['namespaceNames'] );
+		if ( isset( $allData['namespaceNames'] ) ) {
+			$allData['namespaceNames'] = str_replace( ' ', '_', $allData['namespaceNames'] );
+		}
 
 		# And do the same for special page aliases. $page is an array.
-		foreach ( $allData['specialPageAliases'] as &$page ) {
-			$page = str_replace( ' ', '_', $page );
+		if ( isset( $allData['specialPageAliases'] ) ) {
+			foreach ( $allData['specialPageAliases'] as &$page ) {
+				$page = str_replace( ' ', '_', $page );
+			}
 		}
 		# Decouple the reference to prevent accidental damage
 		unset( $page );
@@ -1261,12 +1372,17 @@ class LocalisationCache {
 		$unused = true; // Used to be $purgeBlobs, removed in 1.34
 		$this->hookRunner->onLocalisationCacheRecache( $this, $code, $allData, $unused );
 
-		# Save to the process cache and register the items loaded
-		$this->data[$code] = $allData;
-		$this->loadedItems[$code] = [];
-		$this->loadedSubitems[$code] = [];
-		foreach ( $allData as $key => $item ) {
-			$this->loadedItems[$code][$key] = true;
+		if ( $this->store->lateFallback() ) {
+			// Our in-process cache stores merged data, so let it be reloaded
+			// from the new cache as backend declares it's cheap to do so.
+		} else {
+			// Save to the process cache and register the items loaded
+			$this->data[$code] = $allData;
+			$this->loadedItems[$code] = [];
+			$this->loadedSubitems[$code] = [];
+			foreach ( $allData as $key => $item ) {
+				$this->loadedItems[$code][$key] = true;
+			}
 		}
 
 		# Prefix each item with its source language code before save
@@ -1285,10 +1401,8 @@ class LocalisationCache {
 		# Save to the persistent cache
 		$this->store->startWrite( $code );
 		foreach ( $allData as $key => $value ) {
-			if ( in_array( $key, self::SPLIT_KEYS ) ) {
-				foreach ( $value as $subkey => $subvalue ) {
-					$this->store->set( "$key:$subkey", $subvalue );
-				}
+			if ( $key === 'messages' ) {
+				$this->store->setMessages( $value );
 			} else {
 				$this->store->set( $key, $value );
 			}
@@ -1317,12 +1431,15 @@ class LocalisationCache {
 	private function buildPreload( $data ) {
 		$preload = [ 'messages' => [] ];
 		foreach ( self::PRELOADED_KEYS as $key ) {
-			$preload[$key] = $data[$key];
+			if ( isset( $data[$key] ) ) {
+				$preload[$key] = $data[$key];
+			}
 		}
 
-		foreach ( $data['preloadedMessages'] as $subkey ) {
-			$subitem = $data['messages'][$subkey] ?? null;
-			$preload['messages'][$subkey] = $subitem;
+		foreach ( $data['preloadedMessages'] ?? [] as $subkey ) {
+			if ( isset( $data['messages'][$subkey] ) ) {
+				$preload['messages'][$subkey] = $data['messages'][$subkey];
+			}
 		}
 
 		return $preload;
@@ -1367,4 +1484,30 @@ class LocalisationCache {
 		$this->store = new LCStoreNull;
 		$this->manualRecache = false;
 	}
+
+	/**
+	 * Whether localisation cache data should be loaded from Leximorph providers.
+	 */
+	private function isLeximorphEnabled(): bool {
+		return (bool)$this->options->get( MainConfigNames::UseLeximorph );
+	}
+
+	/**
+	 * Override a subitem value. For use in tests.
+	 */
+	public function setSubitemForTesting(
+		string $code, string $key, string $subkey, mixed $value
+	): void {
+		if ( !defined( 'MW_PHPUNIT_TEST' ) ) {
+			throw new LogicException( __METHOD__ . '() should be called only from tests!' );
+		}
+		if ( !isset( $this->initialisedLangs[$code] ) ) {
+			$this->initLanguage( $code );
+		}
+		$this->data[$code][$key][$subkey] = $value;
+		$this->loadedSubitems[$code][$key][$subkey] = true;
+	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( LocalisationCache::class, 'LocalisationCache' );

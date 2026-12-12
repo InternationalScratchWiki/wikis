@@ -1,10 +1,10 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Export\Hook;
 
+use MediaWiki\Export\XmlDumpWriter;
 use MediaWiki\Title\Title;
 use stdClass;
-use XmlDumpWriter;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -28,3 +28,6 @@ interface XmlDumpWriterOpenPageHook {
 	 */
 	public function onXmlDumpWriterOpenPage( $obj, &$out, $row, $title );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( XmlDumpWriterOpenPageHook::class, 'MediaWiki\\Hook\\XmlDumpWriterOpenPageHook' );

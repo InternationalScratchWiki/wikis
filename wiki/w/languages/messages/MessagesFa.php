@@ -70,7 +70,7 @@ $specialPageAliases = [
 	'EditPage'                  => [ 'ویرایش_صفحه', 'ویرایش' ],
 	'EditRecovery'              => [ 'بازیابی_ویرایش' ],
 	'EditTags'                  => [ 'ویرایش_برچسب‌ها' ],
-	'EditWatchlist'             => [ 'ویرایش_فهرست_پی‌گیری‌ها' ],
+	'EditWatchlist'             => [ 'ویرایش_فهرست_پیگیری‌ها', 'ویرایش_فهرست_پی‌گیری‌ها' ],
 	'Emailuser'                 => [ 'ایمیل_به_کاربر', 'نامه_به_کاربر' ],
 	'ExpandTemplates'           => [ 'گسترش_الگوها' ],
 	'Export'                    => [ 'برون‌بری_صفحه' ],
@@ -79,6 +79,7 @@ $specialPageAliases = [
 	'Filepath'                  => [ 'مسیر_پرونده' ],
 	'GoToInterwiki'             => [ 'برو_به_میان‌ویکی', 'میان‌ویکی' ],
 	'Import'                    => [ 'درون‌ریزی_صفحه' ],
+	'Interwiki'                 => [ 'میان‌ویکی' ],
 	'Invalidateemail'           => [ 'باطل‌کردن_ایمیل', 'باطل‌کردن_رایانامه' ],
 	'JavaScriptTest'            => [ 'تست_جاوااسکریپت' ],
 	'LinkAccounts'              => [ 'اتصال_حساب‌ها' ],
@@ -160,7 +161,7 @@ $specialPageAliases = [
 	'Unusedcategories'          => [ 'رده‌های_استفاده_نشده' ],
 	'Unusedimages'              => [ 'تصاویر_استفاده_نشده' ],
 	'Unusedtemplates'           => [ 'الگوهای_استفاده_نشده' ],
-	'Unwatchedpages'            => [ 'صفحه‌های_پی‌گیری_نشده' ],
+	'Unwatchedpages'            => [ 'صفحه‌های_پیگیری_نشده', 'صفحه‌های_پی‌گیری_نشده' ],
 	'Upload'                    => [ 'بارگذاری_پرونده' ],
 	'UploadStash'               => [ 'بارگذاری_انبوه' ],
 	'Userlogin'                 => [ 'ورود_به_سامانه' ],
@@ -171,7 +172,7 @@ $specialPageAliases = [
 	'Wantedfiles'               => [ 'پرونده‌های_مورد_نیاز' ],
 	'Wantedpages'               => [ 'صفحه‌های_مورد_نیاز' ],
 	'Wantedtemplates'           => [ 'الگوهای_مورد_نیاز' ],
-	'Watchlist'                 => [ 'فهرست_پی‌گیری' ],
+	'Watchlist'                 => [ 'فهرست_پیگیری', 'فهرست_پی‌گیری' ],
 	'Whatlinkshere'             => [ 'پیوند_به_این_صفحه' ],
 	'Withoutinterwiki'          => [ 'بدون_میان‌ویکی' ],
 ];
@@ -379,6 +380,7 @@ $datePreferences = [
 	'dmy',
 	'ymd',
 	'persian',
+	'hijri',
 	'hebrew',
 	'ISO 8601',
 ];
@@ -411,26 +413,29 @@ $datePreferenceMigrationMap = [
  * overridden.
  */
 $dateFormats = [
-	# Please be cautious not to delete the invisible RLM from the beginning of the strings.
-	'mdy time' => '‏H:i',
-	'mdy date' => '‏n/j/Y میلادی',
-	'mdy both' => '‏n/j/Y میلادی، ساعت H:i',
+	'mdy time' => 'H:i',
+	'mdy date' => 'n/j/Y میلادی',
+	'mdy both' => 'n/j/Y میلادی، ساعت H:i',
 
-	'dmy time' => '‏H:i',
-	'dmy date' => '‏j xg Y',
-	'dmy both' => '‏j xg Y، ساعت H:i',
+	'dmy time' => 'H:i',
+	'dmy date' => 'j xg Y',
+	'dmy both' => 'j xg Y، ساعت H:i',
 
-	'ymd time' => '‏H:i',
-	'ymd date' => '‏Y/n/j میلادی',
-	'ymd both' => '‏Y/n/j میلادی، ساعت H:i',
+	'ymd time' => 'H:i',
+	'ymd date' => 'Y/n/j میلادی',
+	'ymd both' => 'Y/n/j میلادی، ساعت H:i',
 
-	'persian time' => '‏H:i',
-	'persian date' => '‏xij xiF xiY',
-	'persian both' => '‏xij xiF xiY، ساعت H:i',
+	'persian time' => 'H:i',
+	'persian date' => 'xij xiF xiY',
+	'persian both' => 'xij xiF xiY، ساعت H:i',
 
-	'hebrew time' => '‏H:i',
-	'hebrew date' => '‏xij xjF xjY',
-	'hebrew both' => '‏H:i, xij xjF xjY',
+	'hijri time' => 'H:i',
+	'hijri date' => 'xmj xmF xmY',
+	'hijri both' => 'xmj xmF xmY، ساعت H:i',
+
+	'hebrew time' => 'H:i',
+	'hebrew date' => 'xij xjF xjY',
+	'hebrew both' => 'xij xjF xjY، ساعت H:i',
 
 	'ISO 8601 time' => 'xnH:xni:xns',
 	'ISO 8601 date' => 'xnY-xnm-xnd',

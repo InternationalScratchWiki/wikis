@@ -5,15 +5,17 @@ namespace Wikimedia\Parsoid\Utils;
 
 use Wikimedia\Assert\Assert;
 use Wikimedia\Parsoid\Core\ClientError;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Comment;
 use Wikimedia\Parsoid\DOM\Document;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
+use Wikimedia\Parsoid\DOM\DOMParser;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\DOM\Text;
 use Wikimedia\Parsoid\Wikitext\Consts;
-use Wikimedia\Parsoid\Wt2Html\TreeBuilder\DOMBuilder;
-use Wikimedia\Parsoid\Wt2Html\XMLSerializer;
+use Wikimedia\Parsoid\Wt2Html\TreeBuilder\ParsoidDOMBuilder;
+use Wikimedia\Parsoid\Wt2Html\XHtmlSerializer;
 use Wikimedia\RemexHtml\Tokenizer\Tokenizer;
 use Wikimedia\RemexHtml\TreeBuilder\Dispatcher;
 use Wikimedia\RemexHtml\TreeBuilder\TreeBuilder;
@@ -28,9 +30,9 @@ class DOMUtils {
 	/**
 	 * Parse HTML, return the tree.
 	 *
-	 * @param string $html
-	 * @param bool $validateXMLNames
-	 * @return Document
+	 * @note The resulting document is not "prepared and loaded"; use
+	 * ContentUtils::prepareAndLoadDocument() instead if that's what
+	 * you need.
 	 */
 	public static function parseHTML(
 		string $html, bool $validateXMLNames = false
@@ -41,8 +43,12 @@ class DOMUtils {
 			// elements.
 			$html = '<body>' . $html;
 		}
+		if ( DOMCompat::isUsingDodo() ) {
+			return ( new DOMParser() )->parseFromString( $html, 'text/html' );
+		}
+		// If DOMCompat::isUsing84Dom use Remex to parse.
 
-		$domBuilder = new DOMBuilder; // our DOMBuilder, not remex's
+		$domBuilder = new ParsoidDOMBuilder; // our DOMBuilder, not remex's
 		$treeBuilder = new TreeBuilder( $domBuilder, [ 'ignoreErrors' => true ] );
 		$dispatcher = new Dispatcher( $treeBuilder );
 		$tokenizer = new Tokenizer( $dispatcher, $html, [ 'ignoreErrors' => true ] );
@@ -90,6 +96,26 @@ class DOMUtils {
 	}
 
 	/**
+	 * Many DOM implementations will de-optimize the representation of a
+	 * Node if `$node->childNodes` is accessed, converting the linked list
+	 * of node children to an array which is then expensive to mutate.
+	 *
+	 * This method returns an array of child nodes, but uses the
+	 * `->firstChild`/`->nextSibling` accessors to obtain it, avoiding
+	 * deoptimization.  This is also robust against concurrent mutation.
+	 *
+	 * @param Node $n
+	 * @return list<Node> the child nodes
+	 */
+	public static function childNodes( Node $n ): array {
+		$result = [];
+		for ( $child = $n->firstChild; $child !== null; $child = $child->nextSibling ) {
+			$result[] = $child;
+		}
+		return $result;
+	}
+
+	/**
 	 * Copy 'from'.childNodes to 'to' adding them before 'beforeNode'
 	 * 'from' and 'to' belong to different documents.
 	 *
@@ -101,80 +127,66 @@ class DOMUtils {
 	public static function migrateChildrenBetweenDocs(
 		Node $from, Node $to, ?Node $beforeNode = null
 	): void {
-		$n = $from->firstChild;
 		$destDoc = $to->ownerDocument;
+		if ( $destDoc === $from->ownerDocument ) {
+			self::migrateChildren( $from, $to, $beforeNode );
+			return;
+		}
+		$n = $from->firstChild;
 		while ( $n ) {
 			$to->insertBefore( $destDoc->importNode( $n, true ), $beforeNode );
 			$n = $n->nextSibling;
 		}
 	}
 
-	// phpcs doesn't like @phan-assert...
-	// phpcs:disable MediaWiki.Commenting.FunctionAnnotations.UnrecognizedAnnotation
-
 	/**
 	 * Assert that this is a DOM element node.
 	 * This is primarily to help phan analyze variable types.
+	 *
 	 * @phan-assert Element $node
+	 *
 	 * @param ?Node $node
-	 * @return bool Always returns true
-	 * @phan-assert Element $node
+	 * @return true Always returns true
 	 */
 	public static function assertElt( ?Node $node ): bool {
 		Assert::invariant( $node instanceof Element, "Expected an element" );
 		return true;
 	}
 
-	/**
-	 * @param ?Node $node
-	 * @return bool
-	 */
 	public static function isRemexBlockNode( ?Node $node ): bool {
 		return $node instanceof Element &&
-			!isset( Consts::$HTML['OnlyInlineElements'][DOMCompat::nodeName( $node )] ) &&
+			!isset( Consts::$HTML['OnlyInlineElements'][self::nodeName( $node )] ) &&
 			// This is a superset of \\MediaWiki\Tidy\RemexCompatMunger::$metadataElements
 			!self::isMetaDataTag( $node );
 	}
 
-	/**
-	 * @param ?Node $node
-	 * @return bool
-	 */
 	public static function isWikitextBlockNode( ?Node $node ): bool {
-		return $node && TokenUtils::isWikitextBlockTag( DOMCompat::nodeName( $node ) );
+		return $node && TokenUtils::isWikitextBlockTag( self::nodeName( $node ) );
 	}
 
 	/**
 	 * Determine whether this is a formatting DOM element.
-	 * @param ?Node $node
-	 * @return bool
 	 */
 	public static function isFormattingElt( ?Node $node ): bool {
-		return $node && isset( Consts::$HTML['FormattingTags'][DOMCompat::nodeName( $node )] );
+		return $node && isset( Consts::$HTML['FormattingTags'][self::nodeName( $node )] );
 	}
 
 	/**
 	 * Determine whether this is a quote DOM element.
-	 * @param ?Node $node
-	 * @return bool
 	 */
 	public static function isQuoteElt( ?Node $node ): bool {
-		return $node && isset( Consts::$WTQuoteTags[DOMCompat::nodeName( $node )] );
+		return $node && isset( Consts::$WTQuoteTags[self::nodeName( $node )] );
 	}
 
 	/**
 	 * Determine whether this is the <body> DOM element.
-	 * @param ?Node $node
-	 * @return bool
 	 */
 	public static function isBody( ?Node $node ): bool {
-		return $node && DOMCompat::nodeName( $node ) === 'body';
+		return $node && self::nodeName( $node ) === 'body';
 	}
 
 	/**
 	 * Determine whether this is a removed DOM node but Node object yet
-	 * @param ?Node $node
-	 * @return bool
 	 */
 	public static function isRemoved( ?Node $node ): bool {
 		return !$node || !isset( $node->nodeType );
@@ -198,8 +210,6 @@ class DOMUtils {
 	/**
 	 * Compute the edge length of the path from $node to the root.
 	 * Root document is at depth 0, <html> at 1, <body> at 2.
-	 * @param Node $node
-	 * @return int
 	 */
 	public static function nodeDepth( Node $node ): int {
 		$edges = 0;
@@ -246,11 +256,9 @@ class DOMUtils {
 	/**
 	 * Check that a node 'n1' is an ancestor of another node 'n2' in
 	 * the DOM. Returns true if n1 === n2.
-	 * $n1 is the suspected ancestor.
-	 * $n2 The suspected descendant.
 	 *
-	 * @param Node $n1
-	 * @param Node $n2
+	 * @param Node $n1 the suspected ancestor.
+	 * @param Node $n2 the suspected descendant.
 	 * @return bool
 	 */
 	public static function isAncestorOf( Node $n1, Node $n2 ): bool {
@@ -262,14 +270,10 @@ class DOMUtils {
 
 	/**
 	 * Find an ancestor of $node with nodeName $name.
-	 *
-	 * @param Node $node
-	 * @param string $name
-	 * @return ?Element
 	 */
 	public static function findAncestorOfName( Node $node, string $name ): ?Element {
 		$node = $node->parentNode;
-		while ( $node && DOMCompat::nodeName( $node ) !== $name ) {
+		while ( $node && self::nodeName( $node ) !== $name ) {
 			$node = $node->parentNode;
 		}
 		'@phan-var Element $node'; // @var Element $node
@@ -278,13 +282,9 @@ class DOMUtils {
 
 	/**
 	 * Check whether $node has $name or has an ancestor named $name.
-	 *
-	 * @param Node $node
-	 * @param string $name
-	 * @return bool
 	 */
 	public static function hasNameOrHasAncestorOfName( Node $node, string $name ): bool {
-		return DOMCompat::nodeName( $node ) === $name || self::findAncestorOfName( $node, $name ) !== null;
+		return self::nodeName( $node ) === $name || self::findAncestorOfName( $node, $name ) !== null;
 	}
 
 	/**
@@ -299,7 +299,7 @@ class DOMUtils {
 	 *   no match.
 	 */
 	public static function matchNameAndTypeOf( Node $n, string $name, string $typeRe ): ?string {
-		return DOMCompat::nodeName( $n ) === $name ? self::matchTypeOf( $n, $typeRe ) : null;
+		return self::nodeName( $n ) === $name ? self::matchTypeOf( $n, $typeRe ) : null;
 	}
 
 	/**
@@ -448,9 +448,6 @@ class DOMUtils {
 	 * Add a type to the rel attribute.  This method should almost always
 	 * be used instead of `setAttribute`, to ensure we don't overwrite existing
 	 * rel information.
-	 *
-	 * @param Element $node node
-	 * @param string $rel type
 	 */
 	public static function addRel( Element $node, string $rel ): void {
 		self::addValueToMultivalAttr( $node, 'rel', $rel );
@@ -508,9 +505,6 @@ class DOMUtils {
 
 	/**
 	 * Remove a type from the typeof attribute.
-	 *
-	 * @param Element $node node
-	 * @param string $type type
 	 */
 	public static function removeTypeOf( Element $node, string $type ): void {
 		self::removeValueFromMultivalAttr( $node, 'typeof', $type );
@@ -518,9 +512,6 @@ class DOMUtils {
 
 	/**
 	 * Remove a type from the rel attribute.
-	 *
-	 * @param Element $node node
-	 * @param string $rel rel
 	 */
 	public static function removeRel( Element $node, string $rel ): void {
 		self::removeValueFromMultivalAttr( $node, 'rel', $rel );
@@ -528,49 +519,34 @@ class DOMUtils {
 
 	/**
 	 * Check whether `node` is in a fosterable position.
-	 *
-	 * @param ?Node $n
-	 * @return bool
 	 */
 	public static function isFosterablePosition( ?Node $n ): bool {
-		return $n && isset( Consts::$HTML['FosterablePosition'][DOMCompat::nodeName( $n->parentNode )] );
+		return $n && isset( Consts::$HTML['FosterablePosition'][self::nodeName( $n->parentNode )] );
 	}
 
 	/**
 	 * Check whether `node` is a heading.
-	 *
-	 * @param ?Node $n
-	 * @return bool
 	 */
 	public static function isHeading( ?Node $n ): bool {
-		return $n && preg_match( '/^h[1-6]$/D', DOMCompat::nodeName( $n ) );
+		return $n && preg_match( '/^h[1-6]$/D', self::nodeName( $n ) );
 	}
 
 	/**
 	 * Check whether `node` is a list.
-	 *
-	 * @param ?Node $n
-	 * @return bool
 	 */
 	public static function isList( ?Node $n ): bool {
-		return $n && isset( Consts::$HTML['ListTags'][DOMCompat::nodeName( $n )] );
+		return $n && isset( Consts::$HTML['ListTags'][self::nodeName( $n )] );
 	}
 
 	/**
 	 * Check whether `node` is a list item.
-	 *
-	 * @param ?Node $n
-	 * @return bool
 	 */
 	public static function isListItem( ?Node $n ): bool {
-		return $n && isset( Consts::$HTML['ListItemTags'][DOMCompat::nodeName( $n )] );
+		return $n && isset( Consts::$HTML['ListItemTags'][self::nodeName( $n )] );
 	}
 
 	/**
 	 * Check whether `node` is a list or list item.
-	 *
-	 * @param ?Node $n
-	 * @return bool
 	 */
 	public static function isListOrListItem( ?Node $n ): bool {
 		return self::isList( $n ) || self::isListItem( $n );
@@ -578,9 +554,6 @@ class DOMUtils {
 
 	/**
 	 * Check whether `node` is nestee in a list item.
-	 *
-	 * @param ?Node $n
-	 * @return bool
 	 */
 	public static function isNestedInListItem( ?Node $n ): bool {
 		$parentNode = $n->parentNode;
@@ -595,9 +568,6 @@ class DOMUtils {
 
 	/**
 	 * Check whether `node` is a nested list or a list item.
-	 *
-	 * @param ?Node $n
-	 * @return bool
 	 */
 	public static function isNestedListOrListItem( ?Node $n ): bool {
 		return self::isListOrListItem( $n ) && self::isNestedInListItem( $n );
@@ -605,10 +575,6 @@ class DOMUtils {
 
 	/**
 	 * Check a node to see whether it's a meta with some typeof.
-	 *
-	 * @param Node $n
-	 * @param string $type
-	 * @return bool
 	 */
 	public static function isMarkerMeta( Node $n, string $type ): bool {
 		return self::hasNameAndTypeOf( $n, 'meta', $type );
@@ -616,9 +582,6 @@ class DOMUtils {
 
 	/**
 	 * Check whether a node has any children that are elements.
-	 *
-	 * @param Node $node
-	 * @return bool
 	 */
 	public static function hasElementChild( Node $node ): bool {
 		for ( $child = $node->firstChild; $child; $child = $child->nextSibling ) {
@@ -631,9 +594,6 @@ class DOMUtils {
 
 	/**
 	 * Check if a node has a block-level element descendant.
-	 *
-	 * @param Node $node
-	 * @return bool
 	 */
 	public static function hasBlockElementDescendant( Node $node ): bool {
 		for ( $child = $node->firstChild; $child; $child = $child->nextSibling ) {
@@ -649,9 +609,6 @@ class DOMUtils {
 
 	/**
 	 * Is a node representing inter-element whitespace?
-	 *
-	 * @param ?Node $node
-	 * @return bool
 	 */
 	public static function isIEW( ?Node $node ): bool {
 		// ws-only
@@ -660,9 +617,6 @@ class DOMUtils {
 
 	/**
 	 * Is a node a document fragment?
-	 *
-	 * @param ?Node $node
-	 * @return bool
 	 */
 	public static function isDocumentFragment( ?Node $node ): bool {
 		return $node && $node->nodeType === XML_DOCUMENT_FRAG_NODE;
@@ -670,19 +624,13 @@ class DOMUtils {
 
 	/**
 	 * Is a node at the top?
-	 *
-	 * @param ?Node $node
-	 * @return bool
 	 */
 	public static function atTheTop( ?Node $node ): bool {
-		return self::isDocumentFragment( $node ) || self::isBody( $node );
+		return self::isBody( $node ) || self::isDocumentFragment( $node );
 	}
 
 	/**
 	 * Are all children of this node text or comment nodes?
-	 *
-	 * @param Node $node
-	 * @return bool
 	 */
 	public static function allChildrenAreTextOrComments( Node $node ): bool {
 		$child = $node->firstChild;
@@ -705,7 +653,7 @@ class DOMUtils {
 	 * @return bool
 	 */
 	public static function treeHasElement( Node $node, string $tagName, bool $checkRoot = false ): bool {
-		if ( $checkRoot && DOMCompat::nodeName( $node ) === $tagName ) {
+		if ( $checkRoot && self::nodeName( $node ) === $tagName ) {
 			return true;
 		}
 
@@ -723,72 +671,18 @@ class DOMUtils {
 
 	/**
 	 * Is node a table tag (table, tbody, td, tr, etc.)?
-	 *
-	 * @param Node $node
-	 * @return bool
 	 */
 	public static function isTableTag( Node $node ): bool {
-		return isset( Consts::$HTML['TableTags'][DOMCompat::nodeName( $node )] );
+		return isset( Consts::$HTML['TableTags'][self::nodeName( $node )] );
 	}
 
 	/**
 	 * Returns a media element nested in `node`
-	 *
-	 * @param Element $node
-	 * @return Element|null
 	 */
 	public static function selectMediaElt( Element $node ): ?Element {
 		return DOMCompat::querySelector( $node, 'img, video, audio' );
 	}
 
-	/**
-	 * Extract http-equiv headers from the HTML, including content-language and
-	 * vary headers, if present
-	 *
-	 * @param Document $doc
-	 * @return array<string,string>
-	 */
-	public static function findHttpEquivHeaders( Document $doc ): array {
-		$elts = DOMCompat::querySelectorAll( $doc, 'meta[http-equiv][content]' );
-		$r = [];
-		foreach ( $elts as $el ) {
-			$r[strtolower(
-				DOMCompat::getAttribute( $el, 'http-equiv' )
-			)] = DOMCompat::getAttribute( $el, 'content' );
-		}
-		return $r;
-	}
-
-	/**
-	 * Add or replace http-equiv headers in the HTML <head>.
-	 * This is used for content-language and vary headers, among possible
-	 * others.
-	 * @param Document $doc The HTML document to update
-	 * @param array<string,string|string[]> $headers An array mapping HTTP
-	 *   header names (which are case-insensitive) to new values.  If an
-	 *   array of values is provided, they will be joined with commas.
-	 */
-	public static function addHttpEquivHeaders( Document $doc, array $headers ): void {
-		foreach ( $headers as $key => $value ) {
-			if ( is_array( $value ) ) {
-				$value = implode( ',', $value );
-			}
-			// HTTP header names are case-insensitive; hence the "i" suffix
-			// on this selector query.
-			$el = DOMCompat::querySelector( $doc, "meta[http-equiv=\"{$key}\"i]" );
-			if ( !$el ) {
-				// This also ensures there is a <head> element.
-				$el = self::appendToHead( $doc, 'meta', [ 'http-equiv' => $key ] );
-			}
-			$el->setAttribute( 'content', $value );
-
-		}
-	}
-
-	/**
-	 * @param Document $doc
-	 * @return string|null
-	 */
 	public static function extractInlinedContentVersion( Document $doc ): ?string {
 		$el = DOMCompat::querySelector( $doc,
 			'meta[property="mw:htmlVersion"], meta[property="mw:html:version"]' );
@@ -827,6 +721,9 @@ class DOMUtils {
 		self::addAttributes( $elt, $attrs );
 		$head = DOMCompat::getHead( $document );
 		if ( !$head ) {
+			if ( !$document->documentElement ) {
+				$document->appendChild( $document->createElement( 'html' ) );
+			}
 			$head = $document->createElement( 'head' );
 			$document->documentElement->insertBefore(
 				$head, DOMCompat::getBody( $document )
@@ -840,14 +737,9 @@ class DOMUtils {
 	 * innerHTML and outerHTML are not defined on DocumentFragment.
 	 *
 	 * Defined similarly to DOMCompat::getInnerHTML()
-	 *
-	 * @param DocumentFragment $frag
-	 * @return string
 	 */
-	public static function getFragmentInnerHTML(
-		DocumentFragment $frag
-	): string {
-		return XMLSerializer::serialize(
+	public static function getFragmentInnerHTML( DocumentFragment $frag ): string {
+		return XHtmlSerializer::serialize(
 			$frag, [ 'innerXML' => true ]
 		)['html'];
 	}
@@ -855,46 +747,26 @@ class DOMUtils {
 	/**
 	 * innerHTML and outerHTML are not defined on DocumentFragment.
 	 * @see DOMCompat::setInnerHTML() for the Element version
-	 *
-	 * @param DocumentFragment $frag
-	 * @param string $html
 	 */
-	public static function setFragmentInnerHTML(
-		DocumentFragment $frag, string $html
-	): void {
+	public static function setFragmentInnerHTML( DocumentFragment $frag, string $html ): void {
 		// FIXME: This should be an HTML5 template element
 		$body = $frag->ownerDocument->createElement( 'body' );
 		DOMCompat::setInnerHTML( $body, $html );
 		self::migrateChildren( $body, $frag );
 	}
 
-	/**
-	 * @param Document $doc
-	 * @param string $html
-	 * @return DocumentFragment
-	 */
-	public static function parseHTMLToFragment(
-		Document $doc, string $html
-	): DocumentFragment {
+	public static function parseHTMLToFragment( Document $doc, string $html ): DocumentFragment {
 		$frag = $doc->createDocumentFragment();
 		self::setFragmentInnerHTML( $frag, $html );
 		return $frag;
 	}
 
-	/**
-	 * @param Node $node
-	 * @return bool
-	 */
 	public static function isRawTextElement( Node $node ): bool {
-		return isset( Consts::$HTML['RawTextElements'][DOMCompat::nodeName( $node )] );
+		return isset( Consts::$HTML['RawTextElements'][self::nodeName( $node )] );
 	}
 
 	/**
-	 * Is 'n' a block tag, or does the subtree rooted at 'n' have a block tag
-	 * in it?
-	 *
-	 * @param Node $n
-	 * @return bool
+	 * Is $n a block tag OR does the subtree rooted at $n have a block tag in it?
 	 */
 	public static function hasBlockTag( Node $n ): bool {
 		if ( self::isRemexBlockNode( $n ) ) {
@@ -910,37 +782,8 @@ class DOMUtils {
 		return false;
 	}
 
-	/**
-	 * Get an associative array of attributes, suitable for serialization.
-	 *
-	 * Add the xmlns attribute if available, to workaround PHP's surprising
-	 * behavior with the xmlns attribute: HTML is *not* an XML document,
-	 * but various parts of PHP (including our misnamed XMLSerializer) pretend
-	 * that it is, sort of.
-	 *
-	 * @param Element $element
-	 * @return array<string,string>
-	 * @see https://phabricator.wikimedia.org/T235295
-	 */
-	public static function attributes( Element $element ): array {
-		$result = [];
-		// The 'xmlns' attribute is "invisible" T235295
-		$xmlns = DOMCompat::getAttribute( $element, 'xmlns' );
-		if ( $xmlns !== null ) {
-			$result['xmlns'] = $xmlns;
-		}
-		foreach ( $element->attributes as $attr ) {
-			$result[$attr->name] = $attr->value;
-		}
-		return $result;
-	}
-
-	/**
-	 * @param Element $node
-	 * @return bool
-	 */
 	public static function isMetaDataTag( Element $node ): bool {
-		return isset( Consts::$HTML['MetaDataTags'][DOMCompat::nodeName( $node )] );
+		return isset( Consts::$HTML['MetaDataTags'][self::nodeName( $node )] );
 	}
 
 	/**
@@ -948,5 +791,24 @@ class DOMUtils {
 	 */
 	public static function stripPWrapper( string $ret ): string {
 		return preg_replace( '#(^<p>)|(\n</p>(' . Utils::COMMENT_REGEXP_FRAGMENT . '|\s)*$)#D', '', $ret );
+	}
+
+	/**
+	 * Return the lower-case version of the node name.
+	 * FIXME: HTML says this should be capitalized, but we are tailoring
+	 * this to the PHP7.x DOM libraries that return lower-case names.
+	 * @see DOMCompat::nodeName()
+	 */
+	public static function nodeName( Node $node ): string {
+		// We will transition to DOMCompat::nodeName() once we move to
+		// PHP 8.4 in production, which uses uppercase node names.
+		return $node instanceof \DOMNode ? $node->nodeName : strtolower( $node->nodeName );
+	}
+
+	public static function isNewlineWrappingSpan( Node $elt ): bool {
+		return self::nodeName( $elt ) === 'span' &&
+			$elt->firstChild === $elt->lastChild &&
+			$elt->firstChild instanceof Text &&
+			preg_match( "/^\n+$/", $elt->textContent );
 	}
 }

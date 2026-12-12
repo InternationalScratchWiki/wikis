@@ -2,6 +2,7 @@
 
 namespace MediaWiki\Specials;
 
+use MediaWiki\Config\ServiceOptions;
 use MediaWiki\Html\TemplateParser;
 use MediaWiki\MainConfigNames;
 use MediaWiki\SpecialPage\IncludableSpecialPage;
@@ -50,12 +51,17 @@ class SpecialContribute extends IncludableSpecialPage {
 	private function getContributePage() {
 		$contributeFactory = new ContributeFactory(
 			$this->getContext(),
-			$this->getHookRunner()
+			$this->getHookRunner(),
+			new ServiceOptions(
+				ContributeFactory::CONSTRUCTOR_OPTIONS,
+				$this->getConfig()
+			)
 		);
 		$cards = $contributeFactory->getCards();
-		$user = $this->getContext()->getUser();
 
-		$templateParser = new TemplateParser( __DIR__ . '/Contribute/Templates' );
+		$templateParser = new TemplateParser(
+			dirname( __DIR__, 2 ) . '/resources/templates/SpecialContribute'
+		);
 		$templateData = [
 			'cards' => $cards,
 		];
@@ -91,8 +97,6 @@ class SpecialContribute extends IncludableSpecialPage {
 	/**
 	 * Check if skin is allowed to access the Special:Contribute page
 	 * and the page have enough cards to be enabled
-	 *
-	 * @return bool
 	 */
 	public function isShowable(): bool {
 		return ContributeFactory::isEnabledOnCurrentSkin(
@@ -102,5 +106,7 @@ class SpecialContribute extends IncludableSpecialPage {
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialContribute::class, 'SpecialContribute' );
+// @codeCoverageIgnoreEnd

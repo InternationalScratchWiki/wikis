@@ -2,21 +2,7 @@
 /**
  * Print serialized output of MediaWiki config vars.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Maintenance
  * @author Tim Starling
@@ -24,6 +10,7 @@
  */
 
 use MediaWiki\Json\FormatJson;
+use MediaWiki\Maintenance\Maintenance;
 
 // @codeCoverageIgnoreStart
 require_once __DIR__ . '/Maintenance.php';
@@ -130,10 +117,10 @@ class GetConfiguration extends Maintenance {
 			// Avoid fatal "Exception: Serialization of Closure is not allowed"
 			//
 			// * Exclude legacy singletons that are not configuration but
-			//   non-serializable objects, such as $wgUser.
+			//   non-serializable objects, such as $wgOut.
 			// * Exclude config arrays such as wgHooks which may contain closures
 			//   via LocalSettings.php.
-			$this->regex = '/^wm?g(?!User|Out|Request|Hooks).*$/';
+			$this->regex = '/^wm?g(?!Out|Request|Hooks).*$/';
 		}
 
 		# Filter out globals based on the regex
@@ -181,7 +168,7 @@ class GetConfiguration extends Maintenance {
 		}
 	}
 
-	protected function formatVarDump( $res ) {
+	protected function formatVarDump( array $res ): string {
 		$ret = '';
 		foreach ( $res as $key => $value ) {
 			# intercept var_dump() output
@@ -195,7 +182,10 @@ class GetConfiguration extends Maintenance {
 		return trim( $ret, "\n" );
 	}
 
-	private function isAllowedVariable( $value ) {
+	/**
+	 * @param mixed $value
+	 */
+	private function isAllowedVariable( $value ): bool {
 		if ( is_array( $value ) ) {
 			foreach ( $value as $v ) {
 				if ( !$this->isAllowedVariable( $v ) ) {

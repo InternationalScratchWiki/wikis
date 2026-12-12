@@ -2,8 +2,8 @@
 
 namespace MediaWiki\Search\Hook;
 
-use ResultAugmentor;
-use ResultSetAugmentor;
+use MediaWiki\Search\ResultAugmentor;
+use MediaWiki\Search\ResultSetAugmentor;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -14,7 +14,7 @@ use ResultSetAugmentor;
  */
 interface SearchResultsAugmentHook {
 	/**
-	 * Use this hook to add code to the list of search result augmentors.
+	 * Use this hook to add code to the list of search result augmenters.
 	 *
 	 * @since 1.35
 	 *

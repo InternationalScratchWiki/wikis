@@ -9,6 +9,7 @@ use MediaWiki\Page\PageReference;
 use MediaWiki\Parser\ParserOutput;
 use MediaWiki\Revision\RevisionRecord;
 use Wikimedia\Rdbms\IDatabase;
+use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\IResultWrapper;
 use Wikimedia\Rdbms\LBFactory;
 
@@ -55,6 +56,8 @@ abstract class LinksTable {
 	/** Link type: new links (from the ParserOutput) */
 	public const NEW = 5;
 
+	public const VIRTUAL_DOMAIN = 'virtual-links';
+
 	/**
 	 * Rows to delete. An array of associative arrays, each associative array
 	 * being the conditions for a delete query. Common conditions should be
@@ -86,6 +89,9 @@ abstract class LinksTable {
 
 	/** @var IDatabase */
 	private $db;
+
+	/** @var IReadableDatabase */
+	private $replicaDb;
 
 	/** @var PageIdentity */
 	private $sourcePage;
@@ -122,7 +128,8 @@ abstract class LinksTable {
 		$batchSize
 	) {
 		$this->lbFactory = $lbFactory;
-		$this->db = $this->lbFactory->getPrimaryDatabase();
+		$this->db = $this->lbFactory->getPrimaryDatabase( $this->virtualDomain() );
+		$this->replicaDb = $this->lbFactory->getReplicaDatabase( $this->virtualDomain() );
 		$this->sourcePage = $sourcePage;
 		$this->batchSize = $batchSize;
 		$this->linkTargetLookup = $linkTargetLookup;
@@ -139,8 +146,6 @@ abstract class LinksTable {
 
 	/**
 	 * Set the revision associated with the edit.
-	 *
-	 * @param RevisionRecord $revision
 	 */
 	public function setRevision( RevisionRecord $revision ) {
 		$this->revision = $revision;
@@ -149,8 +154,6 @@ abstract class LinksTable {
 	/**
 	 * Notify the object that the operation is a page move, and set the
 	 * original title.
-	 *
-	 * @param PageReference $movedPage
 	 */
 	public function setMoveDetails( PageReference $movedPage ) {
 		$this->movedPage = $movedPage;
@@ -162,8 +165,6 @@ abstract class LinksTable {
 	 *
 	 * To support a future refactor of LinksDeletionUpdate, if this method is
 	 * not called, the subclass should assume that the new state is empty.
-	 *
-	 * @param ParserOutput $parserOutput
 	 */
 	abstract public function setParserOutput( ParserOutput $parserOutput );
 
@@ -262,17 +263,16 @@ abstract class LinksTable {
 		return $this->db;
 	}
 
-	/**
-	 * @return LBFactory
-	 */
+	protected function getReplicaDB(): IReadableDatabase {
+		return $this->replicaDb;
+	}
+
 	protected function getLBFactory(): LBFactory {
 		return $this->lbFactory;
 	}
 
 	/**
 	 * Get the page_id of the source page
-	 *
-	 * @return int
 	 */
 	protected function getSourcePageId(): int {
 		return $this->sourcePage->getId();
@@ -281,8 +281,6 @@ abstract class LinksTable {
 	/**
 	 * Get the source page, i.e. the page which is being updated and is the
 	 * source of links.
-	 *
-	 * @return PageIdentity
 	 */
 	protected function getSourcePage(): PageIdentity {
 		return $this->sourcePage;
@@ -310,8 +308,6 @@ abstract class LinksTable {
 	/**
 	 * Assuming the page was moved, get the original page title before the move.
 	 * This will throw an exception if the page wasn't moved.
-	 *
-	 * @return PageReference
 	 */
 	protected function getMovedPage(): PageReference {
 		return $this->movedPage;
@@ -319,8 +315,6 @@ abstract class LinksTable {
 
 	/**
 	 * Get the maximum number of rows to update in a batch.
-	 *
-	 * @return int
 	 */
 	protected function getBatchSize(): int {
 		return $this->batchSize;
@@ -358,11 +352,9 @@ abstract class LinksTable {
 	/**
 	 * Do a select query to fetch the existing rows. This is a helper for
 	 * subclasses.
-	 *
-	 * @return IResultWrapper
 	 */
 	protected function fetchExistingRows(): IResultWrapper {
-		return $this->getDB()->newSelectQueryBuilder()
+		return $this->getReplicaDB()->newSelectQueryBuilder()
 			->select( $this->getExistingFields() )
 			->from( $this->getTableName() )
 			->where( $this->getFromConds() )
@@ -453,7 +445,6 @@ abstract class LinksTable {
 	protected function doWrites() {
 		$db = $this->getDB();
 		$table = $this->getTableName();
-		$domainId = $db->getDomainID();
 		$batchSize = $this->getBatchSize();
 		$ticket = $this->getTransactionTicket();
 
@@ -536,10 +527,10 @@ abstract class LinksTable {
 	}
 
 	/**
-	 * Normalization stage of the links table (see T222224)
-	 * @return int
+	 * What virtual domain should be used to read/write from the table
+	 * @return string|bool
 	 */
-	protected function linksTargetNormalizationStage(): int {
-		return SCHEMA_COMPAT_OLD;
+	protected function virtualDomain() {
+		return false;
 	}
 }

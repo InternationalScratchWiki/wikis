@@ -1,27 +1,15 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use ErrorPageError;
+use LogicException;
 use MediaWiki\Auth\AuthManager;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Exception\PermissionsError;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\Logger\LoggerFactory;
@@ -30,7 +18,6 @@ use MediaWiki\SpecialPage\FormSpecialPage;
 use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
 use MediaWiki\User\User;
-use PermissionsError;
 
 /**
  * Let users change their email address.
@@ -38,33 +25,32 @@ use PermissionsError;
  * @ingroup SpecialPage
  */
 class SpecialChangeEmail extends FormSpecialPage {
-	/**
-	 * @var Status
-	 */
-	private $status;
+	private Status $status;
 
-	/**
-	 * @param AuthManager $authManager
-	 */
 	public function __construct( AuthManager $authManager ) {
-		parent::__construct( 'ChangeEmail', 'editmyprivateinfo' );
+		parent::__construct( 'ChangeEmail' );
 
 		$this->setAuthManager( $authManager );
 	}
 
+	/** @inheritDoc */
+	public function getRestriction(): string {
+		return 'editmyprivateinfo';
+	}
+
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
 
-	/**
-	 * @return bool
-	 */
+	/** @inheritDoc */
 	public function isListed() {
 		return $this->getAuthManager()->allowsPropertyChange( 'emailaddress' );
 	}
 
 	/**
 	 * Main execution point
+	 *
 	 * @param string|null $par
 	 */
 	public function execute( $par ) {
@@ -74,6 +60,7 @@ class SpecialChangeEmail extends FormSpecialPage {
 		parent::execute( $par );
 	}
 
+	/** @inheritDoc */
 	protected function getLoginSecurityLevel() {
 		return $this->getName();
 	}
@@ -94,6 +81,7 @@ class SpecialChangeEmail extends FormSpecialPage {
 		parent::checkExecutePermissions( $user );
 	}
 
+	/** @inheritDoc */
 	protected function getFormFields() {
 		$user = $this->getUser();
 
@@ -118,6 +106,7 @@ class SpecialChangeEmail extends FormSpecialPage {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getDisplayFormat() {
 		return 'ooui';
 	}
@@ -132,6 +121,7 @@ class SpecialChangeEmail extends FormSpecialPage {
 		$form->setSubmitID( 'change_email_submit' );
 	}
 
+	/** @inheritDoc */
 	public function onSubmit( array $data ) {
 		$this->status = $this->attemptChange( $this->getUser(), $data['NewEmail'] );
 
@@ -153,6 +143,7 @@ class SpecialChangeEmail extends FormSpecialPage {
 		} elseif ( $this->status->value === 'eauth' ) {
 			# Notify user that a confirmation email has been sent...
 			$out = $this->getOutput();
+			$out->addModuleStyles( 'mediawiki.codex.messagebox.styles' );
 			$out->addHTML(
 				Html::warningBox(
 					$out->msg( 'eauthentsent', $this->getUser()->getName() )->parse()
@@ -163,13 +154,7 @@ class SpecialChangeEmail extends FormSpecialPage {
 		}
 	}
 
-	/**
-	 * @param User $user
-	 * @param string $newAddr
-	 *
-	 * @return Status
-	 */
-	private function attemptChange( User $user, $newAddr ) {
+	private function attemptChange( User $user, string $newAddr ): Status {
 		if ( $newAddr !== '' && !Sanitizer::validateEmail( $newAddr ) ) {
 			return Status::newFatal( 'invalidemailaddress' );
 		}
@@ -193,7 +178,15 @@ class SpecialChangeEmail extends FormSpecialPage {
 			}
 		}
 
-		$userLatest = $user->getInstanceForUpdate();
+		$userLatest = $user->getInstanceFromPrimary() ?? throw new LogicException( 'No user' );
+		$changeStatus = Status::newGood();
+		if (
+			!$this->getHookRunner()->onUserCanChangeEmail( $userLatest, $oldAddr, $newAddr, $changeStatus )
+			&& !$changeStatus->isGood()
+		) {
+			return $changeStatus;
+		}
+
 		$status = $userLatest->setEmailWithConfirmation( $newAddr );
 		if ( !$status->isGood() ) {
 			return $status;
@@ -214,14 +207,18 @@ class SpecialChangeEmail extends FormSpecialPage {
 		return $status;
 	}
 
+	/** @inheritDoc */
 	public function requiresUnblock() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'login';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialChangeEmail::class, 'SpecialChangeEmail' );
+// @codeCoverageIgnoreEnd

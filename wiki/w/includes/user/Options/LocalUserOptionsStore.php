@@ -2,19 +2,20 @@
 
 namespace MediaWiki\User\Options;
 
+use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\User\UserIdentity;
 use Wikimedia\Rdbms\DBAccessObjectUtils;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDBAccessObject;
 
 class LocalUserOptionsStore implements UserOptionsStore {
-	private IConnectionProvider $dbProvider;
-
 	/** @var array[] Cached options for each user, by user ID */
-	private $optionsFromDb;
+	private array $optionsFromDb;
 
-	public function __construct( IConnectionProvider $dbProvider ) {
-		$this->dbProvider = $dbProvider;
+	public function __construct(
+		private readonly IConnectionProvider $dbProvider,
+		private readonly HookRunner $hookRunner,
+	) {
 	}
 
 	public function fetch(
@@ -43,6 +44,31 @@ class LocalUserOptionsStore implements UserOptionsStore {
 		return $options;
 	}
 
+	/** @inheritDoc */
+	public function fetchBatchForUserNames( array $keys, array $userNames ) {
+		if ( !$keys || !$userNames ) {
+			return [];
+		}
+
+		$options = [];
+		$res = $this->dbProvider->getReplicaDatabase()
+			->newSelectQueryBuilder()
+			->select( [ 'user_name', 'up_property', 'up_value' ] )
+			->from( 'user_properties' )
+			->join( 'user', null, 'user_id=up_user' )
+			->where( [
+				'up_property' => $keys,
+				'user_name' => $userNames
+			] )
+			->caller( __METHOD__ )
+			->fetchResultSet();
+		foreach ( $res as $row ) {
+			$options[$row->up_property][$row->user_name] = (string)$row->up_value;
+		}
+		return $options;
+	}
+
+	/** @inheritDoc */
 	public function store( UserIdentity $user, array $updates ) {
 		// In core, only users with local accounts may have preferences
 		if ( !$user->getId() ) {
@@ -100,6 +126,8 @@ class LocalUserOptionsStore implements UserOptionsStore {
 
 		// Update cache
 		$this->optionsFromDb[$user->getId()] = $newOptions;
+
+		$this->hookRunner->onLocalUserOptionsStoreSave( $user, $oldOptions, $newOptions );
 
 		return true;
 	}

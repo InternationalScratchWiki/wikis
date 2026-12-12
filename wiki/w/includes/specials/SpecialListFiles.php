@@ -1,34 +1,21 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use MediaWiki\Cache\LinkBatchFactory;
-use MediaWiki\CommentFormatter\CommentFormatter;
+use MediaWiki\CommentFormatter\RowCommentFormatter;
 use MediaWiki\CommentStore\CommentStore;
-use MediaWiki\Pager\ImageListPager;
+use MediaWiki\FileRepo\RepoGroup;
+use MediaWiki\Page\LinkBatchFactory;
+use MediaWiki\Parser\ParserOptions;
 use MediaWiki\SpecialPage\IncludableSpecialPage;
+use MediaWiki\Specials\Pager\ImageListPager;
 use MediaWiki\User\UserNamePrefixSearch;
 use MediaWiki\User\UserNameUtils;
 use MediaWiki\User\UserRigorOptions;
-use RepoGroup;
 use Wikimedia\Rdbms\IConnectionProvider;
 
 /**
@@ -38,42 +25,19 @@ use Wikimedia\Rdbms\IConnectionProvider;
  */
 class SpecialListFiles extends IncludableSpecialPage {
 
-	private RepoGroup $repoGroup;
-	private IConnectionProvider $dbProvider;
-	private CommentStore $commentStore;
-	private UserNameUtils $userNameUtils;
-	private UserNamePrefixSearch $userNamePrefixSearch;
-	private CommentFormatter $commentFormatter;
-	private LinkBatchFactory $linkBatchFactory;
-
-	/**
-	 * @param RepoGroup $repoGroup
-	 * @param IConnectionProvider $dbProvider
-	 * @param CommentStore $commentStore
-	 * @param UserNameUtils $userNameUtils
-	 * @param UserNamePrefixSearch $userNamePrefixSearch
-	 * @param CommentFormatter $commentFormatter
-	 * @param LinkBatchFactory $linkBatchFactory
-	 */
 	public function __construct(
-		RepoGroup $repoGroup,
-		IConnectionProvider $dbProvider,
-		CommentStore $commentStore,
-		UserNameUtils $userNameUtils,
-		UserNamePrefixSearch $userNamePrefixSearch,
-		CommentFormatter $commentFormatter,
-		LinkBatchFactory $linkBatchFactory
+		private readonly RepoGroup $repoGroup,
+		private readonly IConnectionProvider $dbProvider,
+		private readonly CommentStore $commentStore,
+		private readonly UserNameUtils $userNameUtils,
+		private readonly UserNamePrefixSearch $userNamePrefixSearch,
+		private readonly RowCommentFormatter $rowCommentFormatter,
+		private readonly LinkBatchFactory $linkBatchFactory,
 	) {
 		parent::__construct( 'Listfiles' );
-		$this->repoGroup = $repoGroup;
-		$this->dbProvider = $dbProvider;
-		$this->commentStore = $commentStore;
-		$this->userNameUtils = $userNameUtils;
-		$this->userNamePrefixSearch = $userNamePrefixSearch;
-		$this->commentFormatter = $commentFormatter;
-		$this->linkBatchFactory = $linkBatchFactory;
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$this->setHeaders();
 		$this->outputHeader();
@@ -107,7 +71,7 @@ class SpecialListFiles extends IncludableSpecialPage {
 			$this->dbProvider,
 			$this->repoGroup,
 			$this->userNameUtils,
-			$this->commentFormatter,
+			$this->rowCommentFormatter,
 			$this->linkBatchFactory,
 			$userName,
 			$search,
@@ -118,15 +82,16 @@ class SpecialListFiles extends IncludableSpecialPage {
 		$out = $this->getOutput();
 		$out->setPageTitleMsg( $pageTitle );
 		$out->addModuleStyles( 'mediawiki.special' );
+		$parserOptions = ParserOptions::newFromContext( $this->getContext() );
 		if ( $this->including() ) {
-			$out->addParserOutputContent( $pager->getBodyOutput() );
+			$out->addParserOutputContent( $pager->getBodyOutput(), $parserOptions );
 		} else {
 			$user = $pager->getRelevantUser();
 			if ( $user ) {
 				$this->getSkin()->setRelevantUser( $user );
 			}
 			$pager->getForm();
-			$out->addParserOutputContent( $pager->getFullOutput() );
+			$out->addParserOutputContent( $pager->getFullOutput(), $parserOptions );
 		}
 	}
 
@@ -149,10 +114,13 @@ class SpecialListFiles extends IncludableSpecialPage {
 			->search( UserNamePrefixSearch::AUDIENCE_PUBLIC, $search, $limit, $offset );
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'media';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialListFiles::class, 'SpecialListFiles' );
+// @codeCoverageIgnoreEnd

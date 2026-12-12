@@ -4,30 +4,20 @@
  *
  * Copyright 2004, Evan Prodromou <evan@wikitravel.org>.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Actions
  * @author <evan@wikitravel.org>
  */
+
+namespace MediaWiki\Actions;
 
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Html\Html;
 use MediaWiki\Linker\Linker;
 use MediaWiki\Linker\LinkRenderer;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Page\Article;
 use MediaWiki\User\User;
 use MediaWiki\User\UserFactory;
 use MediaWiki\User\UserRigorOptions;
@@ -37,30 +27,21 @@ use MediaWiki\User\UserRigorOptions;
  */
 class CreditsAction extends FormlessAction {
 
-	private LinkRenderer $linkRenderer;
-	private UserFactory $userFactory;
-
-	/**
-	 * @param Article $article
-	 * @param IContextSource $context
-	 * @param LinkRenderer $linkRenderer
-	 * @param UserFactory $userFactory
-	 */
 	public function __construct(
 		Article $article,
 		IContextSource $context,
-		LinkRenderer $linkRenderer,
-		UserFactory $userFactory
+		private readonly LinkRenderer $linkRenderer,
+		private readonly UserFactory $userFactory,
 	) {
 		parent::__construct( $article, $context );
-		$this->linkRenderer = $linkRenderer;
-		$this->userFactory = $userFactory;
 	}
 
+	/** @inheritDoc */
 	public function getName() {
 		return 'credits';
 	}
 
+	/** @inheritDoc */
 	protected function getDescription() {
 		return $this->msg( 'creditspage' )->escaped();
 	}
@@ -88,7 +69,7 @@ class CreditsAction extends FormlessAction {
 	 * Get a list of contributors
 	 *
 	 * @param int $cnt Maximum list of contributors to show
-	 * @param bool $showIfMax Whether to contributors if there more than $cnt
+	 * @param bool $showIfMax Whether to show contributors if there more than $cnt
 	 * @return string Html
 	 */
 	public function getCredits( $cnt, $showIfMax = true ) {
@@ -270,3 +251,6 @@ class CreditsAction extends FormlessAction {
 		);
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( CreditsAction::class, 'CreditsAction' );

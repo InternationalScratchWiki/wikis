@@ -2,28 +2,14 @@
 /**
  * Import all scripts in the MediaWiki namespace from a local site.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Maintenance
  */
 
 use MediaWiki\Content\ContentHandler;
 use MediaWiki\Json\FormatJson;
-use MediaWiki\StubObject\StubGlobalUser;
+use MediaWiki\Maintenance\Maintenance;
 use MediaWiki\Title\Title;
 use MediaWiki\User\User;
 
@@ -44,6 +30,7 @@ class ImportSiteScripts extends Maintenance {
 		$this->addArg( 'api', 'API base url' );
 		$this->addArg( 'index', 'index.php base url' );
 		$this->addOption( 'username', 'User name of the script importer' );
+		$this->setBatchSize( 100 );
 	}
 
 	public function execute() {
@@ -54,7 +41,6 @@ class ImportSiteScripts extends Maintenance {
 			$user = User::newFromName( $username );
 		}
 		'@phan-var User $user';
-		StubGlobalUser::setUser( $user );
 
 		$baseUrl = $this->getArg( 1 );
 		$pageList = $this->fetchScriptList();
@@ -63,26 +49,34 @@ class ImportSiteScripts extends Maintenance {
 		$wikiPageFactory = $services->getWikiPageFactory();
 		$httpRequestFactory = $services->getHttpRequestFactory();
 
-		foreach ( $pageList as $page ) {
-			$title = Title::makeTitleSafe( NS_MEDIAWIKI, $page );
-			if ( !$title ) {
-				$this->error( "$page is an invalid title; it will not be imported\n" );
-				continue;
+		/** @var iterable<Title[]> $pageBatches */
+		$pageBatches = $this->newBatchIterator( $pageList );
+
+		foreach ( $pageBatches as $pageBatch ) {
+			$this->beginTransactionRound( __METHOD__ );
+			foreach ( $pageBatch as $page ) {
+				$title = Title::makeTitleSafe( NS_MEDIAWIKI, $page );
+				if ( !$title ) {
+					$this->error( "$page is an invalid title; it will not be imported\n" );
+					continue;
+				}
+
+				$this->output( "Importing $page\n" );
+				$url = wfAppendQuery( $baseUrl, [
+					'action' => 'raw',
+					'title' => "MediaWiki:{$page}" ] );
+				$text = $httpRequestFactory->get( $url, [], __METHOD__ );
+
+				$wikiPage = $wikiPageFactory->newFromTitle( $title );
+				$content = ContentHandler::makeContent( $text, $wikiPage->getTitle() );
+
+				$wikiPage->doUserEditContent( $content, $user, "Importing from $url" );
 			}
-
-			$this->output( "Importing $page\n" );
-			$url = wfAppendQuery( $baseUrl, [
-				'action' => 'raw',
-				'title' => "MediaWiki:{$page}" ] );
-			$text = $httpRequestFactory->get( $url, [], __METHOD__ );
-
-			$wikiPage = $wikiPageFactory->newFromTitle( $title );
-			$content = ContentHandler::makeContent( $text, $wikiPage->getTitle() );
-			$wikiPage->doUserEditContent( $content, $user, "Importing from $url" );
+			$this->commitTransactionRound( __METHOD__ );
 		}
 	}
 
-	protected function fetchScriptList() {
+	protected function fetchScriptList(): array {
 		$data = [
 			'action' => 'query',
 			'format' => 'json',

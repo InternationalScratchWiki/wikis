@@ -4,8 +4,8 @@
 			"Helix84",
 			"Teslaton",
 			"Vlad5250",
-			"Yardom78",
-			"Wizzard"
+			"Wizzard",
+			"Yardom78"
 		]
 	},
 	"exif-imagewidth": "Šírka",
@@ -414,5 +414,26 @@
 	"exif-croppedarealeftpixels": "Orez panorámy zľava",
 	"exif-croppedareatoppixels": "Orez panorámy zhora",
 	"exif-initialcameradolly": "Počiatočný posun kamery (dolly)",
-	"exif-stitchingsoftware": "Softvér na zošívanie"
+	"exif-stitchingsoftware": "Softvér na zošívanie",
+	"exif-digitalsourcetype": "Zdroj digitálneho média",
+	"exif-digitalsourcetype-digitalcapture": "Digitálny fotoaparát alebo rekordér",
+	"exif-digitalsourcetype-computationalcapture": "Digitálny fotoaparát alebo rekordér (skombinovaných viac snímok)",
+	"exif-digitalsourcetype-negativefilm": "Digitalizované z priehľadného negatívu",
+	"exif-digitalsourcetype-positivefilm": "Digitalizované z priehľadného pozitívu",
+	"exif-digitalsourcetype-print": "Digitalizované z nepriehľadného média",
+	"exif-digitalsourcetype-minorhumanedits": "Pôvodné médium s drobnými ľudskými úpravami",
+	"exif-digitalsourcetype-humanedits": "Médium upravené človekom",
+	"exif-digitalsourcetype-compositewithtrainedalgorithmicmedia": "Upravené pomocou generatívnej AI",
+	"exif-digitalsourcetype-algorithmicallyenhanced": "Algoritmicky upravené médium",
+	"exif-digitalsourcetype-softwareimage": "Vytvorené softvérom",
+	"exif-digitalsourcetype-digitalart": "Vytvorené človekom pomocou digitálnych nástrojov",
+	"exif-digitalsourcetype-digitalcreation": "Médium vytvorené človekom pomocou ne-AI nástrojov",
+	"exif-digitalsourcetype-datadrivenmedia": "Digitálna mediálna reprezentácia dát prostredníctvom ľudského programovania alebo tvorivosti",
+	"exif-digitalsourcetype-trainedalgorithmicmedia": "Vytvorené pomocou generatívnej AI",
+	"exif-digitalsourcetype-algorithmicmedia": "Médium vytvorené čisto ne-AI algoritmom",
+	"exif-digitalsourcetype-screencapture": "Snímka obrazovky",
+	"exif-digitalsourcetype-virtualrecording": "Živý záznam virtuálnej udalosti založenej na generatívnej AI a/alebo zachytených prvkoch",
+	"exif-digitalsourcetype-composite": "Zmes alebo kompozícia viacerých prvkov, z ktorých ktorýkoľvek môže ale nemusí byť generatívna AI",
+	"exif-digitalsourcetype-compositecapture": "Zmes alebo kompozícia viacerých prvkov, ktoré sú všetky zachytením skutočného života",
+	"exif-digitalsourcetype-compositesynthetic": "Zmes alebo kompozícia viacerých prvkov, z ktorých aspoň jeden je generatívna AI"
 }

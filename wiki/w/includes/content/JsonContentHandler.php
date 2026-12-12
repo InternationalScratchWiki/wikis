@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -22,8 +8,12 @@ namespace MediaWiki\Content;
 
 use MediaWiki\Content\Renderer\ContentParseParams;
 use MediaWiki\Content\Transform\PreSaveTransformParams;
+use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\WikiPage;
 use MediaWiki\Parser\ParserOutput;
+use MediaWiki\Parser\Parsoid\ParsoidParserFactory;
+use MediaWiki\Title\TitleFactory;
 use StatusValue;
 
 /**
@@ -31,21 +21,31 @@ use StatusValue;
  *
  * Useful for maintaining JSON that can be viewed and edited directly by users.
  *
+ * @stable to extend
+ * @since 1.24
+ * @ingroup Content
  * @author Ori Livneh <ori@wikimedia.org>
  * @author Kunal Mehta <legoktm@gmail.com>
- *
- * @since 1.24
- * @stable to extend
- * @ingroup Content
  */
 class JsonContentHandler extends CodeContentHandler {
 
+	private readonly ParsoidParserFactory $parsoidParserFactory;
+	private readonly TitleFactory $titleFactory;
+	private const WIKITEXT_SIZE_BYTES = 200000; // 200 KB
+
 	/**
-	 * @param string $modelId
 	 * @stable to call
 	 */
-	public function __construct( $modelId = CONTENT_MODEL_JSON ) {
+	public function __construct(
+		string $modelId = CONTENT_MODEL_JSON,
+		?ParsoidParserFactory $parsoidParserFactory = null,
+		?TitleFactory $titleFactory = null
+	) {
 		parent::__construct( $modelId, [ CONTENT_FORMAT_JSON ] );
+		$this->parsoidParserFactory = $parsoidParserFactory ??
+			MediaWikiServices::getInstance()->getParsoidParserFactory();
+		$this->titleFactory = $titleFactory ??
+			MediaWikiServices::getInstance()->getTitleFactory();
 	}
 
 	/**
@@ -55,6 +55,7 @@ class JsonContentHandler extends CodeContentHandler {
 		return JsonContent::class;
 	}
 
+	/** @inheritDoc */
 	public function makeEmptyContent() {
 		$class = $this->getContentClass();
 		return new $class( '{}' );
@@ -119,37 +120,49 @@ class JsonContentHandler extends CodeContentHandler {
 		ParserOutput &$parserOutput
 	) {
 		'@phan-var JsonContent $content';
+
+		$textModelsToParse = MediaWikiServices::getInstance()->getMainConfig()->get(
+			MainConfigNames::TextModelsToParse
+		);
+		$parserFactory = MediaWikiServices::getInstance()->getParserFactory();
+
+		$parserOptions = WikiPage::makeParserOptionsFromTitleAndModel(
+			$cpoParams->getPage(),
+			$content->getModel(),
+			'canonical'
+		);
+		$this->collectMetadata(
+			$content, $cpoParams, $parserOutput, $textModelsToParse, $parserFactory,
+			$this->parsoidParserFactory, $parserOptions
+		);
+
 		// FIXME: WikiPage::doUserEditContent generates parser output before validation.
 		// As such, native data may be invalid (though output is discarded later in that case).
 		if ( $cpoParams->getGenerateHtml() ) {
 			if ( $content->isValid() ) {
-				$parserOptions = $cpoParams->getParserOptions();
-				if ( $cpoParams->getParserOptions()->getUseParsoid() ) {
-					$title = MediaWikiServices::getInstance()->getTitleFactory()
-						->newFromPageReference( $cpoParams->getPage() );
-					$parser = MediaWikiServices::getInstance()->getParsoidParserFactory()
-						->create();
-					$parserOutput = $parser->parse(
-						// It is necessary to pass a Content rather than a
-						// string in order for Parsoid to handle the
-						// contentmodel correctly.
-						$content, $title, $parserOptions,
-						true, true, $cpoParams->getRevId()
-					);
-					// Register the use of the 'parsoid' option again, since
-					// we have a new $parserOutput now.
-					$parserOptions->getUseParsoid();
+				$pageText = $content->getText();
+				$pageSize = strlen( $pageText );
+				if ( $pageSize > self::WIKITEXT_SIZE_BYTES ) {
+					// T344505: For big pages, output plain text wrapped in <pre> tags.
+					// Browsers render this quickly, avoiding performance issues.
+					$html = htmlspecialchars( $content->getText(), ENT_COMPAT );
+					$html = "<pre>$html</pre>";
+					$parserOutput->setContentHolderText( $html );
 				} else {
-					$parserOutput->setRawText( $content->rootValueTable( $content->getData()->getValue() ) );
+					// Output an HTML table, which is a little bit easier to read for
+					// non-programmers. Browsers render this slowly, but the page is small
+					// enough that this isn't a problem.
+					$html = $content->rootValueTable( $content->getData()->getValue() );
+					$parserOutput->setContentHolderText( $html );
 				}
 			} else {
 				$error = wfMessage( 'invalid-json-data' )->parse();
-				$parserOutput->setRawText( $error );
+				$parserOutput->setContentHolderText( $error );
 			}
 
 			$parserOutput->addModuleStyles( [ 'mediawiki.content.json' ] );
 		} else {
-			$parserOutput->setRawText( null );
+			$parserOutput->setContentHolderText( null );
 		}
 	}
 }

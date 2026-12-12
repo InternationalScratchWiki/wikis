@@ -4,9 +4,6 @@ namespace Wikimedia\Rdbms;
 
 use Wikimedia\Rdbms\Platform\ISQLPlatform;
 
-// Very long type annotations :(
-// phpcs:disable Generic.Files.LineLength
-
 /**
  * Build SELECT queries with a fluent interface.
  *
@@ -40,6 +37,11 @@ class SelectQueryBuilder extends JoinGroupBase {
 	private $fields = [];
 
 	/**
+	 * @var array Like $fields, but always an assoc array, for checking which field/alias names are already used
+	 */
+	private $aliasesUsed = [];
+
+	/**
 	 * @var array The conditions to be passed to IReadableDatabase::select()
 	 */
 	private $conds = [];
@@ -64,14 +66,11 @@ class SelectQueryBuilder extends JoinGroupBase {
 	 */
 	private $isCallerOverridden = false;
 
-	/** @var IReadableDatabase */
 	protected IReadableDatabase $db;
 
 	/**
 	 * Only for use in subclasses. To create a SelectQueryBuilder instance,
 	 * use `$db->newSelectQueryBuilder()` instead.
-	 *
-	 * @param IReadableDatabase $db
 	 */
 	public function __construct( IReadableDatabase $db ) {
 		$this->db = $db;
@@ -195,7 +194,7 @@ class SelectQueryBuilder extends JoinGroupBase {
 	/**
 	 * Add a single table to the SELECT query. Alias for table().
 	 *
-	 * @param string|JoinGroup|SelectQueryBuilder $table Table reference; see {@link table}
+	 * @param string|JoinGroup|Subquery|SelectQueryBuilder $table Table reference; see {@link table}
 	 *  for details
 	 * @param-taint $table exec_sql
 	 * @param string|null $alias The table alias, or null for no alias
@@ -232,23 +231,26 @@ class SelectQueryBuilder extends JoinGroupBase {
 	 *
 	 * @see IReadableDatabase::select()
 	 *
-	 * @param string|string[] $fields
+	 * @param string|string[]|array<string,string|Subquery> $fields
 	 * @param-taint $fields exec_sql
 	 * @return $this
 	 */
 	public function fields( $fields ) {
-		if ( is_array( $fields ) ) {
-			$this->fields = array_merge( $this->fields, $fields );
-		} else {
-			$this->fields[] = $fields;
+		if ( !is_array( $fields ) ) {
+			return $this->field( $fields );
 		}
+
+		foreach ( $fields as $alias => $field ) {
+			$this->field( $field, is_numeric( $alias ) ? null : $alias );
+		}
+
 		return $this;
 	}
 
 	/**
 	 * Add a field or an array of fields to the query. Alias for fields().
 	 *
-	 * @param string|string[] $fields
+	 * @param string|string[]|array<string,string|Subquery> $fields
 	 * @param-taint $fields exec_sql
 	 * @return $this
 	 */
@@ -260,13 +262,24 @@ class SelectQueryBuilder extends JoinGroupBase {
 	 * Add a single field to the query, optionally with an alias. The field is
 	 * an SQL fragment. It is unsafe to pass user input to this function.
 	 *
-	 * @param string $field
+	 * @param string|Subquery $field
 	 * @param-taint $field exec_sql
 	 * @param string|null $alias
 	 * @param-taint $alias exec_sql
 	 * @return $this
 	 */
 	public function field( $field, $alias = null ) {
+		$usedAlias = $alias ?? $field;
+		if ( isset( $this->aliasesUsed[$usedAlias] ) ) {
+			if ( $this->aliasesUsed[$usedAlias] !== $field ) {
+				throw new \LogicException( __METHOD__ .
+					": field alias \"$usedAlias\" is already used for a different field" );
+			}
+			// Identical field/alias combination was already added, don't add it again
+			return $this;
+		}
+		$this->aliasesUsed[$usedAlias] = $field;
+
 		if ( $alias === null ) {
 			$this->fields[] = $field;
 		} else {
@@ -282,6 +295,7 @@ class SelectQueryBuilder extends JoinGroupBase {
 	 */
 	public function clearFields() {
 		$this->fields = [];
+		$this->aliasesUsed = [];
 		return $this;
 	}
 
@@ -289,8 +303,8 @@ class SelectQueryBuilder extends JoinGroupBase {
 	 * Add conditions to the query. The supplied conditions will be appended
 	 * to the existing conditions, separated by AND.
 	 *
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
-	 * @param-taint $conds exec_sql_numkey
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar|Blob>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 *
 	 * May be either a string containing a single condition, or an array of
 	 * conditions. If an array is given, the conditions constructed from each
@@ -298,28 +312,29 @@ class SelectQueryBuilder extends JoinGroupBase {
 	 *
 	 * Array elements may take one of two forms:
 	 *
-	 *   - Elements with a numeric key are interpreted as raw SQL fragments.
-	 *   - Elements with a string key are interpreted as equality conditions,
-	 *     where the key is the field name.
-	 *     - If the value of such an array element is a scalar (such as a
-	 *       string), it will be treated as data and thus quoted appropriately.
-	 *       If it is null, an IS NULL clause will be added.
-	 *     - If the value is an array, an IN (...) clause will be constructed
-	 *       from its non-null elements, and an IS NULL clause will be added
-	 *       if null is present, such that the field may match any of the
-	 *       elements in the array. The non-null elements will be quoted.
+	 * - Elements with a numeric key are interpreted as raw SQL fragments.
+	 * - Elements with a string key are interpreted as equality conditions,
+	 *   where the key is the field name.
+	 *   - If the value of such an array element is a scalar (such as a
+	 *     string), it will be treated as data and thus quoted appropriately.
+	 *     If it is null, an IS NULL clause will be added.
+	 *   - If the value is an array, an IN (...) clause will be constructed
+	 *     from its non-null elements, and an IS NULL clause will be added
+	 *     if null is present, such that the field may match any of the
+	 *     elements in the array. The non-null elements will be quoted.
 	 *
 	 * Note that expressions are often DBMS-dependent in their syntax.
 	 * DBMS-independent wrappers are provided for constructing several types of
 	 * expression commonly used in condition queries. See:
-	 *    - IReadableDatabase::buildLike()
-	 *    - IReadableDatabase::conditional()
+	 * - {@link ISQLPlatform::buildLike()}
+	 * - {@link ISQLPlatform::conditional()}
 	 *
 	 * Untrusted user input is safe in the values of string keys, however untrusted
 	 * input must not be used in the array key names or in the values of numeric keys.
 	 * Escaping of untrusted input used in values of numeric keys should be done via
-	 * IReadableDatabase::addQuotes()
+	 * {@link IDatabase::addQuotes()}.
 	 *
+	 * @param-taint $conds exec_sql_numkey
 	 * @return $this
 	 */
 	public function where( $conds ) {
@@ -345,7 +360,8 @@ class SelectQueryBuilder extends JoinGroupBase {
 	/**
 	 * Add conditions to the query. Alias for where().
 	 *
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar|Blob>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 * @param-taint $conds exec_sql_numkey
 	 * @return $this
 	 */
@@ -356,7 +372,8 @@ class SelectQueryBuilder extends JoinGroupBase {
 	/**
 	 * Add conditions to the query. Alias for where().
 	 *
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar|Blob>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 * @param-taint $conds exec_sql_numkey
 	 * @return $this
 	 */
@@ -487,14 +504,14 @@ class SelectQueryBuilder extends JoinGroupBase {
 	}
 
 	/**
-	 * Add a HAVING clause. May be either a string containing a HAVING clause
-	 * or an array of conditions building the HAVING clause. If an array is
-	 * given, the conditions constructed from each element are combined with
+	 * Add a HAVING clause. May be either a string containing a HAVING clause,
+	 * an IExpression instance, or an array of conditions building the HAVING clause.
+	 * If an array is given, the conditions constructed from each element are combined with
 	 * AND.
 	 *
 	 * If there is an existing HAVING clause, the new one will be appended.
 	 *
-	 * @param string|string[] $having
+	 * @param string|string[]|IExpression|IExpression[] $having
 	 * @param-taint $having exec_sql_numkey
 	 * @return $this
 	 */
@@ -802,8 +819,6 @@ class SelectQueryBuilder extends JoinGroupBase {
 	 * COUNT() expression, for example:
 	 *
 	 *   $queryBuilder->select( 'COUNT(*)' )->from( 'page' )->fetchField()
-	 *
-	 * @return int
 	 */
 	public function fetchRowCount(): int {
 		return $this->db->selectRowCount( $this->tables, $this->getRowCountVar(), $this->conds,
@@ -817,8 +832,6 @@ class SelectQueryBuilder extends JoinGroupBase {
 	 * by a SELECT query, using EXPLAIN SELECT. The estimate is provided using
 	 * index cardinality statistics, and is notoriously inaccurate, especially
 	 * when large numbers of rows have recently been added or deleted.
-	 *
-	 * @return int
 	 */
 	public function estimateRowCount(): int {
 		return $this->db->estimateRowCount( $this->tables, $this->getRowCountVar(), $this->conds,

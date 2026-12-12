@@ -1,26 +1,18 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\ChangeTags;
+
 use MediaWiki\Html\Html;
+use MediaWiki\Logging\LogEventsList;
+use MediaWiki\Logging\LogFormatter;
+use MediaWiki\Logging\LogPage;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\RevisionList\RevisionItemBase;
+use MediaWiki\RevisionList\RevisionListBase;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
 
@@ -34,32 +26,49 @@ use MediaWiki\Title\Title;
  * @ingroup ChangeTags
  */
 class ChangeTagsLogItem extends RevisionItemBase {
+
+	/** @inheritDoc */
+	public function __construct(
+		RevisionListBase $list,
+		$row,
+		private readonly ChangeTagsFormatter $changeTagsFormatter,
+	) {
+		parent::__construct( $list, $row );
+	}
+
+	/** @inheritDoc */
 	public function getIdField() {
 		return 'log_id';
 	}
 
+	/** @inheritDoc */
 	public function getTimestampField() {
 		return 'log_timestamp';
 	}
 
+	/** @inheritDoc */
 	public function getAuthorIdField() {
 		return 'log_user';
 	}
 
+	/** @inheritDoc */
 	public function getAuthorNameField() {
 		return 'log_user_text';
 	}
 
+	/** @inheritDoc */
 	public function getAuthorActorField() {
 		return 'log_actor';
 	}
 
+	/** @inheritDoc */
 	public function canView() {
 		return LogEventsList::userCan(
 			$this->row, LogPage::DELETED_RESTRICTED, $this->list->getAuthority()
 		);
 	}
 
+	/** @inheritDoc */
 	public function canViewContent() {
 		return true; // none
 	}
@@ -102,14 +111,17 @@ class ChangeTagsLogItem extends RevisionItemBase {
 		$attribs = [];
 		$tags = $this->getTags();
 		if ( $tags ) {
-			[ $tagSummary, $classes ] = ChangeTags::formatSummaryRow(
+			[ $tagSummary, $classes ] = $this->changeTagsFormatter->formatTagsAsSummaryList(
 				$tags,
-				'edittags',
-				$this->list->getContext()
+				$this->list->getContext(),
+				$this->list->getAuthority()
 			);
 			$content .= " $tagSummary";
-			$attribs['class'] = implode( ' ', $classes );
+			$attribs['class'] = $classes;
 		}
 		return Html::rawElement( 'li', $attribs, $content );
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ChangeTagsLogItem::class, 'ChangeTagsLogItem' );

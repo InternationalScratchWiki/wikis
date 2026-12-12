@@ -1,23 +1,13 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+namespace Wikimedia\LockManager;
 
+use Exception;
+use RedisException;
+use StatusValue;
 use Wikimedia\ObjectCache\RedisConnectionPool;
 
 /**
@@ -26,8 +16,8 @@ use Wikimedia\ObjectCache\RedisConnectionPool;
  * This is meant for multi-wiki systems that may share files.
  * All locks are non-blocking, which avoids deadlocks.
  *
- * All lock requests for a resource, identified by a hash string, will map to one
- * bucket. Each bucket maps to one or several peer servers, each running redis.
+ * All lock requests for a resource, identified by a hash string, will map to several servers,
+ * each running redis.
  * A majority of peers must agree for a lock to be acquired.
  *
  * This class requires Redis 2.6 as it makes use of Lua scripts for fast atomic operations.
@@ -54,28 +44,21 @@ class RedisLockManager extends QuorumLockManager {
 	 *
 	 * @param array $config Parameters include:
 	 *   - lockServers  : Associative array of server names to "<IP>:<port>" strings.
-	 *   - srvsByBucket : An array of up to 16 arrays, each containing the server names
-	 *                    in a bucket. Each bucket should have an odd number of servers.
-	 *                    If omitted, all servers will be in one bucket. (optional).
 	 *   - redisConfig  : Configuration for RedisConnectionPool::singleton() (optional).
+	 *   - minVotes     : Minimum number of votes to consider lock valid. The higher,
+	 *     the stronger (and slower). Default: 2
 	 * @throws Exception
 	 */
 	public function __construct( array $config ) {
 		parent::__construct( $config );
 
 		$this->lockServers = $config['lockServers'];
-		if ( isset( $config['srvsByBucket'] ) ) {
-			// Sanitize srvsByBucket config to prevent PHP errors
-			$this->srvsByBucket = array_filter( $config['srvsByBucket'], 'is_array' );
-			$this->srvsByBucket = array_values( $this->srvsByBucket ); // consecutive
-		} else {
-			$this->srvsByBucket = [ array_keys( $this->lockServers ) ];
-		}
-
 		$config['redisConfig']['serializer'] = 'none';
 		$this->redisPool = RedisConnectionPool::singleton( $config['redisConfig'] );
+		$this->minVotes = $config['minVotes'] ?? 2;
 	}
 
+	/** @inheritDoc */
 	protected function getLocksOnServer( $lockSrv, array $pathsByType ) {
 		$status = StatusValue::newGood();
 
@@ -169,6 +152,7 @@ LUA;
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function freeLocksOnServer( $lockSrv, array $pathsByType ) {
 		$status = StatusValue::newGood();
 
@@ -240,10 +224,12 @@ LUA;
 		return $status;
 	}
 
+	/** @inheritDoc */
 	protected function releaseAllLocks() {
 		return StatusValue::newGood(); // not supported
 	}
 
+	/** @inheritDoc */
 	protected function isServerUp( $lockSrv ) {
 		$conn = $this->redisPool->getConnection( $this->lockServers[$lockSrv], $this->logger );
 
@@ -257,7 +243,7 @@ LUA;
 	 */
 	protected function recordKeyForPath( $path, $type ) {
 		return implode( ':',
-			[ __CLASS__, 'locks', "$type:" . $this->sha1Base36Absolute( $path ) ] );
+			[ __CLASS__, 'locks', $type, $this->sha1Base36Absolute( $path ) ] );
 	}
 
 	/**
@@ -275,3 +261,5 @@ LUA;
 		}
 	}
 }
+/** @deprecated class alias since 1.46 */
+class_alias( RedisLockManager::class, 'RedisLockManager' );

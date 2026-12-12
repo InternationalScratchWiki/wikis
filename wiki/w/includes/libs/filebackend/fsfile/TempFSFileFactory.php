@@ -1,9 +1,6 @@
 <?php
 
-namespace MediaWiki\FileBackend\FSFile;
-
-use Wikimedia\AtEase\AtEase;
-use Wikimedia\FileBackend\FSFile\TempFSFile;
+namespace Wikimedia\FileBackend\FSFile;
 
 /**
  * @ingroup FileBackend
@@ -39,9 +36,8 @@ class TempFSFileFactory {
 		while ( $attempts-- ) {
 			$hex = sprintf( '%06x%06x', mt_rand( 0, 0xffffff ), mt_rand( 0, 0xffffff ) );
 			$path = "$tmpDirectory/$prefix$hex$ext";
-			AtEase::suppressWarnings();
-			$newFileHandle = fopen( $path, 'x' );
-			AtEase::restoreWarnings();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			$newFileHandle = @fopen( $path, 'x' );
 			if ( $newFileHandle ) {
 				fclose( $newFileHandle );
 				$tmpFile = new TempFSFile( $path );
@@ -55,3 +51,6 @@ class TempFSFileFactory {
 		return null; // @codeCoverageIgnore
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( TempFSFileFactory::class, 'MediaWiki\FileBackend\FSFile\TempFSFileFactory' );

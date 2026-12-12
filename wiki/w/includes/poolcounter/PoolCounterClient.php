@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -42,9 +28,6 @@ class PoolCounterClient extends PoolCounter {
 	 */
 	private $manager;
 
-	/**
-	 * @param PoolCounterConnectionManager $manager
-	 */
 	public function setManager( PoolCounterConnectionManager $manager ): void {
 		$this->manager = $manager;
 	}
@@ -53,14 +36,12 @@ class PoolCounterClient extends PoolCounter {
 	 * @return Status
 	 */
 	public function getConn() {
-		if ( !isset( $this->conn ) ) {
+		if ( !$this->conn ) {
 			$status = $this->manager->get( $this->key );
 			if ( !$status->isOK() ) {
 				return $status;
 			}
-			// @phan-suppress-next-line PhanTypeArraySuspiciousNullable
 			$this->conn = $status->value['conn'];
-			// @phan-suppress-next-line PhanTypeArraySuspiciousNullable
 			$this->hostName = $status->value['hostName'];
 
 			// Set the read timeout to be 1.5 times the pool timeout.

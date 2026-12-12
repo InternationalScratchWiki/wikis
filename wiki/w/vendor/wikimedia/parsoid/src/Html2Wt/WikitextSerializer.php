@@ -7,6 +7,7 @@ use Closure;
 use Exception;
 use Wikimedia\Assert\Assert;
 use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\InternalException;
 use Wikimedia\Parsoid\DOM\Comment;
 use Wikimedia\Parsoid\DOM\Document;
@@ -19,12 +20,9 @@ use Wikimedia\Parsoid\Html2Wt\DOMHandlers\DOMHandler;
 use Wikimedia\Parsoid\Html2Wt\DOMHandlers\DOMHandlerFactory;
 use Wikimedia\Parsoid\NodeData\ParamInfo;
 use Wikimedia\Parsoid\NodeData\TemplateInfo;
-use Wikimedia\Parsoid\Tokens\KV;
-use Wikimedia\Parsoid\Tokens\TagTk;
-use Wikimedia\Parsoid\Tokens\Token;
 use Wikimedia\Parsoid\Utils\ContentUtils;
+use Wikimedia\Parsoid\Utils\CounterType;
 use Wikimedia\Parsoid\Utils\DiffDOMUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
@@ -64,8 +62,8 @@ use Wikimedia\Parsoid\Wikitext\Consts;
  */
 class WikitextSerializer {
 
-	/** @var string[] */
-	private const IGNORED_ATTRIBUTES = [
+	/** @var array<string,true> */
+	private const array IGNORED_ATTRIBUTES = [
 		'data-parsoid' => true,
 		'data-ve-changed' => true,
 		'data-parsoid-changed' => true,
@@ -74,45 +72,31 @@ class WikitextSerializer {
 		DOMDataUtils::DATA_OBJECT_ATTR_NAME => true,
 	];
 
-	/** @var string[] attribute name => value regexp */
-	private const PARSOID_ATTRIBUTES = [
-		'about' => '/^#mwt\d+$/D',
-		'typeof' => '/(^|\s)mw:\S+/',
-	];
-
-	/** @var string Regexp */
-	private const TRAILING_COMMENT_OR_WS_AFTER_NL_REGEXP
+	private const string TRAILING_COMMENT_OR_WS_AFTER_NL_REGEXP
 		= '/\n(\s|' . Utils::COMMENT_REGEXP_FRAGMENT . ')*$/D';
 
-	/** @var string Regexp */
-	private const FORMATSTRING_REGEXP =
+	private const string FORMATSTRING_BLOCK = "{{_\n| _ = _\n}}";
+	private const string FORMATSTRING_INLINE = '{{_|_=_}}';
+	private const string FORMATSTRING_REGEXP =
 		'/^(\n)?(\{\{ *_+)(\n? *\|\n? *_+ *= *)(_+)(\n? *\}\})(\n)?$/D';
 
 	/** @var string Regexp for testing whether nowiki added around heading-like wikitext is needed */
-	private const COMMENT_OR_WS_REGEXP = '/^(\s|' . Utils::COMMENT_REGEXP_FRAGMENT . ')*$/D';
-
-	/** @var string Regexp for testing whether nowiki added around heading-like wikitext is needed */
-	private const HEADING_NOWIKI_REGEXP = '/^(?:' . Utils::COMMENT_REGEXP_FRAGMENT . ')*'
+	private const string HEADING_NOWIKI_REGEXP = '/^(?:' . Utils::COMMENT_REGEXP_FRAGMENT . ')*'
 		. '<nowiki>(=+[^=]+=+)<\/nowiki>(.+)$/D';
 
-	/** @var array string[] */
-	private static $separatorREs = [
-		'pureSepRE' => '/^[ \t\r\n]*$/D',
-		'sepPrefixWithNlsRE' => '/^[ \t]*\n+[ \t\r\n]*/',
-		'sepSuffixWithNlsRE' => '/\n[ \t\r\n]*$/D',
-	];
+	private const string PURE_SEPARATOR_RE = '/^[ \t\r\n]*$/D';
+	private const string SEPARATOR_PREFIX_WITH_NLS_RE = '/^[ \t]*\n+[ \t\r\n]*/';
+	private const string SEPARATOR_SUFFIX_WITH_NLS_RE = '/\n[ \t\r\n]*$/D';
 
-	/** @var WikitextEscapeHandlers */
-	public $wteHandlers;
+	/** @var array<string,string> attribute name => value regexp */
+	private array $parsoidAttributes;
+	public Env $env;
+	private SerializerState $state;
+	public WikitextEscapeHandlers $wteHandlers;
+	private ?string $commentsOrAnnotationsRE;
 
-	/** @var Env */
-	public $env;
-
-	/** @var SerializerState */
-	private $state;
-
-	/** @var string Log type for trace() */
-	private $logType;
+	/** Trace type for Env::trace() */
+	public string $logType;
 
 	/**
 	 * @param Env $env
@@ -120,11 +104,21 @@ class WikitextSerializer {
 	 *   - logType: (string)
 	 *   - extName: (string)
 	 */
-	public function __construct( Env $env, $options ) {
+	public function __construct( Env $env, array $options = [] ) {
+		// This is non-static because we cannot init it statically
+		$this->parsoidAttributes = [
+			'about' => "/^" . CounterType::TRANSCLUSION_ABOUT->getRE() . "$/D",
+			'typeof' => '/(^|\s)mw:\S+/',
+		];
 		$this->env = $env;
-		$this->logType = $options['logType'] ?? 'trace/wts';
+		$this->logType = $options['logType'] ?? 'wts';
 		$this->state = new SerializerState( $this, $options );
 		$this->wteHandlers = new WikitextEscapeHandlers( $env, $options['extName'] ?? null );
+		$annotationTags = $env->getSiteConfig()->getAnnotationTags();
+		$this->commentsOrAnnotationsRE = "#(" .
+			Utils::COMMENT_REGEXP_FRAGMENT .
+			( $annotationTags ? "|</?(?:" . implode( '|', $annotationTags ) . ")[^>]*>" : '' ) .
+			")#ui";
 	}
 
 	/**
@@ -169,7 +163,7 @@ class WikitextSerializer {
 
 	public function htmlToWikitext( array $opts, string $html ): string {
 		$domFragment = ContentUtils::createAndLoadDocumentFragment(
-			$this->env->topLevelDoc, $html, [ 'markNew' => true ]
+			$this->env->getTopLevelDoc(), $html
 		);
 		return $this->domToWikitext( $opts, $domFragment );
 	}
@@ -179,8 +173,8 @@ class WikitextSerializer {
 		foreach ( $tplAttrs as $attr ) {
 			// If this attribute's key is generated content,
 			// serialize HTML back to generator wikitext.
-			if ( ( $attr->key['txt'] ?? null ) === $key && isset( $attr->key['html'] ) ) {
-				return $this->htmlToWikitext( [
+			if ( $attr->getKeyString() === $key && isset( $attr->key['html'] ) ) {
+				return $this->domToWikitext( [
 					'env' => $this->env,
 					'onSOL' => false,
 				], $attr->key['html'] );
@@ -199,8 +193,7 @@ class WikitextSerializer {
 		foreach ( $tplAttrs as $attr ) {
 			// If this attribute's value is generated content,
 			// serialize HTML back to generator wikitext.
-			// PORT-FIXME: not type safe. Need documentation on attrib format.
-			if ( ( $attr->key === $key || ( $attr->key['txt'] ?? null ) === $key )
+			if ( $attr->getKeyString() === $key
 				 // Only return here if the value is generated (ie. .html),
 				 // it may just be in .txt form.
 				 // html:"" will serialize to "" and
@@ -210,7 +203,7 @@ class WikitextSerializer {
 				 // Ex: <div {{1x|1=style='color:red'}}>foo</div>
 				 && isset( $attr->value['html'] )
 			) {
-				return $this->htmlToWikitext( [
+				return $this->domToWikitext( [
 					'env' => $this->env,
 					'onSOL' => false,
 					'inAttribute' => true,
@@ -223,8 +216,9 @@ class WikitextSerializer {
 	/**
 	 * @param Element $node
 	 * @param string $key
-	 * @return array|null A tuple in {@link WTSUtils::getShadowInfo()} format,
-	 *   with an extra 'fromDataMW' flag.
+	 *
+	 * @return ?array{value: string, modified: false, fromsrc: true, fromDataMW: true}
+	 *   A tuple in {@link WTSUtils::getShadowInfo()} format, with an extra 'fromDataMW' flag.
 	 */
 	public function getAttributeValueAsShadowInfo( Element $node, string $key ): ?array {
 		$v = $this->getAttributeValue( $node, $key );
@@ -267,9 +261,10 @@ class WikitextSerializer {
 		return WTUtils::isAnnOrExtTag( $this->env, $name );
 	}
 
-	public function wrapAngleBracket( Token $token, string $inner ): string {
+	public function wrapAngleBracket( Element $node, string $inner ): string {
+		$name = DOMUtils::nodeName( $node );
 		if (
-			$this->tagNeedsEscaping( $token->getName() ) &&
+			$this->tagNeedsEscaping( $name ) &&
 			!(
 				// Allow for html tags that shadow extension tags found in source
 				// to roundtrip.  They only parse as html tags if they are unclosed,
@@ -278,8 +273,8 @@ class WikitextSerializer {
 				// This only applies when wrapAngleBracket() is being called for
 				// start tags, but we wouldn't be here if it was autoInsertedEnd
 				// anyways.
-				isset( Consts::$Sanitizer['AllowedLiteralTags'][$token->getName()] ) &&
-				!empty( $token->dataParsoid->autoInsertedEnd )
+				isset( Consts::$Sanitizer['AllowedLiteralTags'][$name] ) &&
+				!empty( DOMDataUtils::getDataParsoid( $node )->autoInsertedEnd )
 			)
 		) {
 			return "&lt;{$inner}&gt;";
@@ -288,87 +283,83 @@ class WikitextSerializer {
 	}
 
 	public function serializeHTMLTag( Element $node, bool $wrapperUnmodified ): string {
-		// TODO(arlolra): As of 1.3.0, html pre is considered an extension
-		// and wrapped in encapsulation.  When that version is no longer
-		// accepted for serialization, we can remove this backwards
-		// compatibility code.
-		//
-		// 'inHTMLPre' flag has to be updated always,
-		// even when we are selsering in the wrapperUnmodified case.
-		$token = WTSUtils::mkTagTk( $node );
-		if ( $token->getName() === 'pre' ) {
-			// html-syntax pre is very similar to nowiki
-			$this->state->inHTMLPre = true;
-		}
-
 		if ( $wrapperUnmodified ) {
 			$dsr = DOMDataUtils::getDataParsoid( $node )->dsr;
 			return $this->state->getOrigSrc( $dsr->openRange() ) ?? '';
 		}
 
-		$da = $token->dataParsoid;
+		$da = DOMDataUtils::getDataParsoid( $node );
 		if ( !empty( $da->autoInsertedStart ) ) {
 			return '';
 		}
 
 		$close = '';
-		if ( ( Utils::isVoidElement( $token->getName() ) && empty( $da->noClose ) ) ||
+		if ( ( Utils::isVoidElement( DOMUtils::nodeName( $node ) ) && empty( $da->noClose ) ) ||
 			!empty( $da->selfClose )
 		) {
 			$close = ' /';
 		}
 
-		$sAttribs = $this->serializeAttributes( $node, $token );
+		$sAttribs = $this->serializeAttributes( $node );
 		if ( strlen( $sAttribs ) > 0 ) {
 			$sAttribs = ' ' . $sAttribs;
 		}
 
 		// srcTagName cannot be '' so, it is okay to use ?? operator
-		$tokenName = $da->srcTagName ?? $token->getName();
-		$inner = "{$tokenName}{$sAttribs}{$close}";
-		return $this->wrapAngleBracket( $token, $inner );
+		if ( mb_strtolower( $da->srcTagName ?? '' ) === DOMUtils::nodeName( $node ) ) {
+			$name = $da->srcTagName;
+		} else {
+			$name = DOMUtils::nodeName( $node );
+		}
+		$inner = "{$name}{$sAttribs}{$close}";
+		return $this->wrapAngleBracket( $node, $inner );
 	}
 
-	/**
-	 * @param Element $node
-	 * @param bool $wrapperUnmodified
-	 * @return string
-	 */
-	public function serializeHTMLEndTag( Element $node, $wrapperUnmodified ): string {
+	public function serializeHTMLEndTag( Element $node, bool $wrapperUnmodified ): string {
 		if ( $wrapperUnmodified ) {
 			$dsr = DOMDataUtils::getDataParsoid( $node )->dsr;
 			return $this->state->getOrigSrc( $dsr->closeRange() ) ?? '';
 		}
 
-		$token = WTSUtils::mkEndTagTk( $node );
-		if ( $token->getName() === 'pre' ) {
-			$this->state->inHTMLPre = false;
-		}
+		$dataParsoid = DOMDataUtils::getDataParsoid( $node );
 
 		// srcTagName cannot be '' so, it is okay to use ?? operator
-		$tokenName = $token->dataParsoid->srcTagName ?? $token->getName();
+		if ( mb_strtolower( $dataParsoid->srcTagName ?? '' ) === DOMUtils::nodeName( $node ) ) {
+			$name = $dataParsoid->srcTagName;
+		} else {
+			$name = DOMUtils::nodeName( $node );
+		}
 		$ret = '';
 
-		if ( empty( $token->dataParsoid->autoInsertedEnd )
-			&& !Utils::isVoidElement( $token->getName() )
-			&& empty( $token->dataParsoid->selfClose )
+		if ( empty( $dataParsoid->autoInsertedEnd )
+			&& !Utils::isVoidElement( DOMUtils::nodeName( $node ) )
+			&& empty( $dataParsoid->selfClose )
 		) {
-			$ret = $this->wrapAngleBracket( $token, "/{$tokenName}" );
+			$ret = $this->wrapAngleBracket( $node, "/{$name}" );
 		}
 
 		return $ret;
 	}
 
-	public function serializeAttributes( Element $node, Token $token, bool $isWt = false ): string {
-		$attribs = $token->attribs;
-
+	/**
+	 * @param Element $node
+	 * @param ?array $attrs Optional attributes array to serialize in the
+	 *   context of $node instead of using the default DOMCompat::attributes
+	 *   call on $node.
+	 * @param bool $extensionTag
+	 *   If true, empty attributes emit: foo (preferred by extensions - see T101841)
+	 *   If false, empty attributes emit: foo=""
+	 * @return string
+	 */
+	public function serializeAttributes(
+		Element $node, ?array $attrs = null, bool $extensionTag = false
+	): string {
 		$out = [];
-		foreach ( $attribs as $kv ) {
-			// Tokens created during html2wt don't have nested tokens for keys.
-			// But, they could be integers but we want strings below.
-			$k = (string)$kv->k;
-			$v = null;
-			$vInfo = null;
+		$attrs ??= DOMCompat::attributes( $node );
+		foreach ( $attrs as $k => $v ) {
+			// Explicit conversion to string because PHP will convert to int
+			// if $k is numeric
+			$k = (string)$k;
 
 			// Unconditionally ignore
 			// (all of the IGNORED_ATTRIBUTES should be filtered out earlier,
@@ -381,11 +372,11 @@ class WikitextSerializer {
 			// by clients and shouldn't be serialized. This can also happen
 			// in v2/v3 API when there is no matching data-parsoid entry found
 			// for this id.
-			if ( $k === 'id' && preg_match( '/^mw[\w-]{2,}$/D', $kv->v ) ) {
+			if ( $k === 'id' && CounterType::NODE_DATA_ID->matches( $v ) ) {
 				if ( WTUtils::isNewElt( $node ) ) {
 					// Parsoid id found on element without a matching data-parsoid. Drop it!
 				} else {
-					$vInfo = $token->getAttributeShadowInfo( $k );
+					$vInfo = WTSUtils::getShadowInfo( $node, $k, $v );
 					if ( !$vInfo['modified'] && $vInfo['fromsrc'] ) {
 						$out[] = $k . '=' . '"' . str_replace( '"', '&quot;', $vInfo['value'] ) . '"';
 					}
@@ -397,7 +388,7 @@ class WikitextSerializer {
 			// be stripped out, except if this is not auto-generated id.
 			if ( $k === 'id' && DOMUtils::isHeading( $node ) ) {
 				if ( !empty( DOMDataUtils::getDataParsoid( $node )->reusedId ) ) {
-					$vInfo = $token->getAttributeShadowInfo( $k );
+					$vInfo = WTSUtils::getShadowInfo( $node, $k, $v );
 					// PORT-FIXME: is this safe? value could be a token or token array
 					$out[] = $k . '="' . str_replace( '"', '&quot;', $vInfo['value'] ) . '"';
 				}
@@ -406,10 +397,16 @@ class WikitextSerializer {
 
 			// Strip Parsoid-inserted class="mw-empty-elt" attributes
 			if ( $k === 'class'
-				 && isset( Consts::$Output['FlaggedEmptyElts'][DOMCompat::nodeName( $node )] )
+				 && isset( Consts::$Output['FlaggedEmptyElts'][DOMUtils::nodeName( $node )] )
 			) {
-				$kv->v = preg_replace( '/\bmw-empty-elt\b/', '', $kv->v, 1 );
-				if ( !$kv->v ) {
+				// Overwrite $v.  Cleanup::handleEmptyElements may have made
+				// this multivalued.  It's a bit ambiguous what to do here
+				// if a client added a class to an mw-empty-elt since, for the
+				// most part, it won't html2html with the mw-empty-elt anymore.
+				// It might be better to force clients to remove mw-empty-elt
+				// if they want to add a class though.
+				$v = preg_replace( '/\b ?mw-empty-elt\b/', '', $v, 1 );
+				if ( !$v ) {
 					continue;
 				}
 			}
@@ -419,45 +416,65 @@ class WikitextSerializer {
 			// FIXME: Given that we are currently escaping about/typeof keys
 			// that show up in wikitext, we could unconditionally strip these
 			// away right now.
-			$parsoidValueRegExp = self::PARSOID_ATTRIBUTES[$k] ?? null;
-			if ( $parsoidValueRegExp && preg_match( $parsoidValueRegExp, $kv->v ) ) {
-				$v = preg_replace( $parsoidValueRegExp, '', $kv->v );
-				if ( $v ) {
-					$out[] = $k . '="' . $v . '"';
+			$parsoidValueRegExp = $this->parsoidAttributes[$k] ?? null;
+			if ( $parsoidValueRegExp && preg_match( $parsoidValueRegExp, $v ) ) {
+				$rv = preg_replace( $parsoidValueRegExp, '', $v );
+				if ( $rv ) {
+					$out[] = $k . '="' . $rv . '"';
 				}
 				continue;
 			}
 
 			if ( strlen( $k ) > 0 ) {
-				$vInfo = $token->getAttributeShadowInfo( $k );
-				$v = $vInfo['value'];
+				// Pass in $v since the DOMCompat::getAttribute call in
+				// WTSUtils::getAttributeShadowInfo won't return namespaced values
+				// See the parser test, "T72867: Don't block XML namespace declaration"
+				$vInfo = WTSUtils::getShadowInfo( $node, $k, $v );
+				$value = $vInfo['value'];
 				// Deal with k/v's that were template-generated
 				$kk = $this->getAttributeKey( $node, $k );
 				// Pass in $k, not $kk since $kk can potentially
 				// be original wikitext source for 'k' rather than
 				// the string value of the key.
-				$vv = $this->getAttributeValue( $node, $k ) ?? $v;
+				$vv = $this->getAttributeValue( $node, $k ) ?? $value;
 				// Remove encapsulation from protected attributes
 				// in pegTokenizer.pegjs:generic_newline_attribute
 				$kk = preg_replace( '/^data-x-/i', '', $kk, 1 );
 				// PORT-FIXME: is this type safe? $vv could be a ConstrainedText
 				if ( $vv !== null && strlen( $vv ) > 0 ) {
-					if ( !$vInfo['fromsrc'] && !$isWt ) {
-						// Escape wikitext entities
-						$vv = str_replace( '>', '&gt;', Utils::escapeWtEntities( $vv ) );
+					if ( !$vInfo['fromsrc'] ) {
+						$vs = preg_split(
+							$this->commentsOrAnnotationsRE, $vv, -1,
+							PREG_SPLIT_DELIM_CAPTURE
+						);
+						$vv = '';
+						foreach ( $vs as $i => $vsi ) {
+							if ( $i % 2 === 0 ) {
+								// Escape wikitext entities
+								$vsi = Utils::escapeWtEntities( $vsi );
+								$vsi = str_replace( '>', '&gt;', $vsi );
+								$vsi = str_replace( '"', '&quot;', $vsi );
+								$vsi = str_replace( "\u{00A0}", '&nbsp;', $vsi );
+								$vv .= $vsi;
+							} else {
+								// Don't escape annotation tags
+								$vv .= $vsi;
+							}
+						}
+						$out[] = $kk . '="' . $vv . '"';
+					} else {
+						$out[] = $kk . '="' . str_replace( '"', '&quot;', $vv ) . '"';
 					}
-					$out[] = $kk . '="' . str_replace( '"', '&quot;', $vv ) . '"';
 				} elseif ( preg_match( '/[{<]/', $kk ) ) {
 					// Templated, <*include*>, or <ext-tag> generated
 					$out[] = $kk;
 				} else {
-					$out[] = $kk . '=""';
+					$out[] = $kk . ( $extensionTag ? '' : '=""' );
 				}
 				continue;
-			// PORT-FIXME: is this type safe? $k->v could be a Token or Token array
-			} elseif ( strlen( $kv->v ) ) {
+			} elseif ( strlen( $v ) ) {
 				// not very likely..
-				$out[] = $kv->v;
+				$out[] = $v;
 			}
 		}
 
@@ -469,21 +486,21 @@ class WikitextSerializer {
 		//
 		// 'a' data attribs -- look for attributes that were removed
 		// as part of sanitization and add them back
-		$dataParsoid = $token->dataParsoid;
+		$dataParsoid = DOMDataUtils::getDataParsoid( $node );
 		if ( isset( $dataParsoid->a ) && isset( $dataParsoid->sa ) ) {
 			$aKeys = array_keys( $dataParsoid->a );
 			foreach ( $aKeys as $k ) {
 				// Attrib not present -- sanitized away!
-				if ( !KV::lookupKV( $attribs, (string)$k ) ) {
-					$v = $dataParsoid->sa[$k] ?? null;
+				if ( DOMCompat::getAttribute( $node, (string)$k ) === null ) {
+					$sv = $dataParsoid->sa[$k] ?? null;
 					// FIXME: The tokenizer and attribute shadowing currently
 					// don't make much effort towards distinguishing the use
 					// of HTML empty attribute syntax.  We can derive whether
 					// empty attribute syntax was used from the attributes
 					// srcOffsets in the Sanitizer, from the key end position
 					// and value start position being different.
-					if ( $v !== null && $v !== '' ) {
-						$out[] = $k . '="' . str_replace( '"', '&quot;', $v ) . '"';
+					if ( $sv !== null && $sv !== '' ) {
+						$out[] = $k . '="' . str_replace( '"', '&quot;', $sv ) . '"';
 					} else {
 						$out[] = $k;
 					}
@@ -492,31 +509,6 @@ class WikitextSerializer {
 		}
 		// XXX: round-trip optional whitespace / line breaks etc
 		return implode( ' ', $out );
-	}
-
-	/**
-	 * FIXME: Get rid of this function after content version 2.2.0 has expired from caches.
-	 *
-	 * @param Element $node
-	 */
-	public function handleLIHackIfApplicable( Element $node ): void {
-		$liHackSrc = DOMDataUtils::getDataParsoid( $node )->liHackSrc ?? null;
-		$prev = DiffDOMUtils::previousNonSepSibling( $node );
-
-		// If we are dealing with an LI hack, then we must ensure that
-		// we are dealing with either
-		//
-		//   1. A node with no previous sibling inside of a list.
-		//
-		//   2. A node whose previous sibling is a list element.
-		if ( $liHackSrc !== null
-			// Case 1
-			&& ( ( $prev === null && DOMUtils::isList( $node->parentNode ) )
-				// Case 2
-				|| ( $prev !== null && DOMUtils::isListItem( $prev ) ) )
-		) {
-			$this->state->emitChunk( $liHackSrc, $node );
-		}
 	}
 
 	private function formatStringSubst( string $format, string $value, bool $forceTrim ): string {
@@ -575,7 +567,7 @@ class WikitextSerializer {
 		}
 		// Canonical parameter key gets the same order as an alias parameter
 		// found in the original wikitext.
-		foreach ( $dpArgInfo as $i => $argInfo ) {
+		foreach ( $dpArgInfo as $argInfo ) {
 			$canon = $aliasMap[$argInfo->k] ?? null;
 			if ( $canon !== null && !array_key_exists( $canon['key'], $origOrder ) ) {
 				$origOrder[$canon['key']] = $origOrder[$argInfo->k];
@@ -585,7 +577,7 @@ class WikitextSerializer {
 		// so that newly-added parameters are placed near the parameters which
 		// templatedata says they should be adjacent to.
 		$nearestOrder = $origOrder;
-		$reduceF = static function ( $acc, $val ) use ( &$origOrder, &$nearestOrder ) {
+		$reduceF = static function ( array $acc, $val ) use ( &$origOrder, &$nearestOrder ): array {
 			if ( isset( $origOrder[$val] ) ) {
 				$acc = $origOrder[$val];
 			}
@@ -655,19 +647,19 @@ class WikitextSerializer {
 		?array $tplData, $prevPart, $nextPart
 	): string {
 		// Parse custom format specification, if present.
-		$defaultBlockSpc = "{{_\n| _ = _\n}}"; // "block"
-		$defaultInlineSpc = '{{_|_=_}}'; // "inline"
+		$isParserFunction = $part->type === 'parserfunction' ||
+			$part->type === 'old-parserfunction';
 
 		$format = isset( $tplData['format'] ) ? strtolower( $tplData['format'] ) : null;
 		if ( $format === 'block' ) {
-			$format = $defaultBlockSpc;
+			$format = self::FORMATSTRING_BLOCK;
 		} elseif ( $format === 'inline' ) {
-			$format = $defaultInlineSpc;
+			$format = self::FORMATSTRING_INLINE;
 		}
 		// Check format string for validity.
 		preg_match( self::FORMATSTRING_REGEXP, $format ?? '', $parsedFormat );
 		if ( !$parsedFormat ) {
-			preg_match( self::FORMATSTRING_REGEXP, $defaultInlineSpc, $parsedFormat );
+			preg_match( self::FORMATSTRING_REGEXP, self::FORMATSTRING_INLINE, $parsedFormat );
 			$format = null; // Indicates that no valid custom format was present.
 		}
 		$formatSOL = $parsedFormat[1] ?? '';
@@ -676,7 +668,8 @@ class WikitextSerializer {
 		$formatParamValue = $parsedFormat[4] ?? '';
 		$formatEnd = $parsedFormat[5] ?? '';
 		$formatEOL = $parsedFormat[6] ?? '';
-		$forceTrim = ( $format !== null ) || WTUtils::isNewElt( $node );
+		// Parser functions have all positional parameters with significant whitespace.
+		$forceTrim = !$isParserFunction && ( $format !== null || WTUtils::isNewElt( $node ) );
 
 		// Shoehorn formatting of top-level templatearg wikitext into this code.
 		if ( $part->type === 'templatearg' ) {
@@ -695,7 +688,7 @@ class WikitextSerializer {
 		// Short-circuit transclusions without params
 		$paramKeys = array_map( static fn ( ParamInfo $pi ) => $pi->k, $part->paramInfos );
 		if ( !$paramKeys ) {
-			if ( substr( $formatEnd, 0, 1 ) === "\n" ) {
+			if ( str_starts_with( $formatEnd, "\n" ) ) {
 				$formatEnd = substr( $formatEnd, 1 );
 			}
 			return $buf . $formatEnd;
@@ -715,7 +708,8 @@ class WikitextSerializer {
 		// Account for clients not setting the `i`, see T238721
 		$dpArgInfo = $part->i !== null ? ( $dp->pi[$part->i] ?? [] ) : [];
 
-		// Build a key -> arg info map
+		// Recombine information from data-parsoid and data-mw (T404772)
+		// Build a key -> arg info map (array<string,ParamInfo>)
 		$dpArgInfoMap = [];
 		foreach ( $dpArgInfo as $info ) {
 			$dpArgInfoMap[$info->k] = $info;
@@ -732,7 +726,7 @@ class WikitextSerializer {
 		foreach ( $tplKeysFromDataMw as $key => $param ) {
 			// Storing keys in an array can turn them into ints; stringify.
 			$key = (string)$key;
-			$argInfo = $dpArgInfoMap[$key] ?? [];
+			$argInfo = $dpArgInfoMap[$key] ?? new ParamInfo( $key );
 
 			// TODO: Other formats?
 			// Only consider the html parameter if the wikitext one
@@ -755,11 +749,10 @@ class WikitextSerializer {
 			Assert::invariant( is_string( $value ), "For param: $key, wt property should be a string '
 				. 'but got: $value" );
 
-			$serializeAsNamed = !empty( $argInfo->named );
+			$serializeAsNamed = $argInfo->named;
 
 			// The name is usually equal to the parameter key, but
 			// if there's a key->wt attribute, use that.
-			$name = null;
 			if ( $param->keyWt !== null ) {
 				$name = $param->keyWt;
 				// And make it appear even if there wasn't any data-parsoid information.
@@ -784,7 +777,7 @@ class WikitextSerializer {
 
 		$numPositionalArgs = 0;
 		foreach ( $dpArgInfo as $pi ) {
-			if ( isset( $tplKeysFromDataMw[trim( $pi->k )] ) && empty( $pi->named ) ) {
+			if ( isset( $tplKeysFromDataMw[trim( $pi->k )] ) && !$pi->named ) {
 				$numPositionalArgs++;
 			}
 		}
@@ -824,6 +817,7 @@ class WikitextSerializer {
 		// "magic case": If the format string ends with a newline, an extra newline is added
 		// between the template name and the first parameter.
 
+		$first = true;
 		foreach ( $argBuf as $arg ) {
 			$name = $arg['name'];
 			$val = $arg['value'];
@@ -850,7 +844,7 @@ class WikitextSerializer {
 				// by adding missing newlines.
 				$spc = $dpArgInfoMap[$arg['dpKey']]->spc ?? null;
 				if ( $spc && ( !$format || preg_match( Utils::COMMENT_REGEXP, $spc[3] ?? '' ) ) ) {
-					$nl = ( substr( $formatParamName, 0, 1 ) === "\n" ) ? "\n" : '';
+					$nl = str_starts_with( $formatParamName, "\n" ) ? "\n" : '';
 					$modFormatParamName = $nl . '|' . $spc[0] . '_' . $spc[1] . '=' . $spc[2];
 					$modFormatParamValue = '_' . $spc[3];
 				} else {
@@ -861,17 +855,24 @@ class WikitextSerializer {
 
 			// Don't create duplicate newlines.
 			$trailing = preg_match( self::TRAILING_COMMENT_OR_WS_AFTER_NL_REGEXP, $buf );
-			if ( $trailing && substr( $formatParamName, 0, 1 ) === "\n" ) {
+			if ( $trailing && str_starts_with( $formatParamName, "\n" ) ) {
 				$modFormatParamName = substr( $formatParamName, 1 );
+			}
+			// Parser functions are weird! First separator is a colon not a bar
+			if ( $first && $isParserFunction ) {
+				# Use the same colon that original used (T415405)
+				$colon = is_string( $dp->colon ?? null ) ? $dp->colon : ':';
+				$modFormatParamName = preg_replace( '/[|]/', $colon, $modFormatParamName, 1 );
 			}
 
 			$buf .= $this->formatStringSubst( $modFormatParamName, $name, $forceTrim );
 			$buf .= $this->formatStringSubst( $modFormatParamValue, $val, $forceTrim );
+			$first = false;
 		}
 
 		// Don't create duplicate newlines.
 		if ( preg_match( self::TRAILING_COMMENT_OR_WS_AFTER_NL_REGEXP, $buf )
-			 && substr( $formatEnd, 0, 1 ) === "\n"
+			&& str_starts_with( $formatEnd, "\n" )
 		) {
 			$buf .= substr( $formatEnd, 1 );
 		} else {
@@ -887,10 +888,10 @@ class WikitextSerializer {
 				while ( $next instanceof Comment ) {
 					$next = DiffDOMUtils::nextNonDeletedSibling( $next );
 				}
-				if ( !( $next instanceof Text ) || substr( $next->nodeValue, 0, 1 ) !== "\n" ) {
+				if ( !( $next instanceof Text ) || !str_starts_with( $next->nodeValue, "\n" ) ) {
 					$buf .= "\n";
 				}
-			} elseif ( !is_string( $nextPart ) || substr( $nextPart, 0, 1 ) !== "\n" ) {
+			} elseif ( !is_string( $nextPart ) || !str_starts_with( $nextPart, "\n" ) ) {
 				// If nextPart is another template, and it wants a leading nl,
 				// this \n we add here will count towards that because of the
 				// formatSOL check at the top.
@@ -950,7 +951,6 @@ class WikitextSerializer {
 			//
 			// Fetch template data for the template
 			$tplData = null;
-			$apiResp = null;
 			if ( $part->href !== null && $useTplData ) {
 				// Not a parser function
 				try {
@@ -981,26 +981,34 @@ class WikitextSerializer {
 		// Serialize extension attributes in normalized form as:
 		// key='value'
 		// FIXME: with no dataParsoid, shadow info will mark it as new
-		$attrs = (array)( $dataMw->attrs ?? [] );
-		$extTok = new TagTk( $extTagName, array_map( static function ( $key ) use ( $attrs ) {
-			return new KV( $key, $attrs[$key] );
-		}, array_keys( $attrs ) ) );
+		$attrs = $dataMw->getExtAttribs() ?? [];
 
 		$about = DOMCompat::getAttribute( $node, 'about' );
 		if ( $about !== null ) {
-			$extTok->addAttribute( 'about', $about );
+			$attrs['about'] = $about;
 		}
 		$typeof = DOMCompat::getAttribute( $node, 'typeof' );
 		if ( $typeof !== null ) {
-			$extTok->addAttribute( 'typeof', $typeof );
+			$attrs['typeof'] = $typeof;
 		}
 
-		$attrStr = $this->serializeAttributes( $node, $extTok );
+		// Create a new node since we want serialization semantics
+		// for $extTagName and not DOMUtils::nodeName( $node )
+		$extTag = $node->ownerDocument->createElement( $extTagName );
+		DOMDataUtils::setNodeData(
+			$extTag, clone DOMDataUtils::getNodeData( $node )
+		);
+
+		// We pass in $attrs rather than trying to set them on $extTag
+		// because attribute parsing is more lenient than setting and
+		// the keys from getExtAttribs can come directly from parsing.
+		// See the parser test, "Less than in attribute position"
+		$attrStr = $this->serializeAttributes( $extTag, $attrs, true /* extensionTag */ );
 		$src = '<' . $extTagName;
 		if ( $attrStr ) {
 			$src .= ' ' . $attrStr;
 		}
-		return $src . ( !empty( $dataMw->body ) ? '>' : ' />' );
+		return $src . ( isset( $dataMw->body ) ? '>' : ' />' );
 	}
 
 	public function defaultExtensionHandler( Element $node, SerializerState $state ): string {
@@ -1035,12 +1043,12 @@ class WikitextSerializer {
 		$state = $this->state;
 
 		// Deal with trailing separator-like text (at least 1 newline and other whitespace)
-		preg_match( self::$separatorREs['sepSuffixWithNlsRE'], $res, $newSepMatch );
-		$res = preg_replace( self::$separatorREs['sepSuffixWithNlsRE'], '', $res, 1 );
+		preg_match( self::SEPARATOR_SUFFIX_WITH_NLS_RE, $res, $newSepMatch );
+		$res = preg_replace( self::SEPARATOR_SUFFIX_WITH_NLS_RE, '', $res, 1 );
 
 		if ( !$state->inIndentPre ) {
 			// Strip leading newlines and other whitespace
-			if ( preg_match( self::$separatorREs['sepPrefixWithNlsRE'], $res, $match ) ) {
+			if ( preg_match( self::SEPARATOR_PREFIX_WITH_NLS_RE, $res, $match ) ) {
 				$state->appendSep( $match[0] );
 				$res = substr( $res, strlen( $match[0] ) );
 			}
@@ -1135,7 +1143,7 @@ class WikitextSerializer {
 				// tries to handle that scenario.
 				|| (
 					$dp->dsr->end === $dp->dsr->start && (
-						in_array( DOMCompat::nodeName( $node ), [ 'p', 'br' ], true )
+						in_array( DOMUtils::nodeName( $node ), [ 'p', 'br' ], true )
 						|| !empty( DOMDataUtils::getDataMw( $node )->autoGenerated )
 						// FIXME: This is only necessary while outputContentVersion
 						// 2.1.2 - 2.2.0 are still valid
@@ -1172,10 +1180,10 @@ class WikitextSerializer {
 
 				$out = $state->getOrigSrc( $dp->dsr ) ?? '';
 
-				$this->trace( 'ORIG-src with DSR', static function () use ( $dp, $out ) {
-					return '[' . $dp->dsr->start . ',' . $dp->dsr->end . '] = '
-						. PHPUtils::jsonEncode( $out );
-				} );
+				$this->env->trace(
+					$this->logType,
+					'ORIG-src with DSR', $dp->dsr, ' = ', $out
+				);
 
 				// When reusing source, we should only suppress serializing
 				// to a single line for the cases we've allowed in normal serialization.
@@ -1190,9 +1198,9 @@ class WikitextSerializer {
 				// and we'll dirty the text.
 				$suppressSLC = WTUtils::isFirstEncapsulationWrapperNode( $node )
 					|| DOMUtils::hasTypeOf( $node, 'mw:Nowiki' )
-					|| in_array( DOMCompat::nodeName( $node ), [ 'dl', 'ul', 'ol', 'a' ], true )
-					|| ( DOMCompat::nodeName( $node ) === 'table'
-						&& DOMCompat::nodeName( $node->parentNode ) === 'dd'
+					|| in_array( DOMUtils::nodeName( $node ), [ 'dl', 'ul', 'ol', 'a' ], true )
+					|| ( DOMUtils::nodeName( $node ) === 'table'
+						&& DOMUtils::nodeName( $node->parentNode ) === 'dd'
 						&& DiffDOMUtils::previousNonSepSibling( $node ) === null );
 
 				// Use selser to serialize this text!  The original
@@ -1247,30 +1255,26 @@ class WikitextSerializer {
 	/**
 	 * Internal worker. Recursively serialize a DOM subtree.
 	 * @private
-	 * @param Node $node
-	 * @return ?Node
 	 */
 	public function serializeNode( Node $node ): ?Node {
-		$nodeName = DOMCompat::nodeName( $node );
-		$domHandler = $method = null;
+		$nodeName = DOMUtils::nodeName( $node );
 		$domHandlerFactory = new DOMHandlerFactory();
 		$state = $this->state;
-		// @phan-suppress-next-line PhanTypeMismatchProperty
 		$state->currNode = $node;
 
 		if ( $state->selserMode ) {
-			$this->trace(
-				static function () use ( $node ) {
-					return WTSUtils::traceNodeName( $node );
-				},
+			$this->env->trace(
+				$this->logType,
+				static fn () => WTSUtils::traceNodeName( $node ),
 				'; prev-unmodified: ', $state->prevNodeUnmodified,
-				'; SOL: ', $state->onSOL );
+				'; SOL: ', $state->onSOL
+			);
 		} else {
-			$this->trace(
-				static function () use ( $node ) {
-					return WTSUtils::traceNodeName( $node );
-				},
-				'; SOL: ', $state->onSOL );
+			$this->env->trace(
+				$this->logType,
+				static fn () => WTSUtils::traceNodeName( $node ),
+				'; SOL: ', $state->onSOL
+			);
 		}
 
 		switch ( $node->nodeType ) {
@@ -1296,7 +1300,7 @@ class WikitextSerializer {
 				if ( !$state->inIndentPre
 					// PORT-FIXME: original uses this->state->serializer->separatorREs
 					// but that does not seem useful
-					&& preg_match( self::$separatorREs['pureSepRE'], $text )
+					&& preg_match( self::PURE_SEPARATOR_RE, $text )
 				) {
 					$state->appendSep( $text );
 					return $node->nextSibling;
@@ -1332,12 +1336,28 @@ class WikitextSerializer {
 		);
 
 		$this->env->log( 'debug/wts', 'Calling serialization handler for ' . $nodeName );
-		$nextNode = call_user_func( $method, $node, $domHandler );
+		$next = $nextNode = $method( $node, $domHandler );
 
-		$next = DiffDOMUtils::nextNonSepSibling( $node ) ?: $node->parentNode;
+		// If we've skipped over encapsulated content to return a $nextNode,
+		// the newline constraint we want for after $node should be based on
+		// $nextNode and DiffDOMUtils::previousNonSepSibling( $nextNode )
+
+		if ( $next !== null && !DiffDOMUtils::isContentNode( $next ) ) {
+			$next = DiffDOMUtils::nextNonSepSibling( $next );
+		}
+		if ( $next === null ) {
+			$next = $node->parentNode;
+			$prev = DiffDOMUtils::lastNonSepChild( $next, $node ) ?: $node;
+		} else {
+			$prev = DiffDOMUtils::previousNonSepSibling( $next, $node ) ?: $node;
+		}
+
+		$prevDomHandler = ( $prev === $node ) ? $domHandler :
+			$domHandlerFactory->getDOMHandler( $prev );
+
 		$this->env->log( 'debug/wts', 'After constraints for ' . $nodeName );
 		$state->separators->updateSeparatorConstraints(
-			$node, $domHandler,
+			$prev, $prevDomHandler,
 			$next, $domHandlerFactory->getDOMHandler( $next )
 		);
 
@@ -1353,13 +1373,13 @@ class WikitextSerializer {
 			return $line;
 		}
 
-		$escaper = static function ( string $wt ) use ( $state ) {
+		$escaper = static function ( string $wt ) use ( $state ): string {
 			$ret = $state->serializer->wteHandlers->escapedText( $state, false, $wt, false, true );
 			return $ret;
 		};
 
 		preg_match( self::HEADING_NOWIKI_REGEXP, $line, $match );
-		if ( $match && !preg_match( self::COMMENT_OR_WS_REGEXP, $match[2] ) ) {
+		if ( $match && !preg_match( Utils::COMMENT_OR_WS_REGEXP, $match[2] ) ) {
 			// The nowikiing was spurious since the trailing = is not in EOL position
 			return $escaper( $match[1] ) . $match[2];
 		} else {
@@ -1387,7 +1407,7 @@ class WikitextSerializer {
 			$reqd = !preg_match( $this->env->getSiteConfig()->solTransparentWikitextRegexp(), $rest );
 
 			if ( $reqd ) {
-				foreach ( $htmlTags[0] as $j => $rawTagName ) {
+				foreach ( $htmlTags[0] as $rawTagName ) {
 					// Strip </, attributes, and > to get the tagname
 					$tagName = preg_replace( '/<\/?|\s.*|>/', '', $rawTagName );
 					if ( !isset( Consts::$HTML['HTML5Tags'][$tagName] ) ) {
@@ -1472,7 +1492,7 @@ class WikitextSerializer {
 		$nonHtmlTag = null;
 		for ( $j = 1;  $j < $n;  $j += 2 ) {
 			// For HTML tags, pull out just the tag name for clearer code below.
-			preg_match( '#^<(/?\w+)#', $p[$j], $matches );
+			preg_match( '#^<(/?[^\t\n\v />\0]+)#', $p[$j], $matches );
 			$tag = mb_strtolower( $matches[1] ?? $p[$j] );
 			$tagLen = strlen( $tag );
 			$selfClose = false;
@@ -1488,7 +1508,7 @@ class WikitextSerializer {
 					continue;
 				}
 			} else {
-				if ( $tagLen > 0 && $tag[0] === '/' && substr( $tag, 1 ) === $nonHtmlTag ) {
+				if ( str_starts_with( $tag, '/' ) && substr( $tag, 1 ) === $nonHtmlTag ) {
 					$nonHtmlTag = null;
 				}
 				continue;
@@ -1512,8 +1532,8 @@ class WikitextSerializer {
 				// We only want to process:
 				// - trailing single quotes (bar')
 				// - or single quotes by themselves without a preceding '' sequence
-				if ( substr( $p[$j - 1], -1 ) === "'"
-					&& !( $p[$j - 1] === "'" && $j > 1 && substr( $p[$j - 2], -2 ) === "''" )
+				if ( str_ends_with( $p[$j - 1], "'" )
+					&& !( $p[$j - 1] === "'" && $j > 1 && str_ends_with( $p[$j - 2], "''" ) )
 					// Consider <b>foo<i>bar'</i>baz</b> or <b>foo'<i>bar'</i>baz</b>.
 					// The <nowiki/> before the <i> or </i> cannot be stripped
 					// if the <i> is embedded inside another quote.
@@ -1573,17 +1593,13 @@ class WikitextSerializer {
 	 * @return string
 	 */
 	public function serializeDOM(
-		Node $node, bool $selserMode = false
+		Document|DocumentFragment $node, bool $selserMode = false
 	): string {
-		Assert::parameterType(
-			Document::class . '|' . DocumentFragment::class,
-			$node, '$node' );
-
 		if ( $node instanceof Document ) {
 			$node = DOMCompat::getBody( $node );
 		}
 
-		$this->logType = $selserMode ? 'trace/selser' : 'trace/wts';
+		$this->logType = $selserMode ? 'selser' : 'wts';
 
 		$state = $this->state;
 		$state->initMode( $selserMode );
@@ -1620,20 +1636,12 @@ class WikitextSerializer {
 		}
 
 		if ( $state->redirectText && $state->redirectText !== 'unbuffered' ) {
-			$firstLine = explode( "\n", $state->out, 1 )[0];
-			$nl = preg_match( '/^(\s|$)/D', $firstLine ) ? '' : "\n";
-			$state->out = $state->redirectText . $nl . $state->out;
+			if ( !preg_match( '/^\s/', $state->out ) ) {
+				$state->out = "\n" . $state->out;
+			}
+			$state->out = $state->redirectText . $state->out;
 		}
 
 		return $state->out;
 	}
-
-	/**
-	 * @note Porting note: this replaces the pattern $serializer->env->log( $serializer->logType, ... )
-	 * @param mixed ...$args
-	 */
-	public function trace( ...$args ) {
-		$this->env->log( $this->logType, ...$args );
-	}
-
 }

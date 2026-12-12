@@ -1,22 +1,7 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Auth
  */
 
 namespace MediaWiki\Auth;
@@ -33,6 +18,7 @@ use MediaWiki\User\UserRigorOptions;
 use Wikimedia\IPUtils;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDBAccessObject;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * A primary authentication provider that uses a temporary password.
@@ -96,6 +82,7 @@ abstract class AbstractTemporaryPasswordPrimaryAuthenticationProvider
 			$this->config->get( MainConfigNames::PasswordReminderResendTime );
 	}
 
+	/** @inheritDoc */
 	protected function getPasswordResetData( $username, $data ) {
 		// Always reset
 		return (object)[
@@ -104,6 +91,7 @@ abstract class AbstractTemporaryPasswordPrimaryAuthenticationProvider
 		];
 	}
 
+	/** @inheritDoc */
 	public function getAuthenticationRequests( $action, array $options ) {
 		switch ( $action ) {
 			case AuthManager::ACTION_LOGIN:
@@ -135,6 +123,7 @@ abstract class AbstractTemporaryPasswordPrimaryAuthenticationProvider
 		}
 	}
 
+	/** @inheritDoc */
 	public function beginPrimaryAuthentication( array $reqs ) {
 		$req = AuthenticationRequest::getRequestByClass( $reqs, PasswordAuthenticationRequest::class );
 		if ( !$req || $req->username === null || $req->password === null ) {
@@ -179,6 +168,7 @@ abstract class AbstractTemporaryPasswordPrimaryAuthenticationProvider
 		return AuthenticationResponse::newPass( $username );
 	}
 
+	/** @inheritDoc */
 	public function testUserCanAuthenticate( $username ) {
 		$username = $this->userNameUtils->getCanonical( $username, UserRigorOptions::RIGOR_USABLE );
 		if ( $username === false ) {
@@ -191,6 +181,7 @@ abstract class AbstractTemporaryPasswordPrimaryAuthenticationProvider
 			$this->isTimestampValid( $tempPassTime );
 	}
 
+	/** @inheritDoc */
 	public function providerAllowsAuthenticationDataChange(
 		AuthenticationRequest $req, $checkData = true
 	) {
@@ -203,8 +194,8 @@ abstract class AbstractTemporaryPasswordPrimaryAuthenticationProvider
 			return \StatusValue::newGood();
 		}
 
-		$username = $this->userNameUtils->getCanonical(
-			$req->username, UserRigorOptions::RIGOR_USABLE );
+		$username = $req->username !== null ? $this->userNameUtils->getCanonical(
+			$req->username, UserRigorOptions::RIGOR_USABLE ) : false;
 		if ( $username === false ) {
 			return \StatusValue::newGood( 'ignored' );
 		}
@@ -231,7 +222,7 @@ abstract class AbstractTemporaryPasswordPrimaryAuthenticationProvider
 				if (
 					$this->passwordReminderResendTime
 					&& $tempPassTime
-					&& time() < (int)wfTimestamp( TS_UNIX, $tempPassTime )
+					&& time() < (int)wfTimestamp( TS::UNIX, $tempPassTime )
 						+ $this->passwordReminderResendTime * 3600
 				) {
 					// Round the time in hours to 3 d.p., in case someone is specifying
@@ -283,10 +274,12 @@ abstract class AbstractTemporaryPasswordPrimaryAuthenticationProvider
 		}
 	}
 
+	/** @inheritDoc */
 	public function accountCreationType() {
 		return self::TYPE_CREATE;
 	}
 
+	/** @inheritDoc */
 	public function testForAccountCreation( $user, $creator, array $reqs ) {
 		/** @var TemporaryPasswordAuthenticationRequest $req */
 		$req = AuthenticationRequest::getRequestByClass(
@@ -310,6 +303,7 @@ abstract class AbstractTemporaryPasswordPrimaryAuthenticationProvider
 		return $ret;
 	}
 
+	/** @inheritDoc */
 	public function beginPrimaryAccountCreation( $user, $creator, array $reqs ) {
 		/** @var TemporaryPasswordAuthenticationRequest $req */
 		$req = AuthenticationRequest::getRequestByClass(
@@ -334,6 +328,7 @@ abstract class AbstractTemporaryPasswordPrimaryAuthenticationProvider
 		return AuthenticationResponse::newAbstain();
 	}
 
+	/** @inheritDoc */
 	public function finishAccountCreation( $user, $creator, AuthenticationResponse $res ) {
 		/** @var TemporaryPasswordAuthenticationRequest $req */
 		$req = $res->createRequest;
@@ -358,9 +353,9 @@ abstract class AbstractTemporaryPasswordPrimaryAuthenticationProvider
 	 * @return bool
 	 */
 	protected function isTimestampValid( $timestamp ) {
-		$time = wfTimestampOrNull( TS_MW, $timestamp );
+		$time = wfTimestampOrNull( TS::MW, $timestamp );
 		if ( $time !== null ) {
-			$expiry = (int)wfTimestamp( TS_UNIX, $time ) + $this->newPasswordExpiry;
+			$expiry = (int)wfTimestamp( TS::UNIX, $time ) + $this->newPasswordExpiry;
 			if ( time() >= $expiry ) {
 				return false;
 			}
@@ -409,12 +404,21 @@ abstract class AbstractTemporaryPasswordPrimaryAuthenticationProvider
 
 		$mainPageUrl = Title::newMainPage()->getCanonicalURL();
 		$userLanguage = $this->userOptionsLookup->getOption( $user, 'language' );
-		$subjectMessage = wfMessage( 'createaccount-title' )->inLanguage( $userLanguage );
+		$subjectMessage = wfMessage( 'createaccount-title' );
 		$bodyMessage = wfMessage( 'createaccount-text', $ip, $user->getName(), $password,
-			'<' . $mainPageUrl . '>', round( $this->newPasswordExpiry / 86400 ) )
-			->inLanguage( $userLanguage );
+			'<' . $mainPageUrl . '>', round( $this->newPasswordExpiry / 86400 ) );
 
-		$status = $user->sendMail( $subjectMessage->text(), $bodyMessage->text() );
+		$this->getHookRunner()->onUserModifyCreateAccountEmail(
+			$user,
+			$creatingUser,
+			$subjectMessage,
+			$bodyMessage
+		);
+
+		$status = $user->sendMail(
+			$subjectMessage->inLanguage( $userLanguage )->text(),
+			$bodyMessage->inLanguage( $userLanguage )->text()
+		);
 
 		// @codeCoverageIgnoreStart
 		if ( !$status->isGood() ) {
@@ -460,7 +464,7 @@ abstract class AbstractTemporaryPasswordPrimaryAuthenticationProvider
 			$req->password )->inLanguage( $userLanguage );
 		$emailMessage = wfMessage( $callerIsAnon ? 'passwordreset-emailtext-ip'
 			: 'passwordreset-emailtext-user' )->inLanguage( $userLanguage );
-		$body = $emailMessage->params( $callerName, $passwordMessage->text(), 1,
+		$body = $emailMessage->params( $callerName, $passwordMessage, 1,
 			'<' . Title::newMainPage()->getCanonicalURL() . '>',
 			round( $this->newPasswordExpiry / 86400 ) )->text();
 

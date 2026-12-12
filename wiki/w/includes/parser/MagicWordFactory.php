@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -44,120 +30,123 @@ class MagicWordFactory {
 	private array $mVariableIDs = [
 		'!',
 		'=',
+		'articlepath',
+		'basepagename',
+		'basepagenamee',
+		'bcp47',
+		'cascadingsources',
+		'contentlanguage',
+		'contentmodel',
+		'currentday',
+		'currentday2',
+		'currentdayname',
+		'currentdow',
+		'currenthour',
 		'currentmonth',
 		'currentmonth1',
 		'currentmonthname',
 		'currentmonthnamegen',
 		'currentmonthabbrev',
-		'currentday',
-		'currentday2',
-		'currentdayname',
-		'currentyear',
 		'currenttime',
-		'currenthour',
-		'localmonth',
-		'localmonth1',
-		'localmonthname',
-		'localmonthnamegen',
-		'localmonthabbrev',
+		'currenttimestamp',
+		'currentversion',
+		'currentweek',
+		'currentyear',
+		'dir',
+		'directionmark',
+		'fullpagename',
+		'fullpagenamee',
+		'language',
 		'localday',
 		'localday2',
 		'localdayname',
-		'localyear',
-		'localtime',
+		'localdow',
 		'localhour',
-		'numberofarticles',
-		'numberoffiles',
-		'numberofedits',
-		'articlepath',
-		'pageid',
-		'sitename',
-		'server',
-		'servername',
-		'scriptpath',
-		'stylepath',
-		'pagename',
-		'pagenamee',
-		'fullpagename',
-		'fullpagenamee',
+		'localmonth',
+		'localmonth1',
+		'localmonthabbrev',
+		'localmonthname',
+		'localmonthnamegen',
+		'localtime',
+		'localtimestamp',
+		'localweek',
+		'localyear',
 		'namespace',
 		'namespacee',
 		'namespacenumber',
-		'currentweek',
-		'currentdow',
-		'localweek',
-		'localdow',
-		'revisionid',
+		'numberofactiveusers',
+		'numberofadmins',
+		'numberofarticles',
+		'numberofedits',
+		'numberoffiles',
+		'numberofpages',
+		'numberofusers',
+		'pageid',
+		'pagelanguage',
+		'pagename',
+		'pagenamee',
 		'revisionday',
 		'revisionday2',
+		'revisionid',
 		'revisionmonth',
 		'revisionmonth1',
-		'revisionyear',
-		'revisiontimestamp',
-		'revisionuser',
 		'revisionsize',
+		'revisiontimestamp',
+		'revisionyear',
+		'revisionuser',
+		'rootpagename',
+		'rootpagenamee',
+		'scriptpath',
+		'server',
+		'servername',
+		'sitename',
+		'stylepath',
+		'subjectpagename',
+		'subjectpagenamee',
+		'subjectspace',
+		'subjectspacee',
 		'subpagename',
 		'subpagenamee',
 		'talkspace',
 		'talkspacee',
-		'subjectspace',
-		'subjectspacee',
 		'talkpagename',
 		'talkpagenamee',
-		'subjectpagename',
-		'subjectpagenamee',
-		'numberofusers',
-		'numberofactiveusers',
-		'numberofpages',
-		'currentversion',
-		'rootpagename',
-		'rootpagenamee',
-		'basepagename',
-		'basepagenamee',
-		'currenttimestamp',
-		'localtimestamp',
-		'directionmark',
-		'contentlanguage',
 		'userlanguage',
-		'pagelanguage',
-		'numberofadmins',
-		'cascadingsources',
-		'bcp47',
-		'dir',
-		'language',
 	];
 
 	/** @var string[] */
 	private array $mDoubleUnderscoreIDs = [
-		'notoc',
-		'nogallery',
-		'forcetoc',
-		'toc',
-		'noeditsection',
-		'newsectionlink',
-		'nonewsectionlink',
-		'hiddencat',
+		'expectshortpage',
 		'expectunusedcategory',
 		'expectunusedtemplate',
+		'forcetoc',
+		'hiddencat',
 		'index',
-		'noindex',
-		'staticredirect',
-		'notitleconvert',
+		'newsectionlink',
 		'nocontentconvert',
+		'noeditsection',
+		'nogallery',
+		'noindex',
+		'nonewsectionlink',
+		'notitleconvert',
+		'notoc',
+		'staticredirect',
+		'toc',
 	];
 
 	/** @var array<string,MagicWord> */
 	private array $mObjects = [];
 	private ?MagicWordArray $mDoubleUnderscoreArray = null;
 
-	private Language $contLang;
-	private HookRunner $hookRunner;
+	private readonly HookRunner $hookRunner;
 
 	/**
 	 * @internal For ServiceWiring only
 	 */
-	public function __construct( Language $contentLanguage, HookContainer $hookContainer ) {
-		$this->contLang = $contentLanguage;
+	public function __construct(
+		private readonly Language $contLang,
+		HookContainer $hookContainer,
+	) {
 		$this->hookRunner = new HookRunner( $hookContainer );
 	}
 
@@ -188,7 +177,6 @@ class MagicWordFactory {
 	public function getVariableIDs(): array {
 		if ( !$this->mVariableIDsInitialised ) {
 			# Get variable IDs
-			$this->hookRunner->onMagicWordwgVariableIDs( $this->mVariableIDs );
 			$this->hookRunner->onGetMagicVariableIDs( $this->mVariableIDs );
 			$this->mVariableIDsInitialised = true;
 		}
@@ -226,8 +214,6 @@ class MagicWordFactory {
 
 	/**
 	 * Get a MagicWordArray of double-underscore entities
-	 *
-	 * @return MagicWordArray
 	 */
 	public function getDoubleUnderscoreArray(): MagicWordArray {
 		if ( $this->mDoubleUnderscoreArray === null ) {
@@ -247,6 +233,3 @@ class MagicWordFactory {
 		return new MagicWordArray( $names, $this );
 	}
 }
-
-/** @deprecated class alias since 1.40 */
-class_alias( MagicWordFactory::class, 'MagicWordFactory' );

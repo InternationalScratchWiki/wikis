@@ -2,21 +2,7 @@
 /**
  * Data storage in the file system.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Cache
  */
@@ -27,9 +13,9 @@ use MediaWiki\Config\ServiceOptions;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Request\WebRequest;
-use Wikimedia\AtEase\AtEase;
 use Wikimedia\IPUtils;
 use Wikimedia\ObjectCache\BagOStuff;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Base class for data storage in the file system.
@@ -122,13 +108,13 @@ abstract class FileCacheBase {
 
 	/**
 	 * Get the last-modified timestamp of the cache file
-	 * @return string|bool TS_MW timestamp
+	 * @return string|bool TS::MW timestamp
 	 */
 	public function cacheTimestamp() {
 		$timestamp = filemtime( $this->cachePath() );
 
 		return ( $timestamp !== false )
-			? wfTimestamp( TS_MW, $timestamp )
+			? wfTimestamp( TS::MW, $timestamp )
 			: false;
 	}
 
@@ -203,9 +189,8 @@ abstract class FileCacheBase {
 	 * @return void
 	 */
 	public function clearCache() {
-		AtEase::suppressWarnings();
-		unlink( $this->cachePath() );
-		AtEase::restoreWarnings();
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		@unlink( $this->cachePath() );
 		$this->mCached = false;
 	}
 
@@ -220,7 +205,7 @@ abstract class FileCacheBase {
 	/**
 	 * Get the cache type subdirectory (with trailing slash)
 	 * An extending class could use that method to alter the type -> directory
-	 * mapping. @see HTMLFileCache::typeSubdirectory() for an example.
+	 * mapping. See {@link HTMLFileCache::typeSubdirectory} for an example.
 	 *
 	 * @return string
 	 */

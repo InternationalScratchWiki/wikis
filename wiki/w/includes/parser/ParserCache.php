@@ -2,21 +2,7 @@
 /**
  * Cache for outputs of the PHP parser
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Cache Parser
  */
@@ -197,6 +183,21 @@ class ParserCache {
 	}
 
 	/**
+	 * Forget the metadata for $page held in the in-process cache, so that
+	 * the next lookup reads it from the persistent cache. Use this when
+	 * another process may have saved new output for the page since this
+	 * process last looked, for example after waiting on PoolCounter.
+	 *
+	 * @internal For use by ParserOutputAccess
+	 * @since 1.48
+	 * @param PageRecord $page
+	 */
+	public function clearProcessCache( PageRecord $page ): void {
+		$page->assertWiki( PageRecord::LOCAL );
+		$this->metadataProcCache->delete( $this->makeMetadataKey( $page ) );
+	}
+
+	/**
 	 * Retrieve the ParserOutput from ParserCache, even if it's outdated.
 	 * @param PageRecord $page
 	 * @param ParserOptions $popts
@@ -224,14 +225,12 @@ class ParserCache {
 	 */
 	private function incrementStats( PageRecord $page, $status, $reason = null ) {
 		$contentModel = $this->getContentModelFromPage( $page );
-		$metricSuffix = $reason ? "{$status}_{$reason}" : $status;
 
 		$this->stats->getCounter( 'ParserCache_operation_total' )
 			->setLabel( 'name', $this->name )
 			->setLabel( 'contentModel', $contentModel )
 			->setLabel( 'status', $status )
 			->setLabel( 'reason', $reason ?: 'n/a' )
-			->copyToStatsdAt( "{$this->name}.{$contentModel}.{$metricSuffix}" )
 			->increment();
 	}
 
@@ -247,7 +246,6 @@ class ParserCache {
 			->setLabel( 'name', $this->name )
 			->setLabel( 'contentModel', $contentModel )
 			->setLabel( 'reason', $renderReason )
-			->copyToStatsdAt( "{$this->name}.{$contentModel}.reason.{$renderReason}" )
 			->increment();
 	}
 
@@ -280,9 +278,14 @@ class ParserCache {
 		}
 
 		if ( $metadata === false ) {
+			// We don't currently remove contents from the cache for capacity,
+			// so hitting this case usually means the cache expiry has passed.
 			$this->incrementStats( $page, 'miss', 'absent_metadata' );
 			$this->logger->debug( 'ParserOutput metadata cache miss', [ 'name' => $this->name ] );
 			return null;
+		} else {
+			// Ensure this cache hit is present in the in-process cache (T277829)
+			$this->metadataProcCache->set( $pageKey, $metadata );
 		}
 
 		// NOTE: If the value wasn't serialized to JSON when being stored,
@@ -298,6 +301,7 @@ class ParserCache {
 		}
 
 		if ( !$metadata instanceof CacheTime ) {
+			// This should never happen, and is grounds for a rollback.
 			$this->incrementStats( $page, 'miss', 'unserialize' );
 			return null;
 		}
@@ -314,12 +318,8 @@ class ParserCache {
 		return $metadata;
 	}
 
-	/**
-	 * @param PageRecord $page
-	 * @return string
-	 */
 	private function makeMetadataKey( PageRecord $page ): string {
-		return $this->cache->makeKey( $this->name, 'idoptions', $page->getId( PageRecord::LOCAL ) );
+		return $this->cache->makeKey( $this->name, $page->getId( PageRecord::LOCAL ), '|#|', 'idoptions' );
 	}
 
 	/**
@@ -343,15 +343,11 @@ class ParserCache {
 		ParserOptions $options,
 		?array $usedOptions = null
 	): string {
-		$usedOptions ??= ParserOptions::allCacheVaryingOptions();
-		// idhash seem to mean 'page id' + 'rendering hash' (r3710)
-		$pageid = $page->getId( PageRecord::LOCAL );
+		$usedOptions ??= ParserOptions::allCacheVaryingOptions( $options->getPostproc() );
 		$title = $this->titleFactory->newFromPageIdentity( $page );
 		$hash = $options->optionsHash( $usedOptions, $title );
-		// Before T263581 ParserCache was split between normal page views
-		// and action=parse. -0 is left in the key to avoid invalidating the entire
-		// cache when removing the cache split.
-		return $this->cache->makeKey( $this->name, 'idhash', "{$pageid}-0!{$hash}" );
+		// idhash seem to mean 'page id' + 'rendering hash' (r3710)
+		return $this->cache->makeKey( $this->name, $page->getId( PageRecord::LOCAL ), '|#|', 'idhash', $hash );
 	}
 
 	/**
@@ -369,12 +365,6 @@ class ParserCache {
 
 		if ( !$page->exists() ) {
 			$this->incrementStats( $page, 'miss', 'nonexistent' );
-			return false;
-		}
-
-		if ( $page->isRedirect() ) {
-			// It's a redirect now
-			$this->incrementStats( $page, 'miss', 'redirect' );
 			return false;
 		}
 
@@ -397,6 +387,12 @@ class ParserCache {
 
 		$value = $this->cache->get( $parserOutputKey, BagOStuff::READ_VERIFIED );
 		if ( $value === false ) {
+			// We don't currently remove contents from the cache for capacity,
+			// and when the cache expiry passes absent_metadata will usually
+			// be reached before this case. This is usually a new set of
+			// cacheable parser options (user language, etc) being used for
+			// a page which already exists in some other form in the cache
+			// (metadata already present).
 			$this->incrementStats( $page, 'miss', 'absent' );
 			$this->logger->debug( 'ParserOutput cache miss', [ 'name' => $this->name ] );
 			return false;
@@ -415,6 +411,7 @@ class ParserCache {
 		}
 
 		if ( !$value instanceof ParserOutput ) {
+			// This should never happen, and is grounds for a rollback.
 			$this->incrementStats( $page, 'miss', 'unserialize' );
 			return false;
 		}
@@ -429,6 +426,9 @@ class ParserCache {
 
 		$wikiPage = $this->wikiPageFactory->newFromTitle( $page );
 		if ( $this->hookRunner->onRejectParserCacheValue( $value, $wikiPage, $popts ) === false ) {
+			// The cached entry is unusable due to a registered hook.
+			// This is typically used to rollback bad entries created by
+			// a botched deploy; see T249595.
 			$this->incrementStats( $page, 'miss', 'rejected' );
 			$this->logger->debug( 'key valid, but rejected by RejectParserCacheValue hook handler',
 				[ 'name' => $this->name ] );
@@ -444,7 +444,7 @@ class ParserCache {
 	 * @param ParserOutput $parserOutput
 	 * @param PageRecord $page
 	 * @param ParserOptions $popts
-	 * @param string|null $cacheTime TS_MW timestamp when the cache was generated
+	 * @param string|null $cacheTime TS::MW timestamp when the cache was generated
 	 * @param int|null $revId Revision ID that was parsed
 	 */
 	public function save(
@@ -455,6 +455,7 @@ class ParserCache {
 		$revId = null
 	) {
 		$page->assertWiki( PageRecord::LOCAL );
+
 		// T350538: Eventually we'll warn if the $cacheTime and $revId
 		// parameters are non-null here, since we *should* be getting
 		// them from the ParserOutput.
@@ -558,7 +559,7 @@ class ParserCache {
 		// Transfer cache properties to the cache metadata
 		$metadata = new CacheTime;
 		$metadata->recordOptions( $parserOutput->getUsedOptions() );
-		$metadata->updateCacheExpiry( $expire );
+		$metadata->updateCacheExpiry( $expire, $parserOutput->getCacheExpirySource() );
 		$metadata->setCacheTime( $cacheTime );
 		$metadata->setCacheRevisionId( $revId );
 
@@ -645,6 +646,12 @@ class ParserCache {
 		string $cacheTier
 	): bool {
 		if ( $staleConstraint < self::USE_EXPIRED && $entry->expired( $page->getTouched() ) ) {
+			// A template affecting the page has been edited, forcing a miss.
+			// (CacheTime::expired() also checks page_touched; if the
+			// cache expiry time had passed no entry would have been
+			// returned and we would not reach here. The cache epoch
+			// and "uncacheable" flags are also checked by
+			// CacheTime::expired() but these will be corner cases.)
 			$this->incrementStats( $page, 'miss', 'expired' );
 			$this->logger->debug( "{$cacheTier} key expired", [
 				'name' => $this->name,
@@ -674,6 +681,7 @@ class ParserCache {
 	): bool {
 		$latestRevId = $page->getLatest( PageRecord::LOCAL );
 		if ( $staleConstraint < self::USE_OUTDATED && $entry->isDifferentRevision( $latestRevId ) ) {
+			// The page itself has been edited (new revision), forcing a miss.
 			$this->incrementStats( $page, 'miss', 'revid' );
 			$this->logger->debug( "{$cacheTier} key is for an old revision", [
 				'name' => $this->name,

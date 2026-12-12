@@ -1,29 +1,15 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\EditPage\Constraint;
 
 use MediaWiki\EditPage\SpamChecker;
-use MediaWiki\Title\Title;
+use MediaWiki\Page\PageReference;
+use MediaWiki\PageEdit\PageEditStatus;
 use Psr\Log\LoggerInterface;
-use StatusValue;
 
 /**
  * Verify summary and text do not match spam regexes
@@ -32,15 +18,8 @@ use StatusValue;
  * @internal
  * @author DannyS712
  */
-class SpamRegexConstraint implements IEditConstraint {
+class SpamRegexConstraint extends EditConstraint {
 
-	private LoggerInterface $logger;
-	private SpamChecker $spamChecker;
-	private string $summary;
-	private ?string $sectionHeading;
-	private string $text;
-	private string $reqIP;
-	private Title $title;
 	private string $match = '';
 
 	/**
@@ -50,27 +29,20 @@ class SpamRegexConstraint implements IEditConstraint {
 	 * @param ?string $sectionHeading
 	 * @param string $text
 	 * @param string $reqIP for logging hits
-	 * @param Title $title for logging hits
+	 * @param PageReference $page for logging hits
 	 */
 	public function __construct(
-		LoggerInterface $logger,
-		SpamChecker $spamChecker,
-		string $summary,
-		?string $sectionHeading,
-		string $text,
-		string $reqIP,
-		Title $title
+		private readonly LoggerInterface $logger,
+		private readonly SpamChecker $spamChecker,
+		private readonly string $summary,
+		private readonly ?string $sectionHeading,
+		private readonly string $text,
+		private readonly string $reqIP,
+		private readonly PageReference $page,
 	) {
-		$this->logger = $logger;
-		$this->spamChecker = $spamChecker;
-		$this->summary = $summary;
-		$this->sectionHeading = $sectionHeading;
-		$this->text = $text;
-		$this->reqIP = $reqIP;
-		$this->title = $title;
 	}
 
-	public function checkConstraint(): string {
+	public function checkConstraint(): PageEditStatus {
 		$match = $this->spamChecker->checkSummary( $this->summary );
 		if ( $match === false && $this->sectionHeading !== null ) {
 			// If the section isn't new, the $this->sectionHeading is null
@@ -80,35 +52,24 @@ class SpamRegexConstraint implements IEditConstraint {
 			$match = $this->spamChecker->checkContent( $this->text );
 		}
 
-		if ( $match === false ) {
-			return self::CONSTRAINT_PASSED;
+		if ( $match !== false ) {
+			$this->match = $match;
+			$match = str_replace( "\n", '', $match );
+			$this->logger->debug(
+				'{ip} spam regex hit [[{title}]]: "{match}"',
+				[
+					'ip' => $this->reqIP,
+					'title' => $this->page,
+					'match' => $match
+				]
+			);
+			return PageEditStatus::newFatal( 'spamprotectionmatch', $match )
+				->setValue( self::AS_SPAM_ERROR );
 		}
 
-		$this->match = $match;
-		$this->logger->debug(
-			'{ip} spam regex hit [[{title}]]: "{match}"',
-			[
-				'ip' => $this->reqIP,
-				'title' => $this->title->getPrefixedDBkey(),
-				'match' => str_replace( "\n", '', $match )
-			]
-		);
-		return self::CONSTRAINT_FAILED;
+		return PageEditStatus::newGood();
 	}
 
-	public function getLegacyStatus(): StatusValue {
-		$statusValue = StatusValue::newGood();
-		if ( $this->match !== '' ) {
-			$match = str_replace( "\n", '', $this->match );
-			$statusValue->fatal( 'spamprotectionmatch', $match );
-			$statusValue->value = self::AS_SPAM_ERROR;
-		}
-		return $statusValue;
-	}
-
-	/**
-	 * @return string
-	 */
 	public function getMatch(): string {
 		return $this->match;
 	}

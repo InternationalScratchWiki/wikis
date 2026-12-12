@@ -2,21 +2,7 @@
 /**
  * Copyright © 2007 Roan Kattouw <roan.kattouw@gmail.com>
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -25,24 +11,30 @@ namespace MediaWiki\Api;
 use MediaWiki\Block\AbstractBlock;
 use MediaWiki\Block\BlockActionInfo;
 use MediaWiki\Block\BlockPermissionCheckerFactory;
+use MediaWiki\Block\BlockTarget;
+use MediaWiki\Block\BlockTargetFactory;
+use MediaWiki\Block\BlockUser;
 use MediaWiki\Block\BlockUserFactory;
-use MediaWiki\Block\BlockUtils;
 use MediaWiki\Block\DatabaseBlock;
+use MediaWiki\Block\DatabaseBlockStore;
 use MediaWiki\Block\Restriction\ActionRestriction;
+use MediaWiki\Block\Restriction\CreatePageNamespaceRestriction;
 use MediaWiki\Block\Restriction\NamespaceRestriction;
 use MediaWiki\Block\Restriction\PageRestriction;
+use MediaWiki\Block\Restriction\Restriction;
 use MediaWiki\MainConfigNames;
 use MediaWiki\ParamValidator\TypeDef\TitleDef;
 use MediaWiki\ParamValidator\TypeDef\UserDef;
+use MediaWiki\Status\Status;
 use MediaWiki\Title\Title;
-use MediaWiki\Title\TitleFactory;
 use MediaWiki\User\Options\UserOptionsLookup;
-use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityLookup;
 use MediaWiki\Watchlist\WatchedItemStoreInterface;
 use MediaWiki\Watchlist\WatchlistManager;
+use RuntimeException;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\ExpiryDef;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * API module that facilitates the blocking of users. Requires API write mode
@@ -52,39 +44,24 @@ use Wikimedia\ParamValidator\TypeDef\ExpiryDef;
  */
 class ApiBlock extends ApiBase {
 
-	use ApiBlockInfoTrait;
 	use ApiWatchlistTrait;
-
-	private BlockPermissionCheckerFactory $blockPermissionCheckerFactory;
-	private BlockUserFactory $blockUserFactory;
-	private TitleFactory $titleFactory;
-	private UserIdentityLookup $userIdentityLookup;
-	private WatchedItemStoreInterface $watchedItemStore;
-	private BlockUtils $blockUtils;
-	private BlockActionInfo $blockActionInfo;
 
 	public function __construct(
 		ApiMain $main,
 		string $action,
-		BlockPermissionCheckerFactory $blockPermissionCheckerFactory,
-		BlockUserFactory $blockUserFactory,
-		TitleFactory $titleFactory,
-		UserIdentityLookup $userIdentityLookup,
+		private readonly BlockPermissionCheckerFactory $blockPermissionCheckerFactory,
+		private readonly BlockUserFactory $blockUserFactory,
+		private readonly UserIdentityLookup $userIdentityLookup,
 		WatchedItemStoreInterface $watchedItemStore,
-		BlockUtils $blockUtils,
-		BlockActionInfo $blockActionInfo,
+		private readonly BlockTargetFactory $blockTargetFactory,
+		private readonly BlockActionInfo $blockActionInfo,
+		private readonly DatabaseBlockStore $blockStore,
 		WatchlistManager $watchlistManager,
-		UserOptionsLookup $userOptionsLookup
+		UserOptionsLookup $userOptionsLookup,
 	) {
 		parent::__construct( $main, $action );
 
-		$this->blockPermissionCheckerFactory = $blockPermissionCheckerFactory;
-		$this->blockUserFactory = $blockUserFactory;
-		$this->titleFactory = $titleFactory;
-		$this->userIdentityLookup = $userIdentityLookup;
 		$this->watchedItemStore = $watchedItemStore;
-		$this->blockUtils = $blockUtils;
-		$this->blockActionInfo = $blockActionInfo;
 
 		// Variables needed in ApiWatchlistTrait trait
 		$this->watchlistExpiryEnabled = $this->getConfig()->get( MainConfigNames::WatchlistExpiry );
@@ -103,102 +80,104 @@ class ApiBlock extends ApiBase {
 	public function execute() {
 		$this->checkUserRightsAny( 'block' );
 		$params = $this->extractRequestParams();
-		$this->requireOnlyOneParameter( $params, 'user', 'userid' );
+		$this->requireOnlyOneParameter( $params, 'id', 'user', 'userid' );
+		$this->requireMaxOneParameter( $params, 'newblock', 'reblock' );
+		$this->requireNoConflictingParameters( $params,
+			'id', [ 'newblock', 'reblock' ] );
 
-		// Make sure $target contains a parsed target
-		if ( $params['user'] !== null ) {
-			$target = $params['user'];
+		$additionalBlocksStatuses = [];
+		if ( $params['id'] !== null ) {
+			$block = $this->blockStore->newFromID( $params['id'], true );
+			if ( !$block ) {
+				$this->dieWithError(
+					[ 'apierror-nosuchblockid', $params['id'] ],
+					'nosuchblockid' );
+			}
+			if ( $block->getType() === AbstractBlock::TYPE_AUTO ) {
+				$this->dieWithError( 'apierror-modify-autoblock' );
+			}
+			$status = $this->updateBlock( $block, $params );
 		} else {
-			$query = $this->userIdentityLookup->newSelectQueryBuilder()
-				->whereUserIds( $params['userid'] )
-				->caller( __METHOD__ );
-			if ( !$this->getAuthority()->isAllowed( 'hideuser' ) ) {
-				// T441029: a hidden user must look like a missing user
-				$query->hidden( false );
+			if ( $params['user'] !== null ) {
+				$target = $this->blockTargetFactory->newFromUser( $params['user'] );
+			} else {
+				$query = $this->userIdentityLookup->newSelectQueryBuilder()
+					->whereUserIds( $params['userid'] )
+					->caller( __METHOD__ );
+				if ( !$this->getAuthority()->isAllowed( 'hideuser' ) ) {
+					// T441029: a hidden user must look like a missing user
+					$query->hidden( false );
+				}
+				$targetUser = $query->fetchUserIdentity();
+				if ( !$targetUser ) {
+					$this->dieWithError( [ 'apierror-nosuchuserid', $params['userid'] ], 'nosuchuserid' );
+				}
+				$target = $this->blockTargetFactory->newUserBlockTarget( $targetUser );
 			}
-			$target = $query->fetchUserIdentity();
-			if ( !$target ) {
-				$this->dieWithError( [ 'apierror-nosuchuserid', $params['userid'] ], 'nosuchuserid' );
+			if ( $params['newblock'] ) {
+				$status = $this->insertBlock( $target, $params );
+
+				// Don't allow post-processing if the base block fails
+				if ( !$status->isOK() ) {
+					$this->dieStatus( $status );
+				}
+
+				// Only support additional blocks if multiblocks are enabled
+				if ( $this->getConfig()->get( MainConfigNames::EnableMultiBlocks ) ) {
+					$targetUserIdentity = $this->userIdentityLookup->getUserIdentityByName( $target->toString() );
+					if ( $targetUserIdentity ) {
+						$this->getHookRunner()->onApiBlockSucceeded(
+							$this,
+							$this->getAuthority(),
+							$targetUserIdentity,
+							$params,
+							$additionalBlocksStatuses
+						);
+					}
+				}
+			} else {
+				$blocks = $this->blockStore->newListFromTarget(
+					$target, null, false, DatabaseBlockStore::AUTO_NONE );
+				if ( count( $blocks ) === 0 ) {
+					$status = $this->insertBlock( $target, $params );
+				} elseif ( count( $blocks ) === 1 ) {
+					if ( $params['reblock'] ) {
+						$status = $this->updateBlock( $blocks[0], $params );
+					} else {
+						$status = Status::newFatal( 'ipb_already_blocked', $blocks[0]->getTargetName() );
+					}
+				} else {
+					$this->dieWithError( 'apierror-ambiguous-block', 'ambiguous-block' );
+				}
 			}
 		}
-		[ $target, $targetType ] = $this->blockUtils->parseBlockTarget( $target );
-
-		if (
-			$params['noemail'] &&
-			!$this->blockPermissionCheckerFactory
-				->newBlockPermissionChecker(
-					$target,
-					$this->getAuthority()
-				)
-				->checkEmailPermissions()
-		) {
-			$this->dieWithError( 'apierror-cantblock-email' );
-		}
-
-		$restrictions = [];
-		if ( $params['partial'] ) {
-			$pageRestrictions = array_map(
-				[ PageRestriction::class, 'newFromTitle' ],
-				(array)$params['pagerestrictions']
-			);
-
-			$namespaceRestrictions = array_map( static function ( $id ) {
-				return new NamespaceRestriction( 0, $id );
-			}, (array)$params['namespacerestrictions'] );
-			$restrictions = array_merge( $pageRestrictions, $namespaceRestrictions );
-
-			if ( $this->getConfig()->get( MainConfigNames::EnablePartialActionBlocks ) ) {
-				$actionRestrictions = array_map( function ( $action ) {
-					return new ActionRestriction( 0, $this->blockActionInfo->getIdFromAction( $action ) );
-				}, (array)$params['actionrestrictions'] );
-				$restrictions = array_merge( $restrictions, $actionRestrictions );
-			}
-		}
-
-		$status = $this->blockUserFactory->newBlockUser(
-			$target,
-			$this->getAuthority(),
-			$params['expiry'],
-			$params['reason'],
-			[
-				'isCreateAccountBlocked' => $params['nocreate'],
-				'isEmailBlocked' => $params['noemail'],
-				'isHardBlock' => !$params['anononly'],
-				'isAutoblocking' => $params['autoblock'],
-				'isUserTalkEditBlocked' => !$params['allowusertalk'],
-				'isHideUser' => $params['hidename'],
-				'isPartial' => $params['partial'],
-			],
-			$restrictions,
-			$params['tags']
-		)->placeBlock( $params['reblock'] );
 
 		if ( !$status->isOK() ) {
 			$this->dieStatus( $status );
 		}
 
 		$block = $status->value;
+		if ( !( $block instanceof DatabaseBlock ) ) {
+			throw new RuntimeException( "Unexpected block class" );
+		}
 
-		$watchlistExpiry = $this->getExpiryFromParams( $params );
 		$userPage = Title::makeTitle( NS_USER, $block->getTargetName() );
+		$watchlistExpiry = $this->getExpiryFromParams( $params, $userPage, $this->getUser() );
 
-		if ( $params['watchuser'] && $targetType !== AbstractBlock::TYPE_RANGE ) {
+		if ( $params['watchuser'] && $block->getType() !== AbstractBlock::TYPE_RANGE ) {
 			$this->setWatch( 'watch', $userPage, $this->getUser(), null, $watchlistExpiry );
 		}
 
 		$res = [];
 
 		$res['user'] = $block->getTargetName();
-		$res['userID'] = $target instanceof UserIdentity ? $target->getId() : 0;
 
-		if ( $block instanceof DatabaseBlock ) {
-			$res['expiry'] = ApiResult::formatExpiry( $block->getExpiry(), 'infinite' );
-			$res['id'] = $block->getId();
-		} else {
-			# should be unreachable
-			$res['expiry'] = ''; // @codeCoverageIgnore
-			$res['id'] = ''; // @codeCoverageIgnore
-		}
+		$blockedUser = $block->getTargetUserIdentity();
+		$res['userID'] = $blockedUser ? $blockedUser->getId() : 0;
+
+		$res['timestamp'] = wfTimestamp( TS::ISO_8601, $block->getTimestamp() );
+		$res['expiry'] = ApiResult::formatExpiry( $block->getExpiry(), 'infinite' );
+		$res['id'] = $block->getId();
 
 		$res['reason'] = $params['reason'];
 		$res['anononly'] = $params['anononly'];
@@ -219,26 +198,136 @@ class ApiBlock extends ApiBase {
 		$res['partial'] = $params['partial'];
 		$res['pagerestrictions'] = $params['pagerestrictions'];
 		$res['namespacerestrictions'] = $params['namespacerestrictions'];
-		if ( $this->getConfig()->get( MainConfigNames::EnablePartialActionBlocks ) ) {
-			$res['actionrestrictions'] = $params['actionrestrictions'];
-		}
+		$res['createpagenamespacerestrictions'] = $params['createpagenamespacerestrictions'];
+		$res['actionrestrictions'] = $params['actionrestrictions'];
+		$res['additionalBlocksStatuses'] = $additionalBlocksStatuses;
 
 		$this->getResult()->addValue( null, $this->getModuleName(), $res );
 	}
 
+	/**
+	 * Get the block options to be used for an insert or update
+	 *
+	 * @param array $params
+	 * @return array
+	 */
+	private function getBlockOptions( $params ) {
+		return [
+			'isCreateAccountBlocked' => $params['nocreate'],
+			'isEmailBlocked' => $params['noemail'],
+			'isHardBlock' => !$params['anononly'],
+			'isAutoblocking' => $params['autoblock'],
+			'isUserTalkEditBlocked' => !$params['allowusertalk'],
+			'isHideUser' => $params['hidename'],
+			'isPartial' => $params['partial'],
+		];
+	}
+
+	/**
+	 * Get the new block restrictions
+	 * @param array $params
+	 * @return Restriction[]
+	 */
+	private function getRestrictions( $params ) {
+		$restrictions = [];
+		if ( $params['partial'] ) {
+			$pageRestrictions = array_map(
+				PageRestriction::newFromTitle( ... ),
+				(array)$params['pagerestrictions']
+			);
+
+			$namespaceRestrictions = array_map( static function ( $id ) {
+				return new NamespaceRestriction( 0, $id );
+			}, (array)$params['namespacerestrictions'] );
+			$restrictions = array_merge( $pageRestrictions, $namespaceRestrictions );
+
+			$createPageNamespaceRestrictions = array_map( static function ( $id ) {
+				return new CreatePageNamespaceRestriction( 0, $id );
+			}, (array)$params['createpagenamespacerestrictions'] );
+			$restrictions = array_merge( $restrictions, $createPageNamespaceRestrictions );
+
+			$actionRestrictions = array_map( function ( $action ) {
+				return new ActionRestriction( 0, $this->blockActionInfo->getIdFromAction( $action ) );
+			}, (array)$params['actionrestrictions'] );
+			$restrictions = array_merge( $restrictions, $actionRestrictions );
+		}
+		return $restrictions;
+	}
+
+	/**
+	 * Exit with an error if the user wants to block user-to-user email but is not allowed.
+	 *
+	 * @param array $params
+	 */
+	private function checkEmailPermissions( $params ) {
+		if (
+			$params['noemail'] &&
+			!$this->blockPermissionCheckerFactory
+				->newChecker( $this->getAuthority() )
+				->checkEmailPermissions()
+		) {
+			$this->dieWithError( 'apierror-cantblock-email' );
+		}
+	}
+
+	/**
+	 * Update a block
+	 *
+	 * @param DatabaseBlock $block
+	 * @param array $params
+	 * @return Status
+	 */
+	private function updateBlock( DatabaseBlock $block, $params ) {
+		$this->checkEmailPermissions( $params );
+		return $this->blockUserFactory->newUpdateBlock(
+			$block,
+			$this->getAuthority(),
+			$params['expiry'],
+			$params['reason'],
+			$this->getBlockOptions( $params ),
+			$this->getRestrictions( $params ),
+			$params['tags']
+		)->placeBlock();
+	}
+
+	/**
+	 * Insert a block
+	 *
+	 * @param BlockTarget $target
+	 * @param array $params
+	 * @return Status
+	 */
+	public function insertBlock( $target, $params ) {
+		$this->checkEmailPermissions( $params );
+		return $this->blockUserFactory->newBlockUser(
+			$target,
+			$this->getAuthority(),
+			$params['expiry'],
+			$params['reason'],
+			$this->getBlockOptions( $params ),
+			$this->getRestrictions( $params ),
+			$params['tags']
+		)->placeBlock( $params['newblock'] ? BlockUser::CONFLICT_NEW : BlockUser::CONFLICT_FAIL );
+	}
+
+	/** @inheritDoc */
 	public function mustBePosted() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isWriteMode() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		$params = [
+			'id' => [ ParamValidator::PARAM_TYPE => 'integer' ],
 			'user' => [
 				ParamValidator::PARAM_TYPE => 'user',
 				UserDef::PARAM_ALLOWED_USER_TYPES => [ 'name', 'ip', 'temp', 'cidr', 'id' ],
+				UserDef::PARAM_RETURN_OBJECT => true,
 			],
 			'userid' => [
 				ParamValidator::PARAM_TYPE => 'integer',
@@ -253,12 +342,12 @@ class ApiBlock extends ApiBase {
 			'hidename' => false,
 			'allowusertalk' => false,
 			'reblock' => false,
+			'newblock' => false,
 			'watchuser' => false,
 		];
 
 		// Params appear in the docs in the order they are defined,
 		// which is why this is here and not at the bottom.
-		// @todo Find better way to support insertion at arbitrary position
 		if ( $this->watchlistExpiryEnabled ) {
 			$params += [
 				'watchlistexpiry' => [
@@ -268,6 +357,8 @@ class ApiBlock extends ApiBase {
 				]
 			];
 		}
+
+		$pageLimit = $this->getConfig()->get( MainConfigNames::EnableMultiBlocks ) ? 50 : 10;
 
 		$params += [
 			'tags' => [
@@ -286,33 +377,34 @@ class ApiBlock extends ApiBase {
 				//TitleDef::PARAM_RETURN_OBJECT => true,
 
 				ParamValidator::PARAM_ISMULTI => true,
-				ParamValidator::PARAM_ISMULTI_LIMIT1 => 10,
-				ParamValidator::PARAM_ISMULTI_LIMIT2 => 10,
+				ParamValidator::PARAM_ISMULTI_LIMIT1 => $pageLimit,
+				ParamValidator::PARAM_ISMULTI_LIMIT2 => $pageLimit,
 			],
 			'namespacerestrictions' => [
 				ParamValidator::PARAM_ISMULTI => true,
 				ParamValidator::PARAM_TYPE => 'namespace',
 			],
+			'createpagenamespacerestrictions' => [
+				ParamValidator::PARAM_ISMULTI => true,
+				ParamValidator::PARAM_TYPE => 'namespace',
+			],
+			'actionrestrictions' => [
+				ParamValidator::PARAM_ISMULTI => true,
+				ParamValidator::PARAM_TYPE => array_keys(
+					$this->blockActionInfo->getAllBlockActions()
+				),
+			],
 		];
-
-		if ( $this->getConfig()->get( MainConfigNames::EnablePartialActionBlocks ) ) {
-			$params += [
-				'actionrestrictions' => [
-					ParamValidator::PARAM_ISMULTI => true,
-					ParamValidator::PARAM_TYPE => array_keys(
-						$this->blockActionInfo->getAllBlockActions()
-					),
-				],
-			];
-		}
 
 		return $params;
 	}
 
+	/** @inheritDoc */
 	public function needsToken() {
 		return 'csrf';
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		// phpcs:disable Generic.Files.LineLength
 		return [
@@ -324,6 +416,7 @@ class ApiBlock extends ApiBase {
 		// phpcs:enable
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Block';
 	}

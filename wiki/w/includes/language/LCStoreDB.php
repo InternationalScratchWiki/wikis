@@ -1,24 +1,17 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Language;
+
+use InvalidArgumentException;
+use LogicException;
+use MediaWiki\Language\Dependency\CacheDependency;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Profiler\Profiler;
+use RuntimeException;
 use Wikimedia\Rdbms\DBQueryError;
 use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\ScopedCallback;
@@ -28,7 +21,7 @@ use Wikimedia\ScopedCallback;
  *
  * @ingroup Language
  */
-class LCStoreDB implements LCStore {
+class LCStoreDB extends LCStore {
 	/** @var string|null Language code */
 	private $code;
 	/** @var array Server configuration map */
@@ -44,10 +37,11 @@ class LCStoreDB implements LCStore {
 	/** @var bool Whether the DB is read-only or otherwise unavailable for writing */
 	private $readOnly = false;
 
-	public function __construct( $params ) {
+	public function __construct( array $params ) {
 		$this->server = $params['server'] ?? [];
 	}
 
+	/** @inheritDoc */
 	public function get( $code, $key ) {
 		if ( $this->server || $this->writesDone ) {
 			// If a server configuration map is specified, always used that connection
@@ -64,9 +58,12 @@ class LCStoreDB implements LCStore {
 			->where( [ 'lc_lang' => $code, 'lc_key' => $key ] )
 			->caller( __METHOD__ )->fetchField();
 
-		return ( $value !== false ) ? unserialize( $db->decodeBlob( $value ) ) : null;
+		return ( $value !== false )
+			? unserialize( $db->decodeBlob( $value ), [ 'allowed_classes' => CacheDependency::getAllowedClasses() ] )
+			: null;
 	}
 
+	/** @inheritDoc */
 	public function startWrite( $code ) {
 		if ( $this->readOnly ) {
 			return;
@@ -117,6 +114,7 @@ class LCStoreDB implements LCStore {
 		$this->batch = [];
 	}
 
+	/** @inheritDoc */
 	public function set( $key, $value ) {
 		if ( $this->readOnly ) {
 			return;
@@ -151,4 +149,13 @@ class LCStoreDB implements LCStore {
 
 		return $this->dbw;
 	}
+
+	/** @inheritDoc */
+	public function lateFallback(): bool {
+		return false;
+	}
+
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( LCStoreDB::class, 'LCStoreDB' );

@@ -1,19 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -21,7 +8,6 @@ declare( strict_types=1 );
 
 namespace Wikimedia\Stats\Metrics;
 
-use Wikimedia\Stats\IBufferingStatsdDataFactory;
 use Wikimedia\Stats\Sample;
 
 /**
@@ -55,11 +41,6 @@ interface BaseMetricInterface {
 	 */
 	public function getSampleRate(): float;
 
-	/**
-	 * Sets the sample rate.
-	 *
-	 * @param float $sampleRate
-	 */
 	public function setSampleRate( float $sampleRate ): void;
 
 	/**
@@ -106,6 +87,13 @@ interface BaseMetricInterface {
 	public function addLabel( string $key, string $value ): void;
 
 	/**
+	 * Returns the defined labels as an associative array.
+	 *
+	 * @return array<string,string>
+	 */
+	public function getLabels(): array;
+
+	/**
 	 * Returns array of label keys.
 	 *
 	 * @return string[]
@@ -132,32 +120,4 @@ interface BaseMetricInterface {
 	 * @return void
 	 */
 	public function clearLabels(): void;
-
-	/**
-	 * Gets StatsD Data Factory instance or null.
-	 */
-	public function getStatsdDataFactory();
-
-	/**
-	 * Validates and sets legacy StatsD namespaces.
-	 *
-	 * @param string|string[] $statsdNamespaces
-	 * @return void
-	 */
-	public function setStatsdNamespaces( $statsdNamespaces ): void;
-
-	/**
-	 * Returns the configured legacy StatsD namespaces.
-	 *
-	 * @return string[]
-	 */
-	public function getStatsdNamespaces(): array;
-
-	/**
-	 * StatsD Data Factory instance to copy metrics to.
-	 *
-	 * @param IBufferingStatsdDataFactory $statsdDataFactory
-	 * @return BaseMetricInterface
-	 */
-	public function withStatsdDataFactory( IBufferingStatsdDataFactory $statsdDataFactory );
 }

@@ -2,27 +2,14 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
 use Exception;
+use MediaWiki\Feed\ChannelFeed;
 use MediaWiki\Feed\FeedItem;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Parser\ParserFactory;
@@ -31,6 +18,7 @@ use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * This action allows users to get their watchlist items in RSS/Atom formats.
@@ -46,15 +34,12 @@ class ApiFeedWatchlist extends ApiBase {
 	/** @var bool */
 	private $linkToSections = false;
 
-	private ParserFactory $parserFactory;
-
 	public function __construct(
 		ApiMain $main,
 		string $action,
-		ParserFactory $parserFactory
+		private readonly ParserFactory $parserFactory,
 	) {
 		parent::__construct( $main, $action );
-		$this->parserFactory = $parserFactory;
 	}
 
 	/**
@@ -73,6 +58,7 @@ class ApiFeedWatchlist extends ApiBase {
 	public function execute() {
 		$config = $this->getConfig();
 		$feedClasses = $config->get( MainConfigNames::FeedClasses );
+		'@phan-var array<string,class-string<ChannelFeed>> $feedClasses';
 		$params = [];
 		$feedItems = [];
 		try {
@@ -87,7 +73,7 @@ class ApiFeedWatchlist extends ApiBase {
 			}
 
 			// limit to the number of hours going from now back
-			$endTime = wfTimestamp( TS_MW, time() - (int)$params['hours'] * 60 * 60 );
+			$endTime = wfTimestamp( TS::MW, time() - (int)$params['hours'] * 60 * 60 );
 
 			// Prepare parameters for nested request
 			$fauxReqArr = [
@@ -98,7 +84,7 @@ class ApiFeedWatchlist extends ApiBase {
 				'wlprop' => 'title|user|comment|timestamp|ids|loginfo',
 				'wldir' => 'older', // reverse order - from newest to oldest
 				'wlend' => $endTime, // stop at this time
-				'wllimit' => min( 50, $this->getConfig()->get( MainConfigNames::FeedLimit ) )
+				'wllimit' => min( 50, $config->get( MainConfigNames::FeedLimit ) )
 			];
 
 			if ( $params['wlowner'] !== null ) {
@@ -146,8 +132,9 @@ class ApiFeedWatchlist extends ApiBase {
 
 			$msg = $this->msg( 'watchlist' )->inContentLanguage()->text();
 
-			$feedTitle = $this->getConfig()->get( MainConfigNames::Sitename ) . ' - ' . $msg .
-				' [' . $this->getConfig()->get( MainConfigNames::LanguageCode ) . ']';
+			$feedTitle = $config->get( MainConfigNames::Sitename )
+				. " - $msg "
+				. $this->msg( 'brackets', $config->get( MainConfigNames::LanguageCode ) )->inContentLanguage()->text();
 			$feedUrl = SpecialPage::getTitleFor( 'Watchlist' )->getFullURL();
 
 			$feed = new $feedClasses[$params['feedformat']] (
@@ -161,29 +148,30 @@ class ApiFeedWatchlist extends ApiBase {
 			// Error results should not be cached
 			$this->getMain()->setCacheMaxAge( 0 );
 
-			// @todo FIXME: Localise  brackets
-			$feedTitle = $this->getConfig()->get( MainConfigNames::Sitename ) . ' - Error - ' .
-				$this->msg( 'watchlist' )->inContentLanguage()->text() .
-				' [' . $this->getConfig()->get( MainConfigNames::LanguageCode ) . ']';
+			$feedTitle = $config->get( MainConfigNames::Sitename )
+				. ' - Error - '
+				. $this->msg( 'watchlist' )->inContentLanguage()->text()
+				. ' '
+				. $this->msg( 'brackets', $config->get( MainConfigNames::LanguageCode ) )->inContentLanguage()->text();
 			$feedUrl = SpecialPage::getTitleFor( 'Watchlist' )->getFullURL();
 
 			$feedFormat = $params['feedformat'] ?? 'rss';
 			$msg = $this->msg( 'watchlist' )->inContentLanguage()->escaped();
-			$feed = new $feedClasses[$feedFormat] ( $feedTitle, $msg, $feedUrl );
+			$feed = new $feedClasses[$feedFormat]( $feedTitle, $msg, $feedUrl );
 
 			if ( $e instanceof ApiUsageException ) {
 				foreach ( $e->getStatusValue()->getMessages() as $msg ) {
 					// @phan-suppress-next-line PhanUndeclaredMethod
 					$msg = ApiMessage::create( $msg )
 						->inLanguage( $this->getLanguage() );
-					$errorTitle = $this->msg( 'api-feed-error-title', $msg->getApiCode() );
+					$errorTitle = $this->msg( 'api-feed-error-title', $msg->getApiCode() )->text();
 					$errorText = $msg->text();
 					$feedItems[] = new FeedItem( $errorTitle, $errorText, '', '', '' );
 				}
 			} else {
 				// Something is seriously wrong
 				$errorCode = 'internal_api_error';
-				$errorTitle = $this->msg( 'api-feed-error-title', $errorCode );
+				$errorTitle = $this->msg( 'api-feed-error-title', $errorCode )->text();
 				$errorText = $e->getMessage();
 				$feedItems[] = new FeedItem( $errorTitle, $errorText, '', '', '' );
 			}
@@ -251,6 +239,7 @@ class ApiFeedWatchlist extends ApiBase {
 		return new FeedItem( $titleStr, $completeText, $titleUrl, $timestamp, $user );
 	}
 
+	/** @return ApiBase|null */
 	private function getWatchlistModule() {
 		$this->watchlistModule ??= $this->getMain()->getModuleManager()->getModule( 'query' )
 			->getModuleManager()->getModule( 'watchlist' );
@@ -258,6 +247,7 @@ class ApiFeedWatchlist extends ApiBase {
 		return $this->watchlistModule;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams( $flags = 0 ) {
 		$feedFormatNames = array_keys( $this->getConfig()->get( MainConfigNames::FeedClasses ) );
 		$ret = [
@@ -307,6 +297,7 @@ class ApiFeedWatchlist extends ApiBase {
 		return $ret;
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=feedwatchlist'
@@ -316,6 +307,7 @@ class ApiFeedWatchlist extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Watchlist_feed';
 	}

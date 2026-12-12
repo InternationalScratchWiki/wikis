@@ -1,5 +1,8 @@
 <?php
 // phpcs:ignoreFile -- It's an external lib and it isn't. Let's not bother.
+
+// NO_NAMESPACE
+
 /**
  * Memcached client for PHP.
  *
@@ -68,9 +71,8 @@
 
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
-use Wikimedia\AtEase\AtEase;
 use Wikimedia\IPUtils;
-use Wikimedia\LightweightObjectStore\StorageAwareness;
+use Wikimedia\ObjectCache\BagOStuff;
 
 /**
  * memcached client class implemented using (p)fsockopen()
@@ -78,7 +80,7 @@ use Wikimedia\LightweightObjectStore\StorageAwareness;
  * @author  Ryan T. Dean <rtdean@cytherianage.net>
  * @ingroup Cache
  */
-class MemcachedClient implements StorageAwareness {
+class MemcachedClient {
 	// {{{ properties
 	// {{{ public
 
@@ -179,7 +181,7 @@ class MemcachedClient implements StorageAwareness {
 	/**
 	 * If only using one server; contains ip:port to connect to
 	 *
-	 * @var string
+	 * @var string|null
 	 * @access private
 	 */
 	public $_single_sock;
@@ -195,7 +197,7 @@ class MemcachedClient implements StorageAwareness {
 	/**
 	 * Our bit buckets
 	 *
-	 * @var array
+	 * @var array|null
 	 * @access private
 	 */
 	public $_buckets;
@@ -242,8 +244,8 @@ class MemcachedClient implements StorageAwareness {
 	 */
 	public $_connect_attempts;
 
-	/** @var int StorageAwareness:ERR_* constant of the last cache command */
-	public $_last_cmd_status = self::ERR_NONE;
+	/** @var int BagOStuff:ERR_* constant of the last cache command */
+	public $_last_cmd_status = BagOStuff::ERR_NONE;
 
 	/**
 	 * @var LoggerInterface
@@ -318,7 +320,7 @@ class MemcachedClient implements StorageAwareness {
 	 * @return bool
 	 */
 	public function add( $key, $val, $exp = 0 ) {
-		$this->_last_cmd_status = self::ERR_NONE;
+		$this->_last_cmd_status = BagOStuff::ERR_NONE;
 
 		return $this->_set( 'add', $key, $val, $exp );
 	}
@@ -335,7 +337,7 @@ class MemcachedClient implements StorageAwareness {
 	 * @return mixed False on failure, value on success
 	 */
 	public function decr( $key, $amt = 1 ) {
-		$this->_last_cmd_status = self::ERR_NONE;
+		$this->_last_cmd_status = BagOStuff::ERR_NONE;
 
 		return $this->_incrdecr( 'decr', $key, $amt );
 	}
@@ -352,7 +354,7 @@ class MemcachedClient implements StorageAwareness {
 	 * @return bool True on success, false on failure
 	 */
 	public function delete( $key, $time = 0 ) {
-		$this->_last_cmd_status = self::ERR_NONE;
+		$this->_last_cmd_status = BagOStuff::ERR_NONE;
 
 		if ( !$this->_active ) {
 			return false;
@@ -384,7 +386,7 @@ class MemcachedClient implements StorageAwareness {
 			return true;
 		}
 
-		$this->_last_cmd_status = self::ERR_UNEXPECTED;
+		$this->_last_cmd_status = BagOStuff::ERR_UNEXPECTED;
 
 		return false;
 	}
@@ -398,7 +400,7 @@ class MemcachedClient implements StorageAwareness {
 	 * @return bool True on success, false on failure
 	 */
 	public function touch( $key, $time = 0 ) {
-		$this->_last_cmd_status = self::ERR_NONE;
+		$this->_last_cmd_status = BagOStuff::ERR_NONE;
 
 		if ( !$this->_active ) {
 			return false;
@@ -483,20 +485,20 @@ class MemcachedClient implements StorageAwareness {
 	public function get( $key, &$casToken = null ) {
 		$getToken = ( func_num_args() >= 2 );
 
-		$this->_last_cmd_status = self::ERR_NONE;
+		$this->_last_cmd_status = BagOStuff::ERR_NONE;
 
 		if ( $this->_debug ) {
 			$this->_debugprint( "get($key)" );
 		}
 
 		if ( !is_array( $key ) && strval( $key ) === '' ) {
-			$this->_last_cmd_status = self::ERR_UNEXPECTED;
+			$this->_last_cmd_status = BagOStuff::ERR_UNEXPECTED;
 			$this->_debugprint( "Skipping key which equals to an empty string" );
 			return false;
 		}
 
 		if ( !$this->_active ) {
-			$this->_last_cmd_status = self::ERR_UNEXPECTED;
+			$this->_last_cmd_status = BagOStuff::ERR_UNEXPECTED;
 
 			return false;
 		}
@@ -504,7 +506,7 @@ class MemcachedClient implements StorageAwareness {
 		$sock = $this->get_sock( $key );
 
 		if ( !$sock ) {
-			$this->_last_cmd_status = self::ERR_UNREACHABLE;
+			$this->_last_cmd_status = BagOStuff::ERR_UNREACHABLE;
 
 			return false;
 		}
@@ -519,14 +521,14 @@ class MemcachedClient implements StorageAwareness {
 		$cmd = $getToken ? "gets" : "get";
 		$cmd .= " $key\r\n";
 		if ( !$this->_fwrite( $sock, $cmd ) ) {
-			$this->_last_cmd_status = self::ERR_NO_RESPONSE;
+			$this->_last_cmd_status = BagOStuff::ERR_NO_RESPONSE;
 
 			return false;
 		}
 
 		$val = array();
 		if ( !$this->_load_items( $sock, $val, $casToken ) ) {
-			$this->_last_cmd_status = self::ERR_NO_RESPONSE;
+			$this->_last_cmd_status = BagOStuff::ERR_NO_RESPONSE;
 		}
 
 		if ( $this->_debug ) {
@@ -554,10 +556,10 @@ class MemcachedClient implements StorageAwareness {
 	 * @return array
 	 */
 	public function get_multi( $keys ) {
-		$this->_last_cmd_status = self::ERR_NONE;
+		$this->_last_cmd_status = BagOStuff::ERR_NONE;
 
 		if ( !$this->_active ) {
-			$this->_last_cmd_status = self::ERR_UNEXPECTED;
+			$this->_last_cmd_status = BagOStuff::ERR_UNEXPECTED;
 
 			return array();
 		}
@@ -572,7 +574,7 @@ class MemcachedClient implements StorageAwareness {
 		foreach ( $keys as $key ) {
 			$sock = $this->get_sock( $key );
 			if ( !$sock ) {
-				$this->_last_cmd_status = self::ERR_UNREACHABLE;
+				$this->_last_cmd_status = BagOStuff::ERR_UNREACHABLE;
 				continue;
 			}
 			$key = is_array( $key ) ? $key[1] : $key;
@@ -597,7 +599,7 @@ class MemcachedClient implements StorageAwareness {
 			if ( $this->_fwrite( $sock, $cmd ) ) {
 				$gather[] = $sock;
 			} else {
-				$this->_last_cmd_status = self::ERR_NO_RESPONSE;
+				$this->_last_cmd_status = BagOStuff::ERR_NO_RESPONSE;
 			}
 		}
 
@@ -605,7 +607,7 @@ class MemcachedClient implements StorageAwareness {
 		$val = array();
 		foreach ( $gather as $sock ) {
 			if ( !$this->_load_items( $sock, $val ) ) {
-				$this->_last_cmd_status = self::ERR_NO_RESPONSE;
+				$this->_last_cmd_status = BagOStuff::ERR_NO_RESPONSE;
 			}
 		}
 
@@ -798,7 +800,7 @@ class MemcachedClient implements StorageAwareness {
 	/**
 	 * Close the specified socket
 	 *
-	 * @param string $sock Socket to close
+	 * @param resource $sock Socket to close
 	 *
 	 * @access private
 	 */
@@ -814,7 +816,7 @@ class MemcachedClient implements StorageAwareness {
 	/**
 	 * Connects $sock to $host, timing out after $timeout
 	 *
-	 * @param int $sock Socket to connect
+	 * @param resource|false|null &$sock Socket to connect
 	 * @param string $host Host:IP to connect to
 	 *
 	 * @return bool
@@ -835,13 +837,12 @@ class MemcachedClient implements StorageAwareness {
 		$timeout = $this->_connect_timeout;
 		$errno = $errstr = null;
 		for ( $i = 0; !$sock && $i < $this->_connect_attempts; $i++ ) {
-			AtEase::suppressWarnings();
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
 			if ( $this->_persistent == 1 ) {
-				$sock = pfsockopen( $ip, $port, $errno, $errstr, $timeout );
+				$sock = @pfsockopen( $ip, $port, $errno, $errstr, $timeout );
 			} else {
-				$sock = fsockopen( $ip, $port, $errno, $errstr, $timeout );
+				$sock = @fsockopen( $ip, $port, $errno, $errstr, $timeout );
 			}
-			AtEase::restoreWarnings();
 		}
 		if ( !$sock ) {
 			$this->_error_log( "Error connecting to $host: $errstr" );
@@ -866,7 +867,7 @@ class MemcachedClient implements StorageAwareness {
 	/**
 	 * Marks a host as dead until 30-40 seconds in the future
 	 *
-	 * @param string $sock Socket to mark as dead
+	 * @param resource $sock Socket to mark as dead
 	 *
 	 * @access private
 	 */
@@ -885,7 +886,7 @@ class MemcachedClient implements StorageAwareness {
 		} else {
 			$ip = $host;
 		}
-		$this->_host_dead[$ip] = time() + 30 + intval( rand( 0, 10 ) );
+		$this->_host_dead[$ip] = time() + 30 + rand( 0, 10 );
 		$this->_host_dead[$host] = $this->_host_dead[$ip];
 		unset( $this->_cache_sock[$host] );
 	}
@@ -898,7 +899,7 @@ class MemcachedClient implements StorageAwareness {
 	 *
 	 * @param string $key Key to retrieve value for;
 	 *
-	 * @return Resource|bool Resource on success, false on failure
+	 * @return resource|false Resource on success, false on failure
 	 * @access private
 	 */
 	function get_sock( $key ) {
@@ -967,21 +968,21 @@ class MemcachedClient implements StorageAwareness {
 	 * @param string|array $key Key to perform it on
 	 * @param int $amt Amount to adjust
 	 *
-	 * @return int New value of $key
+	 * @return int|null New value of $key, null on failure
 	 * @access private
 	 */
 	function _incrdecr( $cmd, $key, $amt = 1 ) {
-		$this->_last_cmd_status = self::ERR_NONE;
+		$this->_last_cmd_status = BagOStuff::ERR_NONE;
 
 		if ( !$this->_active ) {
-			$this->_last_cmd_status = self::ERR_UNEXPECTED;
+			$this->_last_cmd_status = BagOStuff::ERR_UNEXPECTED;
 
 			return null;
 		}
 
 		$sock = $this->get_sock( $key );
 		if ( !$sock ) {
-			$this->_last_cmd_status = self::ERR_UNREACHABLE;
+			$this->_last_cmd_status = BagOStuff::ERR_UNREACHABLE;
 
 			return null;
 		}
@@ -993,7 +994,7 @@ class MemcachedClient implements StorageAwareness {
 			$this->stats[$cmd] = 1;
 		}
 		if ( !$this->_fwrite( $sock, "$cmd $key $amt\r\n" ) ) {
-			$this->_last_cmd_status = self::ERR_NO_RESPONSE;
+			$this->_last_cmd_status = BagOStuff::ERR_NO_RESPONSE;
 
 			return null;
 		}
@@ -1005,7 +1006,7 @@ class MemcachedClient implements StorageAwareness {
 
 		$match = array();
 		if ( !preg_match( '/^(\d+)/', $line, $match ) ) {
-			$this->_last_cmd_status = self::ERR_NO_RESPONSE;
+			$this->_last_cmd_status = BagOStuff::ERR_NO_RESPONSE;
 
 			return null;
 		}
@@ -1051,7 +1052,7 @@ class MemcachedClient implements StorageAwareness {
 					$match[2], // flags
 					$match[3], // len
 					$match[4] ?? null, // casToken (appears with "gets" but not "get")
-					$this->_fread( $sock, $match[3] + 2 ), // data
+					$this->_fread( $sock, (int)$match[3] + 2 ), // data
 				);
 			} elseif ( $decl == "END" ) {
 				/**
@@ -1059,7 +1060,7 @@ class MemcachedClient implements StorageAwareness {
 				 * meaningful return values.
 				 */
 				foreach ( $results as [ $rkey, $flags, /* length */, $casToken, $data ] ) {
-					if ( $data === false || substr( $data, -2 ) !== "\r\n" ) {
+					if ( $data === false || !str_ends_with( $data, "\r\n" ) ) {
 						$this->_handle_error( $sock,
 							'line ending missing from data block from $1' );
 						return false;
@@ -1115,17 +1116,17 @@ class MemcachedClient implements StorageAwareness {
 	 * @access private
 	 */
 	function _set( $cmd, $key, $val, $exp, $casToken = null ) {
-		$this->_last_cmd_status = self::ERR_NONE;
+		$this->_last_cmd_status = BagOStuff::ERR_NONE;
 
 		if ( !$this->_active ) {
-			$this->_last_cmd_status = self::ERR_UNEXPECTED;
+			$this->_last_cmd_status = BagOStuff::ERR_UNEXPECTED;
 
 			return false;
 		}
 
 		$sock = $this->get_sock( $key );
 		if ( !$sock ) {
-			$this->_last_cmd_status = self::ERR_UNREACHABLE;
+			$this->_last_cmd_status = BagOStuff::ERR_UNREACHABLE;
 
 			return false;
 		}
@@ -1172,7 +1173,7 @@ class MemcachedClient implements StorageAwareness {
 		}
 
 		if ( !$this->_fwrite( $sock, "$command\r\n$val\r\n" ) ) {
-			$this->_last_cmd_status = self::ERR_NO_RESPONSE;
+			$this->_last_cmd_status = BagOStuff::ERR_NO_RESPONSE;
 
 			return false;
 		}
@@ -1190,7 +1191,7 @@ class MemcachedClient implements StorageAwareness {
 		}
 
 		if ( $line === false ) {
-			$this->_last_cmd_status = self::ERR_NO_RESPONSE;
+			$this->_last_cmd_status = BagOStuff::ERR_NO_RESPONSE;
 		}
 
 		return false;
@@ -1204,7 +1205,7 @@ class MemcachedClient implements StorageAwareness {
 	 *
 	 * @param string $host Host:IP to get socket for
 	 *
-	 * @return Resource|bool IO Stream or false
+	 * @return resource|false IO Stream or false
 	 * @access private
 	 */
 	function sock_to_host( $host ) {
@@ -1223,11 +1224,11 @@ class MemcachedClient implements StorageAwareness {
 		if ( isset( $this->_host_dead[$host] ) && $this->_host_dead[$host] > $now ||
 			isset( $this->_host_dead[$ip] ) && $this->_host_dead[$ip] > $now
 		) {
-			return null;
+			return false;
 		}
 
 		if ( !$this->_connect_sock( $sock, $host ) ) {
-			return null;
+			return false;
 		}
 
 		// Do not buffer writes
@@ -1305,7 +1306,7 @@ class MemcachedClient implements StorageAwareness {
 	 *
 	 * @param Resource $sock The socket
 	 * @param int $len The number of bytes to read
-	 * @return string|bool The string on success, false on failure.
+	 * @return string|false The string on success, false on failure.
 	 */
 	function _fread( $sock, $len ) {
 		$buf = '';
@@ -1352,9 +1353,9 @@ class MemcachedClient implements StorageAwareness {
 			$this->_handle_error( $sock, 'error reading line from $1' );
 			return false;
 		}
-		if ( substr( $result, -2 ) === "\r\n" ) {
+		if ( str_ends_with( $result, "\r\n" ) ) {
 			$result = substr( $result, 0, -2 );
-		} elseif ( substr( $result, -1 ) === "\n" ) {
+		} elseif ( str_ends_with( $result, "\n" ) ) {
 			$result = substr( $result, 0, -1 );
 		} else {
 			$this->_handle_error( $sock, 'line ending missing in response from $1' );
@@ -1376,6 +1377,8 @@ class MemcachedClient implements StorageAwareness {
 		$e = null;
 		$n = stream_select( $r, $w, $e, 0, 0 );
 		while ( $n == 1 && !feof( $f ) ) {
+			// Discard whatever is left in the buffer
+			// @phan-suppress-next-line PhanPluginUseReturnValueInternalKnown
 			fread( $f, 1024 );
 			$r = array( $f );
 			$w = null;

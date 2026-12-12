@@ -1,9 +1,9 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Actions\Hook;
 
-use Article;
 use MediaWiki\Context\IContextSource;
+use MediaWiki\Page\Article;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -24,3 +24,6 @@ interface PageHistoryBeforeListHook {
 	 */
 	public function onPageHistoryBeforeList( $article, $context );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( PageHistoryBeforeListHook::class, 'MediaWiki\\Hook\\PageHistoryBeforeListHook' );

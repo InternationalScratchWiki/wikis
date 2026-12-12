@@ -14,9 +14,9 @@ use MediaWiki\Page\WikiPageFactory;
 use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\Revision\RevisionRecord;
+use MediaWiki\ShadowPage\ShadowPageLoader;
 use MediaWiki\SpecialPage\SpecialPageFactory;
 use MediaWiki\Title\Title;
-use MessageCache;
 use Wikimedia\Assert\Assert;
 
 /**
@@ -31,27 +31,17 @@ class PreloadedContentBuilder {
 
 	use ParametersHelper;
 
-	private IContentHandlerFactory $contentHandlerFactory;
-	private WikiPageFactory $wikiPageFactory;
-	private RedirectLookup $redirectLookup;
-	private SpecialPageFactory $specialPageFactory;
-	private ContentTransformer $contentTransformer;
 	private HookRunner $hookRunner;
 
 	public function __construct(
-		IContentHandlerFactory $contentHandlerFactory,
-		WikiPageFactory $wikiPageFactory,
-		RedirectLookup $redirectLookup,
-		SpecialPageFactory $specialPageFactory,
-		ContentTransformer $contentTransformer,
-		HookContainer $hookContainer
+		private readonly IContentHandlerFactory $contentHandlerFactory,
+		private readonly WikiPageFactory $wikiPageFactory,
+		private readonly RedirectLookup $redirectLookup,
+		private readonly SpecialPageFactory $specialPageFactory,
+		private readonly ContentTransformer $contentTransformer,
+		HookContainer $hookContainer,
+		private readonly ShadowPageLoader $shadowPageLoader,
 	) {
-		// Services
-		$this->contentHandlerFactory = $contentHandlerFactory;
-		$this->wikiPageFactory = $wikiPageFactory;
-		$this->redirectLookup = $redirectLookup;
-		$this->specialPageFactory = $specialPageFactory;
-		$this->contentTransformer = $contentTransformer;
 		$this->hookRunner = new HookRunner( $hookContainer );
 	}
 
@@ -64,7 +54,6 @@ class PreloadedContentBuilder {
 	 * @param string|null $preload
 	 * @param string[] $preloadParams
 	 * @param string|null $section
-	 * @return Content
 	 */
 	public function getPreloadedContent(
 		ProperPageIdentity $page,
@@ -104,23 +93,9 @@ class PreloadedContentBuilder {
 	 *
 	 * Some code may depend on the fact that this is only non-null for the 'MediaWiki:' namespace.
 	 * Beware.
-	 *
-	 * @param ProperPageIdentity $page
-	 * @return Content|null
 	 */
 	public function getDefaultContent( ProperPageIdentity $page ): ?Content {
-		$title = Title::newFromPageIdentity( $page );
-		$contentModel = $title->getContentModel();
-		$contentHandler = $this->contentHandlerFactory->getContentHandler( $contentModel );
-		$contentFormat = $contentHandler->getDefaultFormat();
-		if ( $title->getNamespace() === NS_MEDIAWIKI ) {
-			// If this is a system message, get the default text.
-			$text = $title->getDefaultMessageText();
-			if ( $text !== false ) {
-				return $contentHandler->unserializeContent( $text, $contentFormat );
-			}
-		}
-		return null;
+		return $this->shadowPageLoader->get( $page )?->getPreloadContent();
 	}
 
 	/**
@@ -130,7 +105,6 @@ class PreloadedContentBuilder {
 	 * @param Authority $performer
 	 * @param string|null $preload Representing the title to preload from.
 	 * @param string[] $preloadParams Parameters to use (interface-message style) in the preloaded text
-	 * @return Content
 	 */
 	private function getPreloadedContentFromParams(
 		ProperPageIdentity $contextPage,
@@ -153,7 +127,7 @@ class PreloadedContentBuilder {
 			// When the preload source is in NS_MEDIAWIKI, get the content via wfMessage, to
 			// enable preloading from i18n messages. The message framework can work with normal
 			// pages in NS_MEDIAWIKI, so this does not restrict preloading only to i18n messages.
-			$msg = wfMessage( MessageCache::normalizeKey( $title->getText() ) );
+			$msg = wfMessage( $title->getText() );
 
 			if ( $msg->isDisabled() ) {
 				// Message is disabled and should not be used for preloading
@@ -221,7 +195,7 @@ class PreloadedContentBuilder {
 		Content $content,
 		PageReference $title,
 		array $preloadParams = []
-	) {
+	): Content {
 		return $this->contentTransformer->preloadTransform(
 			$content,
 			$title,

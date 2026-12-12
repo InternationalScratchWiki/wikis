@@ -1,8 +1,10 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Html2Wt;
 
 use PHPUnit\Framework\TestCase;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Document;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\Html2Wt\DiffMarkers;
@@ -10,7 +12,6 @@ use Wikimedia\Parsoid\Html2Wt\DiffUtils;
 use Wikimedia\Parsoid\Html2Wt\DOMDiff;
 use Wikimedia\Parsoid\Mocks\MockEnv;
 use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 
 /**
@@ -163,8 +164,6 @@ class DiffUtilsTest extends TestCase {
 			$this->selectNode( $body, 'body > p:nth-child(1)' ),
 			[ DiffMarkers::MODIFIED_WRAPPER ]
 		);
-
-		$this->expectNotToPerformAssertions();
 	}
 
 	/**
@@ -184,8 +183,6 @@ class DiffUtilsTest extends TestCase {
 			$this->selectNode( $body, 'body > p:nth-child(1)' ),
 			[ DiffMarkers::MODIFIED_WRAPPER ]
 		);
-
-		$this->expectNotToPerformAssertions();
 	}
 
 	/**
@@ -209,15 +206,17 @@ class DiffUtilsTest extends TestCase {
 			$this->selectNode( $body, 'body > p:nth-child(1)' ),
 			[ DiffMarkers::MODIFIED_WRAPPER ]
 		);
-
-		$this->expectNotToPerformAssertions();
 	}
 
 	private function parseAndDiff( string $html1, string $html2 ): Element {
 		$mockEnv = new MockEnv( [] );
 
-		$doc1 = ContentUtils::createAndLoadDocument( $html1 );
-		$doc2 = ContentUtils::createAndLoadDocument( $html2 );
+		$doc1 = ContentUtils::createAndLoadDocument(
+			$html1, siteConfig: $mockEnv->getSiteConfig()
+		);
+		$doc2 = ContentUtils::createAndLoadDocument(
+			$html2, siteConfig: $mockEnv->getSiteConfig()
+		);
 
 		$body1 = DOMCompat::getBody( $doc1 );
 		$body2 = DOMCompat::getBody( $doc2 );
@@ -234,25 +233,18 @@ class DiffUtilsTest extends TestCase {
 
 	private function selectNode( Element $body, string $selector ): Element {
 		$nodes = DOMCompat::querySelectorAll( $body, $selector );
-		if ( count( $nodes ) !== 1 ) {
-			$this->fail( 'It should be exactly one node for the selector' );
-		}
+		$this->assertCount( 1, $nodes, 'It should be exactly one node for the selector' );
 		return $nodes[0];
 	}
 
+	/**
+	 * @param Element $node
+	 * @param list<DiffMarkers> $markers
+	 */
 	private function checkMarkers( Element $node, array $markers ): void {
-		$data = DOMDataUtils::getNodeData( $node );
-		$diff = $data->parsoid_diff->diff;
-		if ( count( $markers ) !== count( $diff ) ) {
-			var_dump( $markers );
-			var_dump( $diff );
-			$this->fail( 'Count of diff should be equal count of markers' );
-		}
-		foreach ( $markers as $key => $value ) {
-			if ( $diff[$key] !== $value ) {
-				$this->fail( 'Diff is not equal to the marker' );
-			}
-		}
+		$dpd = DOMDataUtils::getDataParsoidDiff( $node );
+		$diff = $dpd ? $dpd->toJsonArray()['diff'] : [];
+		$this->assertEqualsCanonicalizing( array_column( $markers, 'value' ), $diff );
 	}
 
 }

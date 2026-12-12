@@ -1,27 +1,16 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @since 1.30
  *
  * @file
  */
 
+namespace MediaWiki\Collation;
+
 use MediaWiki\Language\Language;
-use MediaWiki\Languages\LanguageFactory;
+use MediaWiki\Language\LanguageFactory;
+use UnexpectedValueException;
 
 /**
  * Resort normal UTF-8 order by putting a bunch of stuff in PUA
@@ -55,7 +44,7 @@ class CustomUppercaseCollation extends NumericUppercaseCollation {
 	 * @note This assumes $alphabet does not contain U+F3000-U+F3FFF
 	 *
 	 * @param LanguageFactory $languageFactory
-	 * @param array $alphabet Sorted array of uppercase characters.
+	 * @param array $alphabet Sorted array of uppercase characters. Can have array elements for equal weight chars
 	 * @param string|Language $digitTransformLang What language for number sorting.
 	 */
 	public function __construct(
@@ -66,17 +55,22 @@ class CustomUppercaseCollation extends NumericUppercaseCollation {
 		if ( count( $alphabet ) < 1 || count( $alphabet ) >= 4096 ) {
 			throw new UnexpectedValueException( "Alphabet must be < 4096 items" );
 		}
-		$this->firstLetters = $alphabet;
 		$digitTransformLang = $digitTransformLang instanceof Language
 			? $digitTransformLang
 			: $languageFactory->getLanguage( $digitTransformLang );
-		// For digraphs, only the first letter is capitalized in input
-		$this->alphabet = array_map( [ $digitTransformLang, 'uc' ], $alphabet );
 
 		$this->puaSubset = [];
+		$this->alphabet = [];
 		$len = count( $alphabet );
 		for ( $i = 0; $i < $len; $i++ ) {
-			$this->puaSubset[] = "\xF3\xB3" . chr( (int)floor( $i / 64 ) + 128 ) . chr( ( $i % 64 ) + 128 );
+			// We allow alphabet to contain array members if multiple characters should be sorted as equivalent.
+			for ( $j = 0; $j < count( (array)( $alphabet[$i] ) ); $j++ ) {
+				$this->puaSubset[] = "\xF3\xB3" . chr( (int)floor( $i / 64 ) + 128 ) . chr( ( $i % 64 ) + 128 );
+				// For digraphs, we uppercase it all during sorting but not when displaying first letter.
+				$this->alphabet[] = $digitTransformLang->uc( ( (array)( $alphabet[$i] ) )[$j] );
+				// Note: first letters is always first of group
+				$this->firstLetters[] = ( (array)( $alphabet[$i] ) )[0];
+			}
 		}
 
 		// Sort these arrays so that any trigraphs, digraphs etc. are first
@@ -87,14 +81,16 @@ class CustomUppercaseCollation extends NumericUppercaseCollation {
 		parent::__construct( $languageFactory, $digitTransformLang );
 	}
 
-	private function convertToPua( $string ) {
+	private function convertToPua( string $string ): string {
 		return str_replace( $this->alphabet, $this->puaSubset, $string );
 	}
 
+	/** @inheritDoc */
 	public function getSortKey( $string ) {
 		return $this->convertToPua( parent::getSortKey( $string ) );
 	}
 
+	/** @inheritDoc */
 	public function getFirstLetter( $string ) {
 		$sortkey = $this->getSortKey( $string );
 
@@ -110,3 +106,6 @@ class CustomUppercaseCollation extends NumericUppercaseCollation {
 		return parent::getFirstLetter( $string );
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( CustomUppercaseCollation::class, 'CustomUppercaseCollation' );

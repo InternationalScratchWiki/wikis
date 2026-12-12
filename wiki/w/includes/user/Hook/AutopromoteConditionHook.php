@@ -9,6 +9,7 @@ use MediaWiki\User\User;
  * Use the hook name "AutopromoteCondition" to register handlers implementing this interface.
  *
  * @stable to implement
+ * @deprecated since 1.46 Use UserRequirementsConditionHook instead
  * @ingroup Hooks
  */
 interface AutopromoteConditionHook {
@@ -17,10 +18,10 @@ interface AutopromoteConditionHook {
 	 *
 	 * @since 1.35
 	 *
-	 * @param string $type Condition type
+	 * @param string|int $type Condition type
 	 * @param array $args Arguments
 	 * @param User $user
-	 * @param array &$result Result of checking autopromote condition
+	 * @param null|bool &$result Result of checking autopromote condition
 	 * @return bool|void True or no return value to continue or false to abort
 	 */
 	public function onAutopromoteCondition( $type, $args, $user, &$result );

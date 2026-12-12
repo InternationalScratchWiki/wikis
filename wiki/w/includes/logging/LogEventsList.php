@@ -5,24 +5,16 @@
  * Copyright © 2004 Brooke Vibber <bvibber@wikimedia.org>
  * https://www.mediawiki.org/
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Logging;
+
+use InvalidArgumentException;
+use MediaWiki\Block\DatabaseBlockStore;
+use MediaWiki\ChangeTags\ChangeTags;
+use MediaWiki\ChangeTags\ChangeTagsFormatter;
 use MediaWiki\Context\ContextSource;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Context\RequestContext;
@@ -33,19 +25,29 @@ use MediaWiki\HTMLForm\Field\HTMLSelectField;
 use MediaWiki\HTMLForm\Field\HTMLTitleTextField;
 use MediaWiki\HTMLForm\Field\HTMLUserTextField;
 use MediaWiki\HTMLForm\HTMLForm;
+use MediaWiki\Language\MessageLocalizer;
 use MediaWiki\Linker\Linker;
 use MediaWiki\Linker\LinkRenderer;
 use MediaWiki\Logger\LoggerFactory;
+use MediaWiki\Logging\Pager\LogPager;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Output\OutputPage;
 use MediaWiki\Page\PageReference;
-use MediaWiki\Pager\LogPager;
 use MediaWiki\Parser\Sanitizer;
 use MediaWiki\Permissions\Authority;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Status\Status;
-use MediaWiki\Xml\Xml;
+use MediaWiki\Title\NamespaceInfo;
+use MediaWiki\Title\Title;
+use MediaWiki\User\TempUser\TempUserConfig;
+use MediaWiki\User\UserIdentity;
+use stdClass;
+use UnexpectedValueException;
+use Wikimedia\IPUtils;
+use Wikimedia\ObjectCache\MapCacheLRU;
+use Wikimedia\Rdbms\IExpression;
+use Wikimedia\Rdbms\LikeValue;
 
 class LogEventsList extends ContextSource {
 	public const NO_ACTION_LINK = 1;
@@ -73,6 +75,9 @@ class LogEventsList extends ContextSource {
 	/** @var MapCacheLRU */
 	private $tagsCache;
 
+	private TempUserConfig $tempUserConfig;
+	private ChangeTagsFormatter $changeTagsFormatter;
+
 	/**
 	 * @param IContextSource $context
 	 * @param LinkRenderer|null $linkRenderer
@@ -90,6 +95,8 @@ class LogEventsList extends ContextSource {
 		$this->hookRunner = new HookRunner( $services->getHookContainer() );
 		$this->logFormatterFactory = $services->getLogFormatterFactory();
 		$this->tagsCache = new MapCacheLRU( 50 );
+		$this->tempUserConfig = $services->getTempUserConfig();
+		$this->changeTagsFormatter = $services->getChangeTagsFormatter();
 	}
 
 	/**
@@ -113,13 +120,20 @@ class LogEventsList extends ContextSource {
 	 *  preselected.
 	 * @param int|string $day A day in the 1..31 range. Use 0 to start with no month
 	 *  preselected.
+	 * @param string $username Name of the filter-by performer, as typed in the form
 	 * @return bool Whether the options are valid
 	 */
-	public function showOptions( $type = '', $year = 0, $month = 0, $day = 0 ) {
+	public function showOptions( $type = '', $year = 0, $month = 0, $day = 0, $username = '' ) {
 		$formDescriptor = [];
+		$typesByName = $this->getTypeMenuOptions();
 
 		// Basic selectors
-		$formDescriptor['type'] = $this->getTypeMenuDesc();
+		$formDescriptor['type'] = [
+			'class' => HTMLSelectField::class,
+			'name' => 'type',
+			'options' => array_flip( $typesByName ),
+			'default' => '',
+		];
 		$formDescriptor['user'] = [
 			'class' => HTMLUserTextField::class,
 			'label-message' => 'specialloguserlabel',
@@ -145,9 +159,8 @@ class LogEventsList extends ContextSource {
 		}
 
 		// Add extra inputs if any
-		$extraInputsDescriptor = $this->getExtraInputsDesc( $type );
-		if ( $extraInputsDescriptor ) {
-			$formDescriptor[ 'extra' ] = $extraInputsDescriptor;
+		foreach ( $this->getExtraInputsDesc( $typesByName, $username ) as $key => $field ) {
+			$formDescriptor[$key] = $field;
 		}
 
 		// Date menu
@@ -170,15 +183,15 @@ class LogEventsList extends ContextSource {
 			'hide-if' => [ '===', 'tagfilter', '' ],
 		];
 
-		// Filter checkboxes, when work on all logs
-		if ( $type === '' ) {
-			$formDescriptor['filters'] = $this->getFiltersDesc();
-		}
+		// Filter checkboxes to hide single log types
+		$formDescriptor['filters'] = $this->getFiltersDesc();
 
-		// Action filter
+		// Action filters
 		$allowedActions = $this->getConfig()->get( MainConfigNames::ActionFilteredLogs );
-		if ( isset( $allowedActions[$type] ) ) {
-			$formDescriptor['subtype'] = $this->getActionSelectorDesc( $type, $allowedActions[$type] );
+		foreach ( $typesByName as $type => $_ ) {
+			if ( isset( $allowedActions[$type] ) ) {
+				$formDescriptor["subtype-$type"] = $this->getActionSelectorDesc( $type, $allowedActions[$type] );
+			}
 		}
 
 		$htmlForm = HTMLForm::factory( 'ooui', $formDescriptor, $this->getContext() );
@@ -217,20 +230,22 @@ class LogEventsList extends ContextSource {
 			'flatlist' => true,
 			'options-messages' => $optionsMsg,
 			'default' => array_keys( array_intersect( $filters, [ false ] ) ),
+			// Only shown when displaying all logs
+			'hide-if-nojs' => [ '!==', 'type', '' ],
 		];
 	}
 
 	/**
-	 * @return array Form descriptor
+	 * @return array<string,string> Map of log types that the current user can see to their labels
 	 */
-	private function getTypeMenuDesc() {
+	private function getTypeMenuOptions() {
 		$typesByName = [];
 		// Load the log names
 		foreach ( LogPage::validTypes() as $type ) {
 			$page = new LogPage( $type );
 			$pageText = $page->getName()->text();
 			if ( in_array( $pageText, $typesByName ) ) {
-				LoggerFactory::getInstance( 'error' )->error(
+				LoggerFactory::getInstance( 'translation-problem' )->error(
 					'The log type {log_type_one} has the same translation as {log_type_two} for {lang}. ' .
 					'{log_type_one} will not be displayed in the drop down menu on Special:Log.',
 					[
@@ -253,33 +268,70 @@ class LogEventsList extends ContextSource {
 		unset( $typesByName[''] );
 		$typesByName = [ '' => $public ] + $typesByName;
 
-		return [
-			'class' => HTMLSelectField::class,
-			'name' => 'type',
-			'options' => array_flip( $typesByName ),
-			'default' => '',
-		];
+		return $typesByName;
 	}
 
 	/**
-	 * @param string $type
+	 * @param array<string,string> $typesByName Map of log types that the current user can see to their labels
+	 * @param string $username The name of the filter-by performer, as typed in the form
 	 * @return array Form descriptor
 	 */
-	private function getExtraInputsDesc( $type ) {
-		if ( $type === 'suppress' ) {
-			return [
+	private function getExtraInputsDesc( $typesByName, $username ) {
+		$formDescriptor = [];
+
+		if ( isset( $typesByName['suppress'] ) ) {
+			$formDescriptor['extra-suppress'] = [
 				'type' => 'text',
 				'label-message' => 'revdelete-offender',
 				'name' => 'offender',
+				'hide-if-nojs' => [ '!==', 'type', 'suppress' ],
 			];
-		} else {
-			// Allow extensions to add an extra input into the descriptor array.
-			$unused = ''; // Deprecated since 1.32, removed in 1.41
-			$formDescriptor = [];
-			$this->hookRunner->onLogEventsListGetExtraInputs( $type, $this, $unused, $formDescriptor );
-
-			return $formDescriptor;
 		}
+
+		if ( isset( $typesByName['newusers'] ) ) {
+			// Add option to exclude/include temporary account creations in results,
+			// excluding them by default.
+			if ( $this->tempUserConfig->isKnown() ) {
+				$formDescriptor['extra-newusers'] = [
+						'type' => 'check',
+						'label-message' => 'newusers-excludetempacct',
+						'name' => 'excludetempacct',
+						'default' => !$this->tempUserConfig->isTempName( $username ),
+						'hide-if' => [ 'AND',
+							[ '!==', 'type', 'newusers' ],
+							[ '!==', 'type', '' ],
+						],
+					];
+			}
+		}
+
+		// Allow extensions to add an extra input into the descriptor array.
+		// This is a bit weird, because this hook used to be called only for the selected type.
+		foreach ( $typesByName as $type => $_ ) {
+			$extraInputs = [];
+			$unused = ''; // Deprecated since 1.32, removed in 1.41
+			$this->hookRunner->onLogEventsListGetExtraInputs( $type, $this, $unused, $extraInputs );
+			if ( $extraInputs ) {
+				// Single inputs (assoc. array of attributes) and multiple inputs (list of
+				// the aforementioned assoc. arrays) are supported.
+				if ( !array_is_list( $extraInputs ) ) {
+					$extraInputs = [ $extraInputs ];
+				}
+				foreach ( $extraInputs as $i => $input ) {
+					if ( isset( $input['hide-if-nojs'] ) ) {
+						$input['hide-if-nojs'] = [ 'OR',
+							$input['hide-if-nojs'],
+							[ '!==', 'type', $type ]
+						];
+					} else {
+						$input['hide-if-nojs'] = [ '!==', 'type', $type ];
+					}
+					$formDescriptor["extra-$type-$i"] = $input;
+				}
+			}
+		}
+
+		return $formDescriptor;
 	}
 
 	/**
@@ -299,8 +351,20 @@ class LogEventsList extends ContextSource {
 		return [
 			'class' => HTMLSelectField::class,
 			'name' => 'subtype',
+			'id' => 'mw-log-action-filter-' . $type,
 			'options-messages' => $actionOptions,
 			'label-message' => 'log-action-filter-' . $type,
+			/*
+			The form on Special:Log has a very long list of 'hide-if' fields (which allow picking the log
+			subtype depending on the selected type), 10 of them just in core, 20+ with some extensions.
+
+			Normally all 'hide-if' fields are shown to no-JS users, but having this many of them is not very
+			usable. Hide them all; they will be shown only after selecting a type and submitting the form.
+
+			This also lets us have multiple fields with `'name' => 'subtype',` without breaking form submission,
+			since only one of them will be visible and enabled and submitted with the form.
+			*/
+			'hide-if-nojs' => [ '!==', 'type', $type ],
 		];
 	}
 
@@ -363,16 +427,13 @@ class LogEventsList extends ContextSource {
 				$this->getUser()->getName(),
 				$this->getLanguage()->getCode()
 			),
-			fn () => ChangeTags::formatSummaryRow(
+			fn () => $this->changeTagsFormatter->formatTagsAsSummaryList(
 				$row->ts_tags,
-				'logevent',
-				$this->getContext()
+				$this->getContext(),
+				$this->getAuthority()
 			)
 		);
-		$classes = array_merge(
-			[ 'mw-logline-' . $entry->getType() ],
-			$newClasses
-		);
+		$classes = [ 'mw-logline-' . $entry->getType(), ...$newClasses ];
 		$attribs = [
 			'data-mw-logid' => $entry->getId(),
 			'data-mw-logaction' => $entry->getFullType(),
@@ -380,11 +441,16 @@ class LogEventsList extends ContextSource {
 		$ret = "$del $timeLink $action $comment $revert $tagDisplay";
 
 		// Let extensions add data
+		$ret .= Html::openElement( 'span', [ 'class' => 'mw-logevent-tool' ] );
+		// FIXME: this hook assumes that callers will only append to $ret value.
+		// In future this hook should be replaced with a new hook: LogTools that has a
+		// hook interface consistent with DiffTools and HistoryTools.
 		$this->hookRunner->onLogEventsListLineEnding( $this, $ret, $entry, $classes, $attribs );
 		$attribs = array_filter( $attribs,
-			[ Sanitizer::class, 'isReservedDataAttribute' ],
+			Sanitizer::isReservedDataAttribute( ... ),
 			ARRAY_FILTER_USE_KEY
 		);
+		$ret .= Html::closeElement( 'span' );
 		$attribs['class'] = $classes;
 
 		return Html::rawElement( 'li', $attribs, $ret ) . "\n";
@@ -402,11 +468,7 @@ class LogEventsList extends ContextSource {
 
 		// If change tag editing is available to this user, return the checkbox
 		if ( $this->flags & self::USE_CHECKBOXES && $this->showTagEditUI ) {
-			return Xml::check(
-				'showhiderevisions',
-				false,
-				[ 'name' => 'ids[' . $row->log_id . ']' ]
-			);
+			return Html::check( 'ids[' . $row->log_id . ']', false );
 		}
 
 		// no one can hide items from the suppress log.
@@ -428,13 +490,9 @@ class LogEventsList extends ContextSource {
 				if ( $canHide && $this->flags & self::USE_CHECKBOXES && !$canViewThisSuppressedEntry ) {
 					// If event was hidden from sysops
 					if ( !self::userCan( $row, LogPage::DELETED_RESTRICTED, $authority ) ) {
-						$del = Xml::check( 'deleterevisions', false, [ 'disabled' => 'disabled' ] );
+						$del = Html::check( 'deleterevisions', false, [ 'disabled' => 'disabled' ] );
 					} else {
-						$del = Xml::check(
-							'showhiderevisions',
-							false,
-							[ 'name' => 'ids[' . $row->log_id . ']' ]
-						);
+						$del = Html::check( 'ids[' . $row->log_id . ']', false );
 					}
 				} else {
 					// If event was hidden from sysops
@@ -538,9 +596,11 @@ class LogEventsList extends ContextSource {
 	/**
 	 * Show log extract. Either with text and a box (set $msgKey) or without (don't set $msgKey)
 	 *
-	 * @param OutputPage|string &$out
+	 * @param OutputPage|string &$out If passed an OutputPage, the log extract is added to its HTML.
+	 *   If passed a string (or anything else), the log extract is assigned to it by reference.
 	 * @param string|array $types Log types to show
-	 * @param string|PageReference $page The page title to show log entries for
+	 * @param string|PageReference|(string|PageReference)[] $pages The page title(s) to show log
+	 *   entries for
 	 * @param string $user The user who made the log entries
 	 * @param array $param Associative Array with the following additional options:
 	 * - lim Integer Limit of items to show, default is 50
@@ -558,10 +618,14 @@ class LogEventsList extends ContextSource {
 	 * - useRequestParams boolean Set true to use Pager-related parameters in the WebRequest
 	 * - useMaster boolean Use primary DB
 	 * - extraUrlParams array|bool Additional url parameters for "full log" link (if it is shown)
+	 * - footerHtmlItems: string[] Extra HTML to add as horizontal list items after the
+	 *   end of the log
+	 * @param ?IContextSource $context Context for message language and permission checks.
+	 *   Do not use it when $out is an OutputPage, since OutputPage provides its own context.
 	 * @return int Number of total log items (not limited by $lim)
 	 */
 	public static function showLogExtract(
-		&$out, $types = [], $page = '', $user = '', $param = []
+		&$out, $types = [], $pages = '', $user = '', $param = [], ?IContextSource $context = null
 	) {
 		$defaultParameters = [
 			'lim' => 25,
@@ -573,6 +637,7 @@ class LogEventsList extends ContextSource {
 			'useRequestParams' => false,
 			'useMaster' => false,
 			'extraUrlParams' => false,
+			'footerHtmlItems' => []
 		];
 		# The + operator appends elements of remaining keys from the right
 		# handed array to the left handed, whereas duplicated keys are NOT overwritten.
@@ -587,16 +652,18 @@ class LogEventsList extends ContextSource {
 		$extraUrlParams = $param['extraUrlParams'];
 
 		$useRequestParams = $param['useRequestParams'];
-		// @phan-suppress-next-line PhanRedundantCondition
 		if ( !is_array( $msgKey ) ) {
 			$msgKey = [ $msgKey ];
 		}
 
-		// ???
 		// @phan-suppress-next-line PhanRedundantCondition
 		if ( $out instanceof OutputPage ) {
+			if ( $context ) {
+				throw new InvalidArgumentException( 'When passing $context, do not pass OutputPage as $out' );
+			}
 			$context = $out->getContext();
-		} else {
+		}
+		if ( !$context ) {
 			$context = RequestContext::getMain();
 		}
 
@@ -604,13 +671,17 @@ class LogEventsList extends ContextSource {
 		// FIXME: Figure out how to inject this
 		$linkRenderer = $services->getLinkRenderer();
 
+		if ( !is_array( $pages ) ) {
+			$pages = [ $pages ];
+		}
+
 		# Insert list of top 50 (or top $lim) items
 		$loglist = new LogEventsList( $context, $linkRenderer, $flags );
 		$pager = new LogPager(
 			$loglist,
 			$types,
 			$user,
-			$page,
+			$pages,
 			false,
 			$conds,
 			false,
@@ -623,7 +694,6 @@ class LogEventsList extends ContextSource {
 			$services->getActorNormalization(),
 			$services->getLogFormatterFactory()
 		);
-		// @phan-suppress-next-line PhanImpossibleCondition
 		if ( !$useRequestParams ) {
 			# Reset vars that may have been taken from the request
 			$pager->mLimit = 50;
@@ -632,16 +702,14 @@ class LogEventsList extends ContextSource {
 			$pager->mIsBackwards = false;
 		}
 
-		// @phan-suppress-next-line PhanImpossibleCondition
 		if ( $param['useMaster'] ) {
 			$pager->mDb = $services->getConnectionProvider()->getPrimaryDatabase();
 		}
-		// @phan-suppress-next-line PhanImpossibleCondition
+
 		if ( isset( $param['offset'] ) ) { # Tell pager to ignore WebRequest offset
 			$pager->setOffset( $param['offset'] );
 		}
 
-		// @phan-suppress-next-line PhanSuspiciousValueComparison
 		if ( $lim > 0 ) {
 			$pager->mLimit = $lim;
 		}
@@ -650,13 +718,13 @@ class LogEventsList extends ContextSource {
 		$numRows = $pager->getNumRows();
 
 		$s = '';
+		$footerHtmlItems = [];
 
 		if ( $logBody ) {
 			if ( $msgKey[0] ) {
-				// @phan-suppress-next-line PhanParamTooFewUnpack Non-emptiness checked above
 				$msg = $context->msg( ...$msgKey );
-				if ( $page instanceof PageReference ) {
-					$msg->page( $page );
+				if ( ( $pages[0] ?? null ) instanceof PageReference ) {
+					$msg->page( $pages[0] );
 				}
 				$s .= $msg->parseAsBlock();
 			}
@@ -665,25 +733,25 @@ class LogEventsList extends ContextSource {
 				$loglist->endLogEventsList();
 			// add styles for change tags
 			$context->getOutput()->addModuleStyles( 'mediawiki.interface.helpers.styles' );
-		// @phan-suppress-next-line PhanRedundantCondition
 		} elseif ( $showIfEmpty ) {
 			$s = Html::rawElement( 'div', [ 'class' => 'mw-warning-logempty' ],
 				$context->msg( 'logempty' )->parse() );
 		}
 
-		if ( $page instanceof PageReference ) {
-			$titleFormatter = MediaWikiServices::getInstance()->getTitleFormatter();
-			$pageName = $titleFormatter->getPrefixedDBkey( $page );
-		} elseif ( $page != '' ) {
-			$pageName = $page;
-		} else {
-			$pageName = null;
+		$pageNames = [];
+		foreach ( $pages as $page ) {
+			if ( $page instanceof PageReference ) {
+				$titleFormatter = MediaWikiServices::getInstance()->getTitleFormatter();
+				$pageNames[] = $titleFormatter->getPrefixedDBkey( $page );
+			} elseif ( $page != '' ) {
+				$pageNames[] = $page;
+			}
 		}
 
 		if ( $numRows > $pager->mLimit ) { # Show "Full log" link
 			$urlParam = [];
-			if ( $pageName ) {
-				$urlParam['page'] = $pageName;
+			if ( $pageNames ) {
+				$urlParam['page'] = count( $pageNames ) > 1 ? $pageNames : $pageNames[0];
 			}
 
 			if ( $user != '' ) {
@@ -699,17 +767,26 @@ class LogEventsList extends ContextSource {
 				$urlParam['type'] = $types[0];
 			}
 
-			// @phan-suppress-next-line PhanSuspiciousValueComparison
 			if ( $extraUrlParams !== false ) {
 				$urlParam = array_merge( $urlParam, $extraUrlParams );
 			}
 
-			$s .= $linkRenderer->makeKnownLink(
+			$footerHtmlItems[] = $linkRenderer->makeKnownLink(
 				SpecialPage::getTitleFor( 'Log' ),
 				$context->msg( 'log-fulllog' )->text(),
 				[],
 				$urlParam
 			);
+		}
+		if ( $param['footerHtmlItems'] ) {
+			$footerHtmlItems = array_merge( $footerHtmlItems, $param['footerHtmlItems'] );
+		}
+		if ( $logBody && $footerHtmlItems ) {
+			$s .= '<ul class="mw-logevent-footer">';
+			foreach ( $footerHtmlItems as $item ) {
+				$s .= Html::rawElement( 'li', [], $item );
+			}
+			$s .= '</ul>';
 		}
 
 		if ( $logBody && $msgKey[0] ) {
@@ -730,16 +807,19 @@ class LogEventsList extends ContextSource {
 				$s,
 				'mw-warning-with-logexcerpt'
 			);
+			// Add styles for warning box
+			$context->getOutput()->addModuleStyles( 'mediawiki.codex.messagebox.styles' );
 		}
 
-		// @phan-suppress-next-line PhanSuspiciousValueComparison, PhanRedundantCondition
 		if ( $wrap != '' ) { // Wrap message in html
 			$s = str_replace( '$1', $s, $wrap );
 		}
 
 		/* hook can return false, if we don't want the message to be emitted (Wikia BugId:7093) */
 		$hookRunner = new HookRunner( $services->getHookContainer() );
-		if ( $hookRunner->onLogEventsListShowLogExtract( $s, $types, $pageName, $user, $param ) ) {
+		if ( $hookRunner->onLogEventsListShowLogExtract(
+			$s, $types, $pageNames, $user, $param
+		) ) {
 			// $out can be either an OutputPage object or a String-by-reference
 			if ( $out instanceof OutputPage ) {
 				$out->addHTML( $s );
@@ -786,4 +866,197 @@ class LogEventsList extends ContextSource {
 
 		return false;
 	}
+
+	/**
+	 * @internal -- shared code for IntroMessageBuilder, Article::showMissingArticle,
+	 * and ContributionsSpecialPage::contributionsSub
+	 *
+	 * If the user associated with the current page is blocked, get a warning
+	 * box with a block log extract in it. Otherwise, return null.
+	 *
+	 * @param DatabaseBlockStore $blockStore
+	 * @param NamespaceInfo $namespaceInfo
+	 * @param MessageLocalizer $localizer
+	 * @param LinkRenderer $linkRenderer
+	 * @param UserIdentity|false|null $user The user identity that may be blocked
+	 * @param Title|null $title The title being viewed. Pass null if the box
+	 *  should be shown regardless of the title.
+	 * @param array|callable $additionalParams Either:
+	 * - An array of extra parameters for LogEventsList::showLogExtract, or
+	 * - A callback returning such an array.
+	 *
+	 * When a callback is used, it receives a `$data` array with the following keys:
+	 * - `blocks: DatabaseBlock[]` - Active blocks matching the target
+	 * - `sitewide: bool` - Whether any of the blocks is sitewide
+	 * - `logTargetPages: string[]` - Pages used as log targets
+	 * @param ?IContextSource $context Context forwarded to ::showLogExtract().
+	 *   When null, ::showLogExtract() falls back to RequestContext::getMain().
+	 * @return string|null
+	 */
+	public static function getBlockLogWarningBox(
+		DatabaseBlockStore $blockStore,
+		NamespaceInfo $namespaceInfo,
+		MessageLocalizer $localizer,
+		LinkRenderer $linkRenderer,
+		$user,
+		?Title $title,
+		array|callable $additionalParams = [],
+		?IContextSource $context = null
+	) {
+		if ( !$user ) {
+			return null;
+		}
+
+		// For IP ranges we must give DatabaseBlock::newFromTarget the CIDR string
+		// and not a user object
+		$userOrRange = IPUtils::isValidRange( $user->getName() ) ? $user->getName() : $user;
+		$blocks = $blockStore->newListFromTarget(
+			// Do not expose the autoblocks, since that may lead to a leak of accounts' IPs,
+			// and also that will display a totally irrelevant log entry as a current block.
+			$userOrRange, $userOrRange, false, DatabaseBlockStore::AUTO_NONE
+		);
+		if ( !count( $blocks ) ) {
+			return null;
+		}
+
+		$isAnon = !$user->isRegistered();
+		$appliesToTitle = false;
+		$logTargetPages = [];
+		$sitewide = false;
+		$matchingIpFound = false;
+		$newestBlockTimestamp = null;
+		$blockId = null;
+		foreach ( $blocks as $block ) {
+			if ( $title === null || $block->appliesToTitle( $title ) ) {
+				$appliesToTitle = true;
+			}
+			$blockTargetName = $block->getTargetName();
+			$logTargetPages[] =
+				$namespaceInfo->getCanonicalName( NS_USER ) . ':' . $blockTargetName;
+			if ( $block->isSitewide() ) {
+				$sitewide = true;
+			}
+
+			// Track the most recent active block. Prefer newer timestamps; if two blocks
+			// share the same timestamp, fall back to the larger block ID to break ties.
+			// This avoids issues where overridden blocks may reuse smaller IDs.
+			//
+			// IP blocks are a bit tricky here:
+			// - Prioritize direct blocks where $user and $block share the same IP.
+			// - The same IP can be directly blocked multiple times, in which case
+			//   the timestamp priority logic should work the same way.
+			// Once an exact IP match is found, it takes precedence over range blocks
+			// even if the range is newer or has a bigger ID, since it represents a more
+			// specific and directly applicable restriction.
+			$isExactIpMatch = $isAnon && $user->getName() === $blockTargetName;
+			if ( ( $isExactIpMatch || !$matchingIpFound ) && (
+				$newestBlockTimestamp === null ||
+				$block->getTimestamp() > $newestBlockTimestamp ||
+				( $block->getTimestamp() === $newestBlockTimestamp && $block->getId() > $blockId )
+			) ) {
+				$newestBlockTimestamp = $block->getTimestamp();
+				$blockId = $block->getId();
+
+				// If this block is an exact IP match, mark it so future range blocks don't
+				// override it, regardless of newer timestamps or bigger IDs
+				if ( $isExactIpMatch ) {
+					$matchingIpFound = true;
+				}
+			}
+		}
+
+		// Show nothing if no active block applies to the given title
+		// (practically, whether the target user is allowed to edit their user/user_talk page)
+		if ( !$appliesToTitle ) {
+			return null;
+		}
+
+		if ( count( $blocks ) === 1 ) {
+			if ( $isAnon ) {
+				$msgKey = $sitewide ?
+					'blocked-notice-logextract-anon' :
+					'blocked-notice-logextract-anon-partial';
+			} else {
+				$msgKey = $sitewide ?
+					'blocked-notice-logextract' :
+					'blocked-notice-logextract-partial';
+			}
+		} else {
+			if ( $isAnon ) {
+				$msgKey = 'blocked-notice-logextract-anon-multi';
+			} else {
+				$msgKey = 'blocked-notice-logextract-multi';
+			}
+		}
+
+		// While $blocks already contains only active blocks, LogEventsList::showLogExtract
+		// by default fetches the most recent log entries regardless of block status.
+		// To ensure the newest ACTIVE block log is shown, add explicit LIKE conditions
+		// here to filter block log entries.
+		$dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
+		$orCondsForBlockId = [];
+		$orCondsForBlockId[] = $dbr->expr(
+			// Before MW 1.44, log_params did not contain blockId. Always include such older
+			// log entries for backwards compatibility
+			'log_params',
+			IExpression::NOT_LIKE,
+			new LikeValue( $dbr->anyString(), '"blockId"', $dbr->anyString() )
+		);
+		if ( $blockId !== null ) {
+			$orCondsForBlockId[] = $dbr->expr(
+				'log_params',
+				IExpression::LIKE,
+				new LikeValue( $dbr->anyString(), "\"blockId\";i:$blockId;", $dbr->anyString() )
+			);
+		}
+		$conds = [ $dbr->makeList( $orCondsForBlockId, LIST_OR ) ];
+
+		$params = [
+			'lim' => 1,
+			'conds' => $conds,
+			'showIfEmpty' => false,
+			'msgKey' => [
+				$msgKey,
+				$user->getName(), // Support GENDER in $msgKey
+				count( $blocks )
+			],
+			'offset' => '' // Don't use WebRequest parameter offset
+		];
+
+		if ( count( $blocks ) > 1 ) {
+			$params['footerHtmlItems'] = [
+				$linkRenderer->makeKnownLink(
+					SpecialPage::getTitleFor( 'BlockList' ),
+					$localizer->msg( 'blocked-notice-list-link' )->text(),
+					[],
+					[ 'wpTarget' => $user->getName() ]
+				),
+			];
+		}
+
+		if ( is_callable( $additionalParams ) ) {
+			$extraParams = $additionalParams( [
+				// Add values to this callback array depending on the needs
+				// Don't forget to also update the method documentation
+				'blocks' => $blocks,
+				'sitewide' => $sitewide,
+				'logTargetPages' => $logTargetPages
+			] );
+			if ( !is_array( $extraParams ) ) {
+				throw new UnexpectedValueException(
+					'The callable $additionalParams must return an array, ' . gettype( $extraParams ) . ' given'
+				);
+			}
+			$params += $extraParams;
+		} else {
+			$params += $additionalParams;
+		}
+
+		$outString = '';
+		self::showLogExtract( $outString, 'block', $logTargetPages, '', $params, $context );
+		return $outString ?: null;
+	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( LogEventsList::class, 'LogEventsList' );

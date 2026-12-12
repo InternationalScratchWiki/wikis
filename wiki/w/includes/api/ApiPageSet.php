@@ -2,21 +2,7 @@
 /**
  * Copyright © 2006, 2013 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -24,9 +10,6 @@ namespace MediaWiki\Api;
 
 use MediaWiki\Api\Validator\SubmoduleDef;
 use MediaWiki\Cache\GenderCache;
-use MediaWiki\Cache\LinkBatch;
-use MediaWiki\Cache\LinkBatchFactory;
-use MediaWiki\Cache\LinkCache;
 use MediaWiki\Context\DerivativeContext;
 use MediaWiki\Language\ILanguageConverter;
 use MediaWiki\Language\Language;
@@ -35,6 +18,9 @@ use MediaWiki\Linker\LinkTarget;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
+use MediaWiki\Page\LinkBatch;
+use MediaWiki\Page\LinkBatchFactory;
+use MediaWiki\Page\LinkCache;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Page\PageReference;
 use MediaWiki\Request\FauxRequest;
@@ -45,6 +31,7 @@ use MediaWiki\Title\NamespaceInfo;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleFactory;
 use stdClass;
+use Wikimedia\Message\ListType;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\IResultWrapper;
@@ -69,9 +56,6 @@ class ApiPageSet extends ApiBase {
 	 * @since 1.21
 	 */
 	private const DISABLE_GENERATORS = 1;
-
-	/** @var ApiBase used for getDb() call */
-	private $mDbSource;
 
 	/** @var array */
 	private $mParams;
@@ -163,9 +147,6 @@ class ApiPageSet extends ApiBase {
 	/** @var array<string,array<int,mixed>> [fieldName][pageId] => value */
 	private $mRequestedPageFields = [];
 
-	/** @var int */
-	private $mDefaultNamespace;
-
 	/** @var callable|null */
 	private $mRedirectMergePolicy;
 
@@ -206,17 +187,19 @@ class ApiPageSet extends ApiBase {
 	}
 
 	/**
-	 * @param ApiBase $dbSource Module implementing getDB().
+	 * @param ApiBase $mDbSource Module implementing getDB().
 	 *        Allows PageSet to reuse existing db connection from the shared state like ApiQuery.
 	 * @param int $flags Zero or more flags like DISABLE_GENERATORS
-	 * @param int $defaultNamespace The namespace to use if none is specified by a prefix.
+	 * @param int $mDefaultNamespace The namespace to use if none is specified by a prefix.
 	 * @since 1.21 accepts $flags instead of two boolean values
 	 */
-	public function __construct( ApiBase $dbSource, $flags = 0, $defaultNamespace = NS_MAIN ) {
-		parent::__construct( $dbSource->getMain(), $dbSource->getModuleName() );
-		$this->mDbSource = $dbSource;
+	public function __construct(
+		private readonly ApiBase $mDbSource,
+		$flags = 0,
+		private readonly int $mDefaultNamespace = NS_MAIN,
+	) {
+		parent::__construct( $mDbSource->getMain(), $mDbSource->getModuleName() );
 		$this->mAllowGenerator = ( $flags & self::DISABLE_GENERATORS ) == 0;
-		$this->mDefaultNamespace = $defaultNamespace;
 
 		$this->mParams = $this->extractRequestParams();
 		$this->mResolveRedirects = $this->mParams['redirects'];
@@ -257,7 +240,7 @@ class ApiPageSet extends ApiBase {
 	 */
 	private function executeInternal( $isDryRun ) {
 		$generatorName = $this->mAllowGenerator ? $this->mParams['generator'] : null;
-		if ( isset( $generatorName ) ) {
+		if ( $generatorName !== null ) {
 			$dbSource = $this->mDbSource;
 			if ( !$dbSource instanceof ApiQuery ) {
 				// If the parent container of this pageset is not ApiQuery, we must create it to run generator
@@ -272,7 +255,7 @@ class ApiPageSet extends ApiBase {
 			}
 			// Create a temporary pageset to store generator's output,
 			// add any additional fields generator may need, and execute pageset to populate titles/pageids
-			// @phan-suppress-next-line PhanTypeMismatchArgumentNullable T240141
+			// @phan-suppress-next-line PhanTypeMismatchArgumentNullable
 			$tmpPageSet = new ApiPageSet( $dbSource, self::DISABLE_GENERATORS );
 			$generator->setGeneratorMode( $tmpPageSet );
 			$this->mCacheMode = $generator->getCacheMode( $generator->extractRequestParams() );
@@ -286,7 +269,6 @@ class ApiPageSet extends ApiBase {
 			if ( !$isDryRun ) {
 				$generator->executeGenerator( $this );
 
-				// @phan-suppress-next-line PhanTypeMismatchArgumentNullable T240141
 				$this->getHookRunner()->onAPIQueryGeneratorAfterExecute( $generator, $this );
 			} else {
 				// Prevent warnings from being reported on these parameters
@@ -306,7 +288,7 @@ class ApiPageSet extends ApiBase {
 				$dataSource = 'titles';
 			}
 			if ( isset( $this->mParams['pageids'] ) ) {
-				if ( isset( $dataSource ) ) {
+				if ( $dataSource !== null ) {
 					$this->dieWithError(
 						[
 							'apierror-invalidparammix-cannotusewith',
@@ -319,7 +301,7 @@ class ApiPageSet extends ApiBase {
 				$dataSource = 'pageids';
 			}
 			if ( isset( $this->mParams['revids'] ) ) {
-				if ( isset( $dataSource ) ) {
+				if ( $dataSource !== null ) {
 					$this->dieWithError(
 						[
 							'apierror-invalidparammix-cannotusewith',
@@ -457,19 +439,6 @@ class ApiPageSet extends ApiBase {
 	 * Does not include special pages, interwiki links, and invalid titles.
 	 * If redirects are resolved, both the redirect and the target will be included here.
 	 *
-	 * @deprecated since 1.37, use getPages() instead, hard-deprecated since 1.43.
-	 * @return Title[]
-	 */
-	public function getTitles() {
-		wfDeprecated( __METHOD__, '1.37' );
-		return $this->mTitles;
-	}
-
-	/**
-	 * All existing and missing pages including redirects.
-	 * Does not include special pages, interwiki links, and invalid titles.
-	 * If redirects are resolved, both the redirect and the target will be included here.
-	 *
 	 * @since 1.37
 	 * @return PageIdentity[]
 	 */
@@ -491,17 +460,6 @@ class ApiPageSet extends ApiBase {
 	 */
 	public function getGoodTitlesByNamespace() {
 		return $this->mGoodPages;
-	}
-
-	/**
-	 * Title objects that were found in the database, including redirects.
-	 * If redirects are resolved, this will include existing redirect targets.
-	 * @deprecated since 1.37, use getGoodPages() instead, hard-deprecated since 1.43.
-	 * @return array<int,Title> Array page_id (int) => Title (obj)
-	 */
-	public function getGoodTitles() {
-		wfDeprecated( __METHOD__, '1.37' );
-		return $this->mGoodTitles;
 	}
 
 	/**
@@ -532,18 +490,6 @@ class ApiPageSet extends ApiBase {
 	}
 
 	/**
-	 * Title objects that were NOT found in the database.
-	 * The array's index will be negative for each item.
-	 * If redirects are resolved, this will include missing redirect targets.
-	 * @deprecated since 1.37, use getMissingPages instead, hard-deprecated since 1.43.
-	 * @return array<int,Title>
-	 */
-	public function getMissingTitles() {
-		wfDeprecated( __METHOD__, '1.37' );
-		return $this->mMissingTitles;
-	}
-
-	/**
 	 * Pages that were NOT found in the database.
 	 * The array's index will be negative for each item.
 	 * If redirects are resolved, this will include missing redirect targets.
@@ -560,16 +506,6 @@ class ApiPageSet extends ApiBase {
 	 */
 	public function getGoodAndMissingTitlesByNamespace() {
 		return $this->mGoodAndMissingPages;
-	}
-
-	/**
-	 * Title objects for good and missing titles.
-	 * @deprecated since 1.37, use getGoodAndMissingPages() instead, hard-deprecated since 1.43.
-	 * @return Title[]
-	 */
-	public function getGoodAndMissingTitles() {
-		wfDeprecated( __METHOD__, '1.37' );
-		return $this->mGoodTitles + $this->mMissingTitles;
 	}
 
 	/**
@@ -596,17 +532,6 @@ class ApiPageSet extends ApiBase {
 	 */
 	public function getMissingPageIDs() {
 		return $this->mMissingPageIDs;
-	}
-
-	/**
-	 * Get a list of redirect resolutions - maps a title to its redirect
-	 * target.
-	 * @deprecated since 1.37, use getRedirectTargets instead, hard-deprecated since 1.43.
-	 * @return array<string,Title>
-	 */
-	public function getRedirectTitles() {
-		wfDeprecated( __METHOD__, '1.37' );
-		return $this->mRedirectTitles;
 	}
 
 	/**
@@ -869,16 +794,6 @@ class ApiPageSet extends ApiBase {
 		}
 
 		return $values;
-	}
-
-	/**
-	 * Get the list of titles with negative namespace
-	 * @deprecated since 1.37, use getSpecialPages() instead, hard-deprecated since 1.43.
-	 * @return Title[]
-	 */
-	public function getSpecialTitles() {
-		wfDeprecated( __METHOD__, '1.37' );
-		return $this->mSpecialTitles;
 	}
 
 	/**
@@ -1474,7 +1389,7 @@ class ApiPageSet extends ApiBase {
 	 * is merged. Note that if multiple titles redirect to the same target
 	 * the order of operations is undefined.
 	 *
-	 * Example to include generated data from redirect in target, prefering
+	 * Example to include generated data from redirect in target, preferring
 	 * the data generated for the destination when there is a collision:
 	 * @code
 	 *   $pageSet->setRedirectMergePolicy( function( array $current, array $new ) {
@@ -1482,7 +1397,7 @@ class ApiPageSet extends ApiBase {
 	 *   } );
 	 * @endcode
 	 *
-	 * @param callable|null $callable Recieves two array arguments, first the
+	 * @param callable|null $callable Receives two array arguments, first the
 	 *  generator data for the redirect target and second the generator data
 	 *  for the redirect source. Returns the resulting generator data to use
 	 *  for the redirect target.
@@ -1601,8 +1516,7 @@ class ApiPageSet extends ApiBase {
 				) {
 					// It is necessary to set both $data and add to $result, if an ApiResult,
 					// to ensure multiple redirects to the same destination are all merged.
-					$data[$toPageId] = call_user_func(
-						$this->mRedirectMergePolicy,
+					$data[$toPageId] = ( $this->mRedirectMergePolicy )(
 						$data[$toPageId],
 						$this->mGeneratorData[$fromNs][$fromDBkey]
 					);
@@ -1626,6 +1540,7 @@ class ApiPageSet extends ApiBase {
 		return $this->mDbSource->getDB();
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams( $flags = 0 ) {
 		$result = [
 			'titles' => [
@@ -1657,7 +1572,7 @@ class ApiPageSet extends ApiBase {
 				ParamValidator::PARAM_DEFAULT => false,
 				ApiBase::PARAM_HELP_MSG => [
 					'api-pageset-param-converttitles',
-					Message::listParam( LanguageConverter::$languagesWithVariants, 'text' ),
+					Message::listParam( LanguageConverter::$languagesWithVariants, ListType::AND ),
 				],
 			],
 		];
@@ -1672,6 +1587,7 @@ class ApiPageSet extends ApiBase {
 		return $result;
 	}
 
+	/** @inheritDoc */
 	public function handleParamNormalization( $paramName, $value, $rawValue ) {
 		parent::handleParamNormalization( $paramName, $value, $rawValue );
 

@@ -1,33 +1,24 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-use MediaWiki\CommentStore\CommentStoreComment;
+namespace MediaWiki\Specials\Helpers;
+
 use MediaWiki\Context\ContextSource;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\HookContainer\ProtectedHookAccessorTrait;
 use MediaWiki\Html\Html;
+use MediaWiki\Import\WikiImporter;
+use MediaWiki\Logging\ManualLogEntry;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Status\Status;
+use MediaWiki\Storage\PageUpdater;
 use MediaWiki\Title\ForeignTitle;
-use MediaWiki\Xml\Xml;
+use Wikimedia\Message\MessageParam;
+use Wikimedia\Message\MessageSpecifier;
 
 /**
  * Reporting callback
@@ -48,36 +39,29 @@ class ImportReporter extends ContextSource {
 	private $mLogItemCount = 0;
 	/** @var int */
 	private $mPageCount = 0;
-	/** @var bool */
-	private $mIsUpload;
-	/** @var string */
-	private $mInterwiki;
 
-	/**
-	 * @param WikiImporter $importer
-	 * @param bool $upload
-	 * @param string $interwiki
-	 * @param string|bool $reason
-	 * @param IContextSource|null $context
-	 */
-	public function __construct( $importer, $upload, $interwiki, $reason = "", ?IContextSource $context = null ) {
+	public function __construct(
+		WikiImporter $importer,
+		private readonly bool $mIsUpload,
+		private readonly ?string $mInterwiki,
+		string|bool|null $reason = "",
+		?IContextSource $context = null,
+	) {
 		if ( $context ) {
 			$this->setContext( $context );
 		} else {
 			wfDeprecated( __METHOD__ . ' without $context', '1.42' );
 		}
 		$this->mOriginalPageOutCallback =
-			$importer->setPageOutCallback( [ $this, 'reportPage' ] );
+			$importer->setPageOutCallback( $this->reportPage( ... ) );
 		$this->mOriginalLogCallback =
-			$importer->setLogItemCallback( [ $this, 'reportLogItem' ] );
-		$importer->setNoticeCallback( [ $this, 'reportNotice' ] );
-		$this->mIsUpload = $upload;
-		$this->mInterwiki = $interwiki;
+			$importer->setLogItemCallback( $this->reportLogItem( ... ) );
+		$importer->setNoticeCallback( $this->reportNotice( ... ) );
 		$this->reason = is_string( $reason ) ? $reason : "";
 	}
 
 	/**
-	 * Sets change tags to apply to the import log entry and null revision.
+	 * Sets change tags to apply to the import log entry and dummy revision.
 	 *
 	 * @param string[] $tags
 	 * @since 1.29
@@ -90,16 +74,24 @@ class ImportReporter extends ContextSource {
 		$this->getOutput()->addHTML( "<ul>\n" );
 	}
 
+	/**
+	 * @param string|string[]|MessageSpecifier $msg
+	 * @phpcs:ignore Generic.Files.LineLength.TooLong
+	 * @param (MessageParam|MessageSpecifier|string|int|float|list<MessageParam|MessageSpecifier|string|int|float>)[] $params
+	 */
 	public function reportNotice( $msg, array $params ) {
 		$this->getOutput()->addHTML(
 			Html::element( 'li', [], $this->msg( $msg, $params )->text() )
 		);
 	}
 
+	/**
+	 * @param mixed ...$args
+	 */
 	public function reportLogItem( ...$args ) {
 		$this->mLogItemCount++;
 		if ( is_callable( $this->mOriginalLogCallback ) ) {
-			call_user_func_array( $this->mOriginalLogCallback, $args );
+			( $this->mOriginalLogCallback )( ...$args );
 		}
 	}
 
@@ -113,7 +105,7 @@ class ImportReporter extends ContextSource {
 	 */
 	public function reportPage( ?PageIdentity $pageIdentity, $foreignTitle, $revisionCount,
 			$successCount, $pageInfo ) {
-		call_user_func_array( $this->mOriginalPageOutCallback, func_get_args() );
+		( $this->mOriginalPageOutCallback )( $pageIdentity, $foreignTitle, $revisionCount, $successCount, $pageInfo );
 
 		if ( $pageIdentity === null ) {
 			# Invalid or non-importable title; a notice is already displayed
@@ -141,7 +133,7 @@ class ImportReporter extends ContextSource {
 				$action = 'upload';
 			} else {
 				$pageTitle = $foreignTitle->getFullText();
-				$fullInterwikiPrefix = $this->mInterwiki;
+				$fullInterwikiPrefix = (string)$this->mInterwiki;
 				$this->getHookRunner()->onImportLogInterwikiLink(
 					$fullInterwikiPrefix, $pageTitle );
 
@@ -157,32 +149,10 @@ class ImportReporter extends ContextSource {
 					. $this->reason;
 			}
 
-			$comment = CommentStoreComment::newUnsavedComment( $detail );
-			$dbw = $services->getConnectionProvider()->getPrimaryDatabase();
-			$revStore = $services->getRevisionStore();
-			$nullRevRecord = $revStore->newNullRevision(
-				$dbw,
-				$pageIdentity,
-				$comment,
-				true,
-				$this->getUser()
-			);
-
-			$nullRevId = null;
-			if ( $nullRevRecord !== null ) {
-				$inserted = $revStore->insertRevisionOn( $nullRevRecord, $dbw );
-				$nullRevId = $inserted->getId();
-				$parentRevId = $inserted->getParentId();
-				$page = $services->getWikiPageFactory()->newFromTitle( $pageIdentity );
-
-				// Update page record
-				$page->updateRevisionOn( $dbw, $inserted );
-
-				$fakeTags = [];
-				$this->getHookRunner()->onRevisionFromEditComplete(
-					$page, $inserted, $parentRevId, $this->getUser(), $fakeTags
-				);
-			}
+			$wikiPage = $services->getWikiPageFactory()->newFromTitle( $pageIdentity );
+			$dummyRevRecord = $wikiPage->newPageUpdater( $this->getUser() )
+				->setCause( PageUpdater::CAUSE_IMPORT )
+				->saveDummyRevision( $detail, EDIT_SILENT | EDIT_MINOR );
 
 			// Create the import log entry
 			$logEntry = new ManualLogEntry( 'import', $action );
@@ -190,9 +160,8 @@ class ImportReporter extends ContextSource {
 			$logEntry->setComment( $this->reason );
 			$logEntry->setPerformer( $this->getUser() );
 			$logEntry->setParameters( $logParams );
-			// Make sure the null revision will be tagged as well
-			// @phan-suppress-next-line PhanTypeMismatchArgumentNullable T303637
-			$logEntry->setAssociatedRevId( $nullRevId );
+			// Make sure the dummy revision will be tagged as well
+			$logEntry->setAssociatedRevId( $dummyRevRecord->getId() );
 			if ( count( $this->logTags ) ) {
 				$logEntry->addTags( $this->logTags );
 			}
@@ -204,11 +173,11 @@ class ImportReporter extends ContextSource {
 		}
 	}
 
-	public function close() {
+	public function close(): Status {
 		$out = $this->getOutput();
 		if ( $this->mLogItemCount > 0 ) {
 			$msg = $this->msg( 'imported-log-entries' )->numParams( $this->mLogItemCount )->parse();
-			$out->addHTML( Xml::tags( 'li', null, $msg ) );
+			$out->addHTML( Html::rawElement( 'li', [], $msg ) );
 		} elseif ( $this->mPageCount == 0 && $this->mLogItemCount == 0 ) {
 			$out->addHTML( "</ul>\n" );
 
@@ -219,3 +188,8 @@ class ImportReporter extends ContextSource {
 		return Status::newGood( $this->mPageCount );
 	}
 }
+
+// @codeCoverageIgnoreStart
+/** @deprecated class alias since 1.46 */
+class_alias( ImportReporter::class, 'ImportReporter' );
+// @codeCoverageIgnoreEnd

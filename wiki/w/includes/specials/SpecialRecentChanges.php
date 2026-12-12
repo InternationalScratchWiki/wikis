@@ -1,50 +1,35 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use ChangesList;
-use ChangesListBooleanFilter;
-use ChangesListStringOptionsFilterGroup;
-use ChangeTags;
-use HtmlArmor;
-use MediaWiki\ChangeTags\ChangeTagsStore;
-use MediaWiki\Context\IContextSource;
+use MediaWiki\ChangeTags\ChangeTagsFormatter;
 use MediaWiki\Html\FormOptions;
 use MediaWiki\Html\Html;
+use MediaWiki\Language\MessageParser;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\PageReferenceValue;
+use MediaWiki\RecentChanges\ChangesList;
+use MediaWiki\RecentChanges\ChangesListQuery\ChangesListQuery;
+use MediaWiki\RecentChanges\ChangesListQuery\ChangesListQueryFactory;
+use MediaWiki\RecentChanges\ChangesListStringOptionsFilterGroup;
+use MediaWiki\RecentChanges\RecentChange;
+use MediaWiki\RecentChanges\RecentChangeFactory;
 use MediaWiki\SpecialPage\ChangesListSpecialPage;
-use MediaWiki\Title\TitleValue;
 use MediaWiki\User\Options\UserOptionsLookup;
 use MediaWiki\User\TempUser\TempUserConfig;
 use MediaWiki\User\UserIdentityUtils;
 use MediaWiki\Utils\MWTimestamp;
 use MediaWiki\Watchlist\WatchedItemStoreInterface;
-use MessageCache;
 use OOUI\ButtonWidget;
 use OOUI\HtmlSnippet;
-use RecentChange;
-use Wikimedia\Rdbms\IReadableDatabase;
+use Wikimedia\HtmlArmor\HtmlArmor;
 use Wikimedia\Rdbms\IResultWrapper;
-use Wikimedia\Rdbms\RawSQLExpression;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * List of the last changes made to the wiki
@@ -54,143 +39,75 @@ use Wikimedia\Rdbms\RawSQLExpression;
  */
 class SpecialRecentChanges extends ChangesListSpecialPage {
 
-	/** @var array */
-	private $watchlistFilterGroupDefinition;
+	private readonly WatchedItemStoreInterface $watchedItemStore;
+	private readonly MessageParser $messageParser;
+	private readonly UserOptionsLookup $userOptionsLookup;
+	private readonly ChangeTagsFormatter $changeTagsFormatter;
 
-	private WatchedItemStoreInterface $watchedItemStore;
-	private MessageCache $messageCache;
-	private UserOptionsLookup $userOptionsLookup;
-
-	/** @var int */
-	public $denseRcSizeThreshold = 10000;
-	private ChangeTagsStore $changeTagsStore;
-
-	/**
-	 * @param WatchedItemStoreInterface|null $watchedItemStore
-	 * @param MessageCache|null $messageCache
-	 * @param UserOptionsLookup|null $userOptionsLookup
-	 * @param ChangeTagsStore|null $changeTagsStore
-	 * @param UserIdentityUtils|null $userIdentityUtils
-	 * @param TempUserConfig|null $tempUserConfig
-	 */
 	public function __construct(
 		?WatchedItemStoreInterface $watchedItemStore = null,
-		?MessageCache $messageCache = null,
+		?MessageParser $messageParser = null,
 		?UserOptionsLookup $userOptionsLookup = null,
-		?ChangeTagsStore $changeTagsStore = null,
 		?UserIdentityUtils $userIdentityUtils = null,
-		?TempUserConfig $tempUserConfig = null
+		?TempUserConfig $tempUserConfig = null,
+		?RecentChangeFactory $recentChangeFactory = null,
+		?ChangesListQueryFactory $changesListQueryFactory = null,
+		?ChangeTagsFormatter $changeTagsFormatter = null,
 	) {
 		// This class is extended and therefor fallback to global state - T265310
 		$services = MediaWikiServices::getInstance();
 
 		parent::__construct(
 			'Recentchanges',
-			'',
 			$userIdentityUtils ?? $services->getUserIdentityUtils(),
-			$tempUserConfig ?? $services->getTempUserConfig()
+			$tempUserConfig ?? $services->getTempUserConfig(),
+			$recentChangeFactory ?? $services->getRecentChangeFactory(),
+			$changesListQueryFactory ?? $services->getChangesListQueryFactory(),
 		);
 		$this->watchedItemStore = $watchedItemStore ?? $services->getWatchedItemStore();
-		$this->messageCache = $messageCache ?? $services->getMessageCache();
+		$this->messageParser = $messageParser ?? $services->getMessageParser();
 		$this->userOptionsLookup = $userOptionsLookup ?? $services->getUserOptionsLookup();
-		$this->changeTagsStore = $changeTagsStore ?? $services->getChangeTagsStore();
+		$this->changeTagsFormatter = $changeTagsFormatter ?? $services->getChangeTagsFormatter();
+	}
 
-		$this->watchlistFilterGroupDefinition = [
-			'name' => 'watchlist',
-			'title' => 'rcfilters-filtergroup-watchlist',
-			'class' => ChangesListStringOptionsFilterGroup::class,
-			'priority' => -9,
-			'isFullCoverage' => true,
-			'filters' => [
-				[
-					'name' => 'watched',
-					'label' => 'rcfilters-filter-watchlist-watched-label',
-					'description' => 'rcfilters-filter-watchlist-watched-description',
-					'cssClassSuffix' => 'watched',
-					'isRowApplicableCallable' => static function ( IContextSource $ctx, RecentChange $rc ) {
-						return $rc->getAttribute( 'wl_user' );
-					}
+	protected function getExtraFilterGroupDefinitions(): array {
+		return [
+			[
+				'name' => 'watchlist',
+				'title' => 'rcfilters-filtergroup-watchlist',
+				'class' => ChangesListStringOptionsFilterGroup::class,
+				'priority' => -9,
+				'isFullCoverage' => true,
+				'requireConfig' => [ 'needsWatchlistFeatures' => true ],
+				'filters' => [
+					[
+						'name' => 'watched',
+						'label' => 'rcfilters-filter-watchlist-watched-label',
+						'description' => 'rcfilters-filter-watchlist-watched-description',
+						'cssClassSuffix' => 'watched',
+						'action' => [
+							[ 'require', 'watched', 'watchedold' ],
+							[ 'require', 'watched', 'watchednew' ],
+						],
+						'subsets' => [ 'watchednew' ],
+					],
+					[
+						'name' => 'watchednew',
+						'label' => 'rcfilters-filter-watchlist-watchednew-label',
+						'description' => 'rcfilters-filter-watchlist-watchednew-description',
+						'cssClassSuffix' => 'watchednew',
+						'action' => [ 'require', 'watched', 'watchednew' ],
+					],
+					[
+						'name' => 'notwatched',
+						'label' => 'rcfilters-filter-watchlist-notwatched-label',
+						'description' => 'rcfilters-filter-watchlist-notwatched-description',
+						'cssClassSuffix' => 'notwatched',
+						'action' => [ 'require', 'watched', 'notwatched' ],
+					]
 				],
-				[
-					'name' => 'watchednew',
-					'label' => 'rcfilters-filter-watchlist-watchednew-label',
-					'description' => 'rcfilters-filter-watchlist-watchednew-description',
-					'cssClassSuffix' => 'watchednew',
-					'isRowApplicableCallable' => static function ( IContextSource $ctx, RecentChange $rc ) {
-						return $rc->getAttribute( 'wl_user' ) &&
-							$rc->getAttribute( 'rc_timestamp' ) &&
-							$rc->getAttribute( 'wl_notificationtimestamp' ) &&
-							$rc->getAttribute( 'rc_timestamp' ) >= $rc->getAttribute( 'wl_notificationtimestamp' );
-					},
-				],
-				[
-					'name' => 'notwatched',
-					'label' => 'rcfilters-filter-watchlist-notwatched-label',
-					'description' => 'rcfilters-filter-watchlist-notwatched-description',
-					'cssClassSuffix' => 'notwatched',
-					'isRowApplicableCallable' => static function ( IContextSource $ctx, RecentChange $rc ) {
-						return $rc->getAttribute( 'wl_user' ) === null;
-					},
-				]
+				'default' => ChangesListStringOptionsFilterGroup::NONE,
 			],
-			'default' => ChangesListStringOptionsFilterGroup::NONE,
-			'queryCallable' => function ( string $specialClassName, IContextSource $ctx,
-				IReadableDatabase $dbr, &$tables, &$fields, &$conds, &$query_options, &$join_conds, $selectedValues
-			) {
-				sort( $selectedValues );
-				$notwatchedCond = $dbr->expr( 'wl_user', '=', null );
-				$watchedCond = $dbr->expr( 'wl_user', '!=', null );
-				if ( $this->getConfig()->get( MainConfigNames::WatchlistExpiry ) ) {
-					// Expired watchlist items stay in the DB after their expiry time until they're purged,
-					// so it's not enough to only check for wl_user.
-					$dbNow = $dbr->timestamp();
-					$notwatchedCond = $notwatchedCond
-						->orExpr( $dbr->expr( 'we_expiry', '!=', null )->and( 'we_expiry', '<', $dbNow ) );
-					$watchedCond = $watchedCond
-						->andExpr( $dbr->expr( 'we_expiry', '=', null )->or( 'we_expiry', '>=', $dbNow ) );
-				}
-				$newCond = new RawSQLExpression( 'rc_timestamp >= wl_notificationtimestamp' );
-
-				if ( $selectedValues === [ 'notwatched' ] ) {
-					$conds[] = $notwatchedCond;
-					return;
-				}
-
-				if ( $selectedValues === [ 'watched' ] ) {
-					$conds[] = $watchedCond;
-					return;
-				}
-
-				if ( $selectedValues === [ 'watchednew' ] ) {
-					$conds[] = $watchedCond
-						->andExpr( $newCond );
-					return;
-				}
-
-				if ( $selectedValues === [ 'notwatched', 'watched' ] ) {
-					// no filters
-					return;
-				}
-
-				if ( $selectedValues === [ 'notwatched', 'watchednew' ] ) {
-					$conds[] = $notwatchedCond
-						->orExpr(
-							$watchedCond
-								->andExpr( $newCond )
-						);
-					return;
-				}
-
-				if ( $selectedValues === [ 'watched', 'watchednew' ] ) {
-					$conds[] = $watchedCond;
-					return;
-				}
-
-				if ( $selectedValues === [ 'notwatched', 'watched', 'watchednew' ] ) {
-					// no filters
-					return;
-				}
-			}
 		];
 	}
 
@@ -224,22 +141,16 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 		parent::execute( $subpage );
 	}
 
-	/**
-	 * @inheritDoc
-	 */
-	protected function transformFilterDefinition( array $filterDefinition ) {
-		if ( isset( $filterDefinition['showHideSuffix'] ) ) {
-			$filterDefinition['showHide'] = 'rc' . $filterDefinition['showHideSuffix'];
-		}
-
-		return $filterDefinition;
+	protected function getExtraFilterFactoryConfig(): array {
+		return [
+			'showHidePrefix' => 'rc',
+			'needsWatchlistFeatures' => $this->needsWatchlistFeatures(),
+		];
 	}
 
 	/**
 	 * Whether or not the current query needs to use watchlist data: check that the current user can
 	 * use their watchlist and that this special page isn't being transcluded.
-	 *
-	 * @return bool
 	 */
 	private function needsWatchlistFeatures(): bool {
 		return !$this->including()
@@ -247,61 +158,44 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 			&& $this->getAuthority()->isAllowed( 'viewmywatchlist' );
 	}
 
-	/**
-	 * @inheritDoc
-	 */
-	protected function registerFilters() {
-		parent::registerFilters();
-
-		if ( $this->needsWatchlistFeatures() ) {
-			$this->registerFiltersFromDefinitions( [ $this->watchlistFilterGroupDefinition ] );
-			$watchlistGroup = $this->getFilterGroup( 'watchlist' );
-			$watchlistGroup->getFilter( 'watched' )->setAsSupersetOf(
-				$watchlistGroup->getFilter( 'watchednew' )
-			);
+	protected function getFilterDefaultOverrides(): array {
+		$opt = fn ( $optName ) =>
+			$this->userOptionsLookup->getBoolOption( $this->getUser(), $optName );
+		$defaults = [
+			'significance' => [
+				'hideminor' => $opt( 'hideminor' ),
+			],
+			'automated' => [
+				'hidebots' => true,
+			],
+			'changeType' => [
+				'hidecategorization' => $opt( 'hidecategorization' )
+			]
+		];
+		if ( $opt( 'hidepatrolled' ) ) {
+			$defaults['reviewStatus'] = 'unpatrolled';
+			$defaults['legacyReviewStatus']['hidepatrolled'] = true;
 		}
-
-		$user = $this->getUser();
-
-		$significance = $this->getFilterGroup( 'significance' );
-		/** @var ChangesListBooleanFilter $hideMinor */
-		$hideMinor = $significance->getFilter( 'hideminor' );
-		'@phan-var ChangesListBooleanFilter $hideMinor';
-		$hideMinor->setDefault( $this->userOptionsLookup->getBoolOption( $user, 'hideminor' ) );
-
-		$automated = $this->getFilterGroup( 'automated' );
-		/** @var ChangesListBooleanFilter $hideBots */
-		$hideBots = $automated->getFilter( 'hidebots' );
-		'@phan-var ChangesListBooleanFilter $hideBots';
-		$hideBots->setDefault( true );
-
-		/** @var ChangesListStringOptionsFilterGroup|null $reviewStatus */
-		$reviewStatus = $this->getFilterGroup( 'reviewStatus' );
-		'@phan-var ChangesListStringOptionsFilterGroup|null $reviewStatus';
-		if ( $reviewStatus !== null ) {
-			// Conditional on feature being available and rights
-			if ( $this->userOptionsLookup->getBoolOption( $user, 'hidepatrolled' ) ) {
-				$reviewStatus->setDefault( 'unpatrolled' );
-				$legacyReviewStatus = $this->getFilterGroup( 'legacyReviewStatus' );
-				/** @var ChangesListBooleanFilter $legacyHidePatrolled */
-				$legacyHidePatrolled = $legacyReviewStatus->getFilter( 'hidepatrolled' );
-				'@phan-var ChangesListBooleanFilter $legacyHidePatrolled';
-				$legacyHidePatrolled->setDefault( true );
-			}
-		}
-
-		$changeType = $this->getFilterGroup( 'changeType' );
-		/** @var ChangesListBooleanFilter $hideCategorization */
-		$hideCategorization = $changeType->getFilter( 'hidecategorization' );
-		'@phan-var ChangesListBooleanFilter $hideCategorization';
-		if ( $hideCategorization !== null ) {
-			// Conditional on feature being available
-			$hideCategorization->setDefault( $this->userOptionsLookup->getBoolOption( $user, 'hidecategorization' ) );
-		}
+		$defaults['changeType']['hidecategorization'] = $opt( 'hidecategorization' );
+		return $defaults;
 	}
 
 	/**
-	 * Process $par and put options found in $opts. Used when including the page.
+	 * Process the subpage $par and put options found in $opts.
+	 *
+	 * This is a legacy feature predating query parameter emulation in the
+	 * Parser which was introduced in MW 1.19. Before that time, it was
+	 * necessary to do something like
+	 *
+	 *   {{Special:RecentChanges/days=3}}
+	 *
+	 * In MediaWiki 1.19+ you can do:
+	 *
+	 *   {{Special:RecentChanges | days=3}}
+	 *
+	 * The latter syntax allows the injection of any query parameter. So it is
+	 * not necessary  to add new options here, users should be encouraged to
+	 * use the latter syntax instead.
 	 *
 	 * @param string $par
 	 * @param FormOptions $opts
@@ -332,183 +226,12 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 	}
 
 	/**
-	 * Add required values to a query's $tables, $fields, $joinConds, and $conds arrays to join to
-	 * the watchlist and watchlist_expiry tables where appropriate.
-	 *
-	 * SpecialRecentChangesLinked should also be updated accordingly when something changed here.
-	 *
-	 * @param IReadableDatabase $dbr
-	 * @param string[] &$tables
-	 * @param string[] &$fields
-	 * @param mixed[] &$joinConds
-	 * @param mixed[] &$conds
-	 */
-	protected function addWatchlistJoins( IReadableDatabase $dbr, &$tables, &$fields, &$joinConds, &$conds ) {
-		if ( !$this->needsWatchlistFeatures() ) {
-			return;
-		}
-
-		// Join on watchlist table.
-		$tables[] = 'watchlist';
-		$fields[] = 'wl_user';
-		$fields[] = 'wl_notificationtimestamp';
-		$joinConds['watchlist'] = [ 'LEFT JOIN', [
-			'wl_user' => $this->getUser()->getId(),
-			'wl_title=rc_title',
-			'wl_namespace=rc_namespace'
-		] ];
-
-		// Exclude expired watchlist items.
-		if ( $this->getConfig()->get( MainConfigNames::WatchlistExpiry ) ) {
-			$tables[] = 'watchlist_expiry';
-			$fields[] = 'we_expiry';
-			$joinConds['watchlist_expiry'] = [ 'LEFT JOIN', 'wl_id = we_item' ];
-		}
-	}
-
-	/**
 	 * @inheritDoc
 	 */
-	protected function doMainQuery( $tables, $fields, $conds, $query_options,
-		$join_conds, FormOptions $opts
-	) {
-		$dbr = $this->getDB();
-
-		$rcQuery = RecentChange::getQueryInfo();
-		$tables = array_merge( $rcQuery['tables'], $tables );
-		$fields = array_merge( $rcQuery['fields'], $fields );
-		$join_conds = array_merge( $rcQuery['joins'], $join_conds );
-
-		// Join with watchlist and watchlist_expiry tables to highlight watched rows.
-		$this->addWatchlistJoins( $dbr, $tables, $fields, $join_conds, $conds );
-
-		// JOIN on page, used for 'last revision' filter highlight
-		$tables[] = 'page';
-		$fields[] = 'page_latest';
-		$join_conds['page'] = [ 'LEFT JOIN', 'rc_cur_id=page_id' ];
-
-		$tagFilter = $opts['tagfilter'] !== '' ? explode( '|', $opts['tagfilter'] ) : [];
-		$this->changeTagsStore->modifyDisplayQuery(
-			$tables,
-			$fields,
-			$conds,
-			$join_conds,
-			$query_options,
-			$tagFilter,
-			$opts['inverttags']
-		);
-
-		if ( !$this->runMainQueryHook( $tables, $fields, $conds, $query_options, $join_conds,
-			$opts )
-		) {
-			return false;
+	protected function modifyQuery( ChangesListQuery $query, FormOptions $opts ) {
+		if ( $this->needsWatchlistFeatures() ) {
+			$query->watchlistFields( [ 'wl_user', 'wl_notificationtimestamp', 'we_expiry' ] );
 		}
-
-		if ( $this->areFiltersInConflict() ) {
-			return false;
-		}
-
-		$orderByAndLimit = [
-			'ORDER BY' => 'rc_timestamp DESC',
-			'LIMIT' => $opts['limit']
-		];
-
-		// Workaround for T298225: MySQL's lack of awareness of LIMIT when
-		// choosing the join order.
-		$ctTableName = ChangeTags::DISPLAY_TABLE_ALIAS;
-		if ( isset( $join_conds[$ctTableName] )
-			&& $this->isDenseTagFilter( $conds["$ctTableName.ct_tag_id"] ?? [], $opts['limit'] )
-		) {
-			$join_conds[$ctTableName][0] = 'STRAIGHT_JOIN';
-		}
-
-		if ( in_array( 'DISTINCT', $query_options ) ) {
-			// ChangeTagsStore::modifyDisplayQuery() adds DISTINCT when filtering on multiple tags.
-			// In order to prevent DISTINCT from causing query performance problems,
-			// we have to GROUP BY the primary key. This in turn requires us to add
-			// the primary key to the end of the ORDER BY, and the old ORDER BY to the
-			// start of the GROUP BY
-			$orderByAndLimit['ORDER BY'] = 'rc_timestamp DESC, rc_id DESC';
-			$orderByAndLimit['GROUP BY'] = 'rc_timestamp, rc_id';
-		}
-
-		// rc_new is not an ENUM, but adding a redundant rc_new IN (0,1) gives mysql enough
-		// knowledge to use an index merge if it wants (it may use some other index though).
-		$conds += [ 'rc_new' => [ 0, 1 ] ];
-
-		// array_merge() is used intentionally here so that hooks can, should
-		// they so desire, override the ORDER BY / LIMIT condition(s); prior to
-		// MediaWiki 1.26 this used to use the plus operator instead, which meant
-		// that extensions weren't able to change these conditions
-		$query_options = array_merge( $orderByAndLimit, $query_options );
-		return $dbr->newSelectQueryBuilder()
-			->tables( $tables )
-			->fields( $fields )
-			->conds( $conds )
-			->caller( __METHOD__ )
-			->options( $query_options )
-			->joinConds( $join_conds )
-			->setMaxExecutionTime( $this->getConfig()->get( MainConfigNames::MaxExecutionTimeForExpensiveQueries ) )
-			->fetchResultSet();
-	}
-
-	/**
-	 * Determine whether a tag filter matches a high proportion of the rows in
-	 * recentchanges. If so, it is more efficient to scan recentchanges,
-	 * filtering out non-matching rows, rather than scanning change_tag and
-	 * then filesorting on rc_timestamp. MySQL is especially bad at making this
-	 * judgement (T298225).
-	 *
-	 * @param int[] $tagIds
-	 * @param int $limit
-	 * @return bool
-	 */
-	protected function isDenseTagFilter( $tagIds, $limit ) {
-		$dbr = $this->getDB();
-		if ( !$tagIds
-			// This is a MySQL-specific hack
-			|| $dbr->getType() !== 'mysql'
-			// Unnecessary for small wikis
-			|| !$this->getConfig()->get( MainConfigNames::MiserMode )
-		) {
-			return false;
-		}
-
-		$rcInfo = $dbr->newSelectQueryBuilder()
-			->select( [
-				'min_id' => 'MIN(rc_id)',
-				'max_id' => 'MAX(rc_id)',
-			] )
-			->from( 'recentchanges' )
-			->caller( __METHOD__ )
-			->fetchRow();
-		if ( !$rcInfo || $rcInfo->min_id === null ) {
-			return false;
-		}
-		$rcSize = $rcInfo->max_id - $rcInfo->min_id;
-		if ( $rcSize < $this->denseRcSizeThreshold ) {
-			// RC is too small to worry about
-			return false;
-		}
-		$tagCount = $dbr->newSelectQueryBuilder()
-			->table( 'change_tag' )
-			->where( [
-				$dbr->expr( 'ct_rc_id', '>=', $rcInfo->min_id ),
-				'ct_tag_id' => $tagIds
-			] )
-			->caller( __METHOD__ )
-			->estimateRowCount();
-
-		// If we scan recentchanges first, the number of rows examined will be
-		// approximately the limit divided by the proportion of tagged rows,
-		// i.e. $limit / ( $tagCount / $rcSize ). If that's less than $tagCount,
-		// use a straight join. The inequality below is rearranged for
-		// simplicity and to avoid division by zero.
-		$isDense = $limit * $rcSize < $tagCount * $tagCount;
-
-		wfDebug( __METHOD__ . ": rcSize = $rcSize, tagCount = $tagCount, limit = $limit => " .
-			( $isDense ? 'dense' : 'sparse' ) );
-		return $isDense;
 	}
 
 	public function outputFeedLinks() {
@@ -541,6 +264,12 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 	 * @param FormOptions $opts
 	 */
 	public function outputChangesList( $rows, $opts ) {
+		$dbr = $this->getDB();
+		$lag = $dbr->getSessionLagStatus()['lag'];
+		if ( $lag > 0 ) {
+			$this->getOutput()->showLagWarning( $lag );
+		}
+
 		$limit = $opts['limit'];
 
 		$showWatcherCount = $this->getConfig()->get( MainConfigNames::RCShowWatchingUsers )
@@ -561,11 +290,11 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 			if ( $limit == 0 ) {
 				break;
 			}
-			$rc = RecentChange::newFromRow( $obj );
+			$rc = $this->newRecentChangeFromRow( $obj );
 
 			# Skip CatWatch entries for hidden cats based on user preference
 			if (
-				$rc->getAttribute( 'rc_type' ) == RC_CATEGORIZE &&
+				$rc->getAttribute( 'rc_source' ) == RecentChange::SRC_CATEGORIZE &&
 				!$userShowHiddenCats &&
 				$rc->getParam( 'hidden-cat' )
 			) {
@@ -586,9 +315,8 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 			if ( $showWatcherCount && $obj->rc_namespace >= 0 ) {
 				if ( !isset( $watcherCache[$obj->rc_namespace][$obj->rc_title] ) ) {
 					$watcherCache[$obj->rc_namespace][$obj->rc_title] =
-						$this->watchedItemStore->countWatchers(
-							new TitleValue( (int)$obj->rc_namespace, $obj->rc_title )
-						);
+						$this->watchedItemStore->countWatchers( PageReferenceValue::localReference(
+							(int)$obj->rc_namespace, $obj->rc_title ) );
 				}
 				$rc->numberofWatchingusers = $watcherCache[$obj->rc_namespace][$obj->rc_title];
 			}
@@ -596,7 +324,7 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 			$watched = !empty( $obj->wl_user );
 			if ( $watched && $this->getConfig()->get( MainConfigNames::WatchlistExpiry ) ) {
 				$notExpired = $obj->we_expiry === null
-					|| MWTimestamp::convert( TS_UNIX, $obj->we_expiry ) > wfTimestamp();
+					|| MWTimestamp::convert( TS::UNIX, $obj->we_expiry ) > wfTimestamp();
 				$watched = $watched && $notExpired;
 			}
 			$changeLine = $list->recentChangesLine( $rc, $watched, $counter );
@@ -651,7 +379,7 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 			if ( is_array( $optionRow ) ) {
 				$out .= Html::rawElement(
 					'td',
-					[ 'class' => 'mw-label mw-' . $name . '-label' ],
+					[ 'class' => [ 'mw-label', 'mw-' . $name . '-label' ] ],
 					$optionRow[0]
 				);
 				$out .= Html::rawElement(
@@ -736,18 +464,16 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 			// Parse the message in this weird ugly way to preserve the ability to include interlanguage
 			// links in it (T172461). In the future when T66969 is resolved, perhaps we can just use
 			// $message->parse() instead. This code is copied from Message::parseText().
-			$parserOutput = $this->messageCache->parse(
+			$parserOutput = $this->messageParser->parse(
 				$message->plain(),
 				$this->getPageTitle(),
-				/*linestart*/true,
+				/*linestart*/ true,
 				// Message class sets the interface flag to false when parsing in a language different than
 				// user language, and this is wiki content language
-				/*interface*/false,
+				/*interface*/ false,
 				$contLang
 			);
-			$content = $parserOutput->getText( [
-				'enableSectionEditLinks' => false,
-			] );
+			$content = $parserOutput->getContentHolderText();
 			// Add only metadata here (including the language links), text is added below
 			$this->getOutput()->addParserOutputMetadata( $parserOutput );
 
@@ -776,7 +502,7 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 
 				$contentWrapper = Html::rawElement( 'div',
 					array_merge(
-						[ 'class' => 'mw-recentchanges-toplinks-content mw-collapsible-content' ],
+						[ 'class' => [ 'mw-recentchanges-toplinks-content', 'mw-collapsible-content' ] ],
 						$langAttributes
 					),
 					$content
@@ -810,8 +536,8 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 		$extraOpts = [];
 		$extraOpts['namespace'] = $this->namespaceFilterForm( $opts );
 
-		$tagFilter = ChangeTags::buildTagFilterSelector(
-			$opts['tagfilter'], false, $this->getContext()
+		$tagFilter = $this->changeTagsFormatter->buildTagFilter(
+			$opts['tagfilter'], 'other', $this->getContext()
 		);
 		if ( $tagFilter ) {
 			$tagFilter[1] .= ' ' . Html::rawElement( 'span', [ 'class' => [ 'mw-input-with-label' ] ],
@@ -895,6 +621,7 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 		return $this->getLinkRenderer()->makeKnownLink( $this->getPageTitle(), $title, [
 			'data-params' => json_encode( $override ),
 			'data-keys' => implode( ',', array_keys( $override ) ),
+			'title' => false
 		], $params );
 	}
 
@@ -979,7 +706,13 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 
 		$links = [];
 
-		foreach ( $this->getLegacyShowHideFilters() as $key => $filter ) {
+		foreach ( $this->filterGroups->getLegacyShowHideFilters() as $key => $filter ) {
+			if ( !MediaWikiServices::getInstance()
+				->getPermissionManager()
+				->isEveryoneAllowed( "edit" ) &&
+				( $filter->getName() == "hideliu" || $filter->getName() == "hideanons" ) ) {
+				continue;
+			}
 			$msg = $filter->getShowHide();
 			$linkMessage = $this->msg( $msg . '-' . $showhide[1 - $options[$key]] );
 			// Extensions can define additional filters, but don't need to define the corresponding
@@ -1033,15 +766,17 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 		return "{$note}$rclinks<br />$pipedLinks<br />$rclistfrom";
 	}
 
+	/** @inheritDoc */
 	public function isIncludable() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	protected function getCacheTTL() {
 		return 60 * 5;
 	}
 
-	public function getDefaultLimit() {
+	public function getDefaultLimit(): int {
 		$systemPrefValue = $this->userOptionsLookup->getIntOption( $this->getUser(), 'rclimit' );
 		// Prefer the RCFilters-specific preference if RCFilters is enabled
 		if ( $this->isStructuredFilterUiEnabled() ) {
@@ -1054,38 +789,28 @@ class SpecialRecentChanges extends ChangesListSpecialPage {
 		return $systemPrefValue;
 	}
 
-	/**
-	 * @return string
-	 */
 	protected function getLimitPreferenceName(): string {
 		return 'rcfilters-limit'; // Use RCFilters-specific preference
 	}
 
-	/**
-	 * @return string
-	 */
 	protected function getSavedQueriesPreferenceName(): string {
 		return 'rcfilters-saved-queries';
 	}
 
-	/**
-	 * @return string
-	 */
 	protected function getDefaultDaysPreferenceName(): string {
 		return 'rcdays'; // Use general RecentChanges preference
 	}
 
-	/**
-	 * @return string
-	 */
 	protected function getCollapsedPreferenceName(): string {
 		return 'rcfilters-rc-collapsed';
 	}
 
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialRecentChanges::class, 'SpecialRecentChanges' );
+// @codeCoverageIgnoreEnd

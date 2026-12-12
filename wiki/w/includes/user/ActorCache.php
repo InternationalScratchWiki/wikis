@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -30,8 +16,8 @@ namespace MediaWiki\User;
  * in the cache, not keys, and evict them alongside with all their indexes.
  *
  * @since 1.37
- * @internal for use by ActorStore
- * @package MediaWiki\User
+ * @internal For use by ActorStore
+ * @ingroup User
  */
 class ActorCache {
 
@@ -44,8 +30,6 @@ class ActorCache {
 	/** @var string Key by user name */
 	public const KEY_USER_NAME = 'name';
 
-	private int $maxSize;
-
 	/**
 	 * @var array[][] Contains 3 keys, KEY_ACTOR_ID, KEY_USER_ID, and KEY_USER_NAME,
 	 * each of which has a value of an array of arrays with actor ids and UserIdentity objects,
@@ -56,8 +40,9 @@ class ActorCache {
 	/**
 	 * @param int $maxSize hold up to this many UserIdentity values
 	 */
-	public function __construct( int $maxSize ) {
-		$this->maxSize = $maxSize;
+	public function __construct(
+		private readonly int $maxSize,
+	) {
 	}
 
 	/**
@@ -99,10 +84,6 @@ class ActorCache {
 		$this->cache[self::KEY_USER_NAME][$actor->getName()] = $value;
 	}
 
-	/**
-	 * Remove $actor from cache.
-	 * @param UserIdentity $actor
-	 */
 	public function remove( UserIdentity $actor ) {
 		$oldByName = $this->cache[self::KEY_USER_NAME][$actor->getName()] ?? null;
 		$oldByUserId = $this->cache[self::KEY_USER_ID][$actor->getId( $actor->getWikiId() )] ?? null;

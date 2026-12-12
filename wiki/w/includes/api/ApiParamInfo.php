@@ -2,21 +2,7 @@
 /**
  * Copyright © 2008 Roan Kattouw <roan.kattouw@gmail.com>
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -41,16 +27,12 @@ class ApiParamInfo extends ApiBase {
 	/** @var RequestContext */
 	private $context;
 
-	/** @var UserFactory */
-	private $userFactory;
-
 	public function __construct(
 		ApiMain $main,
 		string $action,
-		UserFactory $userFactory
+		private readonly UserFactory $userFactory,
 	) {
 		parent::__construct( $main, $action );
-		$this->userFactory = $userFactory;
 	}
 
 	public function execute() {
@@ -89,7 +71,7 @@ class ApiParamInfo extends ApiBase {
 						}
 						continue;
 					}
-					// @phan-suppress-next-next-line PhanTypeMismatchArgumentNullable,PhanPossiblyUndeclaredVariable
+					// @phan-suppress-next-next-line PhanPossiblyUndeclaredVariable
 					// recursive is set when used
 					$submodules = $this->listAllSubmodules( $module, $recursive );
 					if ( $submodules ) {
@@ -293,6 +275,13 @@ class ApiParamInfo extends ApiBase {
 
 		$this->formatHelpMessages( $ret, 'description', $module->getFinalDescription() );
 
+		$deprecationMsg = $module->deprecationMsg();
+		if ( $deprecationMsg !== null ) {
+			$this->formatHelpMessages( $ret, 'deprecationhelp', [
+				Message::newFromSpecifier( $deprecationMsg )
+			], true );
+		}
+
 		foreach ( $module->getHelpFlags() as $flag ) {
 			$ret[$flag] = true;
 		}
@@ -301,7 +290,6 @@ class ApiParamInfo extends ApiBase {
 		if ( isset( $ret['helpurls'][0] ) && $ret['helpurls'][0] === false ) {
 			$ret['helpurls'] = [];
 		}
-		// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset False positive
 		ApiResult::setIndexedTagName( $ret['helpurls'], 'helpurl' );
 
 		if ( $this->helpFormat !== 'none' ) {
@@ -415,10 +403,12 @@ class ApiParamInfo extends ApiBase {
 		return $ret;
 	}
 
+	/** @inheritDoc */
 	public function isReadMode() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		// back compat
 		$querymodules = $this->getMain()->getModuleManager()
@@ -455,6 +445,7 @@ class ApiParamInfo extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=paraminfo&modules=parse|phpfm|query%2Ballpages|query%2Bsiteinfo'
@@ -464,6 +455,7 @@ class ApiParamInfo extends ApiBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Parameter_information';
 	}

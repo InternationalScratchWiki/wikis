@@ -1,29 +1,18 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-use MediaWiki\Cache\LinkBatchFactory;
+namespace MediaWiki\Page;
+
+use MediaWiki\FileRepo\File\File;
 use MediaWiki\Html\Html;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Pager\ReverseChronologicalPager;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
+use stdClass;
 use Wikimedia\Timestamp\TimestampException;
 
 class ImageHistoryPseudoPager extends ReverseChronologicalPager {
@@ -74,7 +63,7 @@ class ImageHistoryPseudoPager extends ReverseChronologicalPager {
 		$this->mRange = [ 0, 0 ]; // display range
 
 		// Only display 10 revisions at once by default, otherwise the list is overwhelming
-		$this->mLimitsShown = array_merge( [ 10 ], $this->mLimitsShown );
+		array_unshift( $this->mLimitsShown, 10 );
 		$this->mDefaultLimit = 10;
 		[ $this->mLimit, /* $offset */ ] =
 			$this->mRequest->getLimitOffsetForUser(
@@ -92,6 +81,7 @@ class ImageHistoryPseudoPager extends ReverseChronologicalPager {
 		return $this->mTitle;
 	}
 
+	/** @inheritDoc */
 	public function getQueryInfo() {
 		return [];
 	}
@@ -120,7 +110,7 @@ class ImageHistoryPseudoPager extends ReverseChronologicalPager {
 		if ( count( $this->mHist ) ) {
 			if ( $this->mImg->isLocal() ) {
 				// Do a batch existence check for user pages and talkpages.
-				$linkBatch = $this->linkBatchFactory->newLinkBatch();
+				$linkBatch = $this->linkBatchFactory->newLinkBatch()->setCaller( __METHOD__ );
 				for ( $i = $this->mRange[0]; $i <= $this->mRange[1]; $i++ ) {
 					$file = $this->mHist[$i];
 					$uploader = $file->getUploader( File::FOR_THIS_USER, $this->getAuthority() );
@@ -191,7 +181,7 @@ class ImageHistoryPseudoPager extends ReverseChronologicalPager {
 		if ( $this->mOffset !== null ) {
 			try {
 				$this->mDb->timestamp( $this->mOffset );
-			} catch ( TimestampException $e ) {
+			} catch ( TimestampException ) {
 				$this->mOffset = null;
 			}
 		}
@@ -199,13 +189,13 @@ class ImageHistoryPseudoPager extends ReverseChronologicalPager {
 		if ( $this->mIsBackwards ) {
 			// Fetch the file history
 			$this->mHist = $this->mImg->getHistory( $queryLimit, null, $this->mOffset, false );
-			// The current rev may not meet the offset/limit
+			// The latest revision may not meet the offset/limit
 			$numRows = count( $this->mHist );
 			if ( $numRows <= $this->mLimit && $this->mImg->getTimestamp() > $this->mOffset ) {
-				$this->mHist = array_merge( [ $this->mImg ], $this->mHist );
+				array_unshift( $this->mHist, $this->mImg );
 			}
 		} else {
-			// The current rev may not meet the offset
+			// The latest revision may not meet the offset
 			if ( !$this->mOffset || $this->mImg->getTimestamp() < $this->mOffset ) {
 				$this->mHist[] = $this->mImg;
 			}
@@ -329,3 +319,6 @@ class ImageHistoryPseudoPager extends ReverseChronologicalPager {
 	}
 
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ImageHistoryPseudoPager::class, 'ImageHistoryPseudoPager' );

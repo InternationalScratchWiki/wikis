@@ -1,26 +1,12 @@
 <?php
 /*
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use ErrorPageError;
+use MediaWiki\Exception\ErrorPageError;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Preferences\MultiUsernameFilter;
@@ -47,28 +33,18 @@ class SpecialMute extends FormSpecialPage {
 	/** @var int */
 	private $targetCentralId;
 
-	private CentralIdLookup $centralIdLookup;
-	private UserOptionsManager $userOptionsManager;
-	private UserIdentityLookup $userIdentityLookup;
-	private UserIdentityUtils $userIdentityUtils;
-
-	/**
-	 * @param CentralIdLookup $centralIdLookup
-	 * @param UserOptionsManager $userOptionsManager
-	 * @param UserIdentityLookup $userIdentityLookup
-	 * @param UserIdentityUtils $userIdentityUtils
-	 */
 	public function __construct(
-		CentralIdLookup $centralIdLookup,
-		UserOptionsManager $userOptionsManager,
-		UserIdentityLookup $userIdentityLookup,
-		UserIdentityUtils $userIdentityUtils
+		private readonly CentralIdLookup $centralIdLookup,
+		private readonly UserOptionsManager $userOptionsManager,
+		private readonly UserIdentityLookup $userIdentityLookup,
+		private readonly UserIdentityUtils $userIdentityUtils,
 	) {
-		parent::__construct( self::PAGE_NAME, '', false );
-		$this->centralIdLookup = $centralIdLookup;
-		$this->userOptionsManager = $userOptionsManager;
-		$this->userIdentityLookup = $userIdentityLookup;
-		$this->userIdentityUtils = $userIdentityUtils;
+		parent::__construct( self::PAGE_NAME );
+	}
+
+	/** @inheritDoc */
+	public function isListed() {
+		return false;
 	}
 
 	/**
@@ -78,7 +54,7 @@ class SpecialMute extends FormSpecialPage {
 	 */
 	public function execute( $par ) {
 		$this->addHelpLink(
-			'https://meta.wikimedia.org/wiki/Community_health_initiative/User_Mute_features',
+			'https://www.mediawiki.org/wiki/Help:Preferences#Muting_users',
 			true
 		);
 		$this->requireNamedUser( 'specialmute-login-required' );
@@ -95,6 +71,11 @@ class SpecialMute extends FormSpecialPage {
 	 */
 	public function requiresUnblock() {
 		return false;
+	}
+
+	/** @inheritDoc */
+	public function doesWrites() {
+		return true;
 	}
 
 	/**
@@ -136,9 +117,6 @@ class SpecialMute extends FormSpecialPage {
 		return $this->msg( 'specialmute' );
 	}
 
-	/**
-	 * @return UserIdentity|null
-	 */
 	private function getTarget(): ?UserIdentity {
 		return $this->target;
 	}
@@ -203,10 +181,6 @@ class SpecialMute extends FormSpecialPage {
 
 		if ( !$config->get( MainConfigNames::EnableUserEmail ) ) {
 			throw new ErrorPageError( 'specialmute', 'specialmute-error-email-disabled' );
-		}
-
-		if ( !$config->get( MainConfigNames::EnableUserEmailMuteList ) ) {
-			throw new ErrorPageError( 'specialmute', 'specialmute-error-mutelist-disabled' );
 		}
 
 		if ( !$this->getUser()->isEmailConfirmed() ) {
@@ -275,8 +249,10 @@ class SpecialMute extends FormSpecialPage {
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialMute::class, 'SpecialMute' );
+// @codeCoverageIgnoreEnd

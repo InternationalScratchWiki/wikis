@@ -1,32 +1,14 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Pager
  */
 
 namespace MediaWiki\Pager;
 
-use ChangesList;
-use ChangeTags;
-use HtmlArmor;
 use InvalidArgumentException;
-use MapCacheLRU;
-use MediaWiki\Cache\LinkBatchFactory;
+use MediaWiki\ChangeTags\ChangeTagsFormatter;
 use MediaWiki\CommentFormatter\CommentFormatter;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\HookContainer\HookContainer;
@@ -37,7 +19,10 @@ use MediaWiki\Linker\Linker;
 use MediaWiki\Linker\LinkRenderer;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\LinkBatchFactory;
 use MediaWiki\Parser\Sanitizer;
+use MediaWiki\RecentChanges\ChangesList;
+use MediaWiki\RecentChanges\ChangeTools\ChangeToolsFactory;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\RevisionStore;
 use MediaWiki\SpecialPage\SpecialPage;
@@ -47,6 +32,8 @@ use MediaWiki\User\UserFactory;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserRigorOptions;
 use stdClass;
+use Wikimedia\HtmlArmor\HtmlArmor;
+use Wikimedia\ObjectCache\MapCacheLRU;
 use Wikimedia\Rdbms\FakeResultWrapper;
 use Wikimedia\Rdbms\IResultWrapper;
 
@@ -70,6 +57,11 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 	protected $isArchive;
 
 	/**
+	 * @var bool Run hooks to allow extensions to modify the page
+	 */
+	protected $runHooks;
+
+	/**
 	 * @var string User name, or a string describing an IP address range
 	 */
 	protected $target;
@@ -87,44 +79,44 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 	/**
 	 * @var bool Set to true to invert the tag selection
 	 */
-	private $tagInvert;
+	private bool $tagInvert;
 
 	/**
 	 * @var bool Set to true to invert the namespace selection
 	 */
-	private $nsInvert;
+	private bool $nsInvert;
 
 	/**
 	 * @var bool Set to true to show both the subject and talk namespace, no matter which got
 	 *  selected
 	 */
-	private $associated;
+	private bool $associated;
 
 	/**
 	 * @var bool Set to true to show only deleted revisions
 	 */
-	private $deletedOnly;
+	private bool $deletedOnly;
 
 	/**
 	 * @var bool Set to true to show only latest (a.k.a. current) revisions
 	 */
-	private $topOnly;
+	private bool $topOnly;
 
 	/**
 	 * @var bool Set to true to show only new pages
 	 */
-	private $newOnly;
+	private bool $newOnly;
 
 	/**
 	 * @var bool Set to true to hide edits marked as minor by the user
 	 */
-	private $hideMinor;
+	private bool $hideMinor;
 
 	/**
 	 * @var bool Set to true to only include mediawiki revisions.
 	 * (restricts extensions from executing additional queries to include their own contributions)
 	 */
-	private $revisionsOnly;
+	private bool $revisionsOnly;
 
 	/** @var bool */
 	private $preventClickjacking = false;
@@ -139,6 +131,13 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 	protected $targetUser;
 
 	/**
+	 * @var bool If the results are by multiple contributors, we should show the user link in
+	 *  the revision row. This may happen e.g. if the target is an IP range or if an extension
+	 *  modifies the query.
+	 */
+	private $hasMultipleContributors;
+
+	/**
 	 * Set to protected to allow subclasses access for overrides
 	 */
 	protected TemplateParser $templateParser;
@@ -146,8 +145,10 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 	private CommentFormatter $commentFormatter;
 	private HookRunner $hookRunner;
 	private LinkBatchFactory $linkBatchFactory;
-	private NamespaceInfo $namespaceInfo;
+	protected NamespaceInfo $namespaceInfo;
 	protected RevisionStore $revisionStore;
+	protected readonly ChangeToolsFactory $changeToolsFactory;
+	private readonly ChangeTagsFormatter $changeTagsFormatter;
 
 	/** @var string[] */
 	private $formattedComments = [];
@@ -172,18 +173,6 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 	protected string $pageNamespaceField = 'page_namespace';
 	protected string $pageTitleField = 'page_title';
 
-	/**
-	 * @param LinkRenderer $linkRenderer
-	 * @param LinkBatchFactory $linkBatchFactory
-	 * @param HookContainer $hookContainer
-	 * @param RevisionStore $revisionStore
-	 * @param NamespaceInfo $namespaceInfo
-	 * @param CommentFormatter $commentFormatter
-	 * @param UserFactory $userFactory
-	 * @param IContextSource $context
-	 * @param array $options
-	 * @param UserIdentity|null $targetUser
-	 */
 	public function __construct(
 		LinkRenderer $linkRenderer,
 		LinkBatchFactory $linkBatchFactory,
@@ -194,9 +183,12 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 		UserFactory $userFactory,
 		IContextSource $context,
 		array $options,
-		?UserIdentity $targetUser
+		?UserIdentity $targetUser,
+		?ChangeToolsFactory $changeToolsFactory = null,
+		?ChangeTagsFormatter $changeTagsFormatter = null,
 	) {
 		$this->isArchive = $options['isArchive'] ?? false;
+		$this->runHooks = $options['runHooks'] ?? true;
 
 		// Set ->target before calling parent::__construct() so
 		// parent can call $this->getIndexField() and get the right result. Set
@@ -267,11 +259,14 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 		$this->linkBatchFactory = $linkBatchFactory;
 		$this->hookRunner = new HookRunner( $hookContainer );
 		$this->revisionStore = $revisionStore;
+		$this->changeToolsFactory = $changeToolsFactory ?? MediaWikiServices::getInstance()->getChangeToolsFactory();
+		$this->changeTagsFormatter = $changeTagsFormatter ?? MediaWikiServices::getInstance()->getChangeTagsFormatter();
 		$this->namespaceInfo = $namespaceInfo;
 		$this->commentFormatter = $commentFormatter;
 		$this->tagsCache = new MapCacheLRU( 50 );
 	}
 
+	/** @inheritDoc */
 	public function getDefaultQuery() {
 		$query = parent::getDefaultQuery();
 		$query['target'] = $this->target;
@@ -325,9 +320,9 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 			->joinConds( $join_conds )
 			->setMaxExecutionTime( $this->getConfig()->get( MainConfigNames::MaxExecutionTimeForExpensiveQueries ) )
 			->fetchResultSet() ];
-		if ( !$this->revisionsOnly ) {
+		if ( !$this->revisionsOnly && $this->runHooks ) {
 			// These hooks were moved from ContribsPager and DeletedContribsPager. For backwards
-			// compatability, they keep the same names. But they should be run for any contributions
+			// compatibility, they keep the same names. But they should be run for any contributions
 			// pager, otherwise the entries from extensions would be missing.
 			$reallyDoQueryHook = $this->isArchive ?
 				'onDeletedContribsPager__reallyDoQuery' :
@@ -340,6 +335,9 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 
 		$result = [];
 
+		// Keep track of contributors, to check for multiple contributors
+		$previousContributor = null;
+
 		// loop all results and collect them in an array
 		foreach ( $data as $query ) {
 			foreach ( $query as $i => $row ) {
@@ -348,7 +346,16 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 				// Left-pad with zeroes, because these values will be sorted as strings
 				$index = str_pad( (string)$index, strlen( (string)$limit ), '0', STR_PAD_LEFT );
 				// use index column as key, allowing us to easily sort in PHP
-				$result[$row->{$this->getIndexField()} . "-$index"] = $row;
+				$indexFieldValues = array_map(
+					static fn ( $fieldName ) => $row->$fieldName,
+					(array)$this->mIndexField
+				);
+				$result[implode( '-', $indexFieldValues ) . "-$index"] = $row;
+				// Check for multiple contributors
+				if ( !$this->hasMultipleContributors && isset( $row->rev_user_text ) ) {
+					$previousContributor ??= $row->rev_user_text;
+					$this->hasMultipleContributors = $previousContributor !== $row->rev_user_text;
+				}
 			}
 		}
 
@@ -376,6 +383,7 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 	 */
 	abstract protected function getRevisionQuery();
 
+	/** @inheritDoc */
 	public function getQueryInfo() {
 		$queryInfo = $this->getRevisionQuery();
 
@@ -409,30 +417,47 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 				) . ' != ' . RevisionRecord::SUPPRESSED_USER;
 		}
 
-		// $this->getIndexField() must be in the result rows, as reallyDoQuery() tries to access it.
-		$indexField = $this->getIndexField();
-		if ( $indexField !== $this->revisionTimestampField ) {
-			$queryInfo['fields'][] = $indexField;
-		}
-
-		MediaWikiServices::getInstance()->getChangeTagsStore()->modifyDisplayQuery(
-			$queryInfo['tables'],
-			$queryInfo['fields'],
-			$queryInfo['conds'],
-			$queryInfo['join_conds'],
-			$queryInfo['options'],
-			$this->tagFilter,
-			$this->tagInvert,
+		// Index fields must be present in the result rows, as reallyDoQuery() tries to access them.
+		$indexFields = array_diff(
+			(array)$this->mIndexField,
+			$queryInfo['fields']
 		);
 
-		if ( !$this->isArchive ) {
+		foreach ( $indexFields as $indexField ) {
+			// Skip if already added as an alias
+			if ( !array_key_exists( $indexField, $queryInfo['fields'] ) ) {
+				$queryInfo['fields'][] = $indexField;
+			}
+		}
+
+		$this->modifyQueryInfoWithTagFilter( $queryInfo );
+
+		if ( !$this->isArchive && $this->runHooks ) {
 			$this->hookRunner->onContribsPager__getQueryInfo( $this, $queryInfo );
 		}
 
 		return $queryInfo;
 	}
 
-	protected function getNamespaceCond() {
+	/**
+	 * Modifies the query info, prepared by {@see getQueryInfo}, to account for the tag filter.
+	 *
+	 * Can be overridden in a subclass to change the way tag filtering is applied.
+	 * @stable to override
+	 */
+	protected function modifyQueryInfoWithTagFilter( array &$queryInfo ): void {
+		$queryBuilder = $this->getDatabase()->newSelectQueryBuilder()->queryInfo( $queryInfo );
+		MediaWikiServices::getInstance()->getChangeTagsStore()->addTagsToDisplayQuery(
+			$queryBuilder,
+			$this->isArchive ? 'archive' : 'revision',
+			$this->getAuthority(),
+			$this->tagFilter === false ? '' : $this->tagFilter,
+			$this->tagInvert
+		);
+		$queryInfo = $queryBuilder->getQueryInfo( 'join_conds' );
+	}
+
+	protected function getNamespaceCond(): array {
 		if ( $this->namespace !== '' ) {
 			$dbr = $this->getDatabase();
 			$namespaces = [ $this->namespace ];
@@ -479,6 +504,23 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 	 */
 	public function getNamespace() {
 		return $this->namespace;
+	}
+
+	/**
+	 * Whether the pager has any filters applied, ignoring whether the target username / IP
+	 * for this check.
+	 *
+	 * Used to determine whether the current search may produce results if the
+	 * filters were changed for UI messages when no results are displayed.
+	 *
+	 * Currently does not support checking if filters added via the
+	 * onSpecialContributions__getForm__filters hook are applied to the current query.
+	 *
+	 * @return bool
+	 */
+	public function hasAppliedFilters(): bool {
+		return $this->startOffset || $this->endOffset || $this->namespace !== '' || $this->tagFilter ||
+			$this->deletedOnly || $this->newOnly || $this->hideMinor || $this->topOnly;
 	}
 
 	protected function doBatchLookups() {
@@ -623,6 +665,10 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 	 */
 	protected function populateAttributes( $row, &$attributes ) {
 		$attributes['data-mw-revid'] = $this->currentRevRecord->getId();
+		$timestamp = $this->currentRevRecord?->getTimestamp();
+		if ( $timestamp ) {
+			$attributes['data-mw-ts'] = $timestamp;
+		}
 	}
 
 	/**
@@ -796,23 +842,20 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 		}
 		$topmarktext = '';
 		if ( !$this->isArchive ) {
-			$pagerTools = new PagerTools(
+			$changeTools = $this->changeToolsFactory->buildChangeTools(
 				$this->currentRevRecord,
 				null,
 				$row->{$this->revisionIdField} === $row->page_latest && !$row->page_is_new,
-				$this->hookRunner,
-				$this->currentPage,
 				$this->getContext(),
-				$this->getLinkRenderer()
 			);
 			if ( $row->{$this->revisionIdField} === $row->page_latest ) {
 				$topmarktext .= '<span class="mw-uctop">' . $this->messages['uctop'] . '</span>';
 				$classes[] = 'mw-contributions-current';
 			}
-			if ( $pagerTools->shouldPreventClickjacking() ) {
+			if ( $changeTools->shouldPreventClickjacking() ) {
 				$this->setPreventClickjacking( true );
 			}
-			$topmarktext .= $pagerTools->toHTML();
+			$topmarktext .= $changeTools->toHTML();
 		}
 		return $topmarktext;
 	}
@@ -832,8 +875,7 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 			$chardiff .= Linker::formatRevisionSize( $row->{$this->revisionLengthField} );
 			$chardiff .= ' <span class="mw-changeslist-separator"></span> ';
 		} else {
-			$parentId = $row->{$this->revisionParentIdField};
-			$parentLen = $parentId ? $this->parentSizes[$parentId] ?? 0 : 0;
+			$parentLen = $this->getParentRevisionSize( $row );
 
 			$chardiff = ' <span class="mw-changeslist-separator"></span> ';
 			$chardiff .= ChangesList::showCharacterDifference(
@@ -844,6 +886,14 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 			$chardiff .= ' <span class="mw-changeslist-separator"></span> ';
 		}
 		return $chardiff;
+	}
+
+	/**
+	 * Get the byte length of the parent revision of a given row.
+	 */
+	protected function getParentRevisionSize( stdClass $row ): int {
+		$parentId = $row->{$this->revisionParentIdField};
+		return $parentId ? $this->parentSizes[$parentId] ?? 0 : 0;
 	}
 
 	/**
@@ -876,18 +926,21 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 		}
 		$dir = $this->getLanguage()->getDir();
 
-		// When the author is different from the target, always show user and user talk links
+		// When the author is different from the target, or there are multiple contributors,
+		// always show user and user talk links
 		$userlink = '';
 		$revUser = $this->currentRevRecord->getUser();
 		$revUserId = $revUser ? $revUser->getId() : 0;
 		$revUserText = $revUser ? $revUser->getName() : '';
-		if ( $this->target !== $revUserText ) {
-			$userlink = ' <span class="mw-changeslist-separator"></span> '
-				. Html::rawElement( 'bdi', [ 'dir' => $dir ],
-					Linker::userLink( $revUserId, $revUserText ) );
-			$userlink .= ' ' . $this->msg( 'parentheses' )->rawParams(
-				Linker::userTalkLink( $revUserId, $revUserText ) )->escaped() . ' ';
+		if ( $this->hasMultipleContributors || $this->target !== $revUserText ) {
+			$userPageLink = Linker::userLink( $revUserId, $revUserText );
+			$userTalkLink = Linker::userTalkLink( $revUserId, $revUserText );
+
+			$userlink = ' <span class="mw-changeslist-separator"></span> ' .
+				Html::rawElement( 'bdi', [ 'dir' => $dir ], $userPageLink ) .
+				Linker::renderUserToolLinksArray( [ $userTalkLink ], false );
 		}
+
 		return $userlink;
 	}
 
@@ -901,11 +954,11 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 		}
 		$flags = [];
 		if ( $this->currentRevRecord->getParentId() === 0 ) {
-			$flags[] = ChangesList::flag( 'newpage' );
+			$flags[] = ChangesList::flag( 'newpage', $this->getContext() );
 		}
 
 		if ( $this->currentRevRecord->isMinor() ) {
-			$flags[] = ChangesList::flag( 'minor' );
+			$flags[] = ChangesList::flag( 'minor', $this->getContext() );
 		}
 		return $flags;
 	}
@@ -944,10 +997,10 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 				$this->getUser()->getName(),
 				$this->getLanguage()->getCode()
 			),
-			fn () => ChangeTags::formatSummaryRow(
+			fn () => $this->changeTagsFormatter->formatTagsAsSummaryList(
 				$row->ts_tags,
-				null,
-				$this->getContext()
+				$this->getContext(),
+				$this->getAuthority()
 			)
 		);
 		$classes = array_merge( $classes, $newClasses );
@@ -1003,13 +1056,16 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 			$ret = $this->getProcessedTemplate( $templateParams );
 		}
 
-		// Let extensions add data
-		$lineEndingsHook = $this->isArchive ?
-			'onDeletedContributionsLineEnding' :
-			'onContributionsLineEnding';
-		$this->hookRunner->$lineEndingsHook( $this, $ret, $row, $classes, $attribs );
+		if ( $this->runHooks ) {
+			// Let extensions add data
+			$lineEndingsHook = $this->isArchive ?
+				'onDeletedContributionsLineEnding' :
+				'onContributionsLineEnding';
+			$this->hookRunner->$lineEndingsHook( $this, $ret, $row, $classes, $attribs );
+		}
+
 		$attribs = array_filter( $attribs,
-			[ Sanitizer::class, 'isReservedDataAttribute' ],
+			Sanitizer::isReservedDataAttribute( ... ),
 			ARRAY_FILTER_USE_KEY
 		);
 
@@ -1029,7 +1085,7 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 
 	/**
 	 * Generate array of template parameters to pass to the template for rendering.
-	 * Function can be overriden by classes to add/remove their own parameters.
+	 * Function can be overridden by classes to add/remove their own parameters.
 	 *
 	 * @since 1.43
 	 *
@@ -1049,7 +1105,7 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 		$del = $this->formatVisibilityLink( $row );
 		$tagSummary = $this->formatTags( $row, $classes );
 
-		if ( !$this->isArchive ) {
+		if ( !$this->isArchive && $this->runHooks ) {
 			$this->hookRunner->onSpecialContributions__formatRow__flags(
 				$this->getContext(), $row, $flags );
 		}
@@ -1077,7 +1133,7 @@ abstract class ContributionsPager extends RangeChronologicalPager {
 	}
 
 	/**
-	 * Return the processed template. Function can be overriden by classes
+	 * Return the processed template. Function can be overridden by classes
 	 * to provide their own template parser.
 	 *
 	 * @since 1.43

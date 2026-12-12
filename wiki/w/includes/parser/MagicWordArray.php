@@ -1,27 +1,12 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Parser;
 
 use LogicException;
-use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MediaWikiServices;
 
 /**
@@ -53,7 +38,7 @@ class MagicWordArray {
 	 */
 	public function __construct( $names = [], ?MagicWordFactory $factory = null ) {
 		$this->names = $names;
-		$this->factory = $factory ?: MediaWikiServices::getInstance()->getMagicWordFactory();
+		$this->factory = $factory ?? MediaWikiServices::getInstance()->getMagicWordFactory();
 	}
 
 	/**
@@ -107,17 +92,21 @@ class MagicWordArray {
 		foreach ( $this->names as $name ) {
 			$magic = $this->factory->get( $name );
 			$case = $magic->isCaseSensitive() ? 1 : 0;
-			foreach ( $magic->getSynonyms() as $i => $syn ) {
-				if ( $capture ) {
-					// Group name must start with a non-digit in PCRE 8.34+
-					$it = strtr( $i, '0123456789', 'abcdefghij' );
-					$groupName = $it . '_' . $name;
-					$group = '(?P<' . $groupName . '>' . preg_quote( $syn, $delimiter ) . ')';
-					$regex[$case][] = $group;
-				} else {
-					$regex[$case][] = preg_quote( $syn, $delimiter );
-				}
+			$quotedSynonyms = [];
+			foreach ( $magic->getSynonyms() as $syn ) {
+				$quotedSynonyms[] = preg_quote( $syn, $delimiter );
 			}
+			$quotedSynonyms = implode( '|', $quotedSynonyms );
+			if ( $capture ) {
+				if ( substr_count( $quotedSynonyms, '\$1' ) > 1 ) {
+					// We know synonyms are exclusive to each other, and so are their parameter
+					// value placeholders that will become (.*?) subpatterns later.
+					$quotedSynonyms = "(?|$quotedSynonyms)";
+				}
+				// Group name must start with a non-digit in PCRE 8.34+
+				$quotedSynonyms = "(?P<_$name>$quotedSynonyms)";
+			}
+			$regex[$case][] = $quotedSynonyms;
 		}
 		'@phan-var array<int,string[]> $regex';
 		foreach ( $regex as $case => &$re ) {
@@ -215,11 +204,10 @@ class MagicWordArray {
 			}
 			// Skip the initial full match and any non-matching group
 			if ( $match !== '' && $key !== 0 ) {
-				$parts = explode( '_', $key, 2 );
-				if ( !isset( $parts[1] ) ) {
+				if ( !str_starts_with( $key, '_' ) ) {
 					throw new LogicException( 'Unexpected group name' );
 				}
-				$magicName = $parts[1];
+				$magicName = substr( $key, 1 );
 			}
 		}
 		throw new LogicException( 'Unexpected $m array with no match' );
@@ -282,19 +270,7 @@ class MagicWordArray {
 			return '';
 		}, $text );
 		// T321234: Don't try to fix old revisions with broken UTF-8, just return $text as is
-		if ( $res === null ) {
-			$error = preg_last_error();
-			$errorText = preg_last_error_msg();
-			LoggerFactory::getInstance( 'parser' )->warning( 'preg_match_all error: {code} {errorText}', [
-				'code' => $error,
-				'regex' => $regexes,
-				'text' => $text,
-				'errorText' => $errorText
-			] );
-			if ( $error !== PREG_BAD_UTF8_ERROR ) {
-				throw new LogicException( "preg_match_all error $error: $errorText" );
-			}
-		} else {
+		if ( $res !== null ) {
 			$text = $res;
 		}
 		return $found;
@@ -326,6 +302,3 @@ class MagicWordArray {
 		return false;
 	}
 }
-
-/** @deprecated class alias since 1.40 */
-class_alias( MagicWordArray::class, 'MagicWordArray' );

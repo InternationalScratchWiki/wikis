@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -26,7 +12,7 @@ use MediaWiki\Xml\Xml;
 /**
  * Utility for exporting site entries to XML.
  *
- * For the output file format, see docs/sitelist.md and docs/sitelist-1.0.xsd.
+ * For the output file format, see docs/sitelist.md and docs/sitelist-1.1.xsd.
  *
  * @since 1.25
  * @ingroup Site
@@ -59,13 +45,19 @@ class SiteExporter {
 	 */
 	public function exportSites( $sites ) {
 		$attributes = [
-			'version' => '1.0',
-			'xmlns' => 'http://www.mediawiki.org/xml/sitelist-1.0/',
+			'version' => '1.1',
+			'xmlns' => 'http://www.mediawiki.org/xml/sitelist-1.1/',
 		];
 
 		fwrite( $this->sink, Xml::openElement( 'sites', $attributes ) . "\n" );
 
+		$orderedSites = [];
 		foreach ( $sites as $site ) {
+			$orderedSites[$site->getGlobalId()] = $site;
+		}
+		ksort( $orderedSites );
+
+		foreach ( $orderedSites as $site ) {
 			$this->exportSite( $site );
 		}
 
@@ -75,8 +67,6 @@ class SiteExporter {
 
 	/**
 	 * Writes a <site> tag representing the given Site object.
-	 *
-	 * @param Site $site
 	 */
 	private function exportSite( Site $site ) {
 		if ( $site->getType() !== Site::TYPE_UNKNOWN ) {
@@ -93,12 +83,8 @@ class SiteExporter {
 			fwrite( $this->sink, "\t\t" . Xml::element( 'group', null, $site->getGroup() ) . "\n" );
 		}
 
-		if ( $site->getSource() !== Site::SOURCE_LOCAL ) {
-			fwrite( $this->sink, "\t\t" . Xml::element( 'source', null, $site->getSource() ) . "\n" );
-		}
-
-		if ( $site->shouldForward() ) {
-			fwrite( $this->sink, "\t\t" . Xml::element( 'forward', null, '' ) . "\n" );
+		if ( $site->getLanguageCode() !== null ) {
+			fwrite( $this->sink, "\t\t" . Xml::element( 'language', null, $site->getLanguageCode() ) . "\n" );
 		}
 
 		foreach ( $site->getAllPaths() as $type => $path ) {

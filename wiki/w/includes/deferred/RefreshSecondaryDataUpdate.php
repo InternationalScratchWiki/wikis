@@ -2,34 +2,20 @@
 /**
  * Updater for secondary data after a page edit.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Deferred;
 
 use Exception;
-use JobSpecification;
 use MediaWiki\Deferred\LinksUpdate\LinksUpdate;
+use MediaWiki\Exception\MWExceptionHandler;
+use MediaWiki\JobQueue\JobSpecification;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Storage\DerivedPageDataUpdater;
 use MediaWiki\User\UserIdentity;
-use MWExceptionHandler;
 use Wikimedia\Rdbms\ILBFactory;
 
 /**
@@ -51,7 +37,7 @@ class RefreshSecondaryDataUpdate extends DataUpdate
 	private $updater;
 	/** @var bool */
 	private $recursive;
-	/** @var string|false TS_MW */
+	/** @var string|false TS::MW */
 	private $freshness;
 
 	/** @var RevisionRecord */
@@ -65,7 +51,7 @@ class RefreshSecondaryDataUpdate extends DataUpdate
 	 * @param PageIdentity $page Page we are updating
 	 * @param RevisionRecord $revisionRecord
 	 * @param DerivedPageDataUpdater $updater
-	 * @param array $options Options map; supports "recursive" (bool) and "freshness" (string|false, TS_MW)
+	 * @param array $options Options map; supports "recursive" (bool) and "freshness" (string|false, TS::MW)
 	 */
 	public function __construct(
 		ILBFactory $lbFactory,
@@ -86,6 +72,7 @@ class RefreshSecondaryDataUpdate extends DataUpdate
 		$this->freshness = $options['freshness'] ?? false;
 	}
 
+	/** @inheritDoc */
 	public function getTransactionRoundRequirement() {
 		return self::TRX_ROUND_ABSENT;
 	}
@@ -117,10 +104,13 @@ class RefreshSecondaryDataUpdate extends DataUpdate
 		}
 
 		if ( $e instanceof Exception ) {
+			// FIXME: The possible checked exception types should be better documented
+			// @phan-suppress-next-line PhanThrowTypeAbsent
 			throw $e; // trigger RefreshLinksJob enqueue via getAsJobSpecification()
 		}
 	}
 
+	/** @inheritDoc */
 	public function getAsJobSpecification() {
 		return [
 			'domain' => $this->lbFactory->getLocalDomainID(),

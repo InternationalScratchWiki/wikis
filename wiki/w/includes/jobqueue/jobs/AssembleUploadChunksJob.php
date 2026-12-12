@@ -1,28 +1,23 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-use MediaWiki\Api\ApiUpload;
+namespace MediaWiki\JobQueue\Jobs;
+
+use Exception;
 use MediaWiki\Context\RequestContext;
+use MediaWiki\Exception\MWExceptionHandler;
+use MediaWiki\JobQueue\GenericParameterJob;
+use MediaWiki\JobQueue\Job;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\Request\WebRequestUpload;
 use MediaWiki\Status\Status;
+use MediaWiki\Upload\Exception\UploadStashException;
+use MediaWiki\Upload\UploadBase;
+use MediaWiki\Upload\UploadFromChunks;
+use UnexpectedValueException;
 use Wikimedia\ScopedCallback;
 
 /**
@@ -37,6 +32,7 @@ class AssembleUploadChunksJob extends Job implements GenericParameterJob {
 		$this->removeDuplicates = true;
 	}
 
+	/** @inheritDoc */
 	public function run() {
 		$scope = RequestContext::importScopedSession( $this->params['session'] );
 		$this->addTeardownCallback( static function () use ( &$scope ) {
@@ -142,10 +138,6 @@ class AssembleUploadChunksJob extends Job implements GenericParameterJob {
 			// which is same as first chunk but with a different name.
 			$upload->stash->removeFileNoAuth( $this->params['filekey'] );
 
-			// Build the image info array while we have the local reference handy
-			$apiUpload = ApiUpload::getDummyInstance();
-			$imageInfo = $apiUpload->getUploadImageInfo( $upload );
-
 			// Cleanup any temporary local file
 			$upload->cleanupTempFile();
 
@@ -157,7 +149,6 @@ class AssembleUploadChunksJob extends Job implements GenericParameterJob {
 					'result' => 'Success',
 					'stage' => 'assembling',
 					'filekey' => $newFileKey,
-					'imageinfo' => $imageInfo,
 					'status' => $status
 				]
 			);
@@ -170,6 +161,18 @@ class AssembleUploadChunksJob extends Job implements GenericParameterJob {
 					'status' => (string)$status
 				]
 			);
+		} catch ( UploadStashException $e ) {
+			UploadBase::setSessionStatus(
+				$user,
+				$this->params['filekey'],
+				[
+					'result' => 'Failure',
+					'stage' => 'assembling',
+					'status' => Status::newFatal( $e->getMessageObject() ),
+				]
+			);
+			$this->setLastError( get_class( $e ) . ": " . $e->getMessage() );
+			return false;
 		} catch ( Exception $e ) {
 			UploadBase::setSessionStatus(
 				$user,
@@ -190,6 +193,7 @@ class AssembleUploadChunksJob extends Job implements GenericParameterJob {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function getDeduplicationInfo() {
 		$info = parent::getDeduplicationInfo();
 		if ( is_array( $info['params'] ) ) {
@@ -199,7 +203,11 @@ class AssembleUploadChunksJob extends Job implements GenericParameterJob {
 		return $info;
 	}
 
+	/** @inheritDoc */
 	public function allowRetries() {
 		return false;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( AssembleUploadChunksJob::class, 'AssembleUploadChunksJob' );

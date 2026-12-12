@@ -2,21 +2,7 @@
 /**
  * Copyright © 2009 Roan Kattouw <roan.kattouw@gmail.com>
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -28,6 +14,7 @@ use MediaWiki\MainConfigNames;
 use MediaWiki\Title\Title;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Query module to enumerate all create-protected pages.
@@ -36,24 +23,20 @@ use Wikimedia\ParamValidator\TypeDef\IntegerDef;
  */
 class ApiQueryProtectedTitles extends ApiQueryGeneratorBase {
 
-	private CommentStore $commentStore;
-	private RowCommentFormatter $commentFormatter;
-
 	public function __construct(
 		ApiQuery $query,
 		string $moduleName,
-		CommentStore $commentStore,
-		RowCommentFormatter $commentFormatter
+		private readonly CommentStore $commentStore,
+		private readonly RowCommentFormatter $commentFormatter,
 	) {
 		parent::__construct( $query, $moduleName, 'pt' );
-		$this->commentStore = $commentStore;
-		$this->commentFormatter = $commentFormatter;
 	}
 
 	public function execute() {
 		$this->run();
 	}
 
+	/** @inheritDoc */
 	public function executeGenerator( $resultPageSet ) {
 		$this->run( $resultPageSet );
 	}
@@ -142,7 +125,7 @@ class ApiQueryProtectedTitles extends ApiQueryGeneratorBase {
 				$vals = [];
 				ApiQueryBase::addTitleInfo( $vals, $title );
 				if ( isset( $prop['timestamp'] ) ) {
-					$vals['timestamp'] = wfTimestamp( TS_ISO_8601, $row->pt_timestamp );
+					$vals['timestamp'] = wfTimestamp( TS::ISO_8601, $row->pt_timestamp );
 				}
 
 				if ( isset( $prop['user'] ) && $row->user_name !== null ) {
@@ -158,7 +141,6 @@ class ApiQueryProtectedTitles extends ApiQueryGeneratorBase {
 				}
 
 				if ( isset( $prop['parsedcomment'] ) ) {
-					// @phan-suppress-next-line PhanTypeArraySuspiciousNullable
 					$vals['parsedcomment'] = $formattedComments[$rowOffset];
 				}
 
@@ -192,6 +174,7 @@ class ApiQueryProtectedTitles extends ApiQueryGeneratorBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		if ( $params['prop'] !== null && in_array( 'parsedcomment', $params['prop'] ) ) {
 			// MediaWiki\CommentFormatter\CommentFormatter::formatItems() calls wfMessage() among other things
@@ -201,6 +184,7 @@ class ApiQueryProtectedTitles extends ApiQueryGeneratorBase {
 		}
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'namespace' => [
@@ -257,6 +241,7 @@ class ApiQueryProtectedTitles extends ApiQueryGeneratorBase {
 		];
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&list=protectedtitles'
@@ -266,6 +251,7 @@ class ApiQueryProtectedTitles extends ApiQueryGeneratorBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Protectedtitles';
 	}

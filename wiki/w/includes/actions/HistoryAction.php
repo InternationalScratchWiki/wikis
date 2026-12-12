@@ -2,39 +2,32 @@
 /**
  * Page history
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Actions
  */
 
-use MediaWiki\Feed\AtomFeed;
+namespace MediaWiki\Actions;
+
+use MediaWiki\Actions\Pager\HistoryPager;
+use MediaWiki\Cache\HTMLFileCache;
+use MediaWiki\Feed\ChannelFeed;
 use MediaWiki\Feed\FeedItem;
 use MediaWiki\Feed\FeedUtils;
-use MediaWiki\Feed\RSSFeed;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
+use MediaWiki\Logging\LogEventsList;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
-use MediaWiki\Pager\HistoryPager;
+use MediaWiki\Parser\Parser;
 use MediaWiki\Request\WebRequest;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Utils\MWTimestamp;
+use stdClass;
 use Wikimedia\Rdbms\FakeResultWrapper;
 use Wikimedia\Rdbms\IResultWrapper;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * This class handles printing the history page for an article. In order to
@@ -53,22 +46,34 @@ class HistoryAction extends FormlessAction {
 	/** @var array Array of message keys and strings */
 	public $message;
 
+	/** @inheritDoc */
 	public function getName() {
 		return 'history';
 	}
 
+	/** @inheritDoc */
 	public function requiresWrite() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function requiresUnblock() {
 		return false;
 	}
 
+	/** @inheritDoc */
 	protected function getPageTitle() {
-		return $this->msg( 'history-title' )->plaintextParams( $this->getTitle()->getPrefixedText() );
+		return $this->msg( 'history-title' )->rawParams(
+			Parser::formatPageTitle(
+				str_replace( '_', ' ', $this->getTitle()->getNsText() ),
+				':',
+				$this->getTitle()->getText(),
+				$this->getTitle()->getPageLanguage()
+			)
+		);
 	}
 
+	/** @inheritDoc */
 	protected function getDescription() {
 		// Creation of a subtitle link pointing to [[Special:Log]]
 		$linkRenderer = MediaWikiServices::getInstance()->getLinkRenderer();
@@ -98,6 +103,7 @@ class HistoryAction extends FormlessAction {
 	 */
 	private function preCacheMessages() {
 		// Precache various messages
+		// @phan-suppress-next-line MediaWikiNoIssetIfDefined False positives when documented as nullable
 		if ( !isset( $this->message ) ) {
 			$this->message = [];
 			$msgs = [
@@ -184,7 +190,7 @@ class HistoryAction extends FormlessAction {
 		if ( HTMLFileCache::useFileCache( $this->getContext() ) ) {
 			$cache = new HTMLFileCache( $this->getTitle(), 'history' );
 			if ( !$cache->isCacheGood( /* Assume up to date */ ) ) {
-				ob_start( [ &$cache, 'saveToFileCache' ] );
+				ob_start( $cache->saveToFileCache( ... ) );
 			}
 		}
 
@@ -324,7 +330,9 @@ class HistoryAction extends FormlessAction {
 			$watchlistManager,
 			$services->getCommentFormatter(),
 			$services->getHookContainer(),
-			$services->getChangeTagsStore()
+			$services->getChangeTagsStore(),
+			$services->getChangeToolsFactory(),
+			$services->getChangeTagsFormatter()
 		);
 		$out->addHTML(
 			$pager->getNavigationBar() .
@@ -385,7 +393,8 @@ class HistoryAction extends FormlessAction {
 		$request = $this->getRequest();
 
 		$feedClasses = $this->context->getConfig()->get( MainConfigNames::FeedClasses );
-		/** @var RSSFeed|AtomFeed $feed */
+		'@phan-var array<string,class-string<ChannelFeed>> $feedClasses';
+		/** @var ChannelFeed $feed */
 		$feed = new $feedClasses[$type](
 			$this->getTitle()->getPrefixedText() . ' - ' .
 			$this->msg( 'history-feed-title' )->inContentLanguage()->text(),
@@ -408,23 +417,23 @@ class HistoryAction extends FormlessAction {
 			->formatRows( $items, 'rev_comment' );
 
 		// Generate feed elements enclosed between header and footer.
-		$feed->outHeader();
+		$feed->outputHeader( $this->getOutput() );
 		if ( $items->numRows() ) {
 			foreach ( $items as $i => $row ) {
-				$feed->outItem( $this->feedItem( $row, $formattedComments[$i] ) );
+				$feed->outputItem( $this->feedItem( $row, $formattedComments[$i] ), $this->getOutput() );
 			}
 		} else {
-			$feed->outItem( $this->feedEmpty() );
+			$feed->outputItem( $this->feedEmpty(), $this->getOutput() );
 		}
-		$feed->outFooter();
+		$feed->outputFooter( $this->getOutput() );
 	}
 
-	private function feedEmpty() {
+	private function feedEmpty(): FeedItem {
 		return new FeedItem(
 			$this->msg( 'nohistory' )->inContentLanguage()->text(),
 			$this->msg( 'history-feed-empty' )->inContentLanguage()->parseAsBlock(),
 			$this->getTitle()->getFullURL(),
-			wfTimestamp( TS_MW ),
+			ConvertibleTimestamp::now( TS::MW ),
 			'',
 			$this->getTitle()->getTalkPage()->getFullURL()
 		);
@@ -454,7 +463,7 @@ class HistoryAction extends FormlessAction {
 
 		$text = FeedUtils::formatDiffRow2(
 			$this->getTitle(),
-			$prevRev ? $prevRev->getId() : false,
+			$prevRev ? $prevRev->getId() : null,
 			$rev->getId(),
 			$rev->getTimestamp(),
 			$formattedComment
@@ -484,3 +493,6 @@ class HistoryAction extends FormlessAction {
 		);
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( HistoryAction::class, 'HistoryAction' );

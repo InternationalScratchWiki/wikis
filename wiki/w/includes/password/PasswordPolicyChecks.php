@@ -2,23 +2,11 @@
 /**
  * Password policy checks
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+declare( strict_types = 1 );
 
 namespace MediaWiki\Password;
 
@@ -46,7 +34,7 @@ class PasswordPolicyChecks {
 	 * @param string $password
 	 * @return Status error if $password is shorter than $policyVal
 	 */
-	public static function checkMinimalPasswordLength( $policyVal, UserIdentity $user, $password ) {
+	public static function checkMinimalPasswordLength( int $policyVal, UserIdentity $user, string $password ): Status {
 		$status = Status::newGood();
 		if ( $policyVal > strlen( $password ) ) {
 			$status->error( 'passwordtooshort', $policyVal );
@@ -63,7 +51,11 @@ class PasswordPolicyChecks {
 	 * @param string $password
 	 * @return Status fatal if $password is shorter than $policyVal
 	 */
-	public static function checkMinimumPasswordLengthToLogin( $policyVal, UserIdentity $user, $password ) {
+	public static function checkMinimumPasswordLengthToLogin(
+		int $policyVal,
+		UserIdentity $user,
+		string $password
+	): Status {
 		$status = Status::newGood();
 		if ( $policyVal > strlen( $password ) ) {
 			$status->fatal( 'passwordtooshort', $policyVal );
@@ -79,7 +71,11 @@ class PasswordPolicyChecks {
 	 * @param string $password
 	 * @return Status fatal if $password is shorter than $policyVal
 	 */
-	public static function checkMaximalPasswordLength( $policyVal, UserIdentity $user, $password ) {
+	public static function checkMaximalPasswordLength(
+		int $policyVal,
+		UserIdentity $user,
+		string $password
+	): Status {
 		$status = Status::newGood();
 		if ( $policyVal < strlen( $password ) ) {
 			$status->fatal( 'passwordtoolong', $policyVal );
@@ -95,10 +91,10 @@ class PasswordPolicyChecks {
 	 * @return Status error if the password is a substring within username, and the policy is true
 	 */
 	public static function checkPasswordCannotBeSubstringInUsername(
-		$policyVal,
+		bool $policyVal,
 		UserIdentity $user,
-		$password
-	) {
+		string $password
+	): Status {
 		$status = Status::newGood();
 		$username = $user->getName();
 		if ( $policyVal && stripos( $username, $password ) !== false ) {
@@ -114,7 +110,11 @@ class PasswordPolicyChecks {
 	 * @param string $password
 	 * @return Status error if the username and password match, and policy is true
 	 */
-	public static function checkPasswordCannotMatchDefaults( $policyVal, UserIdentity $user, $password ) {
+	public static function checkPasswordCannotMatchDefaults(
+		bool $policyVal,
+		UserIdentity $user,
+		string $password
+	): Status {
 		static $blockedLogins = [
 			// r75589
 			'Useruser' => 'Passpass',
@@ -156,7 +156,11 @@ class PasswordPolicyChecks {
 	 *
 	 * @return Status
 	 */
-	public static function checkPasswordNotInCommonList( $policyVal, UserIdentity $user, $password ) {
+	public static function checkPasswordNotInCommonList(
+		bool $policyVal,
+		UserIdentity $user,
+		string $password
+	): Status {
 		$status = Status::newGood();
 		if ( $policyVal && CommonPasswords::isCommon( $password ) ) {
 			$status->error( 'passwordincommonlist' );

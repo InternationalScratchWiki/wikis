@@ -7,25 +7,15 @@
  * might want to work in a similar way to BitmapHandler, but for
  * different formats.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Media
  */
 
+namespace MediaWiki\Media;
+
+use InvalidArgumentException;
+use MediaWiki\FileRepo\File\File;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
@@ -82,7 +72,7 @@ abstract class TransformationalImageHandler extends ImageHandler {
 	 *
 	 * This will match the physical size/aspect ratio of the original image
 	 * prior to application of the rotation -- so for a portrait image that's
-	 * stored as raw landscape with 90-degress rotation, the resulting size
+	 * stored as raw landscape with 90-degrees rotation, the resulting size
 	 * will be wider than it is tall.
 	 *
 	 * @param array $params Parameters as returned by normaliseParams
@@ -141,8 +131,6 @@ abstract class TransformationalImageHandler extends ImageHandler {
 			'dstPath' => $dstPath,
 			'dstUrl' => $dstUrl,
 			'interlace' => $params['interlace'] ?? false,
-			'isFilePageThumb' => $params['isFilePageThumb'] ?? false,
-			'usePhysicalSize' => $params['usePhysicalSize'] ?? false,
 		];
 
 		if ( isset( $params['quality'] ) && $params['quality'] === 'low' ) {
@@ -164,7 +152,7 @@ abstract class TransformationalImageHandler extends ImageHandler {
 		}
 
 		wfDebug( __METHOD__ . ": creating {$scalerParams['physicalDimensions']} " .
-			"thumbnail at $dstPath using scaler $scalerName" );
+			"thumbnail of {$image->getPath()} at $dstPath using scaler $scalerName" );
 
 		if ( !$image->mustRender() &&
 			$scalerParams['physicalWidth'] == $scalerParams['srcWidth']
@@ -174,13 +162,13 @@ abstract class TransformationalImageHandler extends ImageHandler {
 			# normaliseParams (or the user) wants us to return the unscaled image
 			wfDebug( __METHOD__ . ": returning unscaled image" );
 
-			return $this->getClientScalingThumbnailImage( $image, $scalerParams );
+			return $this->getClientScalingThumbnailImage( $image, $params );
 		}
 
 		if ( $scaler === 'client' ) {
 			# Client-side image scaling, use the source URL
 			# Using the destination URL in a TRANSFORM_LATER request would be incorrect
-			return $this->getClientScalingThumbnailImage( $image, $scalerParams );
+			return $this->getClientScalingThumbnailImage( $image, $params );
 		}
 
 		if ( $image->isTransformedLocally() && !$this->isImageAreaOkForThumbnaling( $image, $params ) ) {
@@ -198,7 +186,7 @@ abstract class TransformationalImageHandler extends ImageHandler {
 			wfDebug( __METHOD__ . ": Unable to create thumbnail destination " .
 				"directory, falling back to client scaling" );
 
-			return $this->getClientScalingThumbnailImage( $image, $scalerParams );
+			return $this->getClientScalingThumbnailImage( $image, $params );
 		}
 
 		# Transform functions and binaries need a FS source file
@@ -240,7 +228,7 @@ abstract class TransformationalImageHandler extends ImageHandler {
 		// path.
 		if ( is_array( $scaler ) && is_callable( $scaler ) ) {
 			// Allow subclasses to specify their own rendering methods.
-			$err = call_user_func( $scaler, $image, $scalerParams );
+			$err = $scaler( $image, $scalerParams );
 		} else {
 			switch ( $scaler ) {
 				case 'hookaborted':
@@ -267,7 +255,7 @@ abstract class TransformationalImageHandler extends ImageHandler {
 		// @phan-suppress-next-line PhanTypeMismatchArgument Relaying on bool/int conversion to cast objects correct
 		$removed = $this->removeBadFile( $dstPath, (bool)$err );
 		if ( $err ) {
-			# transform returned MediaTransforError
+			// transform returned MediaTransformError
 			return $err;
 		}
 
@@ -322,44 +310,31 @@ abstract class TransformationalImageHandler extends ImageHandler {
 	abstract protected function getScalerType( $dstPath, $checkDstPath = true );
 
 	/**
-	 * Get a ThumbnailImage that respresents an image that will be scaled
+	 * Get a ThumbnailImage that represents an image that will be scaled
 	 * client side
 	 *
 	 * @stable to override
 	 * @param File $image File associated with this thumbnail
-	 * @param array $scalerParams Array with scaler params
+	 * @param array $params Media handler parameters
 	 * @return ThumbnailImage
 	 *
 	 * @todo FIXME: No rotation support
 	 */
-	protected function getClientScalingThumbnailImage( $image, $scalerParams ) {
-		$params = [
-			'width' => $scalerParams['clientWidth'],
-			'height' => $scalerParams['clientHeight'],
-			'physicalWidth' => $scalerParams['physicalWidth'] ?? $scalerParams['clientWidth'],
-			'physicalHeight' => $scalerParams['physicalHeight'] ?? $scalerParams['clientHeight'],
-			'usePhysicalSize' => $scalerParams['usePhysicalSize'] ?? false,
-		];
-
-		$url = $image->getUrl();
-		if ( isset( $scalerParams['isFilePageThumb'] ) && $scalerParams['isFilePageThumb'] ) {
-			// Use a versioned URL on file description pages
-			$url = $image->getFilePageThumbUrl( $url );
-		}
-
+	protected function getClientScalingThumbnailImage( $image, $params ) {
+		$url = $image->modifyClientThumbUrl( $image->getUrl(), $params );
 		return new ThumbnailImage( $image, $url, null, $params );
 	}
 
 	/**
 	 * Transform an image using ImageMagick
 	 *
-	 * This is a stub method. The real method is in BitmapHander.
+	 * This is a stub method. The real method is in BitmapHandler.
 	 *
 	 * @stable to override
 	 * @param File $image File associated with this thumbnail
 	 * @param array $params Array with scaler params
 	 *
-	 * @return MediaTransformError Error object if error occurred, false (=no error) otherwise
+	 * @return MediaTransformError|false Error object if error occurred, false (=no error) otherwise
 	 */
 	protected function transformImageMagick( $image, $params ) {
 		return $this->getMediaTransformError( $params, "Unimplemented" );
@@ -368,7 +343,7 @@ abstract class TransformationalImageHandler extends ImageHandler {
 	/**
 	 * Transform an image using the Imagick PHP extension
 	 *
-	 * This is a stub method. The real method is in BitmapHander.
+	 * This is a stub method. The real method is in BitmapHandler.
 	 *
 	 * @stable to override
 	 * @param File $image File associated with this thumbnail
@@ -383,7 +358,7 @@ abstract class TransformationalImageHandler extends ImageHandler {
 	/**
 	 * Transform an image using a custom command
 	 *
-	 * This is a stub method. The real method is in BitmapHander.
+	 * This is a stub method. The real method is in BitmapHandler.
 	 *
 	 * @stable to override
 	 * @param File $image File associated with this thumbnail
@@ -410,7 +385,7 @@ abstract class TransformationalImageHandler extends ImageHandler {
 	/**
 	 * Transform an image using the built in GD library
 	 *
-	 * This is a stub method. The real method is in BitmapHander.
+	 * This is a stub method. The real method is in BitmapHandler.
 	 *
 	 * @param File $image File associated with this thumbnail
 	 * @param array $params Array with scaler params
@@ -505,7 +480,7 @@ abstract class TransformationalImageHandler extends ImageHandler {
 		# If there are square brackets, add a do-nothing scene specification
 		# to force a literal interpretation
 		if ( $scene === false ) {
-			if ( strpos( $path, '[' ) !== false ) {
+			if ( str_contains( $path, '[' ) ) {
 				$path .= '[0--1]';
 			}
 		} else {
@@ -531,10 +506,11 @@ abstract class TransformationalImageHandler extends ImageHandler {
 				$imageMagickConvertCommand = MediaWikiServices::getInstance()
 					->getMainConfig()->get( MainConfigNames::ImageMagickConvertCommand );
 
-				$cmd = Shell::escape( $imageMagickConvertCommand ) . ' -version';
 				wfDebug( $method . ": Running convert -version" );
-				$retval = '';
-				$return = wfShellExecWithStderr( $cmd, $retval );
+				$return = Shell::command( $imageMagickConvertCommand, '-version' )
+					->includeStderr()
+					->execute()
+					->getStdout() ?? '';
 				$x = preg_match(
 					'/Version: ImageMagick ([0-9]*\.[0-9]*\.[0-9]*)/', $return, $matches
 				);
@@ -578,7 +554,7 @@ abstract class TransformationalImageHandler extends ImageHandler {
 	 *
 	 * @stable to override
 	 * @param File $file
-	 * @param array $params Rotate parameters.
+	 * @param array{rotation:int,srcPath:string,dstPath:string} $params Rotate parameters.
 	 *   'rotation' clockwise rotation in degrees, allowed are multiples of 90
 	 * @since 1.24 Is non-static. From 1.21 it was static
 	 * @return MediaTransformError|false
@@ -629,9 +605,7 @@ abstract class TransformationalImageHandler extends ImageHandler {
 			return true;
 		}
 
-		// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Checked by normaliseParams
 		$srcWidth = $file->getWidth( $params['page'] );
-		// @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset Checked by normaliseParams
 		$srcHeight = $file->getHeight( $params['page'] );
 
 		if ( $srcWidth * $srcHeight > $maxImageArea
@@ -645,3 +619,6 @@ abstract class TransformationalImageHandler extends ImageHandler {
 		return true;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( TransformationalImageHandler::class, 'TransformationalImageHandler' );

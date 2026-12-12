@@ -1,10 +1,10 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Parser\Hook;
 
+use MediaWiki\Page\WikiPage;
 use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Parser\ParserOutput;
-use WikiPage;
 
 /**
  * This is a hook handler interface, see docs/Hooks.md.
@@ -31,3 +31,6 @@ interface RejectParserCacheValueHook {
 		$parserOptions
 	);
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( RejectParserCacheValueHook::class, 'MediaWiki\\Hook\\RejectParserCacheValueHook' );

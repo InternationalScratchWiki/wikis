@@ -1,22 +1,11 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\JobQueue\Utils;
+
 use MediaWiki\Deferred\AutoCommitUpdate;
 use MediaWiki\Deferred\DeferredUpdates;
 use MediaWiki\MainConfigNames;
@@ -72,12 +61,14 @@ class PurgeJobUtils {
 				$ticket = $dbProvider->getEmptyTransactionTicket( $fname );
 				$idBatches = array_chunk( $ids, $batchSize );
 				foreach ( $idBatches as $idBatch ) {
-					$dbw->newUpdateQueryBuilder()
+					$update = $dbw->newUpdateQueryBuilder()
 						->update( 'page' )
 						->set( [ 'page_touched' => $now ] )
 						->where( [ 'page_id' => $idBatch ] )
 						->andWhere( $dbw->expr( 'page_touched', '<', $now ) ) // handle races
-						->caller( $fname )->execute();
+						->caller( $fname );
+					$update->execute();
+					$services->getLinkWriteDuplicator()->duplicate( $update );
 					if ( count( $idBatches ) > 1 ) {
 						$dbProvider->commitAndWaitForReplication( $fname, $ticket );
 					}
@@ -86,3 +77,6 @@ class PurgeJobUtils {
 		) );
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( PurgeJobUtils::class, 'PurgeJobUtils' );

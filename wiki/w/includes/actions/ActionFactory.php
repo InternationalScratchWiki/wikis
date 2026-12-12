@@ -1,43 +1,20 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Actions;
 
-use Action;
-use Article;
-use CreditsAction;
-use InfoAction;
-use MarkpatrolledAction;
-use McrRestoreAction;
-use McrUndoAction;
+use MediaWiki\Content\IContentHandlerFactory;
 use MediaWiki\Context\IContextSource;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
+use MediaWiki\Page\Article;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Title\Title;
 use Psr\Log\LoggerInterface;
-use RawAction;
-use RevertAction;
-use RollbackAction;
-use UnwatchAction;
-use WatchAction;
 use Wikimedia\ObjectFactory\ObjectFactory;
 
 /**
@@ -46,16 +23,7 @@ use Wikimedia\ObjectFactory\ObjectFactory;
  */
 class ActionFactory {
 
-	/**
-	 * @var array
-	 * Configured actions (eg those added by extensions to $wgActions) that overrides CORE_ACTIONS
-	 */
-	private $actionsConfig;
-
-	private LoggerInterface $logger;
-	private ObjectFactory $objectFactory;
-	private HookContainer $hookContainer;
-	private HookRunner $hookRunner;
+	private readonly HookRunner $hookRunner;
 
 	/**
 	 * Core default action specifications
@@ -96,6 +64,7 @@ class ActionFactory {
 				'LinkRenderer',
 				'DBLoadBalancerFactory',
 				'MagicWordFactory',
+				'MessageParser',
 				'NamespaceInfo',
 				'PageProps',
 				'RepoGroup',
@@ -112,6 +81,8 @@ class ActionFactory {
 			'class' => MarkpatrolledAction::class,
 			'services' => [
 				'LinkRenderer',
+				'PatrolManager',
+				'RecentChangeLookup',
 			],
 		],
 		'mcrundo' => [
@@ -122,7 +93,10 @@ class ActionFactory {
 				'RevisionLookup',
 				'RevisionRenderer',
 				'CommentFormatter',
+				'LinkRenderer',
 				'MainConfig',
+				'TempUserCreator',
+				'AuthManager',
 			],
 		],
 		'mcrrestore' => [
@@ -133,7 +107,10 @@ class ActionFactory {
 				'RevisionLookup',
 				'RevisionRenderer',
 				'CommentFormatter',
+				'LinkRenderer',
 				'MainConfig',
+				'TempUserCreator',
+				'AuthManager',
 			],
 		],
 		'raw' => [
@@ -151,6 +128,7 @@ class ActionFactory {
 			'services' => [
 				'ContentLanguage',
 				'RepoGroup',
+				'UrlUtils',
 			],
 		],
 		'rollback' => [
@@ -158,6 +136,7 @@ class ActionFactory {
 			'services' => [
 				'ContentHandlerFactory',
 				'RollbackPageFactory',
+				'UserFactory',
 				'UserOptionsLookup',
 				'WatchlistManager',
 				'CommentFormatter'
@@ -168,6 +147,8 @@ class ActionFactory {
 			'services' => [
 				'WatchlistManager',
 				'WatchedItemStore',
+				'WatchlistLabelStore',
+				'UserOptionsLookup',
 			],
 		],
 		'watch' => [
@@ -175,6 +156,8 @@ class ActionFactory {
 			'services' => [
 				'WatchlistManager',
 				'WatchedItemStore',
+				'WatchlistLabelStore',
+				'UserOptionsLookup',
 			],
 		],
 	];
@@ -184,17 +167,15 @@ class ActionFactory {
 	 * @param LoggerInterface $logger
 	 * @param ObjectFactory $objectFactory
 	 * @param HookContainer $hookContainer
+	 * @param IContentHandlerFactory $contentHandlerFactory
 	 */
 	public function __construct(
-		array $actionsConfig,
-		LoggerInterface $logger,
-		ObjectFactory $objectFactory,
-		HookContainer $hookContainer
+		private array $actionsConfig,
+		private readonly LoggerInterface $logger,
+		private readonly ObjectFactory $objectFactory,
+		private readonly HookContainer $hookContainer,
+		private readonly IContentHandlerFactory $contentHandlerFactory,
 	) {
-		$this->actionsConfig = $actionsConfig;
-		$this->logger = $logger;
-		$this->objectFactory = $objectFactory;
-		$this->hookContainer = $hookContainer;
 		$this->hookRunner = new HookRunner( $hookContainer );
 	}
 
@@ -297,8 +278,6 @@ class ActionFactory {
 			return $spec;
 		}
 
-		// ObjectFactory::createObject accepts an array, not just a callable (phan bug)
-		// @phan-suppress-next-line PhanTypeInvalidCallableArrayKey
 		$actionObj = $this->objectFactory->createObject(
 			$spec,
 			[
@@ -429,6 +408,23 @@ class ActionFactory {
 	 */
 	protected function getArticle( IContextSource $context ): Article {
 		return Article::newFromWikiPage( $context->getWikiPage(), $context );
+	}
+
+	/**
+	 * Get the names of all registered actions, including the ones defined for
+	 * only certain content models.
+	 *
+	 * @since 1.44
+	 * @return string[]
+	 */
+	public function getAllActionNames() {
+		$allActions = array_merge( array_keys( self::CORE_ACTIONS ), array_keys( $this->actionsConfig ) );
+		$models = $this->contentHandlerFactory->getContentModels();
+		foreach ( $models as $model ) {
+			$handler = $this->contentHandlerFactory->getContentHandler( $model );
+			$allActions = array_merge( $allActions, array_keys( $handler->getActionOverrides() ) );
+		}
+		return array_unique( $allActions );
 	}
 
 }

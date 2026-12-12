@@ -1,32 +1,17 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 namespace Wikimedia\Rdbms\Platform;
 
+use Wikimedia\Rdbms\Blob;
 use Wikimedia\Rdbms\DBError;
 use Wikimedia\Rdbms\IExpression;
 use Wikimedia\Rdbms\LikeMatch;
 use Wikimedia\Rdbms\RawSQLValue;
 use Wikimedia\Rdbms\Subquery;
-
-// Very long type annotations :(
-// phpcs:disable Generic.Files.LineLength
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Interface for query language.
@@ -200,11 +185,11 @@ interface ISQLPlatform {
 	 * @param array $a Containing the data
 	 * @param-taint $a escapes_sql - Note, this is also special-cased in MediaWikiSecurityCheckPlugin
 	 * @param int $mode IDatabase class constant:
-	 *    - IDatabase::LIST_COMMA: Comma separated, no field names
-	 *    - IDatabase::LIST_AND:   ANDed WHERE clause (without the WHERE).
-	 *    - IDatabase::LIST_OR:    ORed WHERE clause (without the WHERE)
-	 *    - IDatabase::LIST_SET:   Comma separated with field names, like a SET clause
-	 *    - IDatabase::LIST_NAMES: Comma separated field names
+	 *   - IDatabase::LIST_COMMA: Comma separated, no field names
+	 *   - IDatabase::LIST_AND:   ANDed WHERE clause (without the WHERE).
+	 *   - IDatabase::LIST_OR:    ORed WHERE clause (without the WHERE)
+	 *   - IDatabase::LIST_SET:   Comma separated with field names, like a SET clause
+	 *   - IDatabase::LIST_NAMES: Comma separated field names
 	 * @param-taint $mode none
 	 * @throws DBError If an error occurs, {@see IDatabase::query}
 	 * @return string
@@ -283,6 +268,15 @@ interface ISQLPlatform {
 	public function buildConcat( $stringList );
 
 	/**
+	 * Build a GROUP_CONCAT expression
+	 *
+	 * @param string $field Field name
+	 * @param string $delim Delimiter
+	 * @return string
+	 */
+	public function buildGroupConcat( $field, $delim ): string;
+
+	/**
 	 * Construct a LIMIT query with optional offset
 	 *
 	 * The SQL should be adjusted so that only the first $limit rows
@@ -309,14 +303,19 @@ interface ISQLPlatform {
 	 * {@link anyChar()} or {@link anyString()}.
 	 * Alternatively, the function could be provided with an array of the aforementioned parameters.
 	 *
-	 * Example: $dbr->buildLike( 'My_page_title/', $dbr->anyString() ) returns
-	 * a LIKE clause that searches for subpages of 'My page title'.
+	 * Example:
+	 * ```
+	 * $dbr->buildLike( 'My_page_title/', $dbr->anyString() )
+	 * ```
+	 * returns a LIKE clause that searches for subpages of 'My page title'.
+	 *
 	 * Alternatively:
+	 * ```
 	 *   $pattern = [ 'My_page_title/', $dbr->anyString() ];
 	 *   $query .= $dbr->buildLike( $pattern );
-	 *
+	 * ```
 	 * @since 1.16 in IDatabase, moved to ISQLPlatform in 1.39
-	 * @param array[]|string|LikeMatch $param
+	 * @param string|LikeMatch|non-empty-array<string|LikeMatch> $param
 	 * @param-taint $param escapes_sql
 	 * @param string|LikeMatch ...$params
 	 * @param-taint ...$params escapes_sql
@@ -412,10 +411,10 @@ interface ISQLPlatform {
 	 * Decode an expiry time into a DBMS independent format
 	 *
 	 * @param string $expiry DB timestamp field value for expiry
-	 * @param int $format TS_* constant, defaults to TS_MW
+	 * @param int|TS $format TS::* constant, defaults to TS::MW
 	 * @return string
 	 */
-	public function decodeExpiry( $expiry, $format = TS_MW );
+	public function decodeExpiry( $expiry, $format = TS::MW );
 
 	/**
 	 * Returns an SQL expression for a simple conditional
@@ -424,8 +423,8 @@ interface ISQLPlatform {
 	 *
 	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>>|array<int,string|IExpression> $cond
 	 *  SQL condition expression (yields a boolean)
-	 * @param string $caseTrueExpression SQL expression to return when the condition is true
-	 * @param string $caseFalseExpression SQL expression to return when the condition is false
+	 * @param string|int|Subquery $caseTrueExpression SQL expression to return when the condition is true
+	 * @param string|int|Subquery $caseFalseExpression SQL expression to return when the condition is false
 	 * @return string SQL fragment
 	 */
 	public function conditional( $cond, $caseTrueExpression, $caseFalseExpression );
@@ -492,20 +491,6 @@ interface ISQLPlatform {
 	public function setTableAliases( array $aliases );
 
 	/**
-	 * Convert certain index names to alternative names before querying the DB
-	 *
-	 * Note that this applies to indexes regardless of the table they belong to.
-	 *
-	 * This can be employed when an index was renamed X => Y in code, but the new Y-named
-	 * indexes were not yet built on all DBs. After all the Y-named ones are added by the DBA,
-	 * the aliases can be removed, and then the old X-named indexes dropped.
-	 *
-	 * @param string[] $aliases
-	 * @since 1.31 in IDatabase, moved to ISQLPlatform in 1.39
-	 */
-	public function setIndexAliases( array $aliases );
-
-	/**
 	 * Return current table aliases.
 	 *
 	 * @internal only to be used inside rdbms library
@@ -526,7 +511,8 @@ interface ISQLPlatform {
 	 * @param-taint $tables exec_sql
 	 * @param string|array $vars Field names
 	 * @param-taint $vars exec_sql
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar|Blob>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 *   Conditions
 	 * @param-taint $conds exec_sql_numkey
 	 * @param string $fname Caller function name @phan-mandatory-param
@@ -576,34 +562,10 @@ interface ISQLPlatform {
 	public function tableName( string $name, $format = 'quoted' );
 
 	/**
-	 * Fetch a number of table names into an associative array
-	 *
-	 * Much like {@link tableName()}, this is only needed when calling
-	 * {@link query()} directly. Prefer calling other methods,
-	 * or using {@link SelectQueryBuilder}.
-	 *
-	 * Theoretical example (which really does not require raw SQL):
-	 * ```
-	 * [ 'user' => $user, 'watchlist' => $watchlist ] =
-	 *     $dbr->tableNames( 'user', 'watchlist' );
-	 * $sql = "SELECT wl_namespace, wl_title FROM $watchlist, $user
-	 *         WHERE wl_user=user_id AND wl_user=$nameWithQuotes";
-	 * ```
-	 *
-	 * @param string ...$tables
-	 * @return array
-	 * @deprecated since 1.39; if you must format table names,
-	 * write several calls to {@link tableName} or use {@link tableNamesN}
-	 * instead of calling this function.
-	 */
-	public function tableNames( ...$tables );
-
-	/**
 	 * Fetch a number of table names into a zero-indexed numerical array
 	 *
 	 * Much like {@link tableName()}, this is only needed when calling
-	 * {@link query()} directly. It is slightly more convenient than
-	 * {@link tableNames()}, but you should still prefer calling other
+	 * {@link query()} directly. You should prefer calling other
 	 * methods, or using {@link SelectQueryBuilder}.
 	 *
 	 * Theoretical example (which really does not require raw SQL):
@@ -632,7 +594,8 @@ interface ISQLPlatform {
 	 * @param string|array $tables Table reference(s), using the unqualified name of tables
 	 *   or of the form "information_schema.<identifier>". {@see select} for details.
 	 * @param string $field Field name
-	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar>|RawSQLValue>|array<int,string|IExpression> $conds
+	 * @phpcs:ignore Generic.Files.LineLength
+	 * @param string|IExpression|array<string,?scalar|non-empty-array<int,?scalar|Blob>|RawSQLValue|Blob>|array<int,string|IExpression> $conds
 	 *   Conditions
 	 * @param string|array $join_conds Join conditions
 	 * @return string SQL text

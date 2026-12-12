@@ -1,12 +1,12 @@
 /*!
- * OOUI v0.51.2
+ * OOUI v0.54.2
  * https://www.mediawiki.org/wiki/OOUI
  *
- * Copyright 2011–2024 OOUI Team and other contributors.
+ * Copyright 2011–2026 OOUI Team and other contributors.
  * Released under the MIT license
  * http://oojs.mit-license.org
  *
- * Date: 2024-11-13T16:37:10Z
+ * Date: 2026-09-14T17:40:35Z
  */
 ( function ( OO ) {
 
@@ -208,7 +208,7 @@ OO.ui.mixin.DraggableElement.prototype.onDrop = function ( e ) {
 
 /**
  * In order for drag/drop to work, the dragover event must
- * return false and stop propogation.
+ * return false and stop propagation.
  *
  * @param {jQuery.Event} e Drag event
  * @private
@@ -410,7 +410,7 @@ OO.ui.mixin.DraggableGroupElement.prototype.onItemDropOrDragEnd = function () {
 		this.updateIndexes();
 	}
 	this.unsetDragItem();
-	// Return false to prevent propogation
+	// Return false to prevent propagation
 	return false;
 };
 
@@ -1429,7 +1429,7 @@ OO.ui.StackLayout.prototype.unsetCurrentItem = function () {
 };
 
 /**
- * Set the hideUntilFound config (see contructor)
+ * Set the hideUntilFound config (see constructor)
  *
  * @param {boolean} hideUntilFound
  */
@@ -1481,14 +1481,14 @@ OO.ui.StackLayout.prototype.addItems = function ( items, index ) {
  * @fires OO.ui.StackLayout#set
  */
 OO.ui.StackLayout.prototype.removeItems = function ( itemsToRemove ) {
-	const isCurrentItemRemoved = itemsToRemove.indexOf( this.currentItem ) !== -1;
+	const isCurrentItemRemoved = itemsToRemove.includes( this.currentItem );
 
 	let nextItem;
 	if ( isCurrentItemRemoved ) {
 		let i = this.items.indexOf( this.currentItem );
 		do {
 			nextItem = this.items[ ++i ];
-		} while ( nextItem && itemsToRemove.indexOf( nextItem ) !== -1 );
+		} while ( nextItem && itemsToRemove.includes( nextItem ) );
 	}
 
 	// Mixin method
@@ -1536,7 +1536,7 @@ OO.ui.StackLayout.prototype.setItem = function ( item ) {
 	if ( item !== this.currentItem ) {
 		this.updateHiddenState( this.items, item );
 
-		if ( this.items.indexOf( item ) !== -1 ) {
+		if ( this.items.includes( item ) ) {
 			this.currentItem = item;
 			this.emit( 'set', item );
 		} else {
@@ -1785,7 +1785,7 @@ OO.ui.MenuLayout.prototype.isMenuVisible = function () {
  * @return {OO.ui.MenuLayout} The layout, for chaining
  */
 OO.ui.MenuLayout.prototype.setMenuPosition = function ( position ) {
-	if ( [ 'top', 'bottom', 'before', 'after' ].indexOf( position ) === -1 ) {
+	if ( ![ 'top', 'bottom', 'before', 'after' ].includes( position ) ) {
 		position = 'before';
 	}
 
@@ -3227,7 +3227,7 @@ OO.ui.ToggleButtonWidget.prototype.setButtonElement = function ( $button ) {
  * @constructor
  * @param {OO.ui.OutlineSelectWidget} outline Outline to control
  * @param {Object} [config] Configuration options
- * @param {Object} [config.abilities] List of abilties
+ * @param {Object} [config.abilities] List of abilities
  * @param {boolean} [config.abilities.move=true] Allow moving movable items
  * @param {boolean} [config.abilities.remove=true] Allow removing removable items
  */
@@ -3314,7 +3314,7 @@ OO.mixinClass( OO.ui.OutlineControlsWidget, OO.ui.mixin.GroupElement );
 /**
  * Set abilities.
  *
- * @param {Object} abilities List of abilties
+ * @param {Object} abilities List of abilities
  * @param {boolean} [abilities.move] Allow moving movable items
  * @param {boolean} [abilities.remove] Allow removing removable items
  */
@@ -3537,10 +3537,7 @@ OO.ui.OutlineSelectWidget = function OoUiOutlineSelectWidget( config ) {
 	OO.ui.mixin.TabIndexedElement.call( this, config );
 
 	// Events
-	this.$element.on( {
-		focus: this.bindDocumentKeyDownListener.bind( this ),
-		blur: this.unbindDocumentKeyDownListener.bind( this )
-	} );
+	this.attachDocumentKeyDownListenerOnFocus();
 
 	// Initialization
 	this.$element.addClass( 'oo-ui-outlineSelectWidget' );
@@ -3671,10 +3668,7 @@ OO.ui.ButtonSelectWidget = function OoUiButtonSelectWidget( config ) {
 	OO.ui.mixin.TabIndexedElement.call( this, config );
 
 	// Events
-	this.$element.on( {
-		focus: this.bindDocumentKeyDownListener.bind( this ),
-		blur: this.unbindDocumentKeyDownListener.bind( this )
-	} );
+	this.attachDocumentKeyDownListenerOnFocus();
 
 	// Initialization
 	this.$element.addClass( 'oo-ui-buttonSelectWidget' );
@@ -3784,10 +3778,7 @@ OO.ui.TabSelectWidget = function OoUiTabSelectWidget( config ) {
 	OO.ui.mixin.TabIndexedElement.call( this, config );
 
 	// Events
-	this.$element.on( {
-		focus: this.bindDocumentKeyDownListener.bind( this ),
-		blur: this.unbindDocumentKeyDownListener.bind( this )
-	} );
+	this.attachDocumentKeyDownListenerOnFocus();
 
 	// Initialization
 	this.$element
@@ -4301,13 +4292,8 @@ OO.ui.TagMultiselectWidget = function OoUiTagMultiselectWidget( config ) {
 	OO.ui.mixin.DraggableGroupElement.call( this, config );
 	OO.ui.mixin.TitledElement.call( this, config );
 
-	this.toggleDraggable(
-		config.allowReordering === undefined ?
-			true : !!config.allowReordering
-	);
-
 	this.inputPosition =
-		this.constructor.static.allowedInputPositions.indexOf( config.inputPosition ) > -1 ?
+		this.constructor.static.allowedInputPositions.includes( config.inputPosition ) ?
 			config.inputPosition : 'inline';
 	this.allowEditTags = config.allowEditTags === undefined ? true : !!config.allowEditTags;
 	this.allowArbitrary = !!config.allowArbitrary;
@@ -4316,8 +4302,11 @@ OO.ui.TagMultiselectWidget = function OoUiTagMultiselectWidget( config ) {
 	this.allowDisplayInvalidTags = config.allowDisplayInvalidTags;
 	this.hasInput = this.inputPosition !== 'none';
 	this.tagLimit = config.tagLimit;
+	this.allowReordering = config.allowReordering === undefined ? true : !!config.allowReordering;
 	this.height = null;
 	this.valid = true;
+
+	this.toggleDraggable( this.allowReordering );
 
 	this.$content = $( '<div>' ).addClass( 'oo-ui-tagMultiselectWidget-content' );
 	this.$handle = $( '<div>' )
@@ -4690,6 +4679,7 @@ OO.ui.TagMultiselectWidget.prototype.onTagFixed = function ( item ) {
 	}
 	this.addItems( [ item ], i );
 };
+
 /**
  * Respond to change event, where items were added, removed, or cleared.
  */
@@ -4711,7 +4701,7 @@ OO.ui.TagMultiselectWidget.prototype.onChangeTags = function () {
 			// Show/clear the placeholder and enable/disable the input
 			// based on whether we are/aren't under the specified limit
 			this.input.$input.attr( 'placeholder', isUnderLimit ? this.inputPlaceholder : '' );
-			this.input.setDisabled( !isUnderLimit );
+			this.input.setDisabled( this.isDisabled() || !isUnderLimit );
 		} else {
 			const hadFocus = document.activeElement === this.input.$input[ 0 ];
 			// Move input to the end of the group
@@ -4839,7 +4829,7 @@ OO.ui.TagMultiselectWidget.prototype.isAllowedData = function ( data ) {
 
 	// Check with allowed values
 	if (
-		this.getAllowedValues().some( ( value ) => data === value )
+		this.getAllowedValues().includes( data )
 	) {
 		return true;
 	}
@@ -4862,7 +4852,7 @@ OO.ui.TagMultiselectWidget.prototype.getAllowedValues = function () {
  * @param {any} value Allowed data value
  */
 OO.ui.TagMultiselectWidget.prototype.addAllowedValue = function ( value ) {
-	if ( this.allowedValues.indexOf( value ) === -1 ) {
+	if ( !this.allowedValues.includes( value ) ) {
 		this.allowedValues.push( value );
 	}
 };
@@ -4924,7 +4914,27 @@ OO.ui.TagMultiselectWidget.prototype.addTag = function ( data, label ) {
 	if ( this.isUnderLimit() && ( isValid || this.allowDisplayInvalidTags ) ) {
 		const newItemWidget = this.createTagItemWidget( data, label );
 		newItemWidget.toggleValid( isValid );
-		this.addItems( [ newItemWidget ] );
+		newItemWidget.toggleDraggable( this.allowReordering );
+
+		let insertIndex = this.getItems().length;
+		if ( !this.allowReordering ) {
+			// Keep predefined allowed values in the order in which they were given
+			// (before any arbitrary values, if allowArbitrary is true)
+			const allowedIndex = this.getAllowedValues().indexOf( data );
+			if ( allowedIndex !== -1 ) {
+				insertIndex = 0;
+				for ( const [ itemIndex, item ] of this.getItems().entries() ) {
+					const itemAllowedIndex = this.getAllowedValues().indexOf( item.getData() );
+					if ( itemAllowedIndex !== -1 && itemAllowedIndex <= allowedIndex ) {
+						insertIndex = itemIndex + 1;
+					} else {
+						break;
+					}
+				}
+			}
+		}
+
+		this.addItems( [ newItemWidget ], insertIndex );
 		return true;
 	}
 
@@ -5443,9 +5453,11 @@ OO.ui.MenuTagMultiselectWidget.prototype.onInputFocus = function () {
 	// Parent method
 	OO.ui.MenuTagMultiselectWidget.super.prototype.onInputFocus.call( this );
 
-	this.menu.toggle( true );
-	if ( !valid ) {
-		this.menu.highlightItem();
+	if ( this.isUnderLimit() ) {
+		this.menu.toggle( true );
+		if ( !valid ) {
+			this.menu.highlightItem();
+		}
 	}
 };
 
@@ -5579,6 +5591,18 @@ OO.ui.MenuTagMultiselectWidget.prototype.setValue = function ( valueObject ) {
 /**
  * @inheritdoc
  */
+OO.ui.MenuTagMultiselectWidget.prototype.onChangeTags = function () {
+	// Parent method
+	OO.ui.MenuTagMultiselectWidget.super.prototype.onChangeTags.call( this );
+
+	if ( this.menu && !this.isUnderLimit() ) {
+		this.menu.toggle( false );
+	}
+};
+
+/**
+ * @inheritdoc
+ */
 OO.ui.MenuTagMultiselectWidget.prototype.setDisabled = function ( isDisabled ) {
 	// Parent method
 	OO.ui.MenuTagMultiselectWidget.super.prototype.setDisabled.call( this, isDisabled );
@@ -5626,7 +5650,7 @@ OO.ui.MenuTagMultiselectWidget.prototype.getTagInfoFromInput = function () {
 /**
  * Create the menu for this widget. This is in a separate method so that
  * child classes can override this without polluting the constructor with
- * unnecessary extra objects that will be overidden.
+ * unnecessary extra objects that will be overridden.
  *
  * @param {Object} menuConfig Configuration options
  * @return {OO.ui.MenuSelectWidget} Menu widget
@@ -5645,7 +5669,7 @@ OO.ui.MenuTagMultiselectWidget.prototype.addOptions = function ( menuOptions ) {
 		items = [];
 
 	menuOptions.forEach( ( obj ) => {
-		if ( optionsData.indexOf( obj.data ) === -1 ) {
+		if ( !optionsData.includes( obj.data ) ) {
 			optionsData.push( obj.data );
 			items.push(
 				this.createMenuOptionWidget( obj.data, obj.label, obj.icon )
@@ -5778,6 +5802,7 @@ OO.ui.SearchWidget.prototype.onQueryKeydown = function ( e ) {
 		if ( nextItem ) {
 			nextItem.scrollElementIntoView();
 		}
+		e.preventDefault();
 	}
 };
 
@@ -5800,7 +5825,7 @@ OO.ui.SearchWidget.prototype.onQueryChange = function () {
  * Chooses highlighted item.
  *
  * @private
- * @param {string} value New value
+ * @param {jQuery.Event} e
  */
 OO.ui.SearchWidget.prototype.onQueryEnter = function () {
 	const highlightedItem = this.results.findHighlightedItem();

@@ -20,8 +20,6 @@
  */
 {
 	use Wikimedia\WikiPEG\InternalError;
-	// @phan-file-suppress PhanUnusedGotoLabel
-	// @phan-file-suppress PhanNoopSwitchCases
 }
 
 /*
@@ -69,10 +67,6 @@ program =
 	linebreak commands:complete_commands linebreak
 	{
 		return $this->node( 'program', $commands );
-	}
-	/ linebreak
-	{
-		return $this->node( 'program', [] );
 	}
 
 complete_commands =

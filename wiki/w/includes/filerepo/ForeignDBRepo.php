@@ -2,25 +2,16 @@
 /**
  * A foreign repository with an accessible MediaWiki database.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup FileRepo
  */
 
+namespace MediaWiki\FileRepo;
+
+use Closure;
+use LogicException;
+use MediaWiki\FileRepo\File\ForeignDBFile;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Storage\BlobStore;
 use Wikimedia\Rdbms\DatabaseDomain;
@@ -53,6 +44,9 @@ class ForeignDBRepo extends LocalRepo implements IForeignRepoWithDB {
 	/** @var string */
 	protected $tablePrefix;
 
+	/** @var string|null */
+	protected $dbSchema;
+
 	/** @var IDatabase */
 	protected $dbConn;
 
@@ -75,14 +69,16 @@ class ForeignDBRepo extends LocalRepo implements IForeignRepoWithDB {
 		$this->dbName = $info['dbName'];
 		$this->dbFlags = $info['dbFlags'];
 		$this->tablePrefix = $info['tablePrefix'];
+		$this->dbSchema = $info['dbSchema'];
 		$this->hasAccessibleSharedCache = $info['hasSharedCache'];
 
-		$dbDomain = new DatabaseDomain( $this->dbName, null, $this->tablePrefix );
+		$dbDomain = new DatabaseDomain( $this->dbName, $this->dbSchema, $this->tablePrefix );
 		$this->dbDomain = $dbDomain->getId();
 	}
 
+	/** @inheritDoc */
 	public function getPrimaryDB() {
-		if ( !isset( $this->dbConn ) ) {
+		if ( !$this->dbConn ) {
 			$func = $this->getDBFactory();
 			$this->dbConn = $func( DB_PRIMARY );
 		}
@@ -90,6 +86,7 @@ class ForeignDBRepo extends LocalRepo implements IForeignRepoWithDB {
 		return $this->dbConn;
 	}
 
+	/** @inheritDoc */
 	public function getReplicaDB() {
 		return $this->getPrimaryDB();
 	}
@@ -105,7 +102,8 @@ class ForeignDBRepo extends LocalRepo implements IForeignRepoWithDB {
 			'password' => $this->dbPassword,
 			'dbname' => $this->dbName,
 			'flags' => $this->dbFlags,
-			'tablePrefix' => $this->tablePrefix
+			'tablePrefix' => $this->tablePrefix,
+			'schema' => $this->dbSchema,
 		];
 
 		return static function ( $index ) use ( $type, $params ) {
@@ -114,10 +112,7 @@ class ForeignDBRepo extends LocalRepo implements IForeignRepoWithDB {
 		};
 	}
 
-	/**
-	 * @return never
-	 */
-	protected function assertWritableRepo() {
+	protected function assertWritableRepo(): never {
 		throw new LogicException( static::class . ': write operations are not supported.' );
 	}
 
@@ -125,3 +120,6 @@ class ForeignDBRepo extends LocalRepo implements IForeignRepoWithDB {
 		return null;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ForeignDBRepo::class, 'ForeignDBRepo' );

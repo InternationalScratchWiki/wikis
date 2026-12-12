@@ -1,9 +1,11 @@
 <?php
+declare( strict_types = 1 );
 // phpcs:disable Generic.Files.LineLength.TooLong
 require_once __DIR__ . '/../tools/Maintenance.php';
 
 use MediaWiki\Settings\SettingsBuilder;
 use SebastianBergmann\Diff\Differ;
+use SebastianBergmann\Diff\Output\UnifiedDiffOutputBuilder;
 use Wikimedia\Parsoid\ParserTests\Stats;
 use Wikimedia\Parsoid\ParserTests\Test;
 use Wikimedia\Parsoid\ParserTests\TestRunner;
@@ -16,9 +18,6 @@ class ParserTests extends \Wikimedia\Parsoid\Tools\Maintenance {
 
 	/** @var array */
 	public $processedOptions;
-
-	// PORT-FIXME: Used to be colors::mode in all the use sites
-	public static $colors_mode;
 
 	/** @var Differ */
 	private static $differ;
@@ -211,7 +210,7 @@ class ParserTests extends \Wikimedia\Parsoid\Tools\Maintenance {
 			],
 			'update-format' => [
 				'description' => 'format with which to update tests; only useful in conjunction ' .
-					'with update-tests or update-unexpected. Values: raw, noDsr, actualNormalized.',
+					'with update-tests or update-unexpected. Values: raw, noDsr (default), actualNormalized.',
 				'default' => 'noDsr',
 			]
 		], [
@@ -245,6 +244,11 @@ class ParserTests extends \Wikimedia\Parsoid\Tools\Maintenance {
 
 		ScriptUtils::setColorFlags( $options );
 
+		if ( ( $options['updateKnownFailures'] ?? null ) && ( $options['selser'] ?? null ) === 'auto' ) {
+			print "\nERROR: can't combine --updateKnownFailures with --selser auto\n";
+			die( 1 );
+		}
+
 		if ( !( $options['wt2wt'] || $options['wt2html'] || $options['html2wt'] || $options['html2html']
 			|| isset( $options['selser'] ) )
 		) {
@@ -255,13 +259,6 @@ class ParserTests extends \Wikimedia\Parsoid\Tools\Maintenance {
 			if ( ScriptUtils::booleanOption( $options['updateKnownFailures'] ?? null ) ) {
 				// turn on all modes by default for --updateKnownFailures
 				$options['selser'] = true;
-				// double checking options are valid (T53448 asks to be able to use --filter here)
-				if ( isset( $options['filter'] ) || isset( $options['regex'] ) ||
-					isset( $options['maxtests'] ) || $options['exit-unexpected']
-				) {
-					print "\nERROR: can't combine --updateKnownFailures with --filter, --maxtests or --exit-unexpected";
-					die( 1 );
-				}
 			}
 		}
 
@@ -270,7 +267,7 @@ class ParserTests extends \Wikimedia\Parsoid\Tools\Maintenance {
 			$options['reportStart']   = [ self::class, 'reportStartXML' ];
 			$options['reportSummary'] = [ self::class, 'reportSummaryXML' ];
 			$options['reportFailure'] = [ self::class, 'reportFailureXML' ];
-			self::$colors_mode = 'none';
+			TestUtils::$colorMode = false;
 		}
 
 		if ( !is_callable( $options['reportFailure'] ?? null ) ) {
@@ -369,13 +366,28 @@ class ParserTests extends \Wikimedia\Parsoid\Tools\Maintenance {
 			return;
 		}
 
+		if (
+			$file !== null &&
+			ScriptUtils::booleanOption( $options['quiet'] ?? null ) &&
+			$stats->allFailures() === 0 &&
+			!$knownFailuresChanged
+		) {
+			print 'SUMMARY:' .
+				TestUtils::colorString( $filename, $happiness ? 'green' : 'red' ) .
+				' --> ' . TestUtils::colorString( 'NO UNEXPECTED RESULTS', 'green' ) .
+				" (" . ( $stats->passedTests + $stats->failedTests ) . " tests)" .
+				"\n";
+				return;
+		}
+
 		if ( !$quieter ) {
 			print "==========================================================\n";
 			print 'SUMMARY:' . TestUtils::colorString( $filename, $happiness ? 'green' : 'red' ) .
 				"\n";
 		}
+
 		if ( $file !== null ) {
-			print 'Execution time: ' . round( 1000 * ( microtime( true ) - $stats->startTime ), 3 ) . "ms\n";
+			print 'Execution time: ' . round( ( hrtime( true ) - $stats->startTime ) / 1000000, 3 ) . "ms\n";
 		}
 
 		if ( $failTotalTests !== 0 ) {
@@ -628,7 +640,7 @@ class ParserTests extends \Wikimedia\Parsoid\Tools\Maintenance {
 	 * @return string
 	 */
 	public static function getActualExpected( array $actual, array $expected, callable $getDiff ): string {
-		if ( self::$colors_mode === 'none' ) {
+		if ( TestUtils::$colorMode === false ) {
 			$mkVisible = static function ( $s ) {
 				return $s;
 			};
@@ -672,7 +684,8 @@ class ParserTests extends \Wikimedia\Parsoid\Tools\Maintenance {
 		$a = preg_replace( '/\xA0/', "␣", $actual['normal'] );
 		// PORT_FIXME:
 		if ( !self::$differ ) {
-			self::$differ = new Differ();
+			$outputBuilder = new UnifiedDiffOutputBuilder;
+			self::$differ = new Differ( $outputBuilder );
 		}
 
 		$diffs = self::$differ->diff( $e, $a );
@@ -884,7 +897,7 @@ class ParserTests extends \Wikimedia\Parsoid\Tools\Maintenance {
 		if ( $time && $time['end'] && $time['start'] ) {
 			$timeTotal = $time['end'] - $time['start'];
 			if ( !is_nan( $timeTotal ) ) {
-				$testcaseEle .= 'time="' . ( ( $time['end'] - $time['start'] ) / 1000.0 ) . '"';
+				$testcaseEle .= 'time="' . ( ( $time['end'] - $time['start'] ) / 1000000 ) . '"';
 			}
 		}
 

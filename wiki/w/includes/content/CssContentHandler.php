@@ -1,38 +1,23 @@
 <?php
 /**
- * Content handler for CSS pages.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
- * @ingroup Content
  */
 
 namespace MediaWiki\Content;
 
+use MediaWiki\Config\Config;
 use MediaWiki\Content\Renderer\ContentParseParams;
 use MediaWiki\Content\Transform\PreSaveTransformParams;
-use MediaWiki\Html\Html;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\WikiPage;
+use MediaWiki\Parser\ParserFactory;
 use MediaWiki\Parser\ParserOutput;
 use MediaWiki\Parser\ParserOutputFlags;
 use MediaWiki\Title\Title;
+use MediaWiki\User\Options\UserOptionsLookup;
 use Wikimedia\Minify\CSSMin;
-use WikiPage;
 
 /**
  * Content handler for CSS pages.
@@ -42,11 +27,17 @@ use WikiPage;
  */
 class CssContentHandler extends CodeContentHandler {
 
-	/**
-	 * @param string $modelId
-	 */
-	public function __construct( $modelId = CONTENT_MODEL_CSS ) {
+	private readonly array $textModelsToParse;
+
+	public function __construct(
+		string $modelId,
+		Config $config,
+		private readonly ParserFactory $parserFactory,
+		private readonly UserOptionsLookup $userOptionsLookup,
+		private readonly CodeHighlighter $codeHighlighter,
+	) {
 		parent::__construct( $modelId, [ CONTENT_FORMAT_CSS ] );
+		$this->textModelsToParse = $config->get( MainConfigNames::TextModelsToParse ) ?? [];
 	}
 
 	/**
@@ -56,6 +47,7 @@ class CssContentHandler extends CodeContentHandler {
 		return CssContent::class;
 	}
 
+	/** @inheritDoc */
 	public function supportsRedirects() {
 		return true;
 	}
@@ -83,15 +75,14 @@ class CssContentHandler extends CodeContentHandler {
 		'@phan-var CssContent $content';
 
 		// @todo Make pre-save transformation optional for script pages (T34858)
-		$services = MediaWikiServices::getInstance();
-		if ( !$services->getUserOptionsLookup()->getBoolOption( $pstParams->getUser(), 'pst-cssjs' ) ) {
+		if ( !$this->userOptionsLookup->getBoolOption( $pstParams->getUser(), 'pst-cssjs' ) ) {
 			// Allow bot users to disable the pre-save transform for CSS/JS (T236828).
 			$popts = clone $pstParams->getParserOptions();
 			$popts->setPreSaveTransform( false );
 		}
 
 		$text = $content->getText();
-		$pst = $services->getParserFactory()->getInstance()->preSaveTransform(
+		$pst = $this->parserFactory->getInstance()->preSaveTransform(
 			$text,
 			$pstParams->getPage(),
 			$pstParams->getUser(),
@@ -110,39 +101,34 @@ class CssContentHandler extends CodeContentHandler {
 		ContentParseParams $cpoParams,
 		ParserOutput &$output
 	) {
-		$textModelsToParse = MediaWikiServices::getInstance()->getMainConfig()
-			->get( MainConfigNames::TextModelsToParse );
 		'@phan-var CssContent $content';
-		if ( in_array( $content->getModel(), $textModelsToParse ) ) {
-			// parse just to get links etc into the database, HTML is replaced below.
-			$output = MediaWikiServices::getInstance()->getParserFactory()->getInstance()
-				->parse(
-					$content->getText(),
-					$cpoParams->getPage(),
-					WikiPage::makeParserOptionsFromTitleAndModel(
-						$cpoParams->getPage(),
-						$content->getModel(),
-						'canonical'
-					),
-					true,
-					true,
-					$cpoParams->getRevId()
-				);
-		}
+
+		$parsoidParserFactory = MediaWikiServices::getInstance()->getParsoidParserFactory();
+		$parserOptions = WikiPage::makeParserOptionsFromTitleAndModel(
+			$cpoParams->getPage(),
+			$content->getModel(),
+			'canonical'
+		);
+		$this->collectMetadata(
+			$content, $cpoParams, $output, $this->textModelsToParse, $this->parserFactory,
+			$parsoidParserFactory, $parserOptions
+		);
 
 		if ( $cpoParams->getGenerateHtml() ) {
-			// Return CSS wrapped in a <pre> tag.
-			$html = Html::element(
-				'pre',
-				[ 'class' => 'mw-code mw-css', 'dir' => 'ltr' ],
-				"\n" . $content->getText() . "\n"
-			) . "\n";
+			$highlightOutput = $this->codeHighlighter->highlight( $content->getText(), new CodeHighlighterOptions(
+				language: 'css',
+				classes: [ 'mw-css' ],
+				includeLineNumbers: true,
+				includeLineLinks: true,
+			) );
+			$html = $highlightOutput->getHtml();
+			$highlightOutput->getMetadata()->addToParserOutput( $output );
 		} else {
 			$html = null;
 		}
 
 		$output->clearWrapperDivClass();
-		$output->setRawText( $html );
+		$output->setContentHolderText( $html );
 		// Suppress the TOC (T307691)
 		$output->setOutputFlag( ParserOutputFlags::NO_TOC );
 		$output->setSections( [] );

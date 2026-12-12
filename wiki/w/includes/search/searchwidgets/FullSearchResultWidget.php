@@ -2,24 +2,25 @@
 
 namespace MediaWiki\Search\SearchWidgets;
 
-use File;
-use HtmlArmor;
-use MediaTransformOutput;
 use MediaWiki\Category\Category;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
 use MediaWiki\Html\Html;
 use MediaWiki\Linker\LinkRenderer;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Media\MediaTransformOutput;
+use MediaWiki\Media\ThumbnailImage;
+use MediaWiki\Message\Message;
 use MediaWiki\Parser\Sanitizer;
 use MediaWiki\Search\Entity\SearchResultThumbnail;
+use MediaWiki\Search\SearchResult;
 use MediaWiki\Search\SearchResultThumbnailProvider;
 use MediaWiki\Specials\SpecialSearch;
 use MediaWiki\Title\Title;
 use MediaWiki\User\Options\UserOptionsManager;
-use RepoGroup;
-use SearchResult;
-use ThumbnailImage;
+use Wikimedia\HtmlArmor\HtmlArmor;
 
 /**
  * Renders a 'full' multi-line search result with metadata.
@@ -32,20 +33,15 @@ class FullSearchResultWidget implements SearchResultWidget {
 
 	public const THUMBNAIL_SIZE = 90;
 
-	/** @var SpecialSearch */
-	protected $specialPage;
-	/** @var LinkRenderer */
-	protected $linkRenderer;
-	/** @var HookRunner */
-	private $hookRunner;
-	/** @var RepoGroup */
-	private $repoGroup;
-	/** @var SearchResultThumbnailProvider */
-	private $thumbnailProvider;
+	protected SpecialSearch $specialPage;
+	protected LinkRenderer $linkRenderer;
+	private HookRunner $hookRunner;
+	private RepoGroup $repoGroup;
+	private SearchResultThumbnailProvider $thumbnailProvider;
+	private UserOptionsManager $userOptionsManager;
+
 	/** @var string */
 	private $thumbnailPlaceholderHtml;
-	/** @var UserOptionsManager */
-	private $userOptionsManager;
 
 	public function __construct(
 		SpecialSearch $specialPage,
@@ -113,9 +109,9 @@ class FullSearchResultWidget implements SearchResultWidget {
 			$html = null;
 			$score = '';
 			$related = '';
-			// TODO: remove this instanceof and always pass [], let implementors do the cast if
+			// TODO: remove this instanceof and always pass [], let implementers do the cast if
 			// they want to be SearchDatabase specific
-			$terms = $result instanceof \SqlSearchResult ? $result->getTermMatches() : [];
+			$terms = $result instanceof \MediaWiki\Search\SqlSearchResult ? $result->getTermMatches() : [];
 			if ( !$this->hookRunner->onShowSearchHit( $this->specialPage, $result,
 				$terms, $link, $redirect, $section, $extract, $score,
 				// @phan-suppress-next-line PhanTypeMismatchArgument Type mismatch on pass-by-ref args
@@ -183,10 +179,17 @@ class FullSearchResultWidget implements SearchResultWidget {
 		// clone to prevent hook from changing the title stored inside $result
 		$title = clone $result->getTitle();
 		$query = [];
+		if ( $title->isRedirect() ) {
+			// If the search engine is returning a redirect, send them directly to the redirect. If
+			// instead the engine wants to send the user via redirect to the destination page then
+			// $result->getTitle() must be the final destination, and $result->getRedirectTarget()
+			// must hold the redirect.
+			$query['redirect'] = 'no';
+		}
 
 		$attributes = [ 'data-serp-pos' => $position ];
 		$this->hookRunner->onShowSearchHitTitle( $title, $snippet, $result,
-			$result instanceof \SqlSearchResult ? $result->getTermMatches() : [],
+			$result instanceof \MediaWiki\Search\SqlSearchResult ? $result->getTermMatches() : [],
 			// @phan-suppress-next-line PhanTypeMismatchArgument Type mismatch on pass-by-ref args
 			$this->specialPage, $query, $attributes );
 
@@ -290,10 +293,9 @@ class FullSearchResultWidget implements SearchResultWidget {
 
 		$html = '';
 		if ( $result->isFileMatch() ) {
-			$html = Html::rawElement(
-				'span',
+			$html = Html::element( 'span',
 				[ 'class' => 'searchalttitle' ],
-				$this->specialPage->msg( 'search-file-match' )->escaped()
+				$this->specialPage->msg( 'search-file-match' )->text()
 			);
 		}
 
@@ -320,7 +322,7 @@ class FullSearchResultWidget implements SearchResultWidget {
 
 		// File::getShortDesc() is documented to return HTML, but many handlers used to incorrectly
 		// return plain text (T395834), so sanitize it in case the same bug is present in extensions.
-		$unsafeShortDesc = $img->getShortDesc();
+		$unsafeShortDesc = $img->getShortDesc( $this->specialPage->getLanguage() );
 		$shortDesc = Sanitizer::removeSomeTags( $unsafeShortDesc );
 
 		return [
@@ -359,14 +361,13 @@ class FullSearchResultWidget implements SearchResultWidget {
 			return null;
 		}
 
-		$namespacesWithThumbnails = $this->specialPage->getConfig()->get( MainConfigNames::ThumbnailNamespaces );
-		$showThumbnail = in_array( $title->getNamespace(), $namespacesWithThumbnails );
-		if ( !$showThumbnail ) {
+		$thumbnailNamespaces = $this->specialPage->getConfig()->get( MainConfigNames::ThumbnailNamespaces );
+		if ( !$title->inNamespaces( $thumbnailNamespaces ) ) {
 			return null;
 		}
 
-		$thumbnailName = $thumbnail ? $thumbnail->getName() : null;
-		if ( !$thumbnail || !$thumbnailName ) {
+		$thumbnailName = $thumbnail?->getName();
+		if ( $thumbnailName === null ) {
 			return $this->generateThumbnailPlaceholderHtml();
 		}
 
@@ -382,7 +383,7 @@ class FullSearchResultWidget implements SearchResultWidget {
 				return $thumb->toHtml( [
 					'desc-link' => true,
 					'loading' => 'lazy',
-					'alt' => $this->specialPage->msg( 'search-thumbnail-alt' )->params( $title ),
+					'alt' => $this->specialPage->msg( 'search-thumbnail-alt', $title->getPrefixedText() ),
 				] );
 			}
 
@@ -391,7 +392,7 @@ class FullSearchResultWidget implements SearchResultWidget {
 				'desc-link' => true,
 				'custom-title-link' => $title,
 				'loading' => 'lazy',
-				'alt' => $this->specialPage->msg( 'search-thumbnail-alt' )->params( $title ),
+				'alt' => $this->specialPage->msg( 'search-thumbnail-alt', $title->getPrefixedText() ),
 			] );
 		}
 
@@ -442,9 +443,6 @@ class FullSearchResultWidget implements SearchResultWidget {
 		return $img->transform( [ 'width' => $optimalThumbnailWidth ] );
 	}
 
-	/**
-	 * @return string
-	 */
 	private function generateThumbnailPlaceholderHtml(): string {
 		if ( $this->thumbnailPlaceholderHtml ) {
 			return $this->thumbnailPlaceholderHtml;
@@ -471,7 +469,10 @@ class FullSearchResultWidget implements SearchResultWidget {
 	 */
 	protected function buildMeta( $desc, $date ) {
 		if ( $desc && $date ) {
-			$meta = "{$desc} - {$date}";
+			$meta = $this->specialPage->msg( 'search-result-meta-separator',
+				Message::rawParam( $desc ),
+				Message::rawParam( $date )
+			)->escaped();
 		} elseif ( $desc ) {
 			$meta = $desc;
 		} elseif ( $date ) {

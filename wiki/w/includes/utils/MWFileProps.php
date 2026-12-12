@@ -2,24 +2,14 @@
 /**
  * MimeMagic helper functions for detecting and dealing with MIME types.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Utils;
+
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\Media\MediaHandler;
 use Wikimedia\FileBackend\FileBackend;
 use Wikimedia\FileBackend\FSFile\FSFile;
 use Wikimedia\Mime\MimeAnalyzer;
@@ -33,9 +23,6 @@ class MWFileProps {
 	/** @var MimeAnalyzer */
 	private $magic;
 
-	/**
-	 * @param MimeAnalyzer $magic
-	 */
 	public function __construct( MimeAnalyzer $magic ) {
 		$this->magic = $magic;
 	}
@@ -87,7 +74,7 @@ class MWFileProps {
 			$info['media_type'] = $this->magic->getMediaType( $path, $info['mime'] );
 
 			# Height, width and metadata
-			$handler = $info['mime'] !== null ? MediaHandler::getHandler( $info['mime'] ) : null;
+			$handler = MediaHandler::getHandler( $info['mime'] );
 			if ( $handler ) {
 				$sizeAndMetadata = $handler->getSizeAndMetadataWithFallback( $fsFile, $path );
 				if ( $sizeAndMetadata ) {
@@ -129,3 +116,6 @@ class MWFileProps {
 		];
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( MWFileProps::class, 'MWFileProps' );

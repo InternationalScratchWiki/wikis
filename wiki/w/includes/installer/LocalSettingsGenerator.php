@@ -1,20 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -48,9 +34,6 @@ class LocalSettingsGenerator {
 	 */
 	protected $installer;
 
-	/**
-	 * @param Installer $installer
-	 */
 	public function __construct( Installer $installer ) {
 		$this->installer = $installer;
 
@@ -60,23 +43,21 @@ class LocalSettingsGenerator {
 
 		$db = $installer->getDBInstaller( $installer->getVar( 'wgDBtype' ) );
 
-		$confItems = array_merge(
-			[
-				'wgServer', 'wgScriptPath',
-				'wgPasswordSender', 'wgImageMagickConvertCommand',
-				'wgLanguageCode', 'wgLocaltimezone', 'wgEnableEmail', 'wgEnableUserEmail',
-				'wgDiff3', 'wgEnotifUserTalk', 'wgEnotifWatchlist', 'wgEmailAuthentication',
-				'wgDBtype', 'wgSecretKey', 'wgRightsUrl', 'wgSitename', 'wgRightsIcon',
-				'wgRightsText', '_MainCacheType', 'wgEnableUploads',
-				'_MemCachedServers', 'wgDBserver', 'wgDBuser',
-				'wgDBpassword', 'wgUseInstantCommons', 'wgUpgradeKey', 'wgDefaultSkin',
-				'wgMetaNamespace', 'wgAuthenticationTokenVersion', 'wgPingback',
-				'_Logo1x', '_LogoTagline', '_LogoWordmark', '_LogoIcon',
-				'_LogoWordmarkWidth', '_LogoWordmarkHeight',
-				'_LogoTaglineWidth', '_LogoTaglineHeight', '_WithDevelopmentSettings'
-			],
-			$db->getGlobalNames()
-		);
+		$confItems = [
+			'wgServer', 'wgScriptPath',
+			'wgPasswordSender', 'wgImageMagickConvertCommand',
+			'wgLanguageCode', 'wgLocaltimezone', 'wgEnableEmail', 'wgEnableUserEmail',
+			'wgDiff3', 'wgEnotifUserTalk', 'wgEnotifWatchlist', 'wgEmailAuthentication',
+			'wgDBtype', 'wgSecretKey', 'wgRightsUrl', 'wgSitename', 'wgRightsIcon',
+			'wgRightsText', '_MainCacheType', 'wgEnableUploads',
+			'_MemCachedServers', 'wgDBserver', 'wgDBuser',
+			'wgDBpassword', 'wgUseInstantCommons', 'wgUpgradeKey', 'wgDefaultSkin',
+			'wgMetaNamespace', 'wgAuthenticationTokenVersion', 'wgPingback',
+			'_Logo1x', '_LogoTagline', '_LogoWordmark', '_LogoIcon',
+			'_LogoWordmarkWidth', '_LogoWordmarkHeight',
+			'_LogoTaglineWidth', '_LogoTaglineHeight', '_WithDevelopmentSettings',
+			...$db->getGlobalNames(),
+		];
 
 		// The WebInstaller form field for "Logo" contains a literal "$wgResourceBasePath",
 		// and site admins are told in the help text that they can use $wgStylePath and $wgScriptPath
@@ -154,8 +135,8 @@ class LocalSettingsGenerator {
 
 		if ( count( $this->skins ) ) {
 			$localSettings .= "
-# Enabled skins.
-# The following skins were automatically enabled:\n";
+// Enabled skins.
+// The following skins were automatically enabled:\n";
 
 			foreach ( $this->skins as $skinName ) {
 				$localSettings .= $this->generateExtEnableLine( 'skins', $skinName );
@@ -166,10 +147,10 @@ class LocalSettingsGenerator {
 
 		if ( count( $this->extensions ) ) {
 			$localSettings .= "
-# Enabled extensions. Most of the extensions are enabled by adding
-# wfLoadExtension( 'ExtensionName' );
-# to LocalSettings.php. Check specific extension documentation for more details.
-# The following extensions were automatically enabled:\n";
+// Enabled extensions. Most of the extensions are enabled by adding
+// wfLoadExtension( 'ExtensionName' );
+// to LocalSettings.php. Check specific extension documentation for more details.
+// The following extensions were automatically enabled:\n";
 
 			foreach ( $this->extensions as $extName ) {
 				$localSettings .= $this->generateExtEnableLine( 'extensions', $extName );
@@ -179,8 +160,8 @@ class LocalSettingsGenerator {
 		}
 
 		$localSettings .= "
-# End of automatically generated settings.
-# Add more configuration options below.\n\n";
+// End of automatically generated settings.
+// Add more configuration options below.\n\n";
 
 		return $localSettings;
 	}
@@ -279,18 +260,18 @@ class LocalSettingsGenerator {
 				&& ( isset( $this->groupPermissions['*']['read'] ) &&
 					$this->groupPermissions['*']['read'] !== false )
 			) {
-				$noFollow = "# Set \$wgNoFollowLinks to true if you open up your wiki to editing by\n"
-					. "# the general public and wish to apply nofollow to external links as a\n"
-					. "# deterrent to spammers. Nofollow is not a comprehensive anti-spam solution\n"
-					. "# and open wikis will generally require other anti-spam measures; for more\n"
-					. "# information, see https://www.mediawiki.org/wiki/Manual:Combating_spam\n"
+				$noFollow = "// Set \$wgNoFollowLinks to true if you open up your wiki to editing by\n"
+					. "// the general public and wish to apply nofollow to external links as a\n"
+					. "// deterrent to spammers. Nofollow is not a comprehensive anti-spam solution\n"
+					. "// and open wikis will generally require other anti-spam measures; for more\n"
+					. "// information, see https://www.mediawiki.org/wiki/Manual:Combating_spam\n"
 					. "\$wgNoFollowLinks = false;\n\n";
 			}
 		}
 
 		$serverSetting = "";
 		if ( array_key_exists( 'wgServer', $this->values ) && $this->values['wgServer'] !== null ) {
-			$serverSetting = "\n## The protocol and server name to use in fully-qualified URLs\n";
+			$serverSetting = "\n// The protocol and server name to use in fully-qualified URLs\n";
 			$serverSetting .= "\$wgServer = \"{$this->values['wgServer']}\";";
 		}
 
@@ -308,7 +289,7 @@ class LocalSettingsGenerator {
 
 		$mcservers = $this->buildMemcachedServerList();
 		if ( file_exists( dirname( __DIR__ ) . '/PlatformSettings.php' ) ) {
-			$platformSettings = "\n## Include platform/distribution defaults";
+			$platformSettings = "\n// Include platform/distribution defaults";
 			$platformSettings .= "\nrequire_once \"\$IP/includes/PlatformSettings.php\";";
 		} else {
 			$platformSettings = '';
@@ -316,7 +297,7 @@ class LocalSettingsGenerator {
 
 		$developmentSettings = '';
 		if ( isset( $this->values['_WithDevelopmentSettings'] ) && $this->values['_WithDevelopmentSettings'] ) {
-			$developmentSettings = "\n## Include DevelopmentSettings.php";
+			$developmentSettings = "\n// Include DevelopmentSettings.php";
 			$developmentSettings .= "\nrequire_once \"\$IP/includes/DevelopmentSettings.php\";";
 		}
 
@@ -336,18 +317,20 @@ class LocalSettingsGenerator {
 
 		$version = MW_VERSION;
 		return "<?php
-# This file was automatically generated by the MediaWiki {$version}
-# installer. If you make manual changes, please keep track in case you
-# need to recreate them later.
-#
-# See includes/MainConfigSchema.php for all configurable settings
-# and their default values, but don't forget to make changes in _this_
-# file, not there.
-#
-# Further documentation for configuration settings may be found at:
-# https://www.mediawiki.org/wiki/Manual:Configuration_settings
+/**
+ * This file was automatically generated by the MediaWiki {$version}
+ * installer. If you make manual changes, please keep track in case you
+ * need to recreate them later.
+ *
+ * See includes/MainConfigSchema.php for all configurable settings
+ * and their default values, but don't forget to make changes in _this_
+ * file, not there.
+ *
+ * Further documentation for configuration settings may be found at:
+ * https://www.mediawiki.org/wiki/Manual:Configuration_settings
+ */
 
-# Protect against web entry
+// Protect against web entry
 if ( !defined( 'MEDIAWIKI' ) ) {
 	exit;
 }
@@ -355,30 +338,30 @@ if ( !defined( 'MEDIAWIKI' ) ) {
 
 {$platformSettings}
 
-## Uncomment this to disable output compression
-# \$wgDisableOutputCompression = true;
+// Uncomment this to disable output compression
+// \$wgDisableOutputCompression = true;
 
 \$wgSitename = \"{$this->values['wgSitename']}\";
 {$metaNamespace}
-## The URL base path to the directory containing the wiki;
-## defaults for all runtime URL paths are based off of this.
-## For more information on customizing the URLs
-## (like /w/index.php/Page_title to /wiki/Page_title) please see:
-## https://www.mediawiki.org/wiki/Manual:Short_URL
+// The URL base path to the directory containing the wiki;
+// defaults for all runtime URL paths are based off of this.
+// For more information on customizing the URLs
+// (like /w/index.php/Page_title to /wiki/Page_title) please see:
+// https://www.mediawiki.org/wiki/Manual:Short_URL
 \$wgScriptPath = \"{$this->values['wgScriptPath']}\";
 {$serverSetting}
 
-## The URL path to static resources (images, scripts, etc.)
+// The URL path to static resources (images, scripts, etc.)
 \$wgResourceBasePath = \$wgScriptPath;
 
-## The URL paths to the logo.  Make sure you change this from the default,
-## or else you'll overwrite your logo when you upgrade!
+// The URL paths to the logo.  Make sure you change this from the default,
+// or else you'll overwrite your logo when you upgrade!
 \$wgLogos = [
 	'1x' => \"{$this->values['sidebarLogo']}\",{$this->values['wordmarkConfig']}{$this->values['taglineConfig']}
 	'icon' => \"{$this->values['_LogoIcon']}\",
 ];
 
-## UPO means: this is also a user preference option
+// UPO means: this is also a user preference option
 
 \$wgEnableEmail = {$this->values['wgEnableEmail']};
 \$wgEnableUserEmail = {$this->values['wgEnableUserEmail']}; # UPO
@@ -390,7 +373,7 @@ if ( !defined( 'MEDIAWIKI' ) ) {
 \$wgEnotifWatchlist = {$this->values['wgEnotifWatchlist']}; # UPO
 \$wgEmailAuthentication = {$this->values['wgEmailAuthentication']};
 
-## Database settings
+// Database settings
 \$wgDBtype = \"{$this->values['wgDBtype']}\";
 \$wgDBserver = \"{$this->values['wgDBserver']}\";
 \$wgDBname = \"{$this->values['wgDBname']}\";
@@ -399,61 +382,61 @@ if ( !defined( 'MEDIAWIKI' ) ) {
 
 {$this->dbSettings}
 
-# Shared database table
-# This has no effect unless \$wgSharedDB is also set.
+// Shared database table
+// This has no effect unless \$wgSharedDB is also set.
 \$wgSharedTables[] = \"actor\";
 
-## Shared memory settings
+// Shared memory settings
 \$wgMainCacheType = $cacheType;
 \$wgMemCachedServers = $mcservers;
 
-## To enable image uploads, make sure the 'images' directory
-## is writable, then set this to true:
+// To enable image uploads, make sure the 'images' directory
+// is writable, then set this to true:
 \$wgEnableUploads = {$this->values['wgEnableUploads']};
 {$magic}\$wgUseImageMagick = true;
 {$magic}\$wgImageMagickConvertCommand = \"{$this->values['wgImageMagickConvertCommand']}\";
 
-# InstantCommons allows wiki to use images from https://commons.wikimedia.org
+// InstantCommons allows wiki to use images from https://commons.wikimedia.org
 \$wgUseInstantCommons = {$this->values['wgUseInstantCommons']};
 
-# Periodically send a pingback to https://www.mediawiki.org/ with basic data
-# about this MediaWiki instance. The Wikimedia Foundation shares this data
-# with MediaWiki developers to help guide future development efforts.
+// Periodically send a pingback to https://www.mediawiki.org/ with basic data
+// about this MediaWiki instance. The Wikimedia Foundation shares this data
+// with MediaWiki developers to help guide future development efforts.
 \$wgPingback = {$this->values['wgPingback']};
 
-# Site language code, should be one of the list in ./includes/languages/data/Names.php
+// Site language code, should be one of the list in ./includes/Languages/Data/Names.php
 \$wgLanguageCode = \"{$this->values['wgLanguageCode']}\";
 
-# Time zone
+// Time zone
 \$wgLocaltimezone = \"{$this->values['wgLocaltimezone']}\";
 
-## Set \$wgCacheDirectory to a writable directory on the web server
-## to make your wiki go slightly faster. The directory should not
-## be publicly accessible from the web.
-#\$wgCacheDirectory = \"\$IP/cache\";
+// Set \$wgCacheDirectory to a writable directory on the web server
+// to make your wiki go slightly faster. The directory should not
+// be publicly accessible from the web.
+\$wgCacheDirectory = \"\$IP/cache\";
 
 \$wgSecretKey = \"{$this->values['wgSecretKey']}\";
 
-# Changing this will log out all existing sessions.
+// Changing this will log out all existing sessions.
 \$wgAuthenticationTokenVersion = \"{$this->values['wgAuthenticationTokenVersion']}\";
 
-# Site upgrade key. Must be set to a string (default provided) to turn on the
-# web installer while LocalSettings.php is in place
+// Site upgrade key. Must be set to a string (default provided) to turn on the
+// web installer while LocalSettings.php is in place
 \$wgUpgradeKey = \"{$this->values['wgUpgradeKey']}\";
 
-## For attaching licensing metadata to pages, and displaying an
-## appropriate copyright notice / icon. GNU Free Documentation
-## License and Creative Commons licenses are supported so far.
+// For attaching licensing metadata to pages, and displaying an
+// appropriate copyright notice / icon. GNU Free Documentation
+// License and Creative Commons licenses are supported so far.
 \$wgRightsPage = \"\"; # Set to the title of a wiki page that describes your license/copyright
 \$wgRightsUrl = \"{$this->values['wgRightsUrl']}\";
 \$wgRightsText = \"{$this->values['wgRightsText']}\";
 \$wgRightsIcon = \"{$this->values['wgRightsIcon']}\";
 
-# Path to the GNU diff3 utility. Used for conflict resolution.
+// Path to the GNU diff3 utility. Used for conflict resolution.
 \$wgDiff3 = \"{$this->values['wgDiff3']}\";
 
 {$groupRights}{$noFollow}## Default skin: you can change the default skin. Use the internal symbolic
-## names, e.g. 'vector' or 'monobook':
+// names, e.g. 'vector' or 'monobook':
 \$wgDefaultSkin = \"{$this->values['wgDefaultSkin']}\";
 ";
 	}

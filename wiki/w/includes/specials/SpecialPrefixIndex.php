@@ -1,29 +1,15 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use MediaWiki\Cache\LinkCache;
 use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\Field\HTMLCheckField;
 use MediaWiki\HTMLForm\HTMLForm;
+use MediaWiki\Page\LinkCache;
 use MediaWiki\Title\Title;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IExpression;
@@ -50,21 +36,13 @@ class SpecialPrefixIndex extends SpecialAllPages {
 	// Inherit $maxPerPage
 
 	// phpcs:ignore MediaWiki.Commenting.PropertyDocumentation.WrongStyle
-	private IConnectionProvider $dbProvider;
-	private LinkCache $linkCache;
 
-	/**
-	 * @param IConnectionProvider $dbProvider
-	 * @param LinkCache $linkCache
-	 */
 	public function __construct(
-		IConnectionProvider $dbProvider,
-		LinkCache $linkCache
+		private readonly IConnectionProvider $dbProvider,
+		private readonly LinkCache $linkCache,
 	) {
 		parent::__construct( $dbProvider );
 		$this->mName = 'Prefixindex';
-		$this->dbProvider = $dbProvider;
-		$this->linkCache = $linkCache;
 	}
 
 	/**
@@ -191,7 +169,7 @@ class SpecialPrefixIndex extends SpecialAllPages {
 			# ## @todo FIXME: Should complain if $fromNs != $namespace
 
 			$dbr = $this->dbProvider->getReplicaDatabase();
-			$queryBuiler = $dbr->newSelectQueryBuilder()
+			$queryBuilder = $dbr->newSelectQueryBuilder()
 				->select( LinkCache::getSelectFields() )
 				->from( 'page' )
 				->where( [
@@ -208,12 +186,12 @@ class SpecialPrefixIndex extends SpecialAllPages {
 				->useIndex( 'page_name_title' );
 
 			if ( $this->hideRedirects ) {
-				$queryBuiler->andWhere( [ 'page_is_redirect' => 0 ] );
+				$queryBuilder->andWhere( [ 'page_is_redirect' => 0 ] );
 			}
 
-			$this->getHookRunner()->onSpecialPrefixIndexQuery( $preparedHtmlForm->mFieldData, $queryBuiler );
+			$this->getHookRunner()->onSpecialPrefixIndexQuery( $preparedHtmlForm->mFieldData, $queryBuilder );
 
-			$res = $queryBuiler->caller( __METHOD__ )->fetchResultSet();
+			$res = $queryBuilder->caller( __METHOD__ )->fetchResultSet();
 
 			// @todo FIXME: Side link to previous
 
@@ -234,14 +212,11 @@ class SpecialPrefixIndex extends SpecialAllPages {
 					if ( $this->stripPrefix && $prefixLength !== strlen( $displayed ) ) {
 						$displayed = substr( $displayed, $prefixLength );
 					}
-					$link = ( $title->isRedirect() ? '<div class="allpagesredirect">' : '' ) .
-						$this->getLinkRenderer()->makeKnownLink(
-							$title,
-							$displayed
-						) .
-						( $title->isRedirect() ? '</div>' : '' );
+					$attributes = $title->isRedirect() ? [ 'class' => 'allpagesredirect' ] : [];
 
-					$out .= "<li>$link</li>\n";
+					$out .= Html::rawElement( 'li', $attributes,
+						$this->getLinkRenderer()->makeKnownLink( $title, $displayed )
+					) . "\n";
 					$n++;
 
 				}
@@ -308,13 +283,16 @@ class SpecialPrefixIndex extends SpecialAllPages {
 		$output->addHTML( $topOut . $out );
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'pages';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialPrefixIndex::class, 'SpecialPrefixindex' );
+// @codeCoverageIgnoreEnd

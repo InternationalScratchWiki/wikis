@@ -1,9 +1,12 @@
 <?php
 
+namespace MediaWiki\Logging;
+
 use MediaWiki\Content\ContentHandler;
 use MediaWiki\SpecialPage\SpecialPage;
 
 class ContentModelLogFormatter extends LogFormatter {
+	/** @inheritDoc */
 	protected function getMessageParameters() {
 		$lang = $this->context->getLanguage();
 		$params = parent::getMessageParameters();
@@ -12,6 +15,7 @@ class ContentModelLogFormatter extends LogFormatter {
 		return $params;
 	}
 
+	/** @inheritDoc */
 	public function getActionLinks() {
 		if ( $this->entry->isDeleted( LogPage::DELETED_ACTION ) // Action is hidden
 			|| $this->entry->getSubtype() !== 'change'
@@ -35,3 +39,6 @@ class ContentModelLogFormatter extends LogFormatter {
 		return $this->msg( 'parentheses' )->rawParams( $revert )->escaped();
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ContentModelLogFormatter::class, 'ContentModelLogFormatter' );

@@ -2,12 +2,12 @@
 	"@metadata": {
 		"authors": [
 			"H78c67c",
+			"JeffreyKim",
+			"Juwan",
 			"Ktchankt",
 			"Winston Sung",
 			"Yueman",
-			"Z423x5c6",
-			"Juwan",
-			"JeffreyKim"
+			"Z423x5c6"
 		]
 	},
 	"preferences": "喜好設定",
@@ -80,7 +80,7 @@
 	"prefs-help-email": "電郵地址可以唔填，但當你唔記得咗你個密碼嗰陣需要利用電郵地址將新密碼重設寄番畀你。",
 	"prefs-help-email-required": "需要電郵地址。",
 	"prefs-help-email-others": "亦可以響人哋唔知你電郵地址嘅情況之下都可以聯絡你。",
-	"tog-requireemail": "同時畀到電郵地址同用戶名先至寄送重設密碼嘅電郵。",
+	"tog-requireemail": "同時畀到電郵地址同用戶名先至寄送重設密碼嘅電郵",
 	"prefs-help-requireemail": "呢個可以改善私隱，同埋避免收到冇要求過嘅電郵。",
 	"noemailprefs": "響你嘅喜好設定度設置一個電郵地址令到呢啲功能開始運作。",
 	"emailnotauthenticated": "你嘅電郵地址重未確認。\n任何傳送電郵嘅功能都唔會運作。",
@@ -200,6 +200,8 @@
 	"rcfilters-watchlist-preference-label": "用非 JavaScript 嘅介面",
 	"rcfilters-watchlist-preference-help": "載入冇篩選搜尋或標示功能嘅[[{{#special:Watchlist}}|監視清單]]。",
 	"prefs-changeswatchlist": "顯示變更",
+	"tog-watchstar-expiry": "手動增加版面到監視清單嘅預設監視時長：",
+	"tog-watch-expiry": "預設監視時長：",
 	"tog-watchlisthideminor": "響監視清單度隱藏細修改",
 	"tog-watchlisthidebots": "響監視清單度隱藏機械人嘅編輯",
 	"tog-watchlisthideown": "響監視清單度隱藏我嘅修改",
@@ -227,6 +229,7 @@
 	"search-thumbnail-extra-namespaces-label": "響桌面版嘅 Special:Search 顯示縮圖",
 	"search-thumbnail-extra-namespaces-message": "響 {{#special:search}} 版面顯示$1{{PLURAL:$2|名空間}}結果嘅縮圖",
 	"prefs-advancedsearchoptions": "進階選項",
+	"prefs-misc": "雜項",
 	"prefs-reset-intro": "你可以用呢版去重設你嘅喜好設定到網站預設值。呢個動作無得番轉頭。",
 	"prefs-reset-confirm": "係，我想重設我嘅設定。",
 	"restoreprefs": "回復全部預設設定"

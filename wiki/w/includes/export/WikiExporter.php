@@ -5,32 +5,18 @@
  * Copyright © 2003, 2005, 2006 Brooke Vibber <bvibber@wikimedia.org>
  * https://www.mediawiki.org/
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
-/**
- * @defgroup Dump Dump
- */
+namespace MediaWiki\Export;
 
+use LogicException;
 use MediaWiki\CommentStore\CommentStore;
 use MediaWiki\Debug\MWDebug;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
+use MediaWiki\Logging\LogEventsList;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageIdentity;
@@ -39,8 +25,14 @@ use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\RevisionStore;
 use MediaWiki\Title\MalformedTitleException;
 use MediaWiki\Title\TitleParser;
+use RuntimeException;
+use UnexpectedValueException;
 use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\IResultWrapper;
+
+/**
+ * @defgroup Dump Dump
+ */
 
 /**
  * @ingroup SpecialPage Dump
@@ -226,9 +218,6 @@ class WikiExporter {
 		$this->dumpFrom( $condition );
 	}
 
-	/**
-	 * @param PageIdentity $page
-	 */
 	public function pageByTitle( PageIdentity $page ) {
 		$this->dumpFrom(
 			'page_namespace=' . $page->getNamespace() .
@@ -244,7 +233,7 @@ class WikiExporter {
 			$this->dumpFrom(
 				'page_namespace=' . $link->getNamespace() .
 				' AND page_title=' . $this->db->addQuotes( $link->getDBkey() ) );
-		} catch ( MalformedTitleException $ex ) {
+		} catch ( MalformedTitleException ) {
 			throw new RuntimeException( "Can't export invalid title" );
 		}
 	}
@@ -501,8 +490,8 @@ class WikiExporter {
 	 * and be sorted/grouped by page and revision to avoid duplicate page records in the output.
 	 *
 	 * @param IResultWrapper $results
-	 * @param stdClass|null $lastRow the last row output from the previous call (or null if none)
-	 * @return stdClass the last row processed
+	 * @param \stdClass|null $lastRow the last row output from the previous call (or null if none)
+	 * @return \stdClass the last row processed
 	 */
 	protected function outputPageStreamBatch( $results, $lastRow ) {
 		$rowCarry = null;
@@ -560,9 +549,9 @@ class WikiExporter {
 	 * Takes and returns a carry row from the last batch;
 	 *
 	 * @param IResultWrapper|array $results
-	 * @param null|stdClass &$carry A row carried over from the last call to getSlotRowBatch()
+	 * @param null|\stdClass &$carry A row carried over from the last call to getSlotRowBatch()
 	 *
-	 * @return stdClass[]
+	 * @return \stdClass[]
 	 */
 	protected function getSlotRowBatch( $results, &$carry = null ) {
 		$slotRows = [];
@@ -591,7 +580,7 @@ class WikiExporter {
 	/**
 	 * Final page stream output, after all batches are complete
 	 *
-	 * @param stdClass $lastRow the last row output from the last batch (or null if none)
+	 * @param \stdClass $lastRow the last row output from the last batch (or null if none)
 	 */
 	protected function finishPageStreamOutput( $lastRow ) {
 		$output = '';
@@ -626,3 +615,6 @@ class WikiExporter {
 			->autoReconfigure();
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( WikiExporter::class, 'WikiExporter' );

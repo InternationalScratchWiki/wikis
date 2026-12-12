@@ -1,22 +1,10 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\RecentChanges;
 
 use MediaWiki\Feed\ChannelFeed;
 use MediaWiki\Feed\FeedItem;
@@ -57,6 +45,7 @@ class ChangesFeed {
 		$sitename = $mainConfig->get( MainConfigNames::Sitename );
 		$languageCode = $mainConfig->get( MainConfigNames::LanguageCode );
 		$feedClasses = $mainConfig->get( MainConfigNames::FeedClasses );
+		'@phan-var array<string,class-string<ChannelFeed>> $feedClasses';
 		if ( !isset( $feedClasses[$this->format] ) ) {
 			return false;
 		}
@@ -84,12 +73,12 @@ class ChangesFeed {
 		$sorted = [];
 		$n = 0;
 		foreach ( $rows as $obj ) {
-			if ( $obj->rc_type == RC_EXTERNAL ) {
+			if ( !in_array( $obj->rc_source, RecentChange::INTERNAL_SOURCES ) ) {
 				continue;
 			}
 
 			if ( $n > 0 &&
-				$obj->rc_type == RC_EDIT &&
+				$obj->rc_source == RecentChange::SRC_EDIT &&
 				$obj->rc_namespace >= 0 &&
 				$obj->rc_cur_id == $sorted[$n - 1]->rc_cur_id &&
 				$obj->rc_user_text == $sorted[$n - 1]->rc_user_text ) {
@@ -144,3 +133,6 @@ class ChangesFeed {
 		return $items;
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( ChangesFeed::class, 'ChangesFeed' );

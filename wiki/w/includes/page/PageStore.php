@@ -5,7 +5,6 @@ namespace MediaWiki\Page;
 use EmptyIterator;
 use InvalidArgumentException;
 use Iterator;
-use MediaWiki\Cache\LinkCache;
 use MediaWiki\Config\ServiceOptions;
 use MediaWiki\DAO\WikiAwareEntity;
 use MediaWiki\MainConfigNames;
@@ -15,8 +14,8 @@ use MediaWiki\Title\TitleParser;
 use stdClass;
 use Wikimedia\Assert\Assert;
 use Wikimedia\Parsoid\Core\LinkTarget as ParsoidLinkTarget;
+use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IDBAccessObject;
-use Wikimedia\Rdbms\ILoadBalancer;
 use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Stats\StatsFactory;
 
@@ -27,7 +26,7 @@ use Wikimedia\Stats\StatsFactory;
 class PageStore implements PageLookup {
 
 	private ServiceOptions $options;
-	private ILoadBalancer $dbLoadBalancer;
+	private IConnectionProvider $dbProvider;
 	private NamespaceInfo $namespaceInfo;
 	private TitleParser $titleParser;
 	private ?LinkCache $linkCache;
@@ -44,7 +43,7 @@ class PageStore implements PageLookup {
 
 	/**
 	 * @param ServiceOptions $options
-	 * @param ILoadBalancer $dbLoadBalancer
+	 * @param IConnectionProvider $dbProvider
 	 * @param NamespaceInfo $namespaceInfo
 	 * @param TitleParser $titleParser
 	 * @param ?LinkCache $linkCache
@@ -53,7 +52,7 @@ class PageStore implements PageLookup {
 	 */
 	public function __construct(
 		ServiceOptions $options,
-		ILoadBalancer $dbLoadBalancer,
+		IConnectionProvider $dbProvider,
 		NamespaceInfo $namespaceInfo,
 		TitleParser $titleParser,
 		?LinkCache $linkCache,
@@ -63,7 +62,7 @@ class PageStore implements PageLookup {
 		$options->assertRequiredOptions( self::CONSTRUCTOR_OPTIONS );
 
 		$this->options = $options;
-		$this->dbLoadBalancer = $dbLoadBalancer;
+		$this->dbProvider = $dbProvider;
 		$this->namespaceInfo = $namespaceInfo;
 		$this->titleParser = $titleParser;
 		$this->wikiId = $wikiId;
@@ -92,11 +91,9 @@ class PageStore implements PageLookup {
 	 * @return void
 	 */
 	private function incrementLinkCacheHitOrMiss( $hitOrMiss, $reason ) {
-		$legacyReason = strtr( $reason, '_', '.' );
 		$this->stats->getCounter( 'pagestore_linkcache_accesses_total' )
 			->setLabel( 'reason', $reason )
 			->setLabel( 'status', $hitOrMiss )
-			->copyToStatsdAt( "LinkCache.$hitOrMiss.$legacyReason" )
 			->increment();
 	}
 
@@ -215,7 +212,7 @@ class PageStore implements PageLookup {
 
 				// We were able to use the row we got from link cache.
 				$this->incrementLinkCacheHitOrMiss( $hitOrMiss, 'good' );
-			} catch ( InvalidArgumentException $e ) {
+			} catch ( InvalidArgumentException ) {
 				// The cached row was incomplete or corrupt,
 				// just keep going and load from the database.
 				$page = $this->loadPageFromConditions( $conds, $queryFlags );
@@ -257,7 +254,7 @@ class PageStore implements PageLookup {
 		try {
 			$title = $this->titleParser->parseTitle( $text, $defaultNamespace );
 			return $this->getPageForLink( $title, $queryFlags );
-		} catch ( MalformedTitleException | InvalidArgumentException $e ) {
+		} catch ( MalformedTitleException | InvalidArgumentException ) {
 			// Note that even some well-formed links are still invalid parameters
 			// for getPageForLink(), e.g. interwiki links or special pages.
 			return null;
@@ -404,9 +401,9 @@ class PageStore implements PageLookup {
 			$flags = IDBAccessObject::READ_NORMAL;
 		} else {
 			if ( ( $dbOrFlags & IDBAccessObject::READ_LATEST ) == IDBAccessObject::READ_LATEST ) {
-				$db = $this->dbLoadBalancer->getConnection( DB_PRIMARY, [], $this->wikiId );
+				$db = $this->dbProvider->getPrimaryDatabase( $this->wikiId );
 			} else {
-				$db = $this->dbLoadBalancer->getConnection( DB_REPLICA, [], $this->wikiId );
+				$db = $this->dbProvider->getReplicaDatabase( $this->wikiId );
 			}
 			$flags = $dbOrFlags;
 		}

@@ -1,27 +1,18 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\JobQueue\Jobs;
+
+use MediaWiki\JobQueue\Job;
+use MediaWiki\JobQueue\Utils\BacklinkJobUtils;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageReference;
 use MediaWiki\Title\Title;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * Job to purge the HTML/file cache for all pages that link to or use another page or file
@@ -73,6 +64,7 @@ class HTMLCacheUpdateJob extends Job {
 		);
 	}
 
+	/** @inheritDoc */
 	public function run() {
 		$updateRowsPerJob = MediaWikiServices::getInstance()->getMainConfig()->get(
 			MainConfigNames::UpdateRowsPerJob );
@@ -123,7 +115,7 @@ class HTMLCacheUpdateJob extends Job {
 			return;
 		}
 
-		$rootTsUnix = wfTimestampOrNull( TS_UNIX, $this->params['rootJobTimestamp'] ?? null );
+		$rootTsUnix = wfTimestampOrNull( TS::UNIX, $this->params['rootJobTimestamp'] ?? null );
 		// Bump page_touched to the current timestamp. This previously used the root job timestamp
 		// (e.g. template/file edit time), which is a bit more efficient when template edits are
 		// rare and don't effect the same pages much. However, this way better de-duplicates jobs,
@@ -132,7 +124,7 @@ class HTMLCacheUpdateJob extends Job {
 		// anyway. We assume that vast majority of the cache jobs finish before the link jobs,
 		// so using the current timestamp instead of the root timestamp is not expected to
 		// invalidate these cache entries too often.
-		$newTouchedUnix = time();
+		$newTouchedUnix = (int)wfTimestamp();
 		// Timestamp used to bypass pages already invalided since the triggering event
 		$casTsUnix = $rootTsUnix ?? $newTouchedUnix;
 
@@ -146,12 +138,15 @@ class HTMLCacheUpdateJob extends Job {
 		// Check $wgUpdateRowsPerQuery; batch jobs are sized by that already.
 		$batches = array_chunk( $pageIds, $config->get( MainConfigNames::UpdateRowsPerQuery ) );
 		foreach ( $batches as $batch ) {
-			$dbw->newUpdateQueryBuilder()
+			$update = $dbw->newUpdateQueryBuilder()
 				->update( 'page' )
 				->set( [ 'page_touched' => $dbw->timestamp( $newTouchedUnix ) ] )
 				->where( [ 'page_id' => $batch ] )
 				->andWhere( $dbw->expr( 'page_touched', '<', $dbw->timestamp( $casTsUnix ) ) )
-				->caller( __METHOD__ )->execute();
+				->caller( __METHOD__ );
+			$update->execute();
+
+			$services->getLinkWriteDuplicator()->duplicate( $update );
 			if ( count( $batches ) > 1 ) {
 				$dbProvider->commitAndWaitForReplication( __METHOD__, $ticket );
 			}
@@ -169,7 +164,7 @@ class HTMLCacheUpdateJob extends Job {
 		);
 
 		// Update CDN and file caches
-		$htmlCache = $services->getHtmlCacheUpdater();
+		$htmlCache = $services->getHTMLCacheUpdater();
 		$htmlCache->purgeTitleUrls(
 			$titleArray,
 			$htmlCache::PURGE_NAIVE | $htmlCache::PURGE_URLS_LINKSUPDATE_ONLY,
@@ -177,6 +172,7 @@ class HTMLCacheUpdateJob extends Job {
 		);
 	}
 
+	/** @inheritDoc */
 	public function getDeduplicationInfo() {
 		$info = parent::getDeduplicationInfo();
 		if ( is_array( $info['params'] ) ) {
@@ -191,6 +187,7 @@ class HTMLCacheUpdateJob extends Job {
 		return $info;
 	}
 
+	/** @inheritDoc */
 	public function workItemCount() {
 		if ( !empty( $this->params['recursive'] ) ) {
 			return 0; // nothing actually purged
@@ -201,3 +198,6 @@ class HTMLCacheUpdateJob extends Job {
 		return 1; // one title
 	}
 }
+
+/** @deprecated class alias since 1.44 */
+class_alias( HTMLCacheUpdateJob::class, 'HTMLCacheUpdateJob' );

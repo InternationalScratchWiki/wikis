@@ -1,22 +1,12 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
+
+namespace MediaWiki\Profiler;
+
+use ExcimerProfiler;
 
 /**
  * @ingroup Profiler
@@ -33,12 +23,12 @@ class ProfilerExcimer extends Profiler {
 
 	/**
 	 * @param array $params Associative array of parameters:
-	 *    - period: The sampling period
-	 *    - maxDepth: The maximum stack depth collected
-	 *    - cpuProfiler: A pre-started ExcimerProfiler instance for CPU
-	 *      profiling of the entire request including configuration.
-	 *    - realProfiler: A pre-started ExcimerProfiler instance for wall
-	 *      clock profiling of the entire request.
+	 *   - period: The sampling period
+	 *   - maxDepth: The maximum stack depth collected
+	 *   - cpuProfiler: A pre-started ExcimerProfiler instance for CPU
+	 *     profiling of the entire request including configuration.
+	 *   - realProfiler: A pre-started ExcimerProfiler instance for wall
+	 *     clock profiling of the entire request.
 	 */
 	public function __construct( array $params = [] ) {
 		parent::__construct( $params );
@@ -67,6 +57,8 @@ class ProfilerExcimer extends Profiler {
 		}
 	}
 
+	/** @inheritDoc */
+	#[\NoDiscard]
 	public function scopedProfileIn( $section ): ?SectionProfileCallback {
 		return null;
 	}
@@ -76,6 +68,7 @@ class ProfilerExcimer extends Profiler {
 		$this->realProf->stop();
 	}
 
+	/** @inheritDoc */
 	public function getFunctionStats() {
 		$this->close();
 		$cpuStats = $this->cpuProf->getLog()->aggregateByFunction();
@@ -131,6 +124,7 @@ class ProfilerExcimer extends Profiler {
 		return $resultStats;
 	}
 
+	/** @inheritDoc */
 	public function getOutput() {
 		$this->close();
 		$cpuLog = $this->cpuProf->getLog();
@@ -176,3 +170,6 @@ class ProfilerExcimer extends Profiler {
 		return $result;
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( ProfilerExcimer::class, 'ProfilerExcimer' );

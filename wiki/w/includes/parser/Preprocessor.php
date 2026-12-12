@@ -2,21 +2,7 @@
 /**
  * Interfaces for preprocessors
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Parser
  */
@@ -35,6 +21,11 @@ abstract class Preprocessor {
 	public const DOM_LANG_CONVERSION_DISABLED = 2;
 	/** Preprocessor cache bypass flag for Preprocessor::preprocessToObj */
 	public const DOM_UNCACHED = 4;
+	// Does preprocessing start in Start-Of-Line(SOL) state? Only relevant for Parsoid
+	// content, since Parsoid models templates as independent documents in SOL start.
+	// This flag is never set by the legacy parser (but see T2529 which has a similar
+	// effect).
+	public const START_IN_SOL_STATE = 8;
 
 	/** @var Parser */
 	public $parser;
@@ -82,7 +73,7 @@ abstract class Preprocessor {
 		array $options = []
 	) {
 		$this->parser = $parser;
-		$this->wanCache = $wanCache ?: WANObjectCache::newEmpty();
+		$this->wanCache = $wanCache ?? WANObjectCache::newEmpty();
 		$this->disableLangConversion = !empty( $options['disableLangConversion'] );
 	}
 

@@ -1,33 +1,20 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use ChangeTags;
+use MediaWiki\ChangeTags\ChangeTags;
+use MediaWiki\ChangeTags\ChangeTagsFormatter;
 use MediaWiki\ChangeTags\ChangeTagsStore;
 use MediaWiki\CommentStore\CommentStore;
+use MediaWiki\Exception\PermissionsError;
+use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
 use MediaWiki\MainConfigNames;
 use MediaWiki\SpecialPage\SpecialPage;
-use MediaWiki\Xml\Xml;
-use PermissionsError;
 
 /**
  * A special page that lists tags for edits
@@ -50,28 +37,31 @@ class SpecialTags extends SpecialPage {
 	 * @var array List of software activated tags
 	 */
 	protected $softwareActivatedTags;
-	private ChangeTagsStore $changeTagsStore;
 
-	public function __construct( ChangeTagsStore $changeTagsStore ) {
+	public function __construct(
+		private readonly ChangeTagsStore $changeTagsStore,
+		private readonly ChangeTagsFormatter $changeTagsFormatter,
+	) {
 		parent::__construct( 'Tags' );
-		$this->changeTagsStore = $changeTagsStore;
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$this->setHeaders();
 		$this->outputHeader();
-		$this->addHelpLink( 'Manual:Tags' );
+		$this->addHelpLink( 'Help:Tags' );
+		$this->getOutput()->addModuleStyles( 'mediawiki.codex.messagebox.styles' );
 
 		$request = $this->getRequest();
 		switch ( $par ) {
 			case 'delete':
-				$this->showDeleteTagForm( $request->getVal( 'tag' ) );
+				$this->showDeleteTagForm( $request->getVal( 'tag', '' ) );
 				break;
 			case 'activate':
-				$this->showActivateDeactivateForm( $request->getVal( 'tag' ), true );
+				$this->showActivateDeactivateForm( $request->getVal( 'tag', '' ), true );
 				break;
 			case 'deactivate':
-				$this->showActivateDeactivateForm( $request->getVal( 'tag' ), false );
+				$this->showActivateDeactivateForm( $request->getVal( 'tag', '' ), false );
 				break;
 			case 'create':
 				// fall through, thanks to HTMLForm's logic
@@ -114,7 +104,7 @@ class SpecialTags extends SpecialPage {
 				->setAction( $this->getPageTitle( 'create' )->getLocalURL() )
 				->setWrapperLegendMsg( 'tags-create-heading' )
 				->setHeaderHtml( $this->msg( 'tags-create-explanation' )->parseAsBlock() )
-				->setSubmitCallback( [ $this, 'processCreateTagForm' ] )
+				->setSubmitCallback( $this->processCreateTagForm( ... ) )
 				->setSubmitTextMsg( 'tags-create-submit' )
 				->show();
 
@@ -132,12 +122,31 @@ class SpecialTags extends SpecialPage {
 
 		// Used to get hitcounts for #doTagRow()
 		$tagStats = $this->changeTagsStore->tagUsageStatistics();
+		$viewableTags = $this->changeTagsStore->filterViewableTags(
+			array_keys( $tagStats ),
+			$this->getAuthority()
+		);
+		$tagStats = array_filter(
+			$tagStats,
+			static fn ( $tag ) => in_array( $tag, $viewableTags, true ),
+			ARRAY_FILTER_USE_KEY
+		);
 
 		// Used in #doTagRow()
 		$this->explicitlyDefinedTags = array_fill_keys(
-			$this->changeTagsStore->listExplicitlyDefinedTags(), true );
+			$this->changeTagsStore->filterViewableTags(
+				$this->changeTagsStore->listExplicitlyDefinedTags(),
+				$this->getAuthority()
+			),
+			true
+		);
 		$this->softwareDefinedTags = array_fill_keys(
-			$this->changeTagsStore->listSoftwareDefinedTags(), true );
+			$this->changeTagsStore->filterViewableTags(
+				$this->changeTagsStore->listSoftwareDefinedTags(),
+				$this->getAuthority()
+			),
+			true
+		);
 
 		// List all defined tags, even if they were never applied
 		$definedTags = array_keys( $this->explicitlyDefinedTags + $this->softwareDefinedTags );
@@ -148,14 +157,14 @@ class SpecialTags extends SpecialPage {
 		}
 
 		// Write the headers
-		$thead = Xml::tags( 'tr', null, Xml::tags( 'th', null, $this->msg( 'tags-tag' )->parse() ) .
-			Xml::tags( 'th', null, $this->msg( 'tags-display-header' )->parse() ) .
-			Xml::tags( 'th', null, $this->msg( 'tags-description-header' )->parse() ) .
-			Xml::tags( 'th', null, $this->msg( 'tags-source-header' )->parse() ) .
-			Xml::tags( 'th', null, $this->msg( 'tags-active-header' )->parse() ) .
-			Xml::tags( 'th', null, $this->msg( 'tags-hitcount-header' )->parse() ) .
+		$thead = Html::rawElement( 'tr', [], Html::rawElement( 'th', [], $this->msg( 'tags-tag' )->parse() ) .
+			Html::rawElement( 'th', [], $this->msg( 'tags-display-header' )->parse() ) .
+			Html::rawElement( 'th', [], $this->msg( 'tags-description-header' )->parse() ) .
+			Html::rawElement( 'th', [], $this->msg( 'tags-source-header' )->parse() ) .
+			Html::rawElement( 'th', [], $this->msg( 'tags-active-header' )->parse() ) .
+			Html::rawElement( 'th', [], $this->msg( 'tags-hitcount-header' )->parse() ) .
 			( ( $userCanManage || $userCanDelete ) ?
-				Xml::tags( 'th', [ 'class' => 'unsortable' ],
+				Html::rawElement( 'th', [ 'class' => 'unsortable' ],
 					$this->msg( 'tags-actions-header' )->parse() ) :
 				'' )
 		);
@@ -163,7 +172,12 @@ class SpecialTags extends SpecialPage {
 		$tbody = '';
 		// Used in #doTagRow()
 		$this->softwareActivatedTags = array_fill_keys(
-			$this->changeTagsStore->listSoftwareActivatedTags(), true );
+			$this->changeTagsStore->filterViewableTags(
+				$this->changeTagsStore->listSoftwareActivatedTags(),
+				$this->getAuthority()
+			),
+			true
+		);
 
 		// Insert tags that have been applied at least once
 		foreach ( $tagStats as $tag => $hitcount ) {
@@ -182,24 +196,24 @@ class SpecialTags extends SpecialPage {
 			'mediawiki.pager.styles'
 		] );
 		$out->addModules( 'jquery.tablesorter' );
-		$out->addHTML( Xml::tags(
+		$out->addHTML( Html::rawElement(
 			'table',
 			[ 'class' => 'mw-datatable sortable mw-tags-table' ],
-			Xml::tags( 'thead', null, $thead ) .
-			Xml::tags( 'tbody', null, $tbody )
+			Html::rawElement( 'thead', [], $thead ) .
+				Html::rawElement( 'tbody', [], $tbody )
 		) );
 	}
 
 	private function doTagRow(
-		$tag, $hitcount, $showManageActions, $showDeleteActions, $showEditLinks
-	) {
+		string $tag, int $hitcount, bool $showManageActions, bool $showDeleteActions, bool $showEditLinks
+	): string {
 		$newRow = '';
-		$newRow .= Xml::tags( 'td', null, Xml::element( 'code', null, $tag ) );
+		$newRow .= Html::rawElement( 'td', [], Html::element( 'code', [], $tag ) );
 
 		$linkRenderer = $this->getLinkRenderer();
-		$disp = ChangeTags::tagDescription( $tag, $this->getContext() );
-		if ( $disp === false ) {
-			$disp = Xml::element( 'em', null, $this->msg( 'tags-hidden' )->text() );
+		$disp = $this->changeTagsFormatter->getTagDescription( $tag, $this->getContext() );
+		if ( $disp === '' ) {
+			$disp = Html::element( 'em', [], $this->msg( 'tags-hidden' )->text() );
 		}
 		if ( $showEditLinks ) {
 			$disp .= ' ';
@@ -219,7 +233,7 @@ class SpecialTags extends SpecialPage {
 				$this->getLanguage()->pipeList( [ $editLink, $helpEditLink ] )
 			)->escaped();
 		}
-		$newRow .= Xml::tags( 'td', null, $disp );
+		$newRow .= Html::rawElement( 'td', [], $disp );
 
 		$msg = $this->msg( "tag-$tag-description" );
 		$desc = !$msg->exists() ? '' : $msg->parse();
@@ -233,7 +247,7 @@ class SpecialTags extends SpecialPage {
 			);
 			$desc .= $this->msg( 'parentheses' )->rawParams( $editDescLink )->escaped();
 		}
-		$newRow .= Xml::tags( 'td', null, $desc );
+		$newRow .= Html::rawElement( 'td', [], $desc );
 
 		$sourceMsgs = [];
 		$isSoftware = isset( $this->softwareDefinedTags[$tag] );
@@ -248,11 +262,11 @@ class SpecialTags extends SpecialPage {
 		if ( !$sourceMsgs ) {
 			$sourceMsgs[] = $this->msg( 'tags-source-none' )->escaped();
 		}
-		$newRow .= Xml::tags( 'td', null, implode( Xml::element( 'br' ), $sourceMsgs ) );
+		$newRow .= Html::rawElement( 'td', [], implode( Html::element( 'br' ), $sourceMsgs ) );
 
 		$isActive = $isExplicit || isset( $this->softwareActivatedTags[$tag] );
 		$activeMsg = ( $isActive ? 'tags-active-yes' : 'tags-active-no' );
-		$newRow .= Xml::tags( 'td', null, $this->msg( $activeMsg )->escaped() );
+		$newRow .= Html::element( 'td', [], $this->msg( $activeMsg )->text() );
 
 		$hitcountLabelMsg = $this->msg( 'tags-hitcount' )->numParams( $hitcount );
 		if ( $this->getConfig()->get( MainConfigNames::UseTagFilter ) ) {
@@ -267,7 +281,7 @@ class SpecialTags extends SpecialPage {
 		}
 
 		// add raw $hitcount for sorting, because tags-hitcount contains numbers and letters
-		$newRow .= Xml::tags( 'td', [ 'data-sort-value' => $hitcount ], $hitcountLabel );
+		$newRow .= Html::rawElement( 'td', [ 'data-sort-value' => $hitcount ], $hitcountLabel );
 
 		$actionLinks = [];
 
@@ -298,13 +312,13 @@ class SpecialTags extends SpecialPage {
 		}
 
 		if ( $showDeleteActions || $showManageActions ) {
-			$newRow .= Xml::tags( 'td', null, $this->getLanguage()->pipeList( $actionLinks ) );
+			$newRow .= Html::rawElement( 'td', [], $this->getLanguage()->pipeList( $actionLinks ) );
 		}
 
-		return Xml::tags( 'tr', null, $newRow ) . "\n";
+		return Html::rawElement( 'tr', [], $newRow ) . "\n";
 	}
 
-	public function processCreateTagForm( array $data, HTMLForm $form ) {
+	private function processCreateTagForm( array $data, HTMLForm $form ): bool {
 		$context = $form->getContext();
 		$out = $context->getOutput();
 
@@ -337,12 +351,16 @@ class SpecialTags extends SpecialPage {
 			$out->addBacklinkSubtitle( $this->getPageTitle() );
 			return false;
 		} else {
-			$out->wrapWikiTextAsInterface( 'error', $status->getWikiText() );
+			foreach ( $status->getMessages() as $msg ) {
+				$out->addHTML( Html::errorBox(
+					$this->msg( $msg )->parse()
+				) );
+			}
 			return false;
 		}
 	}
 
-	protected function showDeleteTagForm( $tag ) {
+	protected function showDeleteTagForm( string $tag ): void {
 		$authority = $this->getAuthority();
 		if ( !$authority->isAllowed( 'deletechangetags' ) ) {
 			throw new PermissionsError( 'deletechangetags' );
@@ -352,10 +370,19 @@ class SpecialTags extends SpecialPage {
 		$out->setPageTitleMsg( $this->msg( 'tags-delete-title' ) );
 		$out->addBacklinkSubtitle( $this->getPageTitle() );
 
+		if ( $tag === '' ) {
+			$out->addWikiMsg( 'tags-delete-not-specified' );
+			return;
+		}
+
 		// is the tag actually able to be deleted?
 		$canDeleteResult = ChangeTags::canDeleteTag( $tag, $authority );
 		if ( !$canDeleteResult->isGood() ) {
-			$out->wrapWikiTextAsInterface( 'error', $canDeleteResult->getWikiText() );
+			foreach ( $canDeleteResult->getMessages() as $msg ) {
+				$out->addHTML( Html::errorBox(
+					$this->msg( $msg )->parse()
+				) );
+			}
 			if ( !$canDeleteResult->isOK() ) {
 				return;
 			}
@@ -400,7 +427,7 @@ class SpecialTags extends SpecialPage {
 			->show();
 	}
 
-	protected function showActivateDeactivateForm( $tag, $activate ) {
+	protected function showActivateDeactivateForm( string $tag, bool $activate ): void {
 		$actionStr = $activate ? 'activate' : 'deactivate';
 
 		$authority = $this->getAuthority();
@@ -413,6 +440,11 @@ class SpecialTags extends SpecialPage {
 		$out->setPageTitleMsg( $this->msg( "tags-$actionStr-title" ) );
 		$out->addBacklinkSubtitle( $this->getPageTitle() );
 
+		if ( $tag === '' ) {
+			$out->addWikiMsg( 'tags-deactivate-or-activate-not-specified' );
+			return;
+		}
+
 		// is it possible to do this?
 		if ( $activate ) {
 			$result = ChangeTags::canActivateTag( $tag, $authority );
@@ -420,7 +452,11 @@ class SpecialTags extends SpecialPage {
 			$result = ChangeTags::canDeactivateTag( $tag, $authority );
 		}
 		if ( !$result->isGood() ) {
-			$out->wrapWikiTextAsInterface( 'error', $result->getWikiText() );
+			foreach ( $result->getMessages() as $msg ) {
+				$out->addHTML( Html::errorBox(
+					$this->msg( $msg )->parse()
+				) );
+			}
 			if ( !$result->isOK() ) {
 				return;
 			}
@@ -466,7 +502,8 @@ class SpecialTags extends SpecialPage {
 
 		$tag = $data['HiddenTag'];
 		// activateTagWithChecks, deactivateTagWithChecks, deleteTagWithChecks
-		$status = call_user_func( [ ChangeTags::class, "{$action}TagWithChecks" ],
+		$method = "{$action}TagWithChecks";
+		$status = ChangeTags::$method(
 			$tag, $data['Reason'], $context->getUser(), true );
 
 		if ( $status->isGood() ) {
@@ -480,7 +517,11 @@ class SpecialTags extends SpecialPage {
 			$out->addReturnTo( $this->getPageTitle() );
 			return true;
 		} else {
-			$out->wrapWikiTextAsInterface( 'error', $status->getWikitext() );
+			foreach ( $status->getMessages() as $msg ) {
+				$out->addHTML( Html::errorBox(
+					$this->msg( $msg )->parse()
+				) );
+			}
 			return false;
 		}
 	}
@@ -500,13 +541,21 @@ class SpecialTags extends SpecialPage {
 		];
 	}
 
+	/** @inheritDoc */
+	public function doesWrites() {
+		return true;
+	}
+
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'changes';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialTags::class, 'SpecialTags' );
+// @codeCoverageIgnoreEnd

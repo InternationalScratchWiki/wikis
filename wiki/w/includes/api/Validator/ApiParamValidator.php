@@ -7,7 +7,6 @@ use MediaWiki\Api\ApiBase;
 use MediaWiki\Api\ApiMain;
 use MediaWiki\Api\ApiMessage;
 use MediaWiki\Api\ApiUsageException;
-use MediaWiki\Message\Converter as MessageConverter;
 use MediaWiki\Message\Message;
 use MediaWiki\ParamValidator\TypeDef\NamespaceDef;
 use MediaWiki\ParamValidator\TypeDef\TagsDef;
@@ -17,6 +16,7 @@ use Wikimedia\Message\DataMessageValue;
 use Wikimedia\Message\MessageValue;
 use Wikimedia\ObjectFactory\ObjectFactory;
 use Wikimedia\ParamValidator\ParamValidator;
+use Wikimedia\ParamValidator\TypeDef;
 use Wikimedia\ParamValidator\TypeDef\EnumDef;
 use Wikimedia\ParamValidator\TypeDef\ExpiryDef;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
@@ -28,6 +28,7 @@ use Wikimedia\ParamValidator\TypeDef\TimestampDef;
 use Wikimedia\ParamValidator\TypeDef\UploadDef;
 use Wikimedia\ParamValidator\ValidationException;
 use Wikimedia\RequestTimeout\TimeoutException;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * This wraps a bunch of the API-specific parameter validation logic.
@@ -41,9 +42,6 @@ class ApiParamValidator {
 
 	/** @var ParamValidator */
 	private $paramValidator;
-
-	/** @var MessageConverter */
-	private $messageConverter;
 
 	/** Type defs for ParamValidator */
 	private const TYPE_DEFS = [
@@ -76,7 +74,7 @@ class ApiParamValidator {
 		'timestamp' => [
 			'class' => TimestampDef::class,
 			'args' => [ [
-				'defaultFormat' => TS_MW,
+				'defaultFormat' => TS::MW,
 			] ],
 		],
 		'title' => [
@@ -104,7 +102,19 @@ class ApiParamValidator {
 				'ismultiLimits' => [ ApiBase::LIMIT_SML1, ApiBase::LIMIT_SML2 ],
 			]
 		);
-		$this->messageConverter = new MessageConverter();
+	}
+
+	/**
+	 * Register a type handler, overriding any existing handler.
+	 *
+	 * @since 1.47
+	 * @see ParamValidator::overrideTypeDef
+	 *
+	 * @param string $name Type name
+	 * @param TypeDef|array|null $typeDef As for addTypeDef, or null to unregister a type.
+	 */
+	public function overrideTypeDef( string $name, $typeDef ) {
+		$this->paramValidator->overrideTypeDef( $name, $typeDef );
 	}
 
 	/**
@@ -130,7 +140,7 @@ class ApiParamValidator {
 				// Convert the message specification to a DataMessageValue. Flag in the data
 				// that it was so converted, so ApiParamValidatorCallbacks::recordCondition() can
 				// take that into account.
-				$msg = $this->messageConverter->convertMessage( ApiMessage::create( $v ) );
+				$msg = ApiMessage::create( $v );
 				$v = DataMessageValue::new(
 					$msg->getKey(),
 					$msg->getParams(),
@@ -167,18 +177,17 @@ class ApiParamValidator {
 
 	/**
 	 * Check an API settings message
-	 * @param ApiBase $module
 	 * @param string $key
 	 * @param string|array|Message $value Message definition, see Message::newFromSpecifier()
 	 * @param array &$ret
 	 */
-	private function checkSettingsMessage( ApiBase $module, string $key, $value, array &$ret ): void {
+	private function checkSettingsMessage( string $key, $value, array &$ret ): void {
 		try {
 			$msg = Message::newFromSpecifier( $value );
-			$ret['messages'][] = $this->messageConverter->convertMessage( $msg );
+			$ret['messages'][] = MessageValue::newFromSpecifier( $msg );
 		} catch ( TimeoutException $e ) {
 			throw $e;
-		} catch ( Exception $e ) {
+		} catch ( Exception ) {
 			$ret['issues'][] = "Message specification for $key is not valid";
 		}
 	}
@@ -219,7 +228,7 @@ class ApiParamValidator {
 
 		$path = $module->getModulePath();
 		$this->checkSettingsMessage(
-			$module, 'PARAM_HELP_MSG', $settings[ApiBase::PARAM_HELP_MSG] ?? "apihelp-$path-param-$name", $ret
+			'PARAM_HELP_MSG', $settings[ApiBase::PARAM_HELP_MSG] ?? "apihelp-$path-param-$name", $ret
 		);
 
 		if ( isset( $settings[ApiBase::PARAM_HELP_MSG_APPEND] ) ) {
@@ -228,7 +237,7 @@ class ApiParamValidator {
 					. gettype( $settings[ApiBase::PARAM_HELP_MSG_APPEND] );
 			} else {
 				foreach ( $settings[ApiBase::PARAM_HELP_MSG_APPEND] as $k => $v ) {
-					$this->checkSettingsMessage( $module, "PARAM_HELP_MSG_APPEND[$k]", $v, $ret );
+					$this->checkSettingsMessage( "PARAM_HELP_MSG_APPEND[$k]", $v, $ret );
 				}
 			}
 		}
@@ -245,19 +254,28 @@ class ApiParamValidator {
 						$ret['issues'][] = "PARAM_HELP_MSG_INFO[$k][0] must be a string, got " . gettype( $v[0] );
 					} else {
 						$v[0] = "apihelp-{$path}-paraminfo-{$v[0]}";
-						$this->checkSettingsMessage( $module, "PARAM_HELP_MSG_INFO[$k]", $v, $ret );
+						$this->checkSettingsMessage( "PARAM_HELP_MSG_INFO[$k]", $v, $ret );
 					}
 				}
 			}
 		}
 
 		if ( isset( $settings[ApiBase::PARAM_HELP_MSG_PER_VALUE] ) ) {
+			// ! keep these checks in sync with \MediaWiki\Api\ApiBase::getFinalParamDescription
 			if ( !is_array( $settings[ApiBase::PARAM_HELP_MSG_PER_VALUE] ) ) {
 				$ret['issues'][ApiBase::PARAM_HELP_MSG_PER_VALUE] = 'PARAM_HELP_MSG_PER_VALUE must be an array,'
 					. ' got ' . gettype( $settings[ApiBase::PARAM_HELP_MSG_PER_VALUE] );
-			} elseif ( !is_array( $settings[ParamValidator::PARAM_TYPE] ?? '' ) ) {
+			} elseif ( !( is_array( $settings[ParamValidator::PARAM_TYPE] ?? '' ) || (
+					$settings[ParamValidator::PARAM_TYPE] === 'string'
+					&& ( $settings[ParamValidator::PARAM_ISMULTI] ?? false )
+				) ) ) {
 				$ret['issues'][ApiBase::PARAM_HELP_MSG_PER_VALUE] = 'PARAM_HELP_MSG_PER_VALUE can only be used '
-					. 'with PARAM_TYPE as an array';
+					. 'with PARAM_TYPE as an array, or PARAM_TYPE = string and PARAM_ISMULTI = true';
+			} elseif ( $settings[ParamValidator::PARAM_TYPE] === 'string'
+				&& ( $settings[ParamValidator::PARAM_ISMULTI] ?? false ) ) {
+				foreach ( $settings[ApiBase::PARAM_HELP_MSG_PER_VALUE] as $k => $v ) {
+					$this->checkSettingsMessage( "PARAM_HELP_MSG_PER_VALUE[$k]", $v, $ret );
+				}
 			} else {
 				$values = array_map( 'strval', $settings[ParamValidator::PARAM_TYPE] );
 				foreach ( $settings[ApiBase::PARAM_HELP_MSG_PER_VALUE] as $k => $v ) {
@@ -265,7 +283,7 @@ class ApiParamValidator {
 						// Or should this be allowed?
 						$ret['issues'][] = "PARAM_HELP_MSG_PER_VALUE contains \"$k\", which is not in PARAM_TYPE.";
 					}
-					$this->checkSettingsMessage( $module, "PARAM_HELP_MSG_PER_VALUE[$k]", $v, $ret );
+					$this->checkSettingsMessage( "PARAM_HELP_MSG_PER_VALUE[$k]", $v, $ret );
 				}
 				foreach ( $settings[ParamValidator::PARAM_TYPE] as $p ) {
 					if ( array_key_exists( $p, $settings[ApiBase::PARAM_HELP_MSG_PER_VALUE] ) ) {
@@ -273,7 +291,6 @@ class ApiParamValidator {
 					}
 					$path = $module->getModulePath();
 					$this->checkSettingsMessage(
-						$module,
 						"PARAM_HELP_MSG_PER_VALUE[$p]",
 						"apihelp-$path-paramvalue-$name-$p",
 						$ret
@@ -345,11 +362,11 @@ class ApiParamValidator {
 	 * @throws ApiUsageException always
 	 * @return never
 	 */
-	private function convertValidationException( ApiBase $module, ValidationException $ex ) {
+	private function convertValidationException( ApiBase $module, ValidationException $ex ): never {
 		$mv = $ex->getFailureMessage();
 		throw ApiUsageException::newWithMessage(
 			$module,
-			$this->messageConverter->convertMessageValue( $mv ),
+			$mv,
 			$mv->getCode(),
 			$mv->getData(),
 			0,
@@ -436,7 +453,7 @@ class ApiParamValidator {
 		$ret = $this->paramValidator->getHelpInfo( $name, $settings, $options );
 		foreach ( $ret as &$m ) {
 			$k = $m->getKey();
-			$m = $this->messageConverter->convertMessageValue( $m );
+			$m = Message::newFromSpecifier( $m );
 			if ( str_starts_with( $k, 'paramvalidator-help-' ) ) {
 				$m = new Message(
 					[ 'api-help-param-' . substr( $k, 20 ), $k ],

@@ -2,21 +2,7 @@
 /**
  * Copyright © 2016 Wikimedia Foundation and contributors
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -35,16 +21,12 @@ use Wikimedia\ParamValidator\ParamValidator;
  */
 class ApiResetPassword extends ApiBase {
 
-	private PasswordReset $passwordReset;
-
 	public function __construct(
 		ApiMain $main,
 		string $action,
-		PasswordReset $passwordReset
+		private readonly PasswordReset $passwordReset,
 	) {
 		parent::__construct( $main, $action );
-
-		$this->passwordReset = $passwordReset;
 	}
 
 	/** @var bool */
@@ -99,10 +81,12 @@ class ApiResetPassword extends ApiBase {
 		$result->addValue( [ 'resetpassword' ], 'status', 'success' );
 	}
 
+	/** @inheritDoc */
 	public function isWriteMode() {
 		return $this->hasAnyRoutes();
 	}
 
+	/** @inheritDoc */
 	public function needsToken() {
 		if ( !$this->hasAnyRoutes() ) {
 			return false;

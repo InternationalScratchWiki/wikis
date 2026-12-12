@@ -10,20 +10,24 @@ declare( strict_types = 1 );
 namespace Wikimedia\Parsoid\Wt2Html\TreeBuilder;
 
 use Generator;
+use Wikimedia\Assert\Assert;
 use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\DOMCompat;
+use Wikimedia\Parsoid\DOM\DocumentFragment;
+use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\NodeData\DataMw;
 use Wikimedia\Parsoid\NodeData\DataParsoid;
 use Wikimedia\Parsoid\NodeData\NodeData;
 use Wikimedia\Parsoid\NodeData\TempData;
 use Wikimedia\Parsoid\Tokens\CommentTk;
+use Wikimedia\Parsoid\Tokens\CompoundTk;
 use Wikimedia\Parsoid\Tokens\EndTagTk;
 use Wikimedia\Parsoid\Tokens\EOFTk;
 use Wikimedia\Parsoid\Tokens\NlTk;
 use Wikimedia\Parsoid\Tokens\SelfclosingTagTk;
 use Wikimedia\Parsoid\Tokens\TagTk;
 use Wikimedia\Parsoid\Tokens\Token;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
@@ -31,6 +35,7 @@ use Wikimedia\Parsoid\Utils\TokenUtils;
 use Wikimedia\Parsoid\Utils\Utils;
 use Wikimedia\Parsoid\Utils\WTUtils;
 use Wikimedia\Parsoid\Wt2Html\PipelineStage;
+use Wikimedia\RemexHtml\TreeBuilder\Marker;
 
 class TreeBuilderStage extends PipelineStage {
 	/** @var int */
@@ -51,11 +56,8 @@ class TreeBuilderStage extends PipelineStage {
 	/** @var string */
 	private $textContentBuffer = '';
 
-	public function __construct(
-		Env $env, array $options = [], string $stageId = "",
-		?PipelineStage $prevStage = null
-	) {
-		parent::__construct( $env, $prevStage );
+	public function __construct( Env $env, array $options = [], string $stageId = "" ) {
+		parent::__construct( $env );
 
 		// Reset variable state and set up the parser
 		$this->resetState( [] );
@@ -102,38 +104,53 @@ class TreeBuilderStage extends PipelineStage {
 		$profile = null;
 		if ( $this->env->profiling() ) {
 			$profile = $this->env->getCurrentProfile();
-			$s = microtime( true );
+			$s = hrtime( true );
 		}
 		$n = count( $tokens );
-		for ( $i = 0;  $i < $n;  $i++ ) {
-			$this->processToken( $tokens[$i] );
+		$i = 0;
+		while ( $i < $n ) {
+			$token = $tokens[$i];
+			// if there are exactly two newlines directly after the paragraph end, and if we have active
+			// formatting elements, we process one of the new lines inside the paragraph (before the EndTk)
+			// rather than after (T368720)
+			$nlIndex = $i + 1;
+			if ( $token instanceof EndTagTk && $token->getName() === 'p' && $this->hasAfe() ) {
+				while ( $nlIndex < $n && $tokens[$nlIndex] instanceof NlTk ) {
+					$nlIndex++;
+				}
+			}
+			if ( $nlIndex === $i + 3 ) {
+				$this->processToken( $tokens[$i + 1] );
+				$this->processToken( $tokens[$i + 2] );
+				$this->processToken( $token );
+				$i += 3;
+			} else {
+				$this->processToken( $token );
+				$i += 1;
+			}
 		}
+
 		if ( $profile ) {
 			$profile->bumpTimeUse(
-				'HTML5 TreeBuilder', 1000 * ( microtime( true ) - $s ), 'HTML5' );
+				'HTML5 TreeBuilder', hrtime( true ) - $s, 'HTML5' );
 		}
 	}
 
+	/**
+	 * @return DocumentFragment|Element
+	 */
 	public function finalizeDOM(): Node {
-		// Check if the EOFTk actually made it all the way through, and flag the
-		// page where it did not!
-		if ( $this->lastToken !== null && !( $this->lastToken instanceof EOFTk ) ) {
-			$this->env->log(
-				'error', 'EOFTk was lost in page',
-				$this->env->getContextTitle()->getPrefixedText()
-			);
-		}
+		Assert::invariant( $this->lastToken instanceof EOFTk, 'EOFTk was lost!' );
 
 		if ( $this->toFragment ) {
-			// This is similar to DOMCompat::setInnerHTML() in that we can
-			// consider it equivalent to the fragment parsing algorithm,
-			// https://html.spec.whatwg.org/#html-fragment-parsing-algorithm
-			$node = $this->env->topLevelDoc->createDocumentFragment();
-			DOMUtils::migrateChildrenBetweenDocs(
-				DOMCompat::getBody( $this->remexPipeline->doc ), $node
-			);
+			$node = $this->remexPipeline->documentFragment;
 		} else {
-			$node = DOMCompat::getBody( $this->remexPipeline->doc );
+			// Migrate remex children to top level document element
+			DOMUtils::migrateChildren(
+				$this->remexPipeline->documentFragment,
+				DOMCompat::getBody( $this->env->getTopLevelDoc() )
+			);
+			$node = DOMCompat::getBody( $this->env->getTopLevelDoc() );
 		}
 
 		return $node;
@@ -151,9 +168,10 @@ class TreeBuilderStage extends PipelineStage {
 	/**
 	 * Keep this in sync with `DOMDataUtils.setNodeData()`
 	 *
-	 * @param array $attribs
+	 * @param array<string,string> $attribs
 	 * @param DataParsoid $dataParsoid
-	 * @return array
+	 * @param ?DataMw $dataMw
+	 * @return array<string,string>
 	 */
 	private function stashDataAttribs( array $attribs, DataParsoid $dataParsoid, ?DataMw $dataMw ): array {
 		$data = new NodeData;
@@ -161,8 +179,15 @@ class TreeBuilderStage extends PipelineStage {
 		if ( $dataMw !== null ) {
 			$data->mw = $dataMw;
 		}
+		if ( isset( $dataParsoid->tmp->variantData ) ) {
+			$codec = DOMDataUtils::getCodec( $this->env->getTopLevelDoc() );
+			DOMDataUtils::setAttributeObjectNodeData(
+				$data, $codec, 'data-mw-variant', $dataParsoid->tmp->variantData
+			);
+			unset( $dataParsoid->tmp->variantData );
+		}
 		// Store in the top level doc since we'll be importing the nodes after treebuilding
-		$nodeId = DOMDataUtils::stashObjectInDoc( $this->env->topLevelDoc, $data );
+		$nodeId = DOMDataUtils::stashObjectInDoc( $this->env->getTopLevelDoc(), $data );
 		$attribs[DOMDataUtils::DATA_OBJECT_ATTR_NAME] = (string)$nodeId;
 		return $attribs;
 	}
@@ -174,6 +199,8 @@ class TreeBuilderStage extends PipelineStage {
 	 * @param Token|string $token
 	 */
 	public function processToken( $token ): void {
+		$this->env->trace( 'html', $this->pipelineId, $token );
+
 		if ( $this->pipelineId === 0 ) {
 			if ( $this->env->bumpWt2HtmlResourceUse( 'token' ) === false ) {
 				// `false` indicates that this bump pushed us over the threshold
@@ -196,10 +223,6 @@ class TreeBuilderStage extends PipelineStage {
 		if ( $token instanceof TagTk || $token instanceof SelfclosingTagTk ) {
 			$tmp->tagId = $this->tagId++;
 		}
-
-		$this->env->log( 'trace/html', $this->pipelineId, static function () use ( $token ) {
-			return PHPUtils::jsonEncode( $token );
-		} );
 
 		// Store the last token
 		$this->lastToken = $token;
@@ -234,6 +257,10 @@ class TreeBuilderStage extends PipelineStage {
 			$data = $token instanceof NlTk ? "\n" : $token;
 			// Combine string tokens to be finalized later
 			$this->textContentBuffer .= $data;
+		} elseif ( $token instanceof CompoundTk ) {
+			$this->env->trace( 'html', $this->pipelineId, "---- START NESTED TOKENS ----" );
+			$this->processChunk( $token->getNestedTokens() );
+			$this->env->trace( 'html', $this->pipelineId, "---- END NESTED TOKENS ----" );
 		} elseif ( $token instanceof TagTk ) {
 			$tName = $token->getName();
 			if ( $tName === 'table' ) {
@@ -261,12 +288,6 @@ class TreeBuilderStage extends PipelineStage {
 			}
 		} elseif ( $token instanceof SelfclosingTagTk ) {
 			$tName = $token->getName();
-
-			// Re-expand an empty-line meta-token into its constituent comment + WS tokens
-			if ( TokenUtils::isEmptyLineMetaToken( $token ) ) {
-				$this->processChunk( $dataParsoid->tokens );
-				return;
-			}
 
 			$wasInserted = false;
 
@@ -379,27 +400,19 @@ class TreeBuilderStage extends PipelineStage {
 		if ( ( $dp->stx ?? null ) !== 'html' &&
 			( $name === 'td' || $name === 'tr' || $name === 'th' )
 		) {
-			// A stripped wikitext-syntax table tag outside of a table. Re-insert the original
-			// page source.
+			// A stripped wikitext-syntax table tag outside of a table.
+			// Re-insert the original page source.
 			if ( !empty( $dp->tsr ) &&
 				$dp->tsr->start !== null && $dp->tsr->end !== null
 			) {
-				$origTxt = $dp->tsr->substr( $this->frame->getSrcText() );
+				$origTxt = $dp->tsr->substr( $this->frame->getSource() );
 			} else {
-				switch ( $name ) {
-					case 'td':
-						$origTxt = '|';
-						break;
-					case 'tr':
-						$origTxt = '|-';
-						break;
-					case 'th':
-						$origTxt = '!';
-						break;
-					default:
-						$origTxt = '';
-						break;
-				}
+				$origTxt = match ( $name ) {
+					'td' => '|',
+					'tr' => '|-',
+					'th' => '!',
+					default => ''
+				};
 			}
 			if ( $origTxt !== '' ) {
 				$this->remexPipeline->dispatcher->characters( $origTxt, 0, strlen( $origTxt ), 0,
@@ -419,7 +432,7 @@ class TreeBuilderStage extends PipelineStage {
 	 */
 	private function insertPlaceholderMeta(
 		string $name, DataParsoid $dp, bool $isStart
-	) {
+	): void {
 		// If node is in a position where the placeholder node will get fostered
 		// out, don't bother adding one since the browser and other compliant
 		// clients will move the placeholder out of the table.
@@ -431,7 +444,7 @@ class TreeBuilderStage extends PipelineStage {
 
 		if ( !$src ) {
 			if ( !empty( $dp->tsr ) ) {
-				$src = $dp->tsr->substr( $this->frame->getSrcText() );
+				$src = $dp->tsr->substr( $this->frame->getSource() );
 			} elseif ( WTUtils::hasLiteralHTMLMarker( $dp ) ) {
 				if ( $isStart ) {
 					$src = '<' . $name . '>';
@@ -457,25 +470,40 @@ class TreeBuilderStage extends PipelineStage {
 	/**
 	 * @inheritDoc
 	 */
-	public function process( $input, array $opts ) {
+	public function process(
+		string|array|DocumentFragment|Element $input,
+		array $options
+	): array|Element|DocumentFragment {
+		Assert::invariant( is_array( $input ), "Input should be an array" );
 		'@phan-var array $input'; // @var array $input
 		$this->processChunk( $input );
-		// @phan-suppress-next-line PhanTypeMismatchReturnSuperType
 		return $this->finalizeDOM();
 	}
 
 	/**
 	 * @inheritDoc
 	 */
-	public function processChunkily( $input, array $opts ): Generator {
-		if ( $this->prevStage ) {
-			foreach ( $this->prevStage->processChunkily( $input, $opts ) as $chunk ) {
-				'@phan-var array $chunk'; // @var array $chunk
-				$this->processChunk( $chunk );
-			}
-			yield $this->finalizeDOM();
-		} else {
-			yield $this->process( $input, $opts );
+	public function processChunkily(
+		string|array|DocumentFragment|Element $input,
+		array $options
+	): Generator {
+		'@phan-var array $input'; // @var array $chunk
+		$this->processChunk( $input );
+		yield [];
+	}
+
+	/**
+	 * @inheritDoc
+	 */
+	public function finalize(): Generator {
+		yield $this->finalizeDOM();
+	}
+
+	private function hasAfe(): bool {
+		$afe = $this->remexPipeline->treeBuilder->afe->getTail();
+		while ( $afe !== null && $afe instanceof Marker ) {
+			$afe = $afe->prevAFE;
 		}
+		return $afe !== null;
 	}
 }

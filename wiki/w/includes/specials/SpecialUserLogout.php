@@ -1,32 +1,20 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use ErrorPageError;
+use MediaWiki\Exception\ErrorPageError;
+use MediaWiki\Html\Html;
 use MediaWiki\HTMLForm\HTMLForm;
-use MediaWiki\Session\SessionManager;
 use MediaWiki\SpecialPage\FormSpecialPage;
 use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Status\Status;
 use MediaWiki\User\TempUser\TempUserConfig;
+use OOUI\HtmlSnippet;
+use OOUI\MessageWidget;
 
 /**
  * Implements Special:Userlogout
@@ -36,37 +24,42 @@ use MediaWiki\User\TempUser\TempUserConfig;
  */
 class SpecialUserLogout extends FormSpecialPage {
 	/**
-	 * @var string
+	 * @var string|null
 	 */
 	private $oldUserName;
 
-	private TempUserConfig $tempUserConfig;
-
-	public function __construct( TempUserConfig $tempUserConfig ) {
+	public function __construct(
+		private readonly TempUserConfig $tempUserConfig,
+	) {
 		parent::__construct( 'Userlogout' );
-		$this->tempUserConfig = $tempUserConfig;
 	}
 
+	/** @inheritDoc */
 	public function doesWrites() {
 		return true;
 	}
 
+	/** @inheritDoc */
 	public function isListed() {
 		return $this->getAuthManager()->canAuthenticateNow();
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'login';
 	}
 
+	/** @inheritDoc */
 	protected function getFormFields() {
 		return [];
 	}
 
+	/** @inheritDoc */
 	protected function getDisplayFormat() {
 		return 'ooui';
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$user = $this->getUser();
 		if ( $user->isAnon() ) {
@@ -81,9 +74,31 @@ class SpecialUserLogout extends FormSpecialPage {
 
 	public function alterForm( HTMLForm $form ) {
 		$form->setTokenSalt( 'logoutToken' );
-		$form->addHeaderHtml( $this->msg(
-			$this->getUser()->isTemp() ? 'userlogout-temp' : 'userlogout-continue'
-		) );
+		$form->setSubmitTextMsg( 'userlogout-submit' );
+		if ( $this->getUser()->isTemp() ) {
+			// Keep in sync with mediawiki.page.ready/ready.js
+			$headerHtml = Html::rawElement( 'p', [], $this->msg( 'userlogout-temp' )->parse() );
+			if ( !$this->msg( 'userlogout-temp-moreinfo' )->isDisabled() ) {
+				$headerHtml .= Html::rawElement( 'p', [], $this->msg( 'userlogout-temp-moreinfo' )->parse() );
+			}
+			$headerHtml .= ( new MessageWidget( [
+				'type' => 'notice',
+				'label' => new HtmlSnippet(
+					Html::element(
+						'strong',
+						[],
+						$this->msg( 'userlogout-temp-messagebox-title' )->text()
+					) .
+					Html::element( 'br' ) .
+					$this->msg( 'userlogout-temp-messagebox-body' )->parse()
+				),
+			] ) )->toString();
+			$form->addHeaderHtml( $headerHtml );
+		} else {
+			$form->addHeaderHtml(
+				Html::element( 'p', [], $this->msg( 'userlogout-continue' )->text() )
+			);
+		}
 
 		$form->addHiddenFields( $this->getRequest()->getValues( 'returnto', 'returntoquery' ) );
 	}
@@ -97,7 +112,7 @@ class SpecialUserLogout extends FormSpecialPage {
 	 */
 	public function onSubmit( array $data ) {
 		// Make sure it's possible to log out
-		$session = SessionManager::getGlobalSession();
+		$session = $this->getRequest()->getSession();
 		if ( !$session->canSetUser() ) {
 			throw new ErrorPageError(
 				'cannotlogoutnow-title',
@@ -132,7 +147,7 @@ class SpecialUserLogout extends FormSpecialPage {
 
 		$messageKey = 'logouttext';
 		if (
-			( isset( $this->oldUserName ) && $this->tempUserConfig->isTempName( $this->oldUserName ) ) ||
+			( $this->oldUserName !== null && $this->tempUserConfig->isTempName( $this->oldUserName ) ) ||
 			$this->getRequest()->getCheck( 'wasTempUser' )
 		) {
 			// Generates the message key logouttext-for-temporary-account which is used to customise the success
@@ -152,11 +167,12 @@ class SpecialUserLogout extends FormSpecialPage {
 		return false;
 	}
 
+	/** @inheritDoc */
 	public function getDescription() {
 		// Set the page title as "templogout" if the user is (or just was) logged in to a temporary account
 		if (
 			$this->getUser()->isTemp() ||
-			( isset( $this->oldUserName ) && $this->tempUserConfig->isTempName( $this->oldUserName ) ) ||
+			( $this->oldUserName !== null && $this->tempUserConfig->isTempName( $this->oldUserName ) ) ||
 			$this->getRequest()->getCheck( 'wasTempUser' )
 		) {
 			return $this->msg( 'templogout' );
@@ -165,8 +181,10 @@ class SpecialUserLogout extends FormSpecialPage {
 	}
 }
 
+// @codeCoverageIgnoreStart
 /**
  * Retain the old class name for backwards compatibility.
  * @deprecated since 1.41
  */
 class_alias( SpecialUserLogout::class, 'SpecialUserLogout' );
+// @codeCoverageIgnoreEnd

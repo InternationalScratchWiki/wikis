@@ -1,34 +1,21 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Specials;
 
-use HttpError;
 use MediaWiki\Config\HashConfig;
 use MediaWiki\Config\MultiConfig;
+use MediaWiki\Exception\HttpError;
 use MediaWiki\Html\Html;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Request\FauxRequest;
 use MediaWiki\ResourceLoader as RL;
 use MediaWiki\ResourceLoader\ResourceLoader;
 use MediaWiki\SpecialPage\SpecialPage;
+use Wikimedia\Http\HttpHeader;
 
 /**
  * @ingroup SpecialPage
@@ -40,6 +27,7 @@ class SpecialJavaScriptTest extends SpecialPage {
 		parent::__construct( 'JavaScriptTest' );
 	}
 
+	/** @inheritDoc */
 	public function execute( $par ) {
 		$this->getOutput()->disable();
 
@@ -55,30 +43,38 @@ class SpecialJavaScriptTest extends SpecialPage {
 		}
 	}
 
+	private function getComponents(): array {
+		$components = [];
+
+		$rl = $this->getOutput()->getResourceLoader();
+		foreach ( $rl->getTestSuiteModuleNames() as $module ) {
+			if ( str_starts_with( $module, 'test.' ) ) {
+				$components[] = substr( $module, 5 );
+			}
+		}
+
+		return $components;
+	}
+
 	/**
-	 * Used on both GUI (Special:JavaScriptTest) and the exportJS route
+	 * Used on both GUI (renderPage, Special:JavaScriptTest) and CLI (exposeJS, via Gruntfile.js).
 	 */
 	private function getModulesForComponentOrThrow( ?string $component ): array {
-		$out = $this->getOutput();
-		$rl = $out->getResourceLoader();
-		$req = $this->getContext()->getRequest();
-
-		$modules = $rl->getTestSuiteModuleNames();
 		if ( $component !== null ) {
-			$module = 'test.' . $component;
-			if ( !in_array( 'test.' . $component, $modules ) ) {
+			if ( !in_array( $component, $this->getComponents() ) ) {
 				throw new HttpError(
 					404,
 					"No test module found for the '$component' component.\n"
 						. "Make sure the extension is enabled via wfLoadExtension(),\n"
-						. "and register a test module via the QUnitTestModules attribute in extension.json.",
-					'Unknown test module',
+						. "and register a test module via the QUnitTestModule attribute in extension.json.",
+					'Unknown component',
 				);
 			}
-			$modules = [ 'test.' . $component ];
+			return [ 'test.' . $component ];
+		} else {
+			$rl = $this->getOutput()->getResourceLoader();
+			return $rl->getTestSuiteModuleNames();
 		}
-
-		return $modules;
 	}
 
 	/**
@@ -99,7 +95,6 @@ class SpecialJavaScriptTest extends SpecialPage {
 			'lang' => 'qqx',
 			'skin' => 'fallback',
 			'debug' => $req->getRawVal( 'debug' ),
-			'target' => 'test',
 		];
 		$embedContext = new RL\Context( $rl, new FauxRequest( $query ) );
 		$query['only'] = 'scripts';
@@ -121,7 +116,7 @@ class SpecialJavaScriptTest extends SpecialPage {
 		$code = $rl->makeModuleResponse( $startupContext, [ 'startup' => $startupModule ] );
 		// The following has to be deferred via RLQ because the startup module is asynchronous.
 		$code .= ResourceLoader::makeLoaderConditionalScript(
-			// Embed page-specific mw.config variables.
+			// Embed page-specific mw.config variables (substitute for OutputPage::getJSVars)
 			//
 			// For compatibility with older tests, these will come from the user
 			// action "viewing Special:JavaScripTest".
@@ -134,12 +129,22 @@ class SpecialJavaScriptTest extends SpecialPage {
 			//
 			// See https://phabricator.wikimedia.org/T89434.
 			// Keep a select few that are commonly referenced.
-			ResourceLoader::makeConfigSetScript( [
+			'mw.config.set(' . $embedContext->encodeJson( [
 				// used by mediawiki.util
 				'wgPageName' => 'Special:Badtitle/JavaScriptTest',
 				// used as input for mw.Title
 				'wgRelevantPageName' => 'Special:Badtitle/JavaScriptTest',
-			] )
+				// used by testrunner.js for QUnit toolbar
+				'wgTestModuleComponents' => $this->getComponents(),
+			] ) . ');'
+			// Embed site-wide mw.config variables (override ResourceLoader::getSiteConfigSettings)
+			//
+			// To ensure stable testing irrespective of the developer's LocalSettings.php file,
+			// inspired by T277470.
+			. 'mw.config.set(' . $embedContext->encodeJson( [
+				// used by mediawiki.Title
+				'wgCaseSensitiveNamespaces' => [],
+			] ) . ');'
 			// Embed private modules as they're not allowed to be loaded dynamically
 			. $rl->makeModuleResponse( $embedContext, [
 				'user.options' => $rl->getModule( 'user.options' ),
@@ -158,8 +163,8 @@ class SpecialJavaScriptTest extends SpecialPage {
 JAVASCRIPT
 		);
 
-		header( 'Content-Type: text/javascript; charset=utf-8' );
-		header( 'Cache-Control: private, no-cache, must-revalidate' );
+		HttpHeader::send( 'Content-Type: text/javascript; charset=utf-8' );
+		HttpHeader::send( 'Cache-Control: private, no-cache, must-revalidate' );
 		echo $code;
 	}
 
@@ -176,7 +181,7 @@ JAVASCRIPT
 		] );
 
 		$scriptUrl = $this->getPageTitle( 'qunit/export' )->getFullURL( [
-			'debug' => (string)ResourceLoader::inDebugMode(),
+			'debug' => $req->getRawVal( 'debug' ) ?? '0',
 			'component' => $component,
 		] );
 		$script = implode( "\n", [
@@ -185,7 +190,7 @@ JAVASCRIPT
 			Html::linkedScript( $scriptUrl ),
 		] );
 
-		header( 'Content-Type: text/html; charset=utf-8' );
+		HttpHeader::send( 'Content-Type: text/html; charset=utf-8' );
 		echo <<<HTML
 <!DOCTYPE html>
 <title>QUnit</title>
@@ -196,10 +201,13 @@ $script
 HTML;
 	}
 
+	/** @inheritDoc */
 	protected function getGroupName() {
 		return 'other';
 	}
 }
 
+// @codeCoverageIgnoreStart
 /** @deprecated class alias since 1.41 */
 class_alias( SpecialJavaScriptTest::class, 'SpecialJavaScriptTest' );
+// @codeCoverageIgnoreEnd

@@ -1,4 +1,5 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Html2Wt;
 
@@ -12,7 +13,7 @@ use Wikimedia\Parsoid\Parsoid;
 
 class TemplateDataTest extends TestCase {
 
-	private static $defaultContentVersion = Parsoid::AVAILABLE_VERSIONS[0];
+	private static string $defaultContentVersion = Parsoid::AVAILABLE_VERSIONS[0];
 
 	private function verifyTransformation( string $newHTML, ?string $origHTML, ?string $origWT, string $expectedWT,
 		string $description, ?string $contentVersion = null ) {
@@ -39,7 +40,7 @@ class TemplateDataTest extends TestCase {
 		$this->assertEquals( $expectedWT, $wt, $description );
 	}
 
-	public function provideTestData(): array {
+	public static function provideTestData(): array {
 		return [
 			// 1. Transclusions without template data
 			[
@@ -467,7 +468,7 @@ class TemplateDataTest extends TestCase {
 		);
 	}
 
-	public function provideVersionTestData(): array {
+	public static function provideVersionTestData(): array {
 		return [
 			[
 				'contentVersion' => self::$defaultContentVersion,

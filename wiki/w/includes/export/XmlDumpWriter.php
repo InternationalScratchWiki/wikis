@@ -5,30 +5,26 @@
  * Copyright © 2003, 2005, 2006 Brooke Vibber <bvibber@wikimedia.org>
  * https://www.mediawiki.org/
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
+namespace MediaWiki\Export;
+
+use ErrorException;
+use InvalidArgumentException;
 use MediaWiki\CommentStore\CommentStore;
 use MediaWiki\Content\Content;
+use MediaWiki\Content\ContentHandler;
 use MediaWiki\Content\TextContent;
+use MediaWiki\Content\UnknownContentModelException;
 use MediaWiki\Debug\MWDebug;
+use MediaWiki\Exception\MWException;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\File\OldLocalFile;
 use MediaWiki\HookContainer\HookContainer;
 use MediaWiki\HookContainer\HookRunner;
+use MediaWiki\Logging\LogPage;
 use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Revision\RevisionAccessException;
@@ -39,8 +35,10 @@ use MediaWiki\Revision\SuppressedDataException;
 use MediaWiki\Storage\SqlBlobStore;
 use MediaWiki\Title\Title;
 use MediaWiki\Xml\Xml;
+use RuntimeException;
 use Wikimedia\Assert\Assert;
 use Wikimedia\IPUtils;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * @ingroup Dump
@@ -256,7 +254,7 @@ class XmlDumpWriter {
 	 * Opens a "<page>" section on the output stream, with data
 	 * from the given database row.
 	 *
-	 * @param stdClass $row
+	 * @param \stdClass $row
 	 * @return string
 	 */
 	public function openPage( $row ) {
@@ -322,16 +320,16 @@ class XmlDumpWriter {
 	/**
 	 * Invokes the given callback, catching and logging any exceptions.
 	 *
-	 * @param callable $callback
+	 * @template V
+	 * @param callable():V $callback
 	 * @param string $warning The warning to output in case of a storage related exception.
 	 *
-	 * @return mixed Returns the method's return value, or null in case of an exception.
-	 * @throws Exception
+	 * @return V|null Returns the method's return value, or null in case of an exception.
 	 */
-	private function invokeLenient( $callback, $warning ) {
+	private function invokeLenient( callable $callback, string $warning ) {
 		try {
 			return $callback();
-		} catch ( SuppressedDataException $ex ) {
+		} catch ( SuppressedDataException ) {
 			return null;
 		} catch ( MWException | RuntimeException | InvalidArgumentException | ErrorException $ex ) {
 			MWDebug::warning( $warning . ': ' . $ex->getMessage() );
@@ -343,8 +341,8 @@ class XmlDumpWriter {
 	 * Dumps a "<revision>" section on the output stream, with
 	 * data filled in from the given database row.
 	 *
-	 * @param stdClass $row
-	 * @param null|stdClass[] $slotRows
+	 * @param \stdClass $row
+	 * @param null|\stdClass[] $slotRows
 	 *
 	 * @return string
 	 * @throws RevisionAccessException
@@ -423,7 +421,7 @@ class XmlDumpWriter {
 			/** @var Content $content */
 			$content = $this->invokeLenient(
 				static function () use ( $rev ) {
-					return $rev->getContent( SlotRecord::MAIN, RevisionRecord::RAW );
+					return $rev->getMainContentRaw();
 				},
 				'Failed to load main slot content of revision ' . $rev->getId()
 			);
@@ -467,9 +465,22 @@ class XmlDumpWriter {
 		}
 
 		$contentModel = $slot->getModel();
-		$contentHandler = MediaWikiServices::getInstance()
-			->getContentHandlerFactory()
-			->getContentHandler( $contentModel );
+		$contentHandlerFactory = MediaWikiServices::getInstance()->getContentHandlerFactory();
+		$contentHandler = null;
+
+		try {
+			$contentHandler = $contentHandlerFactory->getContentHandler( $contentModel );
+
+		} catch ( UnknownContentModelException ) {
+			// A content model should not be removed, as this would cause old revisions
+			//   to fail to render.  If this does happen, let dumps keep going but warn.
+			//   To stop these warnings, register a fallback content model like so:
+			//     $wgContentHandlers['Your.Removed.Handler'] = 'FallbackContentHandler'
+			MWDebug::warning( 'Revision ' . $slot->getRevision() . ' is using an unknown '
+				. ' content model, falling back to FallbackContentHandler.' );
+			$contentModel = CONTENT_MODEL_UNKNOWN;
+			$contentHandler = $contentHandlerFactory->getContentHandler( $contentModel );
+		}
 		$contentFormat = $contentHandler->getDefaultFormat();
 
 		// XXX: The content format is only relevant when actually outputting serialized content.
@@ -509,7 +520,7 @@ class XmlDumpWriter {
 			if ( $content === null ) {
 				$out .= $indent . Xml::element( 'text', $textAttributes ) . "\n";
 			} else {
-				$out .= $this->writeText( $content, $textAttributes, $indent );
+				$out .= $this->writeText( $content, $textAttributes, $indent, $contentHandler, $contentFormat );
 			}
 		} elseif ( $contentMode === self::WRITE_STUB_DELETED ) {
 			// write <text> placeholder tag
@@ -560,13 +571,21 @@ class XmlDumpWriter {
 	 * @param Content $content
 	 * @param string[] $textAttributes
 	 * @param string $indent
+	 * @param ContentHandler $contentHandler Content handler for the content to be written. The content model may be
+	 * invalid due to a removed extension and cause an exception (T415128), so we need to gracefully fall back to
+	 * CONTENT_MODEL_UNKNOWN for invalid content models. Since the caller already does that, we simply let it pass
+	 * the content handler as an argument.
+	 * @param string $contentFormat Passed from the caller function just like the content handler.
 	 *
 	 * @return string
 	 */
-	private function writeText( Content $content, $textAttributes, $indent ) {
-		$contentHandler = $content->getContentHandler();
-		$contentFormat = $contentHandler->getDefaultFormat();
-
+	private function writeText(
+		Content $content,
+		$textAttributes,
+		string $indent,
+		ContentHandler $contentHandler,
+		string $contentFormat
+	) {
 		if ( $content instanceof TextContent ) {
 			// HACK: For text based models, bypass the serialization step. This allows extensions (like Flow)
 			// that use incompatible combinations of serialization format and content model.
@@ -586,7 +605,7 @@ class XmlDumpWriter {
 	 * Dumps a "<logitem>" section on the output stream, with
 	 * data filled in from the given database row.
 	 *
-	 * @param stdClass $row
+	 * @param \stdClass $row
 	 * @return string
 	 */
 	public function writeLogItem( $row ) {
@@ -634,7 +653,7 @@ class XmlDumpWriter {
 	 * @return string
 	 */
 	public function writeTimestamp( $timestamp, $indent = "      " ) {
-		$ts = wfTimestamp( TS_ISO_8601, $timestamp );
+		$ts = wfTimestamp( TS::ISO_8601, $timestamp );
 		return $indent . Xml::element( 'timestamp', null, $ts ) . "\n";
 	}
 
@@ -658,7 +677,7 @@ class XmlDumpWriter {
 
 	/**
 	 * Warning! This data is potentially inconsistent. :(
-	 * @param stdClass $row
+	 * @param \stdClass $row
 	 * @param bool $dumpContents
 	 * @return string
 	 */
@@ -758,3 +777,6 @@ class XmlDumpWriter {
 		return $prefix . $title->getText();
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( XmlDumpWriter::class, 'XmlDumpWriter' );

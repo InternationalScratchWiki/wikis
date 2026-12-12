@@ -1,33 +1,23 @@
 <?php
+
+// @phan-file-suppress PhanPluginNeverReturnMethod
+
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Watchlist
  */
 
 namespace MediaWiki\Watchlist;
 
+use MediaWiki\Page\PageReference;
 use MediaWiki\User\UserIdentity;
 use Wikimedia\Rdbms\DBReadOnlyError;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * @internal
  * @since 1.31
- * @phan-file-suppress PhanPluginNeverReturnMethod
  */
 class NoWriteWatchedItemStore implements WatchedItemStoreInterface {
 
@@ -37,7 +27,6 @@ class NoWriteWatchedItemStore implements WatchedItemStoreInterface {
 
 	/**
 	 * Initially set WatchedItemStore that will be used in cases where writing is not needed.
-	 * @param WatchedItemStoreInterface $actualStore
 	 */
 	public function __construct( WatchedItemStoreInterface $actualStore ) {
 		$this->actualStore = $actualStore;
@@ -49,12 +38,12 @@ class NoWriteWatchedItemStore implements WatchedItemStoreInterface {
 	}
 
 	/** @inheritDoc */
-	public function countWatchers( $target ) {
+	public function countWatchers( PageReference $target ) {
 		return $this->actualStore->countWatchers( $target );
 	}
 
 	/** @inheritDoc */
-	public function countVisitingWatchers( $target, $threshold ) {
+	public function countVisitingWatchers( PageReference $target, $threshold ) {
 		return $this->actualStore->countVisitingWatchers( $target, $threshold );
 	}
 
@@ -78,12 +67,12 @@ class NoWriteWatchedItemStore implements WatchedItemStoreInterface {
 	}
 
 	/** @inheritDoc */
-	public function getWatchedItem( UserIdentity $user, $target ) {
+	public function getWatchedItem( UserIdentity $user, PageReference $target ) {
 		return $this->actualStore->getWatchedItem( $user, $target );
 	}
 
 	/** @inheritDoc */
-	public function loadWatchedItem( UserIdentity $user, $target ) {
+	public function loadWatchedItem( UserIdentity $user, PageReference $target ) {
 		return $this->actualStore->loadWatchedItem( $user, $target );
 	}
 
@@ -98,12 +87,12 @@ class NoWriteWatchedItemStore implements WatchedItemStoreInterface {
 	}
 
 	/** @inheritDoc */
-	public function isWatched( UserIdentity $user, $target ) {
+	public function isWatched( UserIdentity $user, PageReference $target ) {
 		return $this->actualStore->isWatched( $user, $target );
 	}
 
 	/** @inheritDoc */
-	public function isTempWatched( UserIdentity $user, $target ): bool {
+	public function isTempWatched( UserIdentity $user, PageReference $target ): bool {
 		return $this->actualStore->isTempWatched( $user, $target );
 	}
 
@@ -118,17 +107,17 @@ class NoWriteWatchedItemStore implements WatchedItemStoreInterface {
 	}
 
 	/** @inheritDoc */
-	public function duplicateAllAssociatedEntries( $oldTarget, $newTarget ) {
+	public function duplicateAllAssociatedEntries( PageReference $oldTarget, PageReference $newTarget ) {
 		throw new DBReadOnlyError( null, self::DB_READONLY_ERROR );
 	}
 
 	/** @inheritDoc */
-	public function duplicateEntry( $oldTarget, $newTarget ) {
+	public function duplicateEntry( PageReference $oldTarget, PageReference $newTarget ) {
 		throw new DBReadOnlyError( null, self::DB_READONLY_ERROR );
 	}
 
 	/** @inheritDoc */
-	public function addWatch( UserIdentity $user, $target, ?string $expiry = null ) {
+	public function addWatch( UserIdentity $user, PageReference $target, ?string $expiry = null ) {
 		throw new DBReadOnlyError( null, self::DB_READONLY_ERROR );
 	}
 
@@ -142,7 +131,7 @@ class NoWriteWatchedItemStore implements WatchedItemStoreInterface {
 	}
 
 	/** @inheritDoc */
-	public function removeWatch( UserIdentity $user, $target ) {
+	public function removeWatch( UserIdentity $user, PageReference $target ) {
 		throw new DBReadOnlyError( null, self::DB_READONLY_ERROR );
 	}
 
@@ -170,7 +159,7 @@ class NoWriteWatchedItemStore implements WatchedItemStoreInterface {
 	/** @inheritDoc */
 	public function resetNotificationTimestamp(
 		UserIdentity $user,
-		$title,
+		PageReference $title,
 		$force = '',
 		$oldid = 0
 	) {
@@ -204,9 +193,9 @@ class NoWriteWatchedItemStore implements WatchedItemStoreInterface {
 
 	/** @inheritDoc */
 	public function getLatestNotificationTimestamp(
-		$timestamp, UserIdentity $user, $target
+		$timestamp, UserIdentity $user, PageReference $target
 	) {
-		return wfTimestampOrNull( TS_MW, $timestamp );
+		return wfTimestampOrNull( TS::MW, $timestamp );
 	}
 
 	/** @inheritDoc */
@@ -216,6 +205,16 @@ class NoWriteWatchedItemStore implements WatchedItemStoreInterface {
 
 	/** @inheritDoc */
 	public function removeExpired( int $limit, bool $deleteOrphans = false ): void {
+		throw new DBReadOnlyError( null, self::DB_READONLY_ERROR );
+	}
+
+	/** @inheritDoc */
+	public function addLabels( UserIdentity $user, array $targets, array $labels ): void {
+		throw new DBReadOnlyError( null, self::DB_READONLY_ERROR );
+	}
+
+	/** @inheritDoc */
+	public function removeLabels( UserIdentity $user, array $targets, array $labels ): void {
 		throw new DBReadOnlyError( null, self::DB_READONLY_ERROR );
 	}
 }

@@ -2,12 +2,13 @@
 
 namespace MediaWiki\Search\SearchWidgets;
 
-use ISearchResultSet;
 use MediaWiki\Html\Html;
 use MediaWiki\Interwiki\InterwikiLookup;
 use MediaWiki\Linker\LinkRenderer;
 use MediaWiki\MainConfigNames;
+use MediaWiki\MediaWikiServices;
 use MediaWiki\Output\OutputPage;
+use MediaWiki\Search\ISearchResultSet;
 use MediaWiki\Specials\SpecialSearch;
 use MediaWiki\Title\Title;
 use OOUI;
@@ -18,29 +19,23 @@ use OOUI;
  * the results are from.
  */
 class InterwikiSearchResultSetWidget implements SearchResultSetWidget {
-	/** @var SpecialSearch */
-	protected $specialSearch;
-	/** @var SearchResultWidget */
-	protected $resultWidget;
+	protected SpecialSearch $specialSearch;
+	protected SearchResultWidget $resultWidget;
+	protected LinkRenderer $linkRenderer;
+	protected InterwikiLookup $iwLookup;
+	protected OutputPage $output;
+	protected bool $showMultimedia;
+	/** @var array<string,string> */
+	protected array $iwLogoOverrides;
 	/** @var array<string,string>|null */
-	protected $customCaptions;
-	/** @var LinkRenderer */
-	protected $linkRenderer;
-	/** @var InterwikiLookup */
-	protected $iwLookup;
-	/** @var OutputPage */
-	protected $output;
-	/** @var bool */
-	protected $showMultimedia;
-	/** @var array */
-	protected $iwLogoOverrides;
+	protected ?array $customCaptions = null;
 
 	public function __construct(
 		SpecialSearch $specialSearch,
 		SearchResultWidget $resultWidget,
 		LinkRenderer $linkRenderer,
 		InterwikiLookup $iwLookup,
-		$showMultimedia = false
+		bool $showMultimedia = false
 	) {
 		$this->specialSearch = $specialSearch;
 		$this->resultWidget = $resultWidget;
@@ -209,8 +204,7 @@ class InterwikiSearchResultSetWidget implements SearchResultSetWidget {
 	 * @return string logoName
 	 */
 	protected function generateLogoName( $prefix ) {
-		$logoOverridesKeys = array_keys( $this->iwLogoOverrides );
-		if ( in_array( $prefix, $logoOverridesKeys ) ) {
+		if ( isset( $this->iwLogoOverrides[ $prefix ] ) ) {
 			return $this->iwLogoOverrides[ $prefix ];
 		}
 
@@ -225,7 +219,8 @@ class InterwikiSearchResultSetWidget implements SearchResultSetWidget {
 	 * @return OOUI\IconWidget
 	 */
 	protected function generateIconFromFavicon( $logoUrl ) {
-		$parsed = wfGetUrlUtils()->parse( (string)wfGetUrlUtils()->expand( $logoUrl, PROTO_CURRENT ) );
+		$urlUtils = MediaWikiServices::getInstance()->getUrlUtils();
+		$parsed = $urlUtils->parse( (string)$urlUtils->expand( $logoUrl, PROTO_CURRENT ) );
 		'@phan-var array $parsed'; // Valid URL
 		$iwIconUrl = $parsed['scheme'] .
 			$parsed['delimiter'] .

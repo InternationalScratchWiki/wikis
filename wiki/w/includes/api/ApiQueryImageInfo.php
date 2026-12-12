@@ -2,41 +2,28 @@
 /**
  * Copyright © 2006 Yuri Astrakhan "<Firstname><Lastname>@gmail.com"
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Api;
 
-use File;
-use FormatMetadata;
-use MediaTransformError;
+use MediaWiki\FileRepo\File\File;
+use MediaWiki\FileRepo\File\OldLocalFile;
+use MediaWiki\FileRepo\RepoGroup;
 use MediaWiki\Language\Language;
 use MediaWiki\Linker\Linker;
 use MediaWiki\MainConfigNames;
+use MediaWiki\Media\FormatMetadata;
+use MediaWiki\Media\MediaTransformError;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\File\BadFileLookup;
 use MediaWiki\Specials\SpecialUpload;
 use MediaWiki\Title\Title;
-use OldLocalFile;
-use RepoGroup;
-use UploadBase;
+use MediaWiki\Upload\UploadBase;
 use Wikimedia\ParamValidator\ParamValidator;
 use Wikimedia\ParamValidator\TypeDef\IntegerDef;
+use Wikimedia\Timestamp\TimestampFormat as TS;
 
 /**
  * A query action to get image information and upload history.
@@ -198,7 +185,7 @@ class ApiQueryImageInfo extends ApiQueryBase {
 					if ( count( $pageIds[NS_FILE] ) == 1 ) {
 						// See the 'the user is screwed' comment below
 						$this->setContinueEnumParameter( 'start',
-							$start ?? wfTimestamp( TS_ISO_8601, $img->getTimestamp() )
+							$start ?? wfTimestamp( TS::ISO_8601, $img->getTimestamp() )
 						);
 					} else {
 						$this->setContinueEnumParameter( 'continue',
@@ -224,7 +211,7 @@ class ApiQueryImageInfo extends ApiQueryBase {
 						// thing again. When the violating queries have been
 						// out-continued, the result will get through
 						$this->setContinueEnumParameter( 'start',
-							$start ?? wfTimestamp( TS_ISO_8601, $img->getTimestamp() )
+							$start ?? wfTimestamp( TS::ISO_8601, $img->getTimestamp() )
 						);
 					} else {
 						$this->setContinueEnumParameter( 'continue',
@@ -262,7 +249,7 @@ class ApiQueryImageInfo extends ApiQueryBase {
 						if ( count( $pageIds[NS_FILE] ) == 1 ) {
 							// See the 'the user is screwed' comment above
 							$this->setContinueEnumParameter( 'start',
-								wfTimestamp( TS_ISO_8601, $img->getTimestamp() ) );
+								wfTimestamp( TS::ISO_8601, $img->getTimestamp() ) );
 						} else {
 							$this->setContinueEnumParameter( 'continue',
 								$this->getContinueStr( $img ) );
@@ -283,7 +270,7 @@ class ApiQueryImageInfo extends ApiQueryBase {
 						// Only set a query-continue if there was only one title
 						if ( count( $pageIds[NS_FILE] ) == 1 ) {
 							$this->setContinueEnumParameter( 'start',
-								wfTimestamp( TS_ISO_8601, $oldie->getTimestamp() ) );
+								wfTimestamp( TS::ISO_8601, $oldie->getTimestamp() ) );
 						}
 						break;
 					}
@@ -296,7 +283,7 @@ class ApiQueryImageInfo extends ApiQueryBase {
 					if ( !$fit ) {
 						if ( count( $pageIds[NS_FILE] ) == 1 ) {
 							$this->setContinueEnumParameter( 'start',
-								wfTimestamp( TS_ISO_8601, $oldie->getTimestamp() ) );
+								wfTimestamp( TS::ISO_8601, $oldie->getTimestamp() ) );
 						} else {
 							$this->setContinueEnumParameter( 'continue',
 								$this->getContinueStr( $oldie ) );
@@ -318,22 +305,17 @@ class ApiQueryImageInfo extends ApiQueryBase {
 	 */
 	public function getScale( $params ) {
 		if ( $params['urlwidth'] != -1 ) {
-			$scale = [];
-			$scale['width'] = $params['urlwidth'];
-			$scale['height'] = $params['urlheight'];
+			return [ 'width' => $params['urlwidth'], 'height' => $params['urlheight'] ];
 		} elseif ( $params['urlheight'] != -1 ) {
 			// Height is specified but width isn't
 			// Don't set $scale['width']; this signals mergeThumbParams() to fill it with the image's width
-			$scale = [];
-			$scale['height'] = $params['urlheight'];
+			return [ 'height' => $params['urlheight'] ];
 		} elseif ( $params['urlparam'] ) {
 			// Audio files might not have a width/height.
-			$scale = [];
+			return [];
 		} else {
-			$scale = null;
+			return null;
 		}
-
-		return $scale;
 	}
 
 	/** Validate and merge scale parameters with handler thumb parameters, give error if invalid.
@@ -447,7 +429,7 @@ class ApiQueryImageInfo extends ApiQueryBase {
 	 * Get result information for an image revision
 	 *
 	 * @param File $file
-	 * @param array $prop Array of properties to get (in the keys)
+	 * @param array<string,true> $prop Array of properties to get (in the keys)
 	 * @param ApiResult $result
 	 * @param array|null $thumbParams Containing 'width' and 'height' items, or null
 	 * @param array|false|string $opts Options for data fetching.
@@ -473,17 +455,21 @@ class ApiQueryImageInfo extends ApiQueryBase {
 			];
 		}
 		$version = $opts['version'];
-		$vals = [
-			ApiResult::META_TYPE => 'assoc',
-		];
+		$vals = [];
+		ApiResult::setArrayType( $vals, 'assoc' );
 
 		// Some information will be unavailable if the file does not exist. T221812
 		$exists = $file->exists();
 
+		// A file may have DB metadata even when the storage blob is missing
+		// (e.g. old file revisions with empty archive names). T221812 T239213 T426802
+		$hasDbMetadata = $exists
+			|| ( $file instanceof OldLocalFile && $file->hasDbRecord() );
+
 		// Timestamp is shown even if the file is revdelete'd in interface
 		// so do same here.
-		if ( isset( $prop['timestamp'] ) && $exists ) {
-			$vals['timestamp'] = wfTimestamp( TS_ISO_8601, $file->getTimestamp() );
+		if ( isset( $prop['timestamp'] ) && $hasDbMetadata ) {
+			$vals['timestamp'] = wfTimestamp( TS::ISO_8601, $file->getTimestamp() );
 		}
 
 		// Handle external callers who don't pass revdelUser
@@ -501,7 +487,7 @@ class ApiQueryImageInfo extends ApiQueryBase {
 		$user = isset( $prop['user'] );
 		$userid = isset( $prop['userid'] );
 
-		if ( ( $user || $userid ) && $exists ) {
+		if ( ( $user || $userid ) && $hasDbMetadata ) {
 			if ( $file->isDeleted( File::DELETED_USER ) ) {
 				$vals['userhidden'] = true;
 				$anyHidden = true;
@@ -526,28 +512,32 @@ class ApiQueryImageInfo extends ApiQueryBase {
 
 		// This is shown even if the file is revdelete'd in interface
 		// so do same here.
-		if ( ( isset( $prop['size'] ) || isset( $prop['dimensions'] ) ) && $exists ) {
+		if ( ( isset( $prop['size'] ) || isset( $prop['dimensions'] ) ) && $hasDbMetadata ) {
 			$vals['size'] = (int)$file->getSize();
 			$vals['width'] = (int)$file->getWidth();
 			$vals['height'] = (int)$file->getHeight();
 
-			$pageCount = $file->pageCount();
-			if ( $pageCount !== false ) {
-				$vals['pagecount'] = $pageCount;
-			}
+			// pageCount and duration require the file handler which may
+			// access the file blob, so they need the file to exist. T221812
+			if ( $exists ) {
+				$pageCount = $file->pageCount();
+				if ( $pageCount !== false ) {
+					$vals['pagecount'] = $pageCount;
+				}
 
-			// length as in how many seconds long a video is.
-			$length = $file->getLength();
-			if ( $length ) {
-				// Call it duration, because "length" can be ambiguous.
-				$vals['duration'] = (float)$length;
+				// length as in how many seconds long a video is.
+				$length = $file->getLength();
+				if ( $length ) {
+					// Call it duration, because "length" can be ambiguous.
+					$vals['duration'] = (float)$length;
+				}
 			}
 		}
 
 		$pcomment = isset( $prop['parsedcomment'] );
 		$comment = isset( $prop['comment'] );
 
-		if ( ( $pcomment || $comment ) && $exists ) {
+		if ( ( $pcomment || $comment ) && $hasDbMetadata ) {
 			if ( $file->isDeleted( File::DELETED_COMMENT ) ) {
 				$vals['commenthidden'] = true;
 				$anyHidden = true;
@@ -606,6 +596,7 @@ class ApiQueryImageInfo extends ApiQueryBase {
 
 			if ( $exists ) {
 				if ( $thumbParams !== null ) {
+					$thumbParams['requestProvenance'] = 'imageinfo';
 					$mto = $file->transform( $thumbParams );
 					self::$transformCount++;
 					if ( $mto && !$mto->isError() ) {
@@ -634,13 +625,20 @@ class ApiQueryImageInfo extends ApiQueryBase {
 						foreach ( $mto->responsiveUrls as $density => $url ) {
 							$vals['responsiveUrls'][$density] = (string)$urlUtils->expand( $url, PROTO_CURRENT );
 						}
+
+						// Report HTML attributes (including 'extra' attributes
+						// like for lazy loading)
+						$vals['thumbattribs'] = $mto->getAttribs();
 					} elseif ( $mto && $mto->isError() ) {
 						/** @var MediaTransformError $mto */
 						'@phan-var MediaTransformError $mto';
 						$vals['thumberror'] = $mto->toText();
 					}
 				}
-				$vals['url'] = (string)$urlUtils->expand( $file->getFullUrl(), PROTO_CURRENT );
+				$vals['url'] = (string)$urlUtils->expand( $file->appendRequestProvenance( $file->getFullUrl(), [
+					'format' => 'original',
+					'generator' => 'imageinfo',
+				] ), PROTO_CURRENT );
 			}
 			$vals['descriptionurl'] = (string)$urlUtils->expand( $file->getDescriptionUrl(), PROTO_CURRENT );
 
@@ -697,7 +695,7 @@ class ApiQueryImageInfo extends ApiQueryBase {
 					'url' => $thumburl,
 					'width' => $mto->getWidth(),
 					'height' => $mto->getHeight(),
-				];
+				] + $mto->getAttribs();
 			}
 		}
 
@@ -780,7 +778,7 @@ class ApiQueryImageInfo extends ApiQueryBase {
 	/**
 	 * @param array $metadata
 	 * @param ApiResult $result
-	 * @return array
+	 * @return array[]
 	 */
 	public static function processMetaData( $metadata, $result ) {
 		$retval = [];
@@ -803,6 +801,7 @@ class ApiQueryImageInfo extends ApiQueryBase {
 		return $retval;
 	}
 
+	/** @inheritDoc */
 	public function getCacheMode( $params ) {
 		if ( $this->userCanSeeRevDel() ) {
 			return 'private';
@@ -820,6 +819,7 @@ class ApiQueryImageInfo extends ApiQueryBase {
 		return $img->getOriginalTitle()->getDBkey() . '|' . ( $start ?? $img->getTimestamp() );
 	}
 
+	/** @inheritDoc */
 	public function getAllowedParams() {
 		return [
 			'prop' => [
@@ -890,8 +890,8 @@ class ApiQueryImageInfo extends ApiQueryBase {
 	/**
 	 * Returns all possible parameters to iiprop
 	 *
-	 * @param array $filter List of properties to filter out
-	 * @return array
+	 * @param string[] $filter List of properties to filter out
+	 * @return string[]
 	 */
 	public static function getPropertyNames( $filter = [] ) {
 		return array_keys( static::getPropertyMessages( $filter ) );
@@ -900,8 +900,8 @@ class ApiQueryImageInfo extends ApiQueryBase {
 	/**
 	 * Returns messages for all possible parameters to iiprop
 	 *
-	 * @param array $filter List of properties to filter out
-	 * @return array
+	 * @param string[] $filter List of properties to filter out
+	 * @return array<string,string>
 	 */
 	public static function getPropertyMessages( $filter = [] ) {
 		return array_diff_key(
@@ -932,6 +932,7 @@ class ApiQueryImageInfo extends ApiQueryBase {
 		);
 	}
 
+	/** @inheritDoc */
 	protected function getExamplesMessages() {
 		return [
 			'action=query&titles=File:Albert%20Einstein%20Head.jpg&prop=imageinfo'
@@ -942,6 +943,7 @@ class ApiQueryImageInfo extends ApiQueryBase {
 		];
 	}
 
+	/** @inheritDoc */
 	public function getHelpUrls() {
 		return 'https://www.mediawiki.org/wiki/Special:MyLanguage/API:Imageinfo';
 	}

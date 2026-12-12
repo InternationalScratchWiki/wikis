@@ -1,25 +1,12 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Site;
 
+use ArrayIterator;
 use ArrayObject;
 use InvalidArgumentException;
 
@@ -33,6 +20,7 @@ use InvalidArgumentException;
  * @since 1.21
  * @ingroup Site
  * @author Jeroen De Dauw < jeroendedauw@gmail.com >
+ * @extends ArrayObject<Site>
  */
 class SiteList extends ArrayObject {
 	/**
@@ -75,9 +63,9 @@ class SiteList extends ArrayObject {
 	 * @since 1.20
 	 * @param null|array $input
 	 * @param int $flags
-	 * @param string $iterator_class
+	 * @param class-string<ArrayIterator> $iterator_class
 	 */
-	public function __construct( $input = null, $flags = 0, $iterator_class = 'ArrayIterator' ) {
+	public function __construct( $input = null, $flags = 0, $iterator_class = ArrayIterator::class ) {
 		parent::__construct( [], $flags, $iterator_class );
 
 		if ( $input !== null ) {
@@ -123,7 +111,7 @@ class SiteList extends ArrayObject {
 	 * The class or interface type that array elements must match.
 	 *
 	 * @since 1.21
-	 * @return string
+	 * @return class-string<Site>
 	 */
 	public function getObjectType() {
 		return Site::class;
@@ -268,6 +256,7 @@ class SiteList extends ArrayObject {
 	/**
 	 * Returns if the list contains the site with the provided site id.
 	 *
+	 * @deprecated since 1.47
 	 * @param int $id
 	 *
 	 * @return bool
@@ -280,6 +269,7 @@ class SiteList extends ArrayObject {
 	 * Returns the Site with the provided site id.
 	 * The site needs to exist, so if not sure, call has first.
 	 *
+	 * @deprecated since 1.47
 	 * @since 1.21
 	 *
 	 * @param int $id
@@ -294,6 +284,7 @@ class SiteList extends ArrayObject {
 	 * Removes the site with the specified site id.
 	 * The site needs to exist, so if not sure, call has first.
 	 *
+	 * @deprecated since 1.47
 	 * @since 1.21
 	 *
 	 * @param int $id

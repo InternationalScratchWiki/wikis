@@ -2,25 +2,15 @@
 /**
  * Backend functions for suppressing and unsuppressing all references to a given user.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup RevisionDelete
  */
 
+namespace MediaWiki\RevisionDelete;
+
+use MediaWiki\Logging\LogPage;
+use MediaWiki\MainConfigNames;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Title\Title;
@@ -104,14 +94,27 @@ class RevisionDeleteUser {
 				->where( [ 'rc_actor' => $actorId ] )
 				->caller( __METHOD__ )->execute();
 
-			# Hide name from live images
-			$dbw->newUpdateQueryBuilder()
-				->update( 'oldimage' )
-				->set( self::buildSetBitDeletedField( 'oi_deleted', $op, $delUser, $dbw ) )
-				->where( [ 'oi_actor' => $actorId ] )
-				->caller( __METHOD__ )->execute();
+			$migrationStage = MediaWikiServices::getInstance()->getMainConfig()->get(
+				MainConfigNames::FileSchemaMigrationStage
+			);
+			if ( $migrationStage & SCHEMA_COMPAT_WRITE_OLD ) {
+				// Hide name from live images
+				$dbw->newUpdateQueryBuilder()
+					->update( 'oldimage' )
+					->set( self::buildSetBitDeletedField( 'oi_deleted', $op, $delUser, $dbw ) )
+					->where( [ 'oi_actor' => $actorId ] )
+					->caller( __METHOD__ )->execute();
+			}
+			if ( $migrationStage & SCHEMA_COMPAT_WRITE_NEW ) {
+				// Hide name from live images
+				$dbw->newUpdateQueryBuilder()
+					->update( 'filerevision' )
+					->set( self::buildSetBitDeletedField( 'fr_deleted', $op, $delUser, $dbw ) )
+					->where( [ 'fr_actor' => $actorId ] )
+					->caller( __METHOD__ )->execute();
+			}
 
-			# Hide name from deleted images
+			// Hide name from deleted images
 			$dbw->newUpdateQueryBuilder()
 				->update( 'filearchive' )
 				->set( self::buildSetBitDeletedField( 'fa_deleted', $op, $delUser, $dbw ) )
@@ -140,7 +143,15 @@ class RevisionDeleteUser {
 		return true;
 	}
 
-	private static function buildSetBitDeletedField( $field, $op, $value, IDatabase $dbw ) {
+	/**
+	 * @param string $field
+	 * @param string $op
+	 * @param string|int $value
+	 * @param IDatabase $dbw
+	 */
+	private static function buildSetBitDeletedField(
+		string $field, string $op, $value, IDatabase $dbw
+	): array {
 		return [ $field => new RawSQLValue( $op === '&'
 			? $dbw->bitAnd( $field, $value )
 			: $dbw->bitOr( $field, $value )
@@ -167,3 +178,6 @@ class RevisionDeleteUser {
 		return self::setUsernameBitfields( $name, $userId, '&', $dbw );
 	}
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( RevisionDeleteUser::class, 'RevisionDeleteUser' );

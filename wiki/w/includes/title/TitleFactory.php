@@ -2,30 +2,17 @@
 /**
  * Factory for creating Title objects without static coupling.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
 namespace MediaWiki\Title;
 
+use MediaWiki\Language\MessageLocalizer;
 use MediaWiki\Linker\LinkTarget;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Page\PageReference;
-use MessageLocalizer;
+use Wikimedia\Parsoid\Core\LinkTarget as ParsoidLinkTarget;
 use Wikimedia\Rdbms\IResultWrapper;
 
 /**
@@ -49,11 +36,11 @@ class TitleFactory {
 
 	/**
 	 * @see Title::newFromLinkTarget
-	 * @param LinkTarget $linkTarget
+	 * @param ParsoidLinkTarget $linkTarget
 	 * @param string $forceClone
 	 * @return Title
 	 */
-	public function newFromLinkTarget( LinkTarget $linkTarget, $forceClone = '' ): Title {
+	public function newFromLinkTarget( ParsoidLinkTarget $linkTarget, $forceClone = '' ): Title {
 		return Title::newFromLinkTarget( $linkTarget, $forceClone );
 	}
 
@@ -62,7 +49,7 @@ class TitleFactory {
 	 * @param LinkTarget|null $linkTarget
 	 * @return Title|null
 	 */
-	public function castFromLinkTarget( ?LinkTarget $linkTarget ): ?Title {
+	public function castFromLinkTarget( ?ParsoidLinkTarget $linkTarget ): ?Title {
 		return Title::castFromLinkTarget( $linkTarget );
 	}
 

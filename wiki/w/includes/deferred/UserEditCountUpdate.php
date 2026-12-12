@@ -2,21 +2,7 @@
 /**
  * User edit count incrementing.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  */
 
@@ -73,12 +59,18 @@ class UserEditCountUpdate implements DeferrableUpdate, MergeableUpdate {
 	public function doUpdate() {
 		$mwServices = MediaWikiServices::getInstance();
 		$lb = $mwServices->getDBLoadBalancer();
-		$dbw = $lb->getConnection( DB_PRIMARY );
+		$dbw = $mwServices->getConnectionProvider()->getPrimaryDatabase();
 		$editTracker = $mwServices->getUserEditTracker();
 		$fname = __METHOD__;
 
 		( new AutoCommitUpdate( $dbw, __METHOD__, function () use ( $lb, $dbw, $fname, $editTracker ) {
 			foreach ( $this->infoByUser as $userId => $info ) {
+				$user = $info->getUser();
+				// This will generally loop only over one user (the current user)
+				// for which edit count is already preloaded by User::load
+				// and UserEditTracker::setCachedUserEditCount.
+				$oldCountCached = $editTracker->getUserEditCount( $user );
+
 				$dbw->newUpdateQueryBuilder()
 					->update( 'user' )
 					->set( [
@@ -98,11 +90,17 @@ class UserEditCountUpdate implements DeferrableUpdate, MergeableUpdate {
 					// is harmless and waitForPrimaryPos() will just no-op.
 					$dbr->flushSnapshot( $fname );
 					$lb->waitForPrimaryPos( $dbr );
-					$editTracker->initializeUserEditCount( $info->getUser() );
+					$editTracker->initializeUserEditCount( $user );
 				}
 
 				// Clear the edit count in the UserEditTracker cache.
-				$editTracker->clearUserEditCache( $info->getUser() );
+				$editTracker->clearUserEditCache( $user );
+
+				// Optimization: Avoid recomputing first-edit timestamp after every edit
+				// Only purge if this is (one of) the user's first edits
+				if ( $oldCountCached === 0 ) {
+					$editTracker->invalidateCachedFirstEditTimestamps( [ $user ] );
+				}
 			}
 		} ) )->doUpdate();
 

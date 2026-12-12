@@ -1,8 +1,8 @@
 <?php
 
-namespace MediaWiki\Hook;
+namespace MediaWiki\Actions\Hook;
 
-use MediaWiki\Pager\HistoryPager;
+use MediaWiki\Actions\Pager\HistoryPager;
 
 // phpcs:disable Squiz.Classes.ValidClassName.NotCamelCaps
 /**
@@ -24,3 +24,6 @@ interface PageHistoryPager__getQueryInfoHook {
 	 */
 	public function onPageHistoryPager__getQueryInfo( $pager, &$queryInfo );
 }
+
+/** @deprecated class alias since 1.46 */
+class_alias( PageHistoryPager__getQueryInfoHook::class, 'MediaWiki\\Hook\\PageHistoryPager__getQueryInfoHook' );

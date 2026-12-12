@@ -4,21 +4,7 @@
  *
  * Copyright (C) 2012 Tyler Romeo <tylerromeo@gmail.com>
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author Tyler Romeo <tylerromeo@gmail.com>
  */
@@ -27,9 +13,12 @@ namespace Wikimedia\Timestamp;
 
 use DateInterval;
 use DateTime;
+use DateTimeInterface;
 use DateTimeZone;
 use Exception;
 use InvalidArgumentException;
+use Psr\Clock\ClockInterface;
+use ValueError;
 
 /**
  * Library for creating, parsing, and converting timestamps.
@@ -37,32 +26,33 @@ use InvalidArgumentException;
 class ConvertibleTimestamp {
 	/**
 	 * Standard gmdate() formats for the different timestamp types.
-	 * @var string[]
 	 */
-	private static $formats = [
-		TS_UNIX => 'U',
-		TS_MW => 'YmdHis',
-		TS_DB => 'Y-m-d H:i:s',
-		TS_ISO_8601 => 'Y-m-d\TH:i:s\Z',
-		TS_ISO_8601_BASIC => 'Ymd\THis\Z',
-		// This shouldn't ever be used, but is included for completeness
-		TS_EXIF => 'Y:m:d H:i:s',
-		TS_RFC2822 => 'D, d M Y H:i:s',
-		// Was 'd-M-y h.i.s A' . ' +00:00' before r51500
-		TS_ORACLE => 'd-m-Y H:i:s.u',
-		// Formerly 'Y-m-d H:i:s' . ' GMT'
-		TS_POSTGRES => 'Y-m-d H:i:s+00',
-		TS_UNIX_MICRO => 'U.u',
-	];
+	private function formatFor( TimestampFormat $f ): string {
+		return match ( $f ) {
+			TimestampFormat::UNIX => 'U',
+			TimestampFormat::MW => 'YmdHis',
+			TimestampFormat::DB => 'Y-m-d H:i:s',
+			TimestampFormat::ISO_8601 => 'Y-m-d\TH:i:s\Z',
+			TimestampFormat::ISO_8601_BASIC => 'Ymd\THis\Z',
+			// This shouldn't ever be used, but is included for completeness
+			TimestampFormat::EXIF => 'Y:m:d H:i:s',
+			TimestampFormat::RFC2822 => 'D, d M Y H:i:s',
+			// Was 'd-M-y h.i.s A' . ' +00:00' before r51500
+			TimestampFormat::ORACLE => 'd-m-Y H:i:s.u',
+			// Formerly 'Y-m-d H:i:s' . ' GMT'
+			TimestampFormat::POSTGRES => 'Y-m-d H:i:s+00',
+			TimestampFormat::UNIX_MICRO => 'U.u',
+		};
+	}
 
 	/**
 	 * Regexes for setTimestamp(). Named capture groups correspond to format codes for
 	 * DateTime::createFromFormat(). Unnamed groups are ignored.
-	 * @var string[]
 	 */
-	private static $regexes = [
+	private const REGEXES = [
 		// 'TS_DB' => subset of TS_ISO_8601 (with no 'T')
 		'TS_MW' => '/^(?<Y>\d{4})(?<m>\d\d)(?<d>\d\d)(?<H>\d\d)(?<i>\d\d)(?<s>\d\d)$/D',
+		'TS_UNIX' => '/^(?<U>-?\d{1,13})$/D',
 		'TS_ISO_8601' =>
 			'/^(?<Y>\d{4})-(?<m>\d{2})-(?<d>\d{2})[T ]' .
 				'(?<H>\d{2}):(?<i>\d{2}):(?<s>\d{2})(?:[.,](?<u>\d{1,6}))?' .
@@ -70,7 +60,6 @@ class ConvertibleTimestamp {
 		'TS_ISO_8601_BASIC' =>
 			'/^(?<Y>\d{4})(?<m>\d{2})(?<d>\d{2})T(?<H>\d{2})(?<i>\d{2})(?<s>\d{2})(?:[.,](?<u>\d{1,6}))?' .
 				'(?<O>Z|[+\-]\d{2}(?::?\d{2})?)?$/',
-		'TS_UNIX' => '/^(?<U>-?\d{1,13})$/D',
 		'TS_UNIX_MICRO' => '/^(?<U>-?\d{1,13})\.(?<u>\d{1,6})$/D',
 		'TS_ORACLE' =>
 			'/^(?<d>\d{2})-(?<m>\d{2})-(?<Y>\d{4}) (?<H>\d{2}):(?<i>\d{2}):(?<s>\d{2})\.(?<u>\d{6})$/',
@@ -84,7 +73,7 @@ class ConvertibleTimestamp {
 		'TS_EXIF' => '/^(?<Y>\d{4}):(?<m>\d\d):(?<d>\d\d) (?<H>\d\d):(?<i>\d\d):(?<s>\d\d)$/D',
 
 		'TS_RFC2822' =>
-			# Day of week
+			# Day of the week
 			'/^[ \t\r\n]*(?:(?<D>[A-Z][a-z]{2}),[ \t\r\n]*)?' .
 			# dd Mon yyyy
 			'(?<d>\d\d?)[ \t\r\n]+(?<M>[A-Z][a-z]{2})[ \t\r\n]+(?<Y>\d{2,})' .
@@ -124,47 +113,41 @@ class ConvertibleTimestamp {
 	 * @return int UNIX epoch
 	 */
 	public static function time() {
-		return static::$fakeTimeCallback ? (int)call_user_func( static::$fakeTimeCallback ) : \time();
+		return static::$fakeTimeCallback ? (int)( static::$fakeTimeCallback )() : \time();
 	}
 
 	/**
-	 * Get the current time as seconds since the epoch, with sub-second precision.
-	 * This is equivalent to calling PHP's built-in microtime() function with $as_float = true.
-	 * The exact precision depends on the underlying operating system.
+	 * Get the value of a monotonic clock in nanoseconds.
 	 *
-	 * Subsequent calls to microtime() are very unlikely to return the same value twice,
-	 * and the values returned should be increasing. But there is no absolute guarantee
-	 * of either of these properties.
+	 * This is equivalent to calling PHP's built-in `hrtime(true)`. Repeated calls to
+	 * hrtime() are guruanteed to be equal to or higher than the previous call. It is
+	 * designed to measure time between two calls, and is not affected by clock
+	 * drift correction, and thus does not represent any kind of date or timestamp.
 	 *
-	 * The output of this method can be overwritten for testing purposes by calling setFakeTime().
-	 * In that case, microtime() will use the return value of time(), with a monotonic counter
-	 * used to make the return value of subsequent calls different from each other by a fraction
-	 * of a second.
+	 * The output of this method can be controlled for testing purposes by calling
+	 * setFakeTime() with any value. In that case, hrtime() will always increment
+	 * its arbitrary starting amount by 1 millisecond every time the function is
+	 * called.
 	 *
-	 * @return float Seconds since the epoch
+	 * @see https://www.php.net/hrtime
+	 * @return int|float Monotonic nanoseconds since an arbitrary starting point
 	 */
-	public static function microtime(): float {
-		static $fakeSecond = 0;
-		static $fakeOffset = 0.0;
+	public static function hrtime() {
+		static $fakeNanoMono = 41_999_000_000;
 
 		if ( static::$fakeTimeCallback ) {
-			$sec = static::time();
-
-			// Use the fake time returned by time(), but add a microsecond each
-			// time this method is called, so subsequent calls to this method
-			// never return the same value. Reset the counter when the time
-			// returned by time() is different from the value it returned
-			// previously.
-			if ( $sec !== $fakeSecond ) {
-				$fakeSecond = $sec;
-				$fakeOffset = 0.0;
-			} else {
-				$fakeOffset++;
-			}
-
-			return $fakeSecond + $fakeOffset * 0.000001;
+			// Use a fake start. We ignore the actual fake time because:
+			// 1. Using it would make it easy to mistakenly use it as a timestamp.
+			// 2. Multiplying time() by 1e9 for nanoseconds since 1970 is larger than
+			//    fits in float precision, thus causing all kinds of accuracy problems.
+			//
+			// We add 1 millisecond each time this method is called, so that it is always
+			// increasing, and ensures `b - a` gives a deterministic end result that can
+			// be strictly asserted in a unit test.
+			$fakeNanoMono += 1_000_000;
+			return $fakeNanoMono;
 		} else {
-			return microtime( true );
+			return hrtime( true );
 		}
 	}
 
@@ -188,7 +171,7 @@ class ConvertibleTimestamp {
 		}
 
 		if ( is_string( $fakeTime ) ) {
-			$fakeTime = (int)static::convert( TS_UNIX, $fakeTime );
+			$fakeTime = (int)static::convert( TimestampFormat::UNIX, $fakeTime );
 		}
 
 		if ( is_int( $fakeTime ) ) {
@@ -210,6 +193,13 @@ class ConvertibleTimestamp {
 	}
 
 	/**
+	 * Get a PSR-20 clock that respects setFakeTime()
+	 */
+	public static function getClock(): ClockInterface {
+		return new Clock();
+	}
+
+	/**
 	 * The actual timestamp being wrapped (DateTime object).
 	 * @var DateTime
 	 */
@@ -219,12 +209,15 @@ class ConvertibleTimestamp {
 	 * Make a new timestamp and set it to the specified time,
 	 * or the current time if unspecified.
 	 *
-	 * @param bool|string|int|float|DateTime $timestamp Timestamp to set, or false for current time
+	 * @param string|int|float|null|false|DateTimeInterface $timestamp Timestamp to set.
+	 *   If any falsy value is provided, the timestamp uses the current time instead.
 	 * @throws TimestampException
 	 */
 	public function __construct( $timestamp = false ) {
-		if ( $timestamp instanceof DateTime ) {
-			$this->timestamp = $timestamp;
+		if ( $timestamp instanceof DateTimeInterface ) {
+			$this->timestamp = $timestamp instanceof DateTime
+				? $timestamp
+				: DateTime::createFromInterface( $timestamp );
 		} else {
 			$this->setTimestamp( $timestamp );
 		}
@@ -236,7 +229,8 @@ class ConvertibleTimestamp {
 	 * Parse the given timestamp into either a DateTime object or a Unix timestamp,
 	 * and then store it.
 	 *
-	 * @param string|bool $ts Timestamp to store, or false for now
+	 * @param string|int|float|null|false $ts Timestamp to store.
+	 *   If any falsy value is provided, the timestamp uses the current time instead.
 	 * @throws TimestampException
 	 */
 	public function setTimestamp( $ts = false ) {
@@ -248,7 +242,7 @@ class ConvertibleTimestamp {
 			$strtime = (string)self::time();
 			$format = 'U';
 		} else {
-			foreach ( self::$regexes as $name => $regex ) {
+			foreach ( self::REGEXES as $name => $regex ) {
 				if ( !preg_match( $regex, $ts, $m ) ) {
 					continue;
 				}
@@ -299,14 +293,16 @@ class ConvertibleTimestamp {
 					$m['u'] = 1000000 - (int)str_pad( $m['u'], 6, '0' );
 				}
 
-				$filtered = [];
+				$formatFiltered = [];
+				$strtimeFiltered = [];
 				foreach ( $m as $k => $v ) {
 					if ( !is_int( $k ) && $v !== '' ) {
-						$filtered[$k] = $v;
+						$formatFiltered[] = $k;
+						$strtimeFiltered[] = $v;
 					}
 				}
-				$format = implode( ' ', array_keys( $filtered ) );
-				$strtime = implode( ' ', array_values( $filtered ) );
+				$format = implode( ' ', $formatFiltered );
+				$strtime = implode( ' ', $strtimeFiltered );
 
 				break;
 			}
@@ -318,7 +314,7 @@ class ConvertibleTimestamp {
 
 		try {
 			$final = DateTime::createFromFormat( "!$format", $strtime, new DateTimeZone( 'UTC' ) );
-		} catch ( \ValueError $e ) {
+		} catch ( ValueError $e ) {
 			throw new TimestampException( __METHOD__ . ': Invalid timestamp format.', $e->getCode(), $e );
 		}
 
@@ -334,15 +330,15 @@ class ConvertibleTimestamp {
 	 * This is identical to `( new ConvertibleTimestamp() )->getTimestamp()`,
 	 * except it returns false instead of throwing an exception.
 	 *
-	 * @param int $style Constant Output format for timestamp
-	 * @param string|int|float|bool|DateTime $ts Timestamp
+	 * @param TimestampFormat|int $style Constant Output format for timestamp
+	 * @param string|int|float|null|false|DateTime $ts Timestamp
 	 * @return string|false Formatted timestamp or false on failure
 	 */
 	public static function convert( $style, $ts ) {
 		try {
 			$ct = new static( $ts );
 			return $ct->getTimestamp( $style );
-		} catch ( TimestampException $e ) {
+		} catch ( TimestampException ) {
 			return false;
 		}
 	}
@@ -350,10 +346,10 @@ class ConvertibleTimestamp {
 	/**
 	 * Get the current time in the given format
 	 *
-	 * @param int $style Constant Output format for timestamp
+	 * @param TimestampFormat|int $style Constant Output format for timestamp
 	 * @return string
 	 */
-	public static function now( $style = TS_MW ) {
+	public static function now( $style = TimestampFormat::MW ) {
 		return static::convert( $style, false );
 	}
 
@@ -363,20 +359,23 @@ class ConvertibleTimestamp {
 	 * Convert the internal timestamp to the specified format and then
 	 * return it.
 	 *
-	 * @param int $style Constant Output format for timestamp
+	 * @param TimestampFormat|int $style Constant Output format for timestamp
 	 * @throws TimestampException
 	 * @return string The formatted timestamp
 	 */
-	public function getTimestamp( $style = TS_UNIX ) {
-		if ( !isset( self::$formats[$style] ) ) {
-			throw new TimestampException( __METHOD__ . ': Illegal timestamp output type.' );
+	public function getTimestamp( $style = TimestampFormat::UNIX ) {
+		if ( is_int( $style ) ) {
+			$style = TimestampFormat::tryFrom( $style );
+		}
+		if ( !( $style instanceof TimestampFormat ) ) {
+			throw new InvalidArgumentException( __METHOD__ . ': Illegal timestamp output type.' );
 		}
 
 		// All our formats are in UTC, so make sure to use that timezone
 		$timestamp = clone $this->timestamp;
 		$timestamp->setTimezone( new DateTimeZone( 'UTC' ) );
 
-		if ( $style === TS_UNIX_MICRO ) {
+		if ( $style === TimestampFormat::UNIX_MICRO ) {
 			$seconds = (int)$timestamp->format( 'U' );
 			$microseconds = (int)$timestamp->format( 'u' );
 			if ( $seconds < 0 && $microseconds > 0 ) {
@@ -388,13 +387,13 @@ class ConvertibleTimestamp {
 			return sprintf( "%d.%06d", $seconds, $microseconds );
 		}
 
-		$output = $timestamp->format( self::$formats[$style] );
+		$output = $timestamp->format( self::formatFor( $style ) );
 
-		if ( $style == TS_RFC2822 ) {
+		if ( $style == TimestampFormat::RFC2822 ) {
 			$output .= ' GMT';
 		}
 
-		if ( $style == TS_MW && strlen( $output ) !== 14 ) {
+		if ( $style == TimestampFormat::MW && strlen( $output ) !== 14 ) {
 			throw new TimestampException( __METHOD__ . ': The timestamp cannot be represented in ' .
 				'the specified format' );
 		}
@@ -414,8 +413,8 @@ class ConvertibleTimestamp {
 	 * Calculate the difference between two ConvertibleTimestamp objects.
 	 *
 	 * @param ConvertibleTimestamp $relativeTo Base time to calculate difference from
-	 * @return DateInterval|bool The DateInterval object representing the
-	 *   difference between the two dates or false on failure
+	 * @return DateInterval The DateInterval object representing the
+	 *   difference between the two dates
 	 */
 	public function diff( ConvertibleTimestamp $relativeTo ) {
 		return $this->timestamp->diff( $relativeTo->timestamp );
