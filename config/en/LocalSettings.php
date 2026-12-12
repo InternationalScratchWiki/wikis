@@ -148,14 +148,13 @@ wfLoadExtension('scratch-confirmaccount-v3-webhooks');
 wfLoadExtension('DiffBlocker');
 
 //election code
+// Disabled until next election by PR #4
 //wfLoadExtension('mediawiki-elections');
-/*
 $wgElectionActive = time() <= 1767312000; // January 2, 2026, midnight UTC
 $wgElectionId = '520ce3a55ded';
 $wgElectionCandidates = ['A-MARIO-PLAYER', 'Mrsrec', 'minikiwigeek2'];
 $wgElectionMinRegistrationDate = 1764806400; //December 4, 2025, midnight UTC
 $wgElectionCountMethod = 'borda';
-*/
 $wgGroupPermissions['user']['vote'] = true;
 $wgGroupPermissions['Experienced_Wikians']['viewelectionresults'] = true;
 // ONLY used in yes/no elections:
