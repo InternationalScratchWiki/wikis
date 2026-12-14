@@ -1,19 +1,6 @@
 <?php
 /**
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
- *
+ * @license GPL-2.0-or-later
  */
 
 namespace Wikimedia;
@@ -25,6 +12,16 @@ namespace Wikimedia;
  * @since 1.32
  */
 class StaticArrayWriter {
+	/**
+	 * Flag for write() and writeClass(): Skip formatting the array according
+	 * to our coding conventions (short array syntax, tab indentation) and use
+	 * the output of var_export() as-is. This is much faster for large arrays,
+	 * and meant for generated files that are not read by humans, such as caches.
+	 *
+	 * @since 1.48
+	 */
+	public const UNFORMATTED = 1;
+
 	/**
 	 * @param array $data Array with keys/values to export
 	 * @param string $header
@@ -38,14 +35,16 @@ class StaticArrayWriter {
 	 * Create a PHP file that returns the array.
 	 *
 	 * @since 1.35
+	 * @since 1.48 Added $flags parameter
 	 * @param array $data Array with keys/values to export
 	 * @param string $header
+	 * @param int $flags Bitfield of StaticArrayWriter::UNFORMATTED
 	 * @return string PHP code
 	 */
-	public static function write( array $data, $header ) {
+	public static function write( array $data, $header, int $flags = 0 ) {
 		$code = "<?php\n"
 			. "// " . implode( "\n// ", explode( "\n", $header ) ) . "\n"
-			. "return " . self::encodeArray( $data ) . ";\n";
+			. "return " . self::encode( $data, "\t", $flags ) . ";\n";
 		return $code;
 	}
 
@@ -56,95 +55,71 @@ class StaticArrayWriter {
 	 * from the file path.
 	 *
 	 * @since 1.37
+	 * @since 1.48 Added $flags parameter
 	 * @param array $data
 	 * @param array{header:string,namespace:string,class:string,const:string} $layout
+	 * @param int $flags Bitfield of StaticArrayWriter::UNFORMATTED
 	 * @return string PHP code
 	 */
-	public static function writeClass( array $data, array $layout ) {
+	public static function writeClass( array $data, array $layout, int $flags = 0 ) {
 		$code = "<?php\n"
 			. "// " . implode( "\n// ", explode( "\n", $layout['header'] ) ) . "\n"
 			. "\n"
 			. "namespace {$layout['namespace']};\n"
 			. "\n"
 			. "class {$layout['class']} {\n"
-			. "\tpublic const {$layout['const']} = " . self::encodeArray( $data, 1 ) . ";\n}\n";
+			. "\tpublic const {$layout['const']} = " . self::encode( $data, "\t\t", $flags ) . ";\n}\n";
 		return $code;
+	}
+
+	/**
+	 * @param array $data
+	 * @param string $tabs Indentation level
+	 * @param int $flags
+	 * @return string PHP code
+	 */
+	private static function encode( array $data, string $tabs, int $flags ): string {
+		return ( $flags & self::UNFORMATTED )
+			? var_export( $data, true )
+			: self::encodeArray( $data, $tabs );
 	}
 
 	/**
 	 * Recursively turn an array into properly-indented PHP
 	 *
 	 * @param array $array
-	 * @param int $indent Indentation level
+	 * @param string $tabs Indentation level
 	 * @return string PHP code
 	 */
-	private static function encodeArray( array $array, $indent = 0 ) {
+	private static function encodeArray( array $array, string $tabs = "\t" ): string {
 		$code = "[\n";
-		$tabs = str_repeat( "\t", $indent );
 		if ( array_is_list( $array ) ) {
-			foreach ( $array as $item ) {
-				$code .= self::encodeItem( $item, $indent + 1 );
+			foreach ( $array as $value ) {
+				$code .= $tabs . self::encodeValue( $value, $tabs ) . ",\n";
 			}
 		} else {
 			foreach ( $array as $key => $value ) {
-				$code .= self::encodePair( $key, $value, $indent + 1 );
+				$code .= $tabs . var_export( $key, true ) . ' => ' .
+					self::encodeValue( $value, $tabs ) . ",\n";
 			}
 		}
-		$code .= "$tabs]";
-		return $code;
-	}
-
-	/**
-	 * Recursively turn one k/v pair into properly-indented PHP
-	 *
-	 * @param string|int $key
-	 * @param mixed $value
-	 * @param int $indent Indentation level
-	 * @return string PHP code
-	 */
-	private static function encodePair( $key, $value, $indent = 0 ) {
-		$tabs = str_repeat( "\t", $indent );
-		$line = $tabs . var_export( $key, true ) . ' => ';
-		$line .= self::encodeValue( $value, $indent );
-
-		$line .= ",\n";
-		return $line;
-	}
-
-	/**
-	 * Recursively turn one list item into properly-indented PHP
-	 *
-	 * @param mixed $value
-	 * @param int $indent Indentation level
-	 * @return string PHP code
-	 */
-	private static function encodeItem( $value, $indent = 0 ) {
-		$tabs = str_repeat( "\t", $indent );
-		$line = $tabs . self::encodeValue( $value, $indent );
-
-		$line .= ",\n";
-		return $line;
+		return $code . substr( $tabs, 0, -1 ) . ']';
 	}
 
 	/**
 	 * Recursively turn one value into properly-indented PHP
 	 *
-	 * @since 1.38
 	 * @param mixed $value
-	 * @param int $indent Indentation level
+	 * @param string $tabs Indentation level
 	 * @return string PHP code
 	 */
-	public static function encodeValue( $value, $indent = 0 ) {
+	private static function encodeValue( $value, string $tabs ): string {
 		if ( is_array( $value ) ) {
-			return self::encodeArray( $value, $indent );
-		} else {
-			$exportedValue = var_export( $value, true );
-			if ( $exportedValue === 'NULL' ) {
-				// var_export() exports nulls as uppercase NULL which
-				// violates our own coding standards.
-				$exportedValue = 'null';
-			}
-			return $exportedValue;
+			return self::encodeArray( $value, $tabs . "\t" );
 		}
+
+		// var_export() exports nulls as uppercase NULL which
+		// violates our own coding standards.
+		return $value === null ? 'null' : var_export( $value, true );
 	}
 }

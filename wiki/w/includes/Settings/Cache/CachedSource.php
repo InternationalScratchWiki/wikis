@@ -7,6 +7,7 @@ use MediaWiki\Settings\Source\SettingsIncludeLocator;
 use MediaWiki\Settings\Source\SettingsSource;
 use Stringable;
 use Wikimedia\ObjectCache\BagOStuff;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
 use Wikimedia\WaitConditionLoop;
 
 /**
@@ -116,8 +117,6 @@ class CachedSource implements Stringable, SettingsSource, SettingsIncludeLocator
 
 	/**
 	 * Returns the string representation of the encapsulated source.
-	 *
-	 * @return string
 	 */
 	public function __toString(): string {
 		return $this->source->__toString();
@@ -213,18 +212,19 @@ class CachedSource implements Stringable, SettingsSource, SettingsIncludeLocator
 	/**
 	 * Wraps cached source with the metadata needed to perform probabilistic
 	 * early expiration to help mitigate cache stampedes.
-	 *
-	 * @return array
 	 */
 	private function loadWithMetadata(): array {
+		// A timestamp, because the expiry below is compared against the wall clock
 		$start = microtime( true );
+		// A timer, because the generation time is only ever used as a duration
+		$generationStart = ConvertibleTimestamp::hrtime();
 		$value = $this->source->load();
-		$finish = microtime( true );
+		$generationSeconds = ( ConvertibleTimestamp::hrtime() - $generationStart ) / 1e9;
 
 		return [
 			'value' => $value,
 			'expiry' => $start + $this->source->getExpiryTtl(),
-			'generation' => $finish - $start,
+			'generation' => $generationSeconds,
 		];
 	}
 

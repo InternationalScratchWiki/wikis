@@ -6,6 +6,7 @@ namespace Wikimedia\Parsoid\Html2Wt;
 
 use Wikimedia\Assert\Assert;
 use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\DomSourceRange;
 use Wikimedia\Parsoid\DOM\Comment;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
@@ -13,7 +14,6 @@ use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\Html2Wt\DOMHandlers\DOMHandler;
 use Wikimedia\Parsoid\Utils\DiffDOMUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
@@ -61,8 +61,8 @@ class Separators {
 			$c['constraintInfo'] = [
 				'onSOL' => $constraintInfo['onSOL'] ?? false,
 				'sepType' => $constraintInfo['sepType'] ?? null,
-				'nodeA' => DOMCompat::nodeName( $constraintInfo['nodeA'] ),
-				'nodeB' => DOMCompat::nodeName( $constraintInfo['nodeB'] ),
+				'nodeA' => DOMUtils::nodeName( $constraintInfo['nodeA'] ),
+				'nodeB' => DOMUtils::nodeName( $constraintInfo['nodeB'] ),
 			];
 		}
 		return $c;
@@ -130,8 +130,8 @@ class Separators {
 				$env->log(
 					'info/html2wt',
 					'Incompatible constraints 1:',
-					DOMCompat::nodeName( $nodeA ),
-					DOMCompat::nodeName( $nodeB ),
+					DOMUtils::nodeName( $nodeA ),
+					DOMUtils::nodeName( $nodeB ),
 					self::loggableConstraints( $nlConstraints )
 				);
 				$nlConstraints['min'] = $bCons['min'];
@@ -147,8 +147,8 @@ class Separators {
 				$env->log(
 					'info/html2wt',
 					'Incompatible constraints 2:',
-					DOMCompat::nodeName( $nodeA ),
-					DOMCompat::nodeName( $nodeB ),
+					DOMUtils::nodeName( $nodeA ),
+					DOMUtils::nodeName( $nodeB ),
 					self::loggableConstraints( $nlConstraints )
 				);
 				$nlConstraints['min'] = $bCons['max'];
@@ -241,7 +241,7 @@ class Separators {
 				$sepType === 'parent-child' &&
 				!DiffDOMUtils::isContentNode( DiffDOMUtils::firstNonDeletedChild( $nodeA ) ) &&
 				!(
-					isset( Consts::$HTML['ChildTableTags'][DOMCompat::nodeName( $nodeB )] ) &&
+					isset( Consts::$HTML['ChildTableTags'][DOMUtils::nodeName( $nodeB )] ) &&
 					!WTUtils::isLiteralHTMLNode( $nodeB )
 				)
 			) {
@@ -302,7 +302,7 @@ class Separators {
 			'debug/wts/sep',
 			'make-new   |',
 			static function () use ( $nlConstraints, $sepNlCount, $minNls, $sep, $origSep ) {
-				$constraints = Utils::clone( $nlConstraints, true, true );
+				$constraints = Utils::cloneArray( $nlConstraints );
 				unset( $constraints['constraintInfo'] );
 				return PHPUtils::jsonEncode( $sep ) . ', ' . PHPUtils::jsonEncode( $origSep ) . ', ' .
 					$minNls . ', ' . $sepNlCount . ', ' . PHPUtils::jsonEncode( $constraints );
@@ -403,7 +403,7 @@ class Separators {
 			function () use ( $sepType, $nodeA, $nodeB, $state ) {
 				return 'constraint' . ' | ' .
 					$sepType . ' | ' .
-					'<' . DOMCompat::nodeName( $nodeA ) . ',' . DOMCompat::nodeName( $nodeB ) .
+					'<' . DOMUtils::nodeName( $nodeA ) . ',' . DOMUtils::nodeName( $nodeB ) .
 					'>' . ' | ' . PHPUtils::jsonEncode( $state->sep->constraints ) . ' | ' .
 					self::debugOut( $nodeA ) . ' | ' . self::debugOut( $nodeB );
 			}
@@ -510,13 +510,13 @@ class Separators {
 				// First scope wins
 				while ( !$isIndentPreSafe && !DOMUtils::atTheTop( $parentB ) ) {
 					if (
-						TokenUtils::tagOpensBlockScope( DOMCompat::nodeName( $parentB ) ) &&
+						TokenUtils::tagOpensBlockScope( DOMUtils::nodeName( $parentB ) ) &&
 						// Only html p-tag is indent pre suppressing
-						( DOMCompat::nodeName( $parentB ) !== 'p' || WTUtils::isLiteralHTMLNode( $parentB ) )
+						( DOMUtils::nodeName( $parentB ) !== 'p' || WTUtils::isLiteralHTMLNode( $parentB ) )
 					) {
 						$isIndentPreSafe = true;
 						break;
-					} elseif ( TokenUtils::tagClosesBlockScope( DOMCompat::nodeName( $parentB ) ) ) {
+					} elseif ( TokenUtils::tagClosesBlockScope( DOMUtils::nodeName( $parentB ) ) ) {
 						break;
 					}
 					$parentB = $parentB->parentNode;
@@ -526,7 +526,7 @@ class Separators {
 			// @phan-suppress-next-line PhanUndeclaredVariable false positive
 			$stripLeadingSpace = ( !empty( $constraintInfo['onSOL'] ) || $forceSOL ) &&
 				$nodeB && !WTUtils::isLiteralHTMLNode( $nodeB ) &&
-				isset( Consts::$HTMLTagsRequiringSOLContext[DOMCompat::nodeName( $nodeB )] );
+				isset( Consts::$HTMLTagsRequiringSOLContext[DOMUtils::nodeName( $nodeB )] );
 			if ( !$isIndentPreSafe || $stripLeadingSpace ) {
 				// Wrap non-nl ws from last line, but preserve comments.
 				// This avoids triggering indent-pres.
@@ -550,7 +550,7 @@ class Separators {
 			'debug/wts/sep',
 			'ipre-safe  |',
 			static function () use ( $sep, $nlConstraints ) {
-				$constraints = Utils::clone( $nlConstraints, true, true );
+				$constraints = Utils::cloneArray( $nlConstraints );
 				unset( $constraints['constraintInfo'] );
 				return PHPUtils::jsonEncode( $sep ) . ', ' . PHPUtils::jsonEncode( $constraints );
 			}
@@ -614,7 +614,7 @@ class Separators {
 		}
 
 		'@phan-var Element|DocumentFragment $parentNode'; // @var Element|DocumentFragment $parentNode
-		if ( isset( Consts::$WikitextTagsWithTrimmableWS[DOMCompat::nodeName( $parentNode )] ) &&
+		if ( isset( Consts::$WikitextTagsWithTrimmableWS[DOMUtils::nodeName( $parentNode )] ) &&
 			( $origNode instanceof Element || !preg_match( '/^[ \t]/', $origNode->nodeValue ) )
 		) {
 			// Don't reintroduce whitespace that's already been captured as a DisplaySpace
@@ -694,7 +694,7 @@ class Separators {
 		}
 
 		'@phan-var Element|DocumentFragment $parentNode'; // @var Element|DocumentFragment $parentNode
-		if ( isset( Consts::$WikitextTagsWithTrimmableWS[DOMCompat::nodeName( $parentNode )] ) &&
+		if ( isset( Consts::$WikitextTagsWithTrimmableWS[DOMUtils::nodeName( $parentNode )] ) &&
 			( $origNode instanceof Element || !preg_match( '/[ \t]$/', $origNode->nodeValue ) )
 		) {
 			// Don't reintroduce whitespace that's already been captured as a DisplaySpace
@@ -717,7 +717,7 @@ class Separators {
 					) ) {
 						// $matches[1] is just spaces and tabs
 						// note that trailingWS can be zero
-						return substr( $matches[1], strlen( $matches[1] ) - $dsr->trailingWS );
+						return substr( $matches[1], -$dsr->trailingWS );
 					}
 				} elseif ( ( $dsr->innerEnd() - 1 ) > $dsr->innerStart() ) {
 					// The > instead of >= in the test above is to
@@ -745,7 +745,7 @@ class Separators {
 	public function recoverTrimmedWhitespace( Node $node, bool $leading ): ?string {
 		// Deal with scenarios where leading / trailing whitespace were trimmed.
 		// We now need to figure out if we need to add any leading / trailing WS back.
-		if ( $this->state->useWhitespaceHeuristics && $this->state->selserMode ) {
+		if ( $this->state->selserMode ) {
 			if ( $leading ) {
 				return $this->fetchLeadingTrimmedSpace( $node );
 			} else {
@@ -790,8 +790,8 @@ class Separators {
 			!WTSUtils::nextToDeletedBlockNodeInWT( $prevNode, true ) &&
 			!WTSUtils::nextToDeletedBlockNodeInWT( $node, false ) &&
 			WTSUtils::origSrcValidInEditedContext( $state, $prevNode ) &&
-			WTSUtils::origSrcValidInEditedContext( $state, $node );
-
+			WTSUtils::origSrcValidInEditedContext( $state, $node ) &&
+			!$this->needNewSep( $prevNode );
 		if ( $origSepNeededAndUsable ) {
 			if ( $prevNode instanceof Element ) {
 				$dsrA = self::handleAutoInserted( $prevNode );
@@ -812,7 +812,6 @@ class Separators {
 					!DiffUtils::directChildrenChanged( $prevNode->parentNode )
 				) {
 					$endDsr = DOMDataUtils::getDataParsoid( $prevNode->previousSibling )->dsr->end ?? null;
-					$correction = null;
 					if ( is_int( $endDsr ) ) {
 						if ( $prevNode instanceof Comment ) {
 							'@phan-var Comment $prevNode'; // @var Comment $prevNode
@@ -1011,8 +1010,8 @@ class Separators {
 			'debug/wts/sep',
 			static function () use ( $prevNode, $origNode, $sep, $state ) {
 				return 'maybe-sep  | ' .
-					'prev:' . ( $prevNode ? DOMCompat::nodeName( $prevNode ) : '--none--' ) .
-					', node:' . DOMCompat::nodeName( $origNode ) .
+					'prev:' . ( $prevNode ? DOMUtils::nodeName( $prevNode ) : '--none--' ) .
+					', node:' . DOMUtils::nodeName( $origNode ) .
 					', sep: ' . PHPUtils::jsonEncode( $sep ) .
 					', state.sep.src: ' . PHPUtils::jsonEncode( $state->sep->src ?? null );
 			}
@@ -1035,5 +1034,16 @@ class Separators {
 			$sep = self::makeSepIndentPreSafe( $sep, $sepConstraints );
 		}
 		return $sep;
+	}
+
+	private function needNewSep( Node $node ): bool {
+		// If an "empty start tag" tr node is modified to add attributes to it, we cannot re-use the existing ""
+		// separator, and we need to force its re-generation
+		if ( $node instanceof Element && DOMUtils::nodeName( $node ) === 'tr'
+			&& empty( DOMDataUtils::getDataParsoid( $node )->startTagSrc )
+		) {
+			return DiffUtils::hasDiffMark( $node, DiffMarkers::MODIFIED_WRAPPER );
+		}
+		return false;
 	}
 }

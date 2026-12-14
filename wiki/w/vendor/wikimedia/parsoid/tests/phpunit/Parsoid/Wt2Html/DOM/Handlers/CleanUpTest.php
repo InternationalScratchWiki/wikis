@@ -1,8 +1,10 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Wt2Html\DOM\Handlers;
 
 use PHPUnit\Framework\TestCase;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Document;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\Mocks\MockDataAccess;
@@ -12,9 +14,9 @@ use Wikimedia\Parsoid\Mocks\MockPageContent;
 use Wikimedia\Parsoid\Mocks\MockSiteConfig;
 use Wikimedia\Parsoid\Parsoid;
 use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMTraverser;
+use Wikimedia\Parsoid\Utils\Title;
 
 /**
  * Test CleanUp, the tests used for validating CleanUp class port from JS to PHP
@@ -31,11 +33,12 @@ class CleanUpTest extends TestCase {
 		$dataAccess = new MockDataAccess( $siteConfig, [] );
 		$parsoid = new Parsoid( $siteConfig, $dataAccess );
 
-		$content = new MockPageContent( [ 'main' => $wt ] );
+		$title = Title::newFromText( 'TestPage', $siteConfig );
+		$content = new MockPageContent( [ 'main' => $wt ], $title );
 		$pageConfig = new MockPageConfig( $siteConfig, [], $content );
 		$html = $parsoid->wikitext2html( $pageConfig, [ "wrapSections" => false ] );
 
-		$doc = ContentUtils::createAndLoadDocument( $html );
+		$doc = ContentUtils::createAndLoadDocument( $html, siteConfig: $siteConfig );
 
 		// Prevent GC from reclaiming $doc once we exit this function.
 		// Necessary hack because we use PHPDOM which wraps libxml.
@@ -79,7 +82,7 @@ class CleanUpTest extends TestCase {
 		$domVisitor->traverse( null, $body );
 	}
 
-	public function provideCleanUp(): array {
+	public static function provideCleanUp(): array {
 		$test = [
 			"{|",
 			"|a",
@@ -107,7 +110,7 @@ class CleanUpTest extends TestCase {
 		$domVisitor->traverse( null, $body );
 	}
 
-	public function provideCleanUpWT(): array {
+	public static function provideCleanUpWT(): array {
 		$test = [
 			";Definition list",
 			":First definition",
@@ -148,7 +151,7 @@ class CleanUpTest extends TestCase {
 		$domVisitor->traverse( null, $body );
 	}
 
-	public function provideCleanUpHTML(): array {
+	public static function provideCleanUpHTML(): array {
 		$test = [
 			"<dl>",
 			"<dt>Definition list",
@@ -189,7 +192,7 @@ class CleanUpTest extends TestCase {
 		$this->assertEquals( $trailingWS, DOMDataUtils::getDataParsoid( $node )->dsr->trailingWS );
 	}
 
-	public function provideWhitespaceTrimming(): array {
+	public static function provideWhitespaceTrimming(): array {
 		return [
 			/* List item tests */
 			[ "*a", "li", 0, 0 ],

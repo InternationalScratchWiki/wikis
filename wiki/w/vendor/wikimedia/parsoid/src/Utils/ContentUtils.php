@@ -3,17 +3,19 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Utils;
 
-use Closure;
-use Wikimedia\Assert\Assert;
 use Wikimedia\Assert\UnreachableException;
 use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Config\SiteConfig;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\DomSourceRange;
 use Wikimedia\Parsoid\DOM\Document;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
-use Wikimedia\Parsoid\Wt2Html\XMLSerializer;
+use Wikimedia\Parsoid\Mocks\MockEnv;
+use Wikimedia\Parsoid\Mocks\MockSiteConfig;
+use Wikimedia\Parsoid\Wt2Html\XHtmlSerializer;
 
 /**
  * These utilities are for processing content that's generated
@@ -25,11 +27,11 @@ class ContentUtils {
 	 * XML Serializer.
 	 *
 	 * @param Node $node
-	 * @param array $options XMLSerializer options.
+	 * @param array $options XHtmlSerializer options.
 	 * @return string
 	 */
 	public static function toXML( Node $node, array $options = [] ): string {
-		return XMLSerializer::serialize( $node, $options )['html'];
+		return XHtmlSerializer::serialize( $node, $options )['html'];
 	}
 
 	/**
@@ -37,34 +39,33 @@ class ContentUtils {
 	 *
 	 * @param Node $node
 	 * @param array $options
+	 *   Data attribute options, see DOMDataUtils::storeDataAttribs() for
+	 *   details.  In addition, setting `$options['fragment']` to true
+	 *   should be used when serializing a DocumentFragment unconnected to
+	 *   the parent document; this ensures that we don't mistakenly mark
+	 *   the top level document as "unloaded" if we were just serializing
+	 *   a fragment.
+	 *
+	 *   Eventually most places which serialize using the `fragment` option
+	 *   should be converted to store the DocumentFragment natively, instead
+	 *   of as a string (T348161).
+	 *
 	 * @return string
 	 */
 	public static function ppToXML( Node $node, array $options = [] ): string {
+		$doc = $node->ownerDocument ?? $node;
 		DOMDataUtils::visitAndStoreDataAttribs( $node, $options );
+		if ( !( $options['fragment'] ?? false ) ) {
+			DOMDataUtils::getBag( $doc )->loaded = false;
+		}
 		return self::toXML( $node, $options );
 	}
 
 	/**
-	 * XXX: Don't use this outside of testing.  It shouldn't be necessary
-	 * to create new documents when parsing or serializing.  A document lives
-	 * on the environment which can be used to create fragments.  The bag added
-	 * as a dynamic property to the PHP wrapper around the libxml doc
-	 * is at risk of being GC-ed.
+	 * Create a new prepared document with the given HTML and load the
+	 * data attributes.
 	 *
-	 * @param string $html
-	 * @param bool $validateXMLNames
-	 * @return Document
-	 */
-	public static function createDocument(
-		string $html = '', bool $validateXMLNames = false
-	): Document {
-		$doc = DOMUtils::parseHTML( $html, $validateXMLNames );
-		DOMDataUtils::prepareDoc( $doc );
-		return $doc;
-	}
-
-	/**
-	 * XXX: Don't use this outside of testing.  It shouldn't be necessary
+	 * Don't use this inside of the parser pipeline: it shouldn't be necessary
 	 * to create new documents when parsing or serializing.  A document lives
 	 * on the environment which can be used to create fragments.  The bag added
 	 * as a dynamic property to the PHP wrapper around the libxml doc
@@ -72,46 +73,66 @@ class ContentUtils {
 	 *
 	 * @param string $html
 	 * @param array $options
+	 * @param ?SiteConfig $siteConfig
 	 * @return Document
 	 */
 	public static function createAndLoadDocument(
-		string $html, array $options = []
+		string $html, array $options = [], ?SiteConfig $siteConfig = null
 	): Document {
-		$doc = self::createDocument( $html, $options['validateXMLNames'] ?? false );
-		DOMDataUtils::visitAndLoadDataAttribs(
-			DOMCompat::getBody( $doc ), $options
-		);
+		$doc = DOMUtils::parseHTML( $html, validateXMLNames: true );
+		$siteConfig ??= $options['siteConfig'] ?? null;
+		if ( $siteConfig === null ) {
+			PHPUtils::deprecated( __METHOD__ . ' without SiteConfig', '0.24' );
+			$siteConfig = new MockSiteConfig( [] );
+		}
+		DOMDataUtils::prepareAndLoadDoc( $doc, $siteConfig, $options );
 		return $doc;
 	}
 
 	/**
 	 * @param Document $doc
 	 * @param string $html
-	 * @param array $options
+	 * @param ?array $options Not used
 	 * @return DocumentFragment
 	 */
 	public static function createAndLoadDocumentFragment(
-		Document $doc, string $html, array $options = []
+		Document $doc, string $html, ?array $options = null
 	): DocumentFragment {
+		if ( $options !== null ) {
+			// $options are deprecated and ignored
+			PHPUtils::deprecated( __METHOD__ . ' with $options', '0.23' );
+		}
 		$domFragment = $doc->createDocumentFragment();
 		DOMUtils::setFragmentInnerHTML( $domFragment, $html );
-		DOMDataUtils::visitAndLoadDataAttribs( $domFragment, $options );
+		// This non-lazy loading is primarily to ensure that $doc's counters
+		// are updated based on $domFragment. This is needed since $domFragment
+		// could be a newly-constructed fragment that didn't originally exist
+		// in $doc, the parent DOM, and we want global unique ids within it.
+		DOMDataUtils::visitAndLoadDataAttribs( $domFragment );
 		return $domFragment;
 	}
 
 	/**
-	 * Pull the data-parsoid script element out of the doc before serializing.
+	 * Strip Parsoid-inserted section wrappers from the DOM.
 	 *
-	 * @param Node $node
-	 * @param array $options XMLSerializer options.
-	 * @return array
+	 * @param Element $node
 	 */
-	public static function extractDpAndSerialize( Node $node, array $options = [] ): array {
-		$doc = DOMUtils::isBody( $node ) ? $node->ownerDocument : $node;
-		$pb = DOMDataUtils::extractPageBundle( $doc );
-		$out = XMLSerializer::serialize( $node, $options );
-		$out['pb'] = $pb;
-		return $out;
+	public static function stripSectionWrappers( Element $node ): void {
+		$n = $node->firstChild;
+		while ( $n ) {
+			$next = $n->nextSibling;
+			if ( $n instanceof Element ) {
+				// Recurse into subtree first
+				self::stripSectionWrappers( $n );
+
+				// Strip <section> tags
+				if ( WTUtils::isParsoidSectionTag( $n ) ) {
+					DOMUtils::migrateChildren( $n, $n->parentNode, $n );
+					$n->parentNode->removeChild( $n );
+				}
+			}
+			$n = $next;
+		}
 	}
 
 	/**
@@ -126,7 +147,7 @@ class ContentUtils {
 		while ( $n ) {
 			$next = $n->nextSibling;
 			if ( $n instanceof Element ) {
-				if ( DOMCompat::nodeName( $n ) === 'meta' &&
+				if ( DOMUtils::nodeName( $n ) === 'meta' &&
 					( DOMDataUtils::getDataMw( $n )->autoGenerated ?? false )
 				) {
 					// Strip auto-generated synthetic meta tags
@@ -157,78 +178,65 @@ class ContentUtils {
 	 * Ex: inline media captions that aren't rendered, language variant markup,
 	 *     attributes that are transcluded. More scenarios might be added later.
 	 *
-	 * @param ParsoidExtensionAPI $extAPI
+	 * @param SiteConfig $siteConfig
 	 * @param Element $elt The node whose data attributes need to be examined
-	 * @param Closure $proc The processor that will process the embedded HTML
-	 *        Signature: (string) -> string
-	 *        This processor will be provided the HTML string as input
-	 *        and is expected to return a possibly modified string.
+	 * @param callable(DocumentFragment):bool $proc
+	 *        The processor that will process the embedded HTML.
+	 *        This processor will be provided a DocumentFragment
+	 *        and is expected to return true if that fragment was modified.
 	 */
-	public static function processAttributeEmbeddedHTML(
-		ParsoidExtensionAPI $extAPI, Element $elt, Closure $proc
+	public static function processAttributeEmbeddedDom(
+		SiteConfig $siteConfig, Element $elt, callable $proc
 	): void {
-		if ( !$elt->hasAttribute( 'typeof' ) ) {
-			return;
-		}
-
-		// Expanded attributes
-		if ( DOMUtils::matchTypeOf( $elt, '/^mw:ExpandedAttrs$/' ) ) {
-			$dmw = DOMDataUtils::getDataMw( $elt );
-			if ( $dmw->attribs ?? null ) {
-				foreach ( $dmw->attribs as $a ) {
-					// Look in both key and value of the DataMwAttrib
-					foreach ( [ 'key', 'value' ] as $part ) {
-						if ( !is_string( $a->$part ) && isset( $a->$part['html'] ) ) {
-							$a->$part['html'] = $proc( $a->$part['html'] );
-						}
-					}
+		// Generic case, which handles:
+		// * expanded attributes and media captions
+		// * language variant markup
+		// * custom rich attributes added by extensions
+		foreach ( $siteConfig->getRichAttributes( onlyEmbeddedHtml:true ) as $name => $hint ) {
+			$val = DOMDataUtils::getAttributeObject( $elt, $name, $hint );
+			if ( $val instanceof DocumentFragment ) {
+				$proc( $val );
+			} elseif ( $val instanceof RichCodecable ) {
+				foreach ( $val->embeddedDocumentFragments() as $df ) {
+					$proc( $df );
 				}
 			}
 		}
 
-		// Language variant markup
-		if ( DOMUtils::matchTypeOf( $elt, '/^mw:LanguageVariant$/' ) ) {
-			$dmwv = DOMDataUtils::getJSONAttribute( $elt, 'data-mw-variant', null );
-			if ( $dmwv ) {
-				if ( isset( $dmwv->disabled ) ) {
-					$dmwv->disabled->t = $proc( $dmwv->disabled->t );
-				}
-				if ( isset( $dmwv->twoway ) ) {
-					foreach ( $dmwv->twoway as $l ) {
-						$l->t = $proc( $l->t );
-					}
-				}
-				if ( isset( $dmwv->oneway ) ) {
-					foreach ( $dmwv->oneway as $l ) {
-						$l->f = $proc( $l->f );
-						$l->t = $proc( $l->t );
-					}
-				}
-				if ( isset( $dmwv->filter ) ) {
-					$dmwv->filter->t = $proc( $dmwv->filter->t );
-				}
-				DOMDataUtils::setJSONAttribute( $elt, 'data-mw-variant', $dmwv );
-			}
-		}
-
-		// Inline media -- look inside the data-mw attribute
-		if ( WTUtils::isInlineMedia( $elt ) ) {
-			$dmw = DOMDataUtils::getDataMw( $elt );
-			$caption = $dmw->caption ?? null;
-			if ( $caption ) {
-				$dmw->caption = $proc( $caption );
-			}
-		}
-
-		// Process extension-specific embedded HTML
+		// Process extension-specific embedded DocumentFragments
 		$extTagName = WTUtils::getExtTagName( $elt );
 		if ( $extTagName ) {
-			$extConfig = $extAPI->getSiteConfig()->getExtTagConfig( $extTagName );
-			if ( $extConfig['options']['wt2html']['embedsHTMLInAttributes'] ?? false ) {
-				$tagHandler = $extAPI->getSiteConfig()->getExtTagImpl( $extTagName );
-				$tagHandler->processAttributeEmbeddedHTML( $extAPI, $elt, $proc );
+			$extConfig = $siteConfig->getExtTagConfig( $extTagName );
+			if ( $extConfig['options']['wt2html']['embedsDomInAttributes'] ?? false ) {
+				$tagHandler = $siteConfig->getExtTagImpl( $extTagName );
+				$extAPI = self::extApiWrapper( $siteConfig, $elt->ownerDocument );
+				// @phan-suppress-next-line PhanDeprecatedFunction
+				$tagHandler->processAttributeEmbeddedDom( $extAPI, $elt, $proc );
 			}
 		}
+		$key = WTUtils::getPFragmentHandlerKey( $elt );
+		if ( $key ) {
+			$config = $siteConfig->getPFragmentHandlerConfig( $key );
+			if ( $config['options']['embedsDomInAttributes'] ?? false ) {
+				$handler = $siteConfig->getPFragmentHandlerImpl( $key );
+				$extAPI = self::extApiWrapper( $siteConfig, $elt->ownerDocument );
+				$handler->processAttributeEmbeddedDom( $extAPI, $elt, $proc );
+			}
+		}
+	}
+
+	/**
+	 * Temporary backward-compatibility thunk to wrap a SiteConfig as
+	 * a ParsoidExtensionAPI.
+	 */
+	private static function extApiWrapper(
+		SiteConfig $siteConfig, Document $topLevelDoc
+	): ParsoidExtensionAPI {
+		// This is a backward-compatibility hack!
+		return new ParsoidExtensionAPI( new MockEnv( [
+			'siteConfig' => $siteConfig,
+			'topLevelDoc' => $topLevelDoc,
+		] ) );
 	}
 
 	/**
@@ -236,21 +244,14 @@ class ContentUtils {
 	 * @param Env $env
 	 * @param Node $rootNode
 	 * @param callable $dsrFunc
-	 * @param ParsoidExtensionAPI $extAPI
-	 * @return Node Returns the $rootNode passed in to allow chaining.
 	 */
 	public static function shiftDSR(
-		Env $env, Node $rootNode, callable $dsrFunc, ParsoidExtensionAPI $extAPI
-	): Node {
-		$doc = $rootNode->ownerDocument;
-		$convertString = static function ( $str ) {
-			// Stub $convertString out to allow definition of a pair of
-			// mutually-recursive functions.
-			return $str;
-		};
+		Env $env, Node $rootNode, callable $dsrFunc
+	): void {
+		$siteConfig = $env->getSiteConfig();
 		$convertNode = static function ( Node $node ) use (
-			$env, $extAPI, $dsrFunc, &$convertString, &$convertNode
-		) {
+			$siteConfig, $dsrFunc, &$convertNode
+		): void {
 			if ( !( $node instanceof Element ) ) {
 				return;
 			}
@@ -282,7 +283,12 @@ class ContentUtils {
 			}
 
 			// Handle embedded HTML in attributes
-			self::processAttributeEmbeddedHTML( $extAPI, $node, $convertString );
+			self::processAttributeEmbeddedDom(
+				$siteConfig, $node,
+				static function ( DocumentFragment $df ) use ( $convertNode ): bool {
+					DOMPostOrder::traverse( $df, $convertNode );
+					return true;
+				} );
 
 			// DOMFragments will have already been unpacked when DSR shifting is run
 			if ( DOMUtils::hasTypeOf( $node, 'mw:DOMFragment' ) ) {
@@ -293,20 +299,12 @@ class ContentUtils {
 			// they want and so may be returned in subpipelines which could
 			// subsequently be shifted
 			if ( DOMUtils::matchTypeOf( $node, '#^mw:DOMFragment/sealed/\w+$#D' ) ) {
-				$dp = DOMDataUtils::getDataParsoid( $node );
 				if ( $dp->html ?? null ) {
-					$domFragment = $env->getDOMFragment( $dp->html );
-					DOMPostOrder::traverse( $domFragment, $convertNode );
+					DOMPostOrder::traverse( $dp->html, $convertNode );
 				}
 			}
 		};
-		$convertString = function ( string $str ) use ( $doc, $env, $convertNode ): string {
-			$node = self::createAndLoadDocumentFragment( $doc, $str );
-			DOMPostOrder::traverse( $node, $convertNode );
-			return self::ppToXML( $node, [ 'innerXML' => true ] );
-		};
 		DOMPostOrder::traverse( $rootNode, $convertNode );
-		return $rootNode; // chainable
 	}
 
 	/**
@@ -335,9 +333,10 @@ class ContentUtils {
 		if ( $from === $to ) {
 			return; // Hey, that was easy!
 		}
+		$source = $env->topFrame->getSource();
 		$offsetMap = [];
 		$offsets = [];
-		$collect = static function ( int $n ) use ( &$offsetMap, &$offsets ) {
+		$collect = static function ( int $n ) use ( &$offsetMap, &$offsets ): void {
 			if ( !array_key_exists( $n, $offsetMap ) ) {
 				$box = (object)[ 'value' => $n ];
 				$offsetMap[$n] = $box;
@@ -345,7 +344,27 @@ class ContentUtils {
 			}
 		};
 		// Collect DSR offsets throughout the document
-		$collectDSR = static function ( DomSourceRange $dsr ) use ( $collect ) {
+		$collectDSR = static function ( DomSourceRange $dsr ) use ( $collect, $source, $env ): DomSourceRange {
+			// Validate DSR source
+			// FIXME T405759: $dsr->source shouldn't be null but we haven't
+			// fixed all our code yet.  Also, technically we
+			// could/should collect a list of all the different $dsr
+			// sources and then run this multiple times, once for each
+			// source text.
+			if ( !(
+				$dsr->source === null || $dsr->source === $source
+			) ) {
+				// T409345
+				$env->log(
+					'error/wt2html',
+					"Bad source in ::convertOffsets (T409345): ",
+					$env->getContextTitle()->getFullText(),
+					mb_substr( $dsr->source->getSrcText(), 0, 100 )
+				);
+				// Don't collect (or mutate) this, we don't know where
+				// it came from.
+				return $dsr;
+			}
 			if ( $dsr->start !== null ) {
 				$collect( $dsr->start );
 				$collect( $dsr->innerStart() );
@@ -357,17 +376,19 @@ class ContentUtils {
 			return $dsr;
 		};
 		$body = DOMCompat::getBody( $doc );
-		$extAPI = new ParsoidExtensionAPI( $env );
-		self::shiftDSR( $env, $body, $collectDSR, $extAPI );
+		self::shiftDSR( $env, $body, $collectDSR );
 		if ( count( $offsets ) === 0 ) {
 			return; /* nothing to do (shouldn't really happen) */
 		}
 		// Now convert these offsets
 		TokenUtils::convertOffsets(
-			$env->topFrame->getSrcText(), $from, $to, $offsets
+			$source->getSrcText(), $from, $to, $offsets
 		);
 		// Apply converted offsets
-		$applyDSR = static function ( DomSourceRange $dsr ) use ( $offsetMap ) {
+		$applyDSR = static function ( DomSourceRange $dsr ) use ( $offsetMap, $source ): DomSourceRange {
+			if ( $dsr->source !== null && $dsr->source !== $source ) {
+				return $dsr;
+			}
 			$start = $dsr->start;
 			$openWidth = $dsr->openWidth;
 			if ( $start !== null ) {
@@ -381,10 +402,10 @@ class ContentUtils {
 				$closeWidth = $end - $offsetMap[$dsr->innerEnd()]->value;
 			}
 			return new DomSourceRange(
-				$start, $end, $openWidth, $closeWidth
+				$start, $end, $openWidth, $closeWidth, source: $source
 			);
 		};
-		self::shiftDSR( $env, $body, $applyDSR, $extAPI );
+		self::shiftDSR( $env, $body, $applyDSR );
 	}
 
 	/**
@@ -393,7 +414,7 @@ class ContentUtils {
 	 * @return string
 	 */
 	private static function dumpNode( Node $node, array $options ): string {
-		return self::toXML( $node, $options );
+		return self::toXML( $node, $options + [ 'noSideEffects' => true ] );
 	}
 
 	/**
@@ -402,7 +423,6 @@ class ContentUtils {
 	 * @param Node $rootNode
 	 * @param string $title
 	 * @param array $options Associative array of options:
-	 *   - dumpFragmentMap: Dump the fragment map from env
 	 *   - quiet: Suppress separators
 	 *
 	 * storeDataAttribs options:
@@ -413,7 +433,7 @@ class ContentUtils {
 	 *   - env
 	 *   - idIndex
 	 *
-	 * XMLSerializer options:
+	 * XHtmlSerializer options:
 	 *   - smartQuote
 	 *   - innerXML
 	 *   - captureOffsets
@@ -423,27 +443,11 @@ class ContentUtils {
 	public static function dumpDOM(
 		Node $rootNode, string $title = '', array $options = []
 	): string {
-		if ( !empty( $options['dumpFragmentMap'] ) ) {
-			Assert::invariant( isset( $options['env'] ), "env should be set" );
-		}
-
 		$buf = '';
 		if ( empty( $options['quiet'] ) ) {
 			$buf .= "----- {$title} -----\n";
 		}
 		$buf .= self::dumpNode( $rootNode, $options ) . "\n";
-
-		// Dump cached fragments
-		if ( !empty( $options['dumpFragmentMap'] ) ) {
-			foreach ( $options['env']->getDOMFragmentMap() as $k => $fragment ) {
-				$buf .= str_repeat( '=', 15 ) . "\n";
-				$buf .= "FRAGMENT {$k}\n";
-				$buf .= self::dumpNode(
-					is_array( $fragment ) ? $fragment[0] : $fragment,
-					$options
-				) . "\n";
-			}
-		}
 
 		if ( empty( $options['quiet'] ) ) {
 			$buf .= str_repeat( '-', mb_strlen( $title ) + 12 ) . "\n";

@@ -3,15 +3,18 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Config;
 
+use Closure;
 use Wikimedia\Assert\Assert;
 use Wikimedia\Bcp47Code\Bcp47Code;
 use Wikimedia\Parsoid\Core\ContentMetadataCollector;
 use Wikimedia\Parsoid\Core\ContentModelHandler;
+use Wikimedia\Parsoid\Core\DOMCompat;
+use Wikimedia\Parsoid\Core\DomPageBundle;
 use Wikimedia\Parsoid\Core\ResourceLimitExceededException;
 use Wikimedia\Parsoid\Core\Sanitizer;
 use Wikimedia\Parsoid\Core\TOCData;
 use Wikimedia\Parsoid\DOM\Document;
-use Wikimedia\Parsoid\DOM\DocumentFragment;
+use Wikimedia\Parsoid\Fragments\PFragment;
 use Wikimedia\Parsoid\Logger\ParsoidLogger;
 use Wikimedia\Parsoid\Parsoid;
 use Wikimedia\Parsoid\Tokens\Token;
@@ -20,12 +23,12 @@ use Wikimedia\Parsoid\Utils\PHPUtils;
 use Wikimedia\Parsoid\Utils\Title;
 use Wikimedia\Parsoid\Utils\TitleException;
 use Wikimedia\Parsoid\Utils\TokenUtils;
-use Wikimedia\Parsoid\Utils\UrlUtils;
 use Wikimedia\Parsoid\Utils\Utils;
 use Wikimedia\Parsoid\Wikitext\ContentModelHandler as WikitextContentModelHandler;
 use Wikimedia\Parsoid\Wt2Html\Frame;
 use Wikimedia\Parsoid\Wt2Html\PageConfigFrame;
 use Wikimedia\Parsoid\Wt2Html\ParserPipelineFactory;
+use Wikimedia\Parsoid\Wt2Html\PipelineContentCache;
 use Wikimedia\Parsoid\Wt2Html\TreeBuilder\RemexPipeline;
 
 /**
@@ -35,37 +38,26 @@ use Wikimedia\Parsoid\Wt2Html\TreeBuilder\RemexPipeline;
  * and provides certain other services.
  */
 class Env {
+	private SiteConfig $siteConfig;
+	private PageConfig $pageConfig;
+	private DataAccess $dataAccess;
+	private ContentMetadataCollector $metadata;
 
-	/** @var SiteConfig */
-	private $siteConfig;
-
-	/** @var PageConfig */
-	private $pageConfig;
-
-	/** @var DataAccess */
-	private $dataAccess;
-
-	/** @var ContentMetadataCollector */
-	private $metadata;
-
-	/** @var TOCData Table of Contents metadata for the article */
-	private $tocData;
+	/** Table of Contents metadata for the article */
+	private TOCData $tocData;
 
 	/**
-	 * The top-level frame for this conversion.  This largely wraps the
-	 * PageConfig.
-	 *
-	 * In the future we may replace PageConfig with the Frame, and add
-	 * a
-	 * @var Frame
+	 * The top-level frame for this conversion.
+	 * This largely wraps the PageConfig.
+	 * In the future we may replace PageConfig with the Frame
 	 */
-	public $topFrame;
+	public Frame $topFrame;
 	// XXX In the future, perhaps replace PageConfig with the Frame, and
-	// add $this->currentFrame (relocated from TokenTransformManager) if/when
+	// add $this->currentFrame (relocated from TokenHandlerPipeline) if/when
 	// we've removed async parsing.
 
 	/**
-	 * @var bool Are we using native template expansion?
+	 * Are we using native template expansion?
 	 *
 	 * Parsoid implements native template expansion, which is currently
 	 * only used during parser tests; in production, template expansion
@@ -74,176 +66,103 @@ class Env {
 	 * FIXME: Hopefully this distinction can be removed when we're entirely
 	 * in PHP land.
 	 */
-	private $nativeTemplateExpansion;
+	private bool $nativeTemplateExpansion;
 
 	/** @var array<string,int> */
-	private $wt2htmlUsage = [];
+	private array $wt2htmlUsage = [];
 
 	/** @var array<string,int> */
-	private $html2wtUsage = [];
-
-	/** @var bool */
-	private $profiling = false;
+	private array $html2wtUsage = [];
+	private bool $profiling = false;
 
 	/** @var array<Profile> */
-	private $profileStack = [];
+	private array $profileStack = [];
+	private bool $wrapSections;
 
-	/** @var bool */
-	private $wrapSections;
+	/** @var ('byte'|'ucs2'|'char') */
+	private string $requestOffsetType = 'byte';
 
-	/** @var string */
-	private $requestOffsetType = 'byte';
-
-	/** @var string */
-	private $currentOffsetType = 'byte';
-
-	/** @var bool */
-	private $skipLanguageConversionPass = false;
+	/** @var ('byte'|'ucs2'|'char') */
+	private string $currentOffsetType = 'byte';
 
 	/** @var array<string,mixed> */
-	private $behaviorSwitches = [];
+	private array $behaviorSwitches = [];
 
 	/**
-	 * Maps fragment id to the fragment forest (array of Nodes).
-	 * @var array<string,DocumentFragment>
+	 * Maps pfragment id to a PFragment.
+	 * @var array<string,PFragment>
 	 */
-	private $fragmentMap = [];
+	private array $pFragmentMap = [];
 
-	/**
-	 * @var int used to generate fragment ids as needed during parse
-	 */
-	private $fid = 1;
-
-	/** @var int used to generate uids as needed during this parse */
-	private $uid = 1;
-
-	/** @var int used to generate annotation uids as needed during this parse */
-	private $annUid = 0;
-
-	/** @var array[] Lints recorded */
-	private $lints = [];
-
-	/** @var bool logLinterData */
-	public $logLinterData = false;
-
-	/** @var array linterOverrides */
-	private $linterOverrides = [];
+	/** Lints recorded */
+	private array $lints = [];
+	public bool $logLinterData = false;
+	private array $linterOverrides = [];
 
 	/** @var bool[] */
-	private $traceFlags;
+	private array $traceFlags;
 
 	/** @var bool[] */
-	private $dumpFlags;
+	private array $dumpFlags;
 
 	/** @var bool[] */
-	private $debugFlags;
-
-	/** @var ParsoidLogger */
-	private $parsoidLogger;
+	private array $debugFlags;
+	private ParsoidLogger $parsoidLogger;
 
 	/**
 	 * The default content version that Parsoid assumes it's serializing or
 	 * updating in the pb2pb endpoints
-	 *
-	 * @var string
 	 */
-	private $inputContentVersion;
+	private string $inputContentVersion;
 
 	/**
 	 * The default content version that Parsoid will generate.
-	 *
-	 * @var string
 	 */
-	private $outputContentVersion;
+	private string $outputContentVersion;
 
-	/**
-	 * If non-null, the language variant used for Parsoid HTML;
-	 * we convert to this if wt2html, or from this if html2wt.
-	 * @var ?Bcp47Code
-	 */
-	private $htmlVariantLanguage;
-
-	/**
-	 * If non-null, the language variant to be used for wikitext.
-	 * If null, heuristics will be used to identify the original wikitext variant
-	 * in wt2html mode, and in html2wt mode new or edited HTML will be left unconverted.
-	 * @var ?Bcp47Code
-	 */
-	private $wtVariantLanguage;
-
-	/** @var ParserPipelineFactory */
-	private $pipelineFactory;
+	private ParserPipelineFactory $pipelineFactory;
 
 	/**
 	 * FIXME Used in DedupeStyles::dedupe()
-	 * @var array
 	 */
-	public $styleTagKeys = [];
-
-	/** @var bool */
-	public $pageBundle;
-
-	/** @var bool */
-	public $discardDataParsoid = false;
-
-	/** @var Document */
-	private $domDiff;
-
-	/** @var bool */
-	public $hasAnnotations;
+	public array $styleTagKeys = [];
 
 	/**
-	 * PORT-FIXME: public currently
-	 * Cache of wikitext source for a title
-	 * @var array
+	 * The DomPageBundle holding the JSON data for data-parsoid and data-mw
+	 * attributes, or `null` if these are to be encoded as inline HTML
+	 * attributes.
 	 */
-	public $pageCache = [];
+	public ?DomPageBundle $pageBundle = null;
+	private ?Document $domDiff = null;
+	public bool $hasAnnotations = false;
 
 	/**
-	 * PORT-FIXME: public currently
-	 * HTML Cache of expanded transclusions to support
-	 * reusing expansions from HTML of previous revision.
-	 * @var array
+	 * Cache of wikitext source for a title; only used for ParserTests.
+	 * @var array<string,string>
 	 */
-	public $transclusionCache = [];
+	public array $pageCache = [];
 
 	/**
-	 * PORT-FIXME: public currently
-	 * HTML Cache of expanded media wikiext to support
-	 * reusing expansions from HTML of previous revision.
-	 * @var array
+	 * Token caches used in the pipeline
+	 * @var array<PipelineContentCache>
 	 */
-	public $mediaCache = [];
-
-	/**
-	 * PORT-FIXME: public currently
-	 * HTML Cache of expanded extension tags to support
-	 * reusing expansions from HTML of previous revision.
-	 * @var array
-	 */
-	public $extensionCache = [];
+	private array $pipelineContentCaches = [];
 
 	/**
 	 * The current top-level document. During wt2html, this will be the document
 	 * associated with the RemexPipeline. During html2wt, this will be the
 	 * input document, typically passed as a constructor option.
 	 *
-	 * @var Document
+	 * This document should be prepared and loaded; see
+	 * ContentUtils::createAndLoadDocument().
 	 */
-	public $topLevelDoc;
+	private Document $topLevelDoc;
 
 	/**
 	 * The RemexPipeline used during a wt2html operation.
-	 *
-	 * @var RemexPipeline|null
 	 */
-	private $remexPipeline;
-
-	/**
-	 * @var WikitextContentModelHandler
-	 */
-	private $wikitextContentModelHandler;
-
+	private ?RemexPipeline $remexPipeline;
+	private WikitextContentModelHandler $wikitextContentModelHandler;
 	private ?Title $cachedContextTitle = null;
 
 	/**
@@ -253,31 +172,20 @@ class Env {
 	 * @param ContentMetadataCollector $metadata
 	 * @param ?array $options
 	 *  - wrapSections: (bool) Whether `<section>` wrappers should be added.
-	 *  - pageBundle: (bool) Sets ids on nodes and stores data-* attributes in a JSON blob.
+	 *  - pageBundle: (bool) When true, sets ids on nodes and stores
+	 *      data-* attributes in a JSON blob in Env::$pageBundle
 	 *  - traceFlags: (array) Flags indicating which components need to be traced
 	 *  - dumpFlags: (bool[]) Dump flags
 	 *  - debugFlags: (bool[]) Debug flags
 	 *  - nativeTemplateExpansion: boolean
-	 *  - discardDataParsoid: boolean
 	 *  - offsetType: 'byte' (default), 'ucs2', 'char'
 	 *                See `Parsoid\Wt2Html\DOM\Processors\ConvertOffsets`.
 	 *  - logLinterData: (bool) Should we log linter data if linting is enabled?
 	 *  - linterOverrides: (array) Override the site linting configs.
-	 *  - skipLanguageConversionPass: (bool) Should we skip the language
-	 *      conversion pass? (defaults to false)
-	 *  - htmlVariantLanguage: Bcp47Code|null
-	 *      If non-null, the language variant used for Parsoid HTML
-	 *      as a BCP 47 object.
-	 *      We convert to this if wt2html, or from this if html2wt.
-	 *  - wtVariantLanguage: Bcp47Code|null
-	 *      If non-null, the language variant to be used for wikitext
-	 *      as a BCP 47 object.
-	 *      If null, heuristics will be used to identify the original
-	 *      wikitext variant in wt2html mode, and in html2wt mode new
-	 *      or edited HTML will be left unconverted.
 	 *  - logLevels: (string[]) Levels to log
-	 *  - topLevelDoc: (Document) Set explicitly when serializing otherwise
-	 *      it gets initialized for parsing.
+	 *  - topLevelDoc: Document Set explicitly
+	 *      when serializing otherwise it gets initialized for parsing.
+	 *      This should be a "prepared & loaded" document.
 	 */
 	public function __construct(
 		SiteConfig $siteConfig,
@@ -286,7 +194,6 @@ class Env {
 		ContentMetadataCollector $metadata,
 		?array $options = null
 	) {
-		self::checkPlatform();
 		$options ??= [];
 		$this->siteConfig = $siteConfig;
 		$this->pageConfig = $pageConfig;
@@ -295,7 +202,6 @@ class Env {
 		$this->tocData = new TOCData();
 		$this->topFrame = new PageConfigFrame( $this, $pageConfig, $siteConfig );
 		$this->wrapSections = (bool)( $options['wrapSections'] ?? true );
-		$this->pageBundle = (bool)( $options['pageBundle'] ?? false );
 		$this->pipelineFactory = new ParserPipelineFactory( $this );
 		$defaultContentVersion = Parsoid::defaultHTMLVersion();
 		$this->inputContentVersion = $options['inputContentVersion'] ?? $defaultContentVersion;
@@ -306,38 +212,16 @@ class Env {
 			throw new \UnexpectedValueException(
 				$this->outputContentVersion . ' is not an available content version.' );
 		}
-		$this->skipLanguageConversionPass =
-			$options['skipLanguageConversionPass'] ?? false;
-		$this->htmlVariantLanguage = !empty( $options['htmlVariantLanguage'] ) ?
-			Utils::mwCodeToBcp47(
-				$options['htmlVariantLanguage'],
-				// Be strict in what we accept here.
-				true, $this->siteConfig->getLogger()
-			) : null;
-		$this->wtVariantLanguage = !empty( $options['wtVariantLanguage'] ) ?
-			Utils::mwCodeToBcp47(
-				$options['wtVariantLanguage'],
-				// Be strict in what we accept here.
-				true, $this->siteConfig->getLogger()
-			) : null;
 		$this->nativeTemplateExpansion = !empty( $options['nativeTemplateExpansion'] );
-		$this->discardDataParsoid = !empty( $options['discardDataParsoid'] );
 		$this->requestOffsetType = $options['offsetType'] ?? 'byte';
 		$this->logLinterData = !empty( $options['logLinterData'] );
 		$this->linterOverrides = $options['linterOverrides'] ?? [];
-		$this->traceFlags = $options['traceFlags'] ?? [];
-		$this->dumpFlags = $options['dumpFlags'] ?? [];
-		$this->debugFlags = $options['debugFlags'] ?? [];
-		$this->parsoidLogger = new ParsoidLogger( $this->siteConfig->getLogger(), [
-			'logLevels' => $options['logLevels'] ?? [ 'fatal', 'error', 'warn', 'info' ],
-			'debugFlags' => $this->debugFlags,
-			'dumpFlags' => $this->dumpFlags,
-			'traceFlags' => $this->traceFlags
-		] );
-		if ( $this->hasTraceFlag( 'time' ) ) {
-			$this->profiling = true;
-		}
 		$this->setupTopLevelDoc( $options['topLevelDoc'] ?? null );
+		if ( $options['pageBundle'] ?? false ) {
+			$this->pageBundle = DomPageBundle::newEmpty(
+				$this->topLevelDoc
+			);
+		}
 		// NOTE:
 		// Don't try to do this in setupTopLevelDoc since it is called on existing Env objects
 		// in a couple of places. That then leads to a multiple-write to tocdata property on
@@ -353,32 +237,22 @@ class Env {
 		// Constructing a new Env in both cases could eliminate this issue.
 		$this->metadata->setTOCData( $this->tocData );
 
-		$this->wikitextContentModelHandler = new WikitextContentModelHandler( $this );
-	}
-
-	/**
-	 * Check to see if the PHP platform is sensible
-	 */
-	private static function checkPlatform() {
-		static $checked;
-		if ( !$checked ) {
-			$highBytes =
-				"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f" .
-				"\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f" .
-				"\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf" .
-				"\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf" .
-				"\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf" .
-				"\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf" .
-				"\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef" .
-				"\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff";
-			if ( strtolower( 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' . $highBytes )
-				!== 'abcdefghijklmnopqrstuvwxyz' . $highBytes
-			) {
-				throw new \RuntimeException( 'strtolower() doesn\'t work -- ' .
-					'please set the locale to C or a UTF-8 variant such as C.UTF-8' );
-			}
-			$checked = true;
+		$this->traceFlags = $options['traceFlags'] ?? [];
+		$this->dumpFlags = $options['dumpFlags'] ?? [];
+		$this->debugFlags = $options['debugFlags'] ?? [];
+		$this->parsoidLogger = new ParsoidLogger( $this->siteConfig->getLogger(), [
+			'logLevels' => $options['logLevels'] ?? [ 'fatal', 'error', 'warn', 'info' ],
+			'debugFlags' => $this->debugFlags,
+			'dumpFlags' => $this->dumpFlags,
+			'traceFlags' => $this->traceFlags,
+			'ownerDoc' => $this->getTopLevelDoc(),
+			'siteConfig' => $this->siteConfig,
+		] );
+		if ( $this->hasTraceFlag( 'time' ) ) {
+			$this->profiling = true;
 		}
+
+		$this->wikitextContentModelHandler = new WikitextContentModelHandler( $this );
 	}
 
 	/**
@@ -408,7 +282,7 @@ class Env {
 	 */
 	public function pushNewProfile(): Profile {
 		$currProfile = count( $this->profileStack ) > 0 ? $this->getCurrentProfile() : null;
-		$profile = new Profile();
+		$profile = new Profile( $this, isset( $this->debugFlags['oom'] ) );
 		$this->profileStack[] = $profile;
 		if ( $currProfile !== null ) {
 			$currProfile->pushNestedProfile( $profile );
@@ -454,9 +328,10 @@ class Env {
 
 	/**
 	 * Write out a string (because it was requested by dumpFlags)
+	 *
 	 * @param string $str
 	 */
-	public function writeDump( string $str ) {
+	public function writeDump( string $str ): void {
 		$this->log( 'dump', $str );
 	}
 
@@ -505,22 +380,6 @@ class Env {
 	}
 
 	/**
-	 * Get the current uid counter value
-	 * @return int
-	 */
-	public function getUID(): int {
-		return $this->uid;
-	}
-
-	/**
-	 * Get the current fragment id counter value
-	 * @return int
-	 */
-	public function getFID(): int {
-		return $this->fid;
-	}
-
-	/**
 	 * Whether `<section>` wrappers should be added.
 	 * @todo Does this actually belong here? Should it be a behavior switch?
 	 * @return bool
@@ -538,6 +397,23 @@ class Env {
 	}
 
 	/**
+	 * Get a token cache for a given cache name. A cache is shared across all pipelines
+	 * and processing that happens in the lifetime of this Env object.
+	 * @param string $cacheName Key to retrieve a token cache
+	 * @param array{repeatThreshold:int,cloneValue:bool|Closure} $newCacheOpts Opts for the new cache
+	 */
+	public function getCache( string $cacheName, array $newCacheOpts ): PipelineContentCache {
+		if ( !isset( $this->pipelineContentCaches[$cacheName] ) ) {
+			$this->pipelineContentCaches[$cacheName] = new PipelineContentCache(
+				$newCacheOpts['repeatThreshold'],
+				$newCacheOpts['cloneValue']
+			);
+		}
+
+		return $this->pipelineContentCaches[$cacheName];
+	}
+
+	/**
 	 * Return the external format of character offsets in source ranges.
 	 * Internally we always keep DomSourceRange and SourceRange information
 	 * as UTF-8 byte offsets for efficiency (matches the native string
@@ -545,7 +421,7 @@ class Env {
 	 * other formats when we output wt2html or input for html2wt.
 	 *
 	 * @see Parsoid\Wt2Html\DOM\Processors\ConvertOffsets
-	 * @return string 'byte', 'ucs2', or 'char'
+	 * @return ('byte'|'ucs2'|'char')
 	 */
 	public function getRequestOffsetType(): string {
 		return $this->requestOffsetType;
@@ -558,7 +434,7 @@ class Env {
 	 * `getRequestOffsetType`) yet.
 	 *
 	 * @see Parsoid\Wt2Html\DOM\Processors\ConvertOffsets
-	 * @return string 'byte', 'ucs2', or 'char'
+	 * @return ('byte'|'ucs2'|'char')
 	 */
 	public function getCurrentOffsetType(): string {
 		return $this->currentOffsetType;
@@ -567,9 +443,10 @@ class Env {
 	/**
 	 * Update the current offset type. Only
 	 * Parsoid\Wt2Html\DOM\Processors\ConvertOffsets should be doing this.
-	 * @param string $offsetType 'byte', 'ucs2', or 'char'
+	 *
+	 * @param ('byte'|'ucs2'|'char') $offsetType 'byte', 'ucs2', or 'char'
 	 */
-	public function setCurrentOffsetType( string $offsetType ) {
+	public function setCurrentOffsetType( string $offsetType ): void {
 		$this->currentOffsetType = $offsetType;
 	}
 
@@ -599,7 +476,6 @@ class Env {
 		$origName = $str;
 		$str = trim( $str );
 
-		$pageConfig = $this->getPageConfig();
 		$title = $this->getContextTitle();
 
 		// Resolve lonely fragments (important if the current page is a subpage,
@@ -626,7 +502,13 @@ class Env {
 				}
 				$newBits = array_slice( $titleBits, 0, -$levels );
 				if ( $str !== $relUp[0] ) {
-					$newBits[] = substr( $str, $levels * 3 );
+					$lastBit = substr( $str, $levels * 3 );
+					if ( str_starts_with( $lastBit, "#" ) ) {
+						// Fragments should not get appended after a trailing "/"
+						$newBits[count( $newBits ) - 1] .= $lastBit;
+					} else {
+						$newBits[] = $lastBit;
+					}
 				}
 				$str = implode( '/', $newBits );
 				$reNormalize = true;
@@ -645,27 +527,10 @@ class Env {
 		}
 
 		// Strip leading ':'
-		if ( $titleKey !== '' && $titleKey[0] === ':' && !$resolveOnly ) {
+		if ( !$resolveOnly && str_starts_with( $titleKey, ':' ) ) {
 			$titleKey = substr( $titleKey, 1 );
 		}
 		return $titleKey;
-	}
-
-	/**
-	 * Convert a Title to a string
-	 * @param Title $title
-	 * @param bool $ignoreFragment
-	 * @return string
-	 */
-	private function titleToString( Title $title, bool $ignoreFragment = false ): string {
-		$ret = $title->getPrefixedDBKey();
-		if ( !$ignoreFragment ) {
-			$fragment = $title->getFragment();
-			if ( $fragment !== '' ) {
-				$ret .= '#' . $fragment;
-			}
-		}
-		return $ret;
 	}
 
 	/**
@@ -683,7 +548,9 @@ class Env {
 		if ( !$title ) {
 			return null;
 		}
-		return $this->titleToString( $title, $ignoreFragment );
+		return $ignoreFragment ?
+			$title->getPrefixedDBKey() :
+			$title->getFullDBKey();
 	}
 
 	/**
@@ -737,13 +604,16 @@ class Env {
 	}
 
 	/**
-	 * Make a link to a Title
+	 * Make a link to a local Title
 	 * @param Title $title
 	 * @return string
 	 */
 	public function makeLink( Title $title ): string {
+		// T380676: This method *should* be used only for local titles,
+		// (ie $title->getInterwiki() should be '') but apparently we
+		// are using it for interwiki/interlanguage links as well.
 		return $this->getSiteConfig()->relativeLinkPrefix() . Sanitizer::sanitizeTitleURI(
-			$this->titleToString( $title ),
+			$title->getFullDBKey(),
 			false
 		);
 	}
@@ -763,35 +633,11 @@ class Env {
 	}
 
 	/**
-	 * Generate a new uid
-	 * @return int
-	 */
-	public function generateUID(): int {
-		return $this->uid++;
-	}
-
-	/**
-	 * Generate a new object id
-	 * @return string
-	 */
-	public function newObjectId(): string {
-		return "mwt" . $this->generateUID();
-	}
-
-	/**
-	 * Generate a new annotation uid
-	 * @return int
-	 */
-	public function generateAnnotationUID(): int {
-		return $this->annUid++;
-	}
-
-	/**
 	 * Generate a new annotation id
 	 * @return string
 	 */
 	public function newAnnotationId(): string {
-		return "mwa" . $this->generateAnnotationUID();
+		return DOMDataUtils::getBag( $this->topLevelDoc )->newAnnotationId();
 	}
 
 	/**
@@ -799,7 +645,7 @@ class Env {
 	 * @return string
 	 */
 	public function newAboutId(): string {
-		return "#" . $this->newObjectId();
+		return DOMDataUtils::getBag( $this->topLevelDoc )->newAboutId();
 	}
 
 	/**
@@ -819,41 +665,58 @@ class Env {
 	}
 
 	/**
-	 * Generate a new fragment id
-	 * @return string
-	 */
-	public function newFragmentId(): string {
-		return "mwf" . (string)$this->fid++;
-	}
-
-	/**
 	 * When an environment is constructed, we initialize a document (and
 	 * RemexPipeline) to be used throughout the parse.
 	 *
-	 * @param ?Document $topLevelDoc
+	 * @param ?Document $topLevelDoc if non-null, the document should be prepared and loaded.
 	 */
-	public function setupTopLevelDoc( ?Document $topLevelDoc = null ) {
+	public function setupTopLevelDoc( ?Document $topLevelDoc = null ): void {
 		if ( $topLevelDoc ) {
 			$this->remexPipeline = null;
+			// This is a prepared & loaded Document.
+			Assert::invariant(
+				DOMDataUtils::isPreparedAndLoaded( $topLevelDoc ),
+				"toplevelDoc should be prepared and loaded already"
+			);
 			$this->topLevelDoc = $topLevelDoc;
+			// if it is already prepared and loaded, then serializeNewEmptyDp
+			// is already set as well; leave it alone.
 		} else {
+			$this->topLevelDoc = DOMCompat::newDocument( isHtml: true );
+			$documentElement = $this->topLevelDoc->documentElement;
+			if ( !$documentElement ) {
+				$documentElement = $this->topLevelDoc->createElement( 'html' );
+				$this->topLevelDoc->appendChild( $documentElement );
+			}
+			$body = DOMCompat::getBody( $this->topLevelDoc );
+			if ( !$body ) {
+				$body = $this->topLevelDoc->createElement( 'body' );
+				$documentElement->appendChild( $body );
+			}
 			$this->remexPipeline = new RemexPipeline( $this );
-			$this->topLevelDoc = $this->remexPipeline->doc;
+			// Prepare and load.
+			DOMDataUtils::prepareAndLoadDoc( $this->topLevelDoc, $this->siteConfig, [ 'serializeNewEmptyDp' => true ] );
 		}
-		DOMDataUtils::prepareDoc( $this->topLevelDoc );
+	}
+
+	/**
+	 * Return the current top-level document. During wt2html, this
+	 * will be the document associated with the RemexPipeline. During
+	 * html2wt, this will be the input document, typically passed as a
+	 * constructor option.
+	 *
+	 * This document will be prepared and loaded; see
+	 * ContentUtils::createAndLoadDocument().
+	 */
+	public function getTopLevelDoc(): Document {
+		return $this->topLevelDoc;
 	}
 
 	public function fetchRemexPipeline( bool $toFragment ): RemexPipeline {
 		if ( !$toFragment ) {
 			return $this->remexPipeline;
 		} else {
-			$pipeline = new RemexPipeline( $this );
-			// Attach the top-level bag to the document, for the convenience
-			// of code that modifies the data within the RemexHtml TreeBuilder
-			// pipeline, prior to the migration of nodes to the top-level
-			// document.
-			DOMDataUtils::prepareChildDoc( $this->topLevelDoc, $pipeline->doc );
-			return $pipeline;
+			return new RemexPipeline( $this );
 		}
 	}
 
@@ -878,38 +741,26 @@ class Env {
 		return $this->behaviorSwitches[$switch] ?? $default;
 	}
 
-	/**
-	 * @return array<string,DocumentFragment>
-	 */
-	public function getDOMFragmentMap(): array {
-		return $this->fragmentMap;
+	public function getPFragment( string $id ): PFragment {
+		return $this->pFragmentMap[$id];
+	}
+
+	/** @param array<string,PFragment> $mapping */
+	public function addToPFragmentMap( array $mapping ): void {
+		$this->pFragmentMap += $mapping;
 	}
 
 	/**
-	 * @param string $id Fragment id
-	 * @return DocumentFragment
+	 * @internal
+	 * Serialize pfragment map to string for debugging dumps
 	 */
-	public function getDOMFragment( string $id ): DocumentFragment {
-		return $this->fragmentMap[$id];
-	}
-
-	/**
-	 * @param string $id Fragment id
-	 * @param DocumentFragment $forest DOM forest
-	 *   to store against the fragment id
-	 */
-	public function setDOMFragment(
-		string $id, DocumentFragment $forest
-	): void {
-		$this->fragmentMap[$id] = $forest;
-	}
-
-	public function removeDOMFragment( string $id ): void {
-		$domFragment = $this->fragmentMap[$id];
-		Assert::invariant(
-			!$domFragment->hasChildNodes(), 'Fragment should be empty.'
-		);
-		unset( $this->fragmentMap[$id] );
+	public function pFragmentMapToString(): string {
+		$codec = DOMDataUtils::getCodec( $this->getTopLevelDoc() );
+		$buf = '';
+		foreach ( $this->pFragmentMap as $k => $v ) {
+			$buf .= "$k = " . $codec->toJsonString( $v, PFragment::hint() );
+		}
+		return $buf;
 	}
 
 	/**
@@ -927,6 +778,11 @@ class Env {
 
 		if ( empty( $lintData['dsr'] ) ) {
 			$this->log( 'error/lint', "Missing DSR; msg=", $lintData );
+			return;
+		}
+		$source = $lintData['dsr']?->source ?? $this->topFrame->getSource();
+		if ( $source !== $this->topFrame->getSource() ) {
+			$this->log( 'error/lint', "Bad source; msg=", $lintData );
 			return;
 		}
 
@@ -965,6 +821,17 @@ class Env {
 	 */
 	public function log( string $prefix, ...$args ): void {
 		$this->parsoidLogger->log( $prefix, ...$args );
+	}
+
+	/**
+	 * Shortcut helper that also allows early exit if tracing is not enabled.
+	 * @param string $prefix
+	 * @param mixed ...$args
+	 */
+	public function trace( string $prefix, ...$args ): void {
+		if ( $this->traceFlags ) {
+			$this->parsoidLogger->log( $prefix ? "trace/$prefix" : "trace", ...$args );
+		}
 	}
 
 	/**
@@ -1070,32 +937,6 @@ class Env {
 	}
 
 	/**
-	 * If non-null, the language variant used for Parsoid HTML; we convert
-	 * to this if wt2html, or from this (if html2wt).
-	 *
-	 * @return ?Bcp47Code a BCP-47 language code
-	 */
-	public function getHtmlVariantLanguageBcp47(): ?Bcp47Code {
-		return $this->htmlVariantLanguage; // Stored as BCP-47
-	}
-
-	/**
-	 * If non-null, the language variant to be used for wikitext.  If null,
-	 * heuristics will be used to identify the original wikitext variant
-	 * in wt2html mode, and in html2wt mode new or edited HTML will be left
-	 * unconverted.
-	 *
-	 * @return ?Bcp47Code a BCP-47 language code
-	 */
-	public function getWtVariantLanguageBcp47(): ?Bcp47Code {
-		return $this->wtVariantLanguage;
-	}
-
-	public function getSkipLanguageConversionPass(): bool {
-		return $this->skipLanguageConversionPass;
-	}
-
-	/**
 	 * Determine appropriate vary headers for the HTML form of this page.
 	 * @return string
 	 */
@@ -1122,35 +963,40 @@ class Env {
 
 	/**
 	 * Get an array of attributes to apply to an anchor linking to $url
+	 *
+	 * @return array{class:list<string>,rel:list<string>,title?:string,href?:string}
 	 */
 	public function getExternalLinkAttribs( string $url ): array {
 		$siteConfig = $this->getSiteConfig();
-		$noFollowConfig = $siteConfig->getNoFollowConfig();
-		$attribs = [];
-		$ns = $this->getContextTitle()->getNamespace();
-		if (
-			$noFollowConfig['nofollow'] &&
-			!in_array( $ns, $noFollowConfig['nsexceptions'], true ) &&
-			!UrlUtils::matchesDomainList(
-				$url,
-				// Cast to an array because parserTests sets it as a string
-				(array)$noFollowConfig['domainexceptions']
-			)
-		) {
-			$attribs['rel'] = [ 'nofollow' ];
+		$dataAccess = $this->getDataAccess();
+		// Even though this API allows for batch updates, we're just passsing 1
+		if ( $url ) {
+			$info = $dataAccess->getExternalUrlInfo(
+				$siteConfig, [ $url ], $this->getContextTitle()
+			)[0];
+		} else {
+			$info = [ 'href' => $url ];
+		}
+		$split = static fn ( $s ) => preg_split( '/\s+/', $s, -1, PREG_SPLIT_NO_EMPTY );
+		$attribs = [
+			'href' => $info['href'] ?? null,
+			'class' => $split( $info['class'] ?? '' ),
+			'rel' => $split( $info['rel'] ?? '' ),
+		];
+		if ( ( $info['title'] ?? null ) !== null ) {
+			$attribs['title'] = $info['title'];
+		}
+		if ( $attribs['href'] !== $url ) {
+			$attribs['data-mw-original-href'] = $url;
+		}
+		if ( $attribs['href'] === null ) {
+			unset( $attribs['href'] );
 		}
 		$target = $siteConfig->getExternalLinkTarget();
 		if ( $target ) {
 			$attribs['target'] = $target;
-			if ( !in_array( $target, [ '_self', '_parent', '_top' ], true ) ) {
-				// T133507. New windows can navigate parent cross-origin.
-				// Including noreferrer due to lacking browser
-				// support of noopener. Eventually noreferrer should be removed.
-				if ( !isset( $attribs['rel'] ) ) {
-					$attribs['rel'] = [];
-				}
-				array_push( $attribs['rel'], 'noreferrer', 'noopener' );
-			}
+			// T133507/T427561: we used to set `rel` attributes here, but
+			// no longer need to do so.
 		}
 		return $attribs;
 	}
@@ -1166,7 +1012,7 @@ class Env {
 	 * Whether to enable linter Backend.
 	 * Consults the allow list and block list from ::getLinterConfig().
 	 *
-	 * @param null $type If $type is null or omitted, returns true if *any* linting
+	 * @param string|null $type If $type is null or omitted, returns true if *any* linting
 	 *   type is enabled; otherwise returns true only if the specified
 	 *   linting type is enabled.
 	 * @return bool If $type is null or omitted, returns true if *any* linting

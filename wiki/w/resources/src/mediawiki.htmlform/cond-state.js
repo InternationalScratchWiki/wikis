@@ -19,7 +19,7 @@
  */
 function conditionGetField( $root, name ) {
 	const nameFilter = function () {
-		return this.name === name;
+		return this.name === name || this.name === name + '[]';
 	};
 	let $found = $root.find( '[name]' ).filter( nameFilter );
 	if ( !$found.length ) {
@@ -108,7 +108,8 @@ function conditionParse( $root, spec ) {
 			} ];
 
 		case '===':
-		case '!==': {
+		case '!==':
+		case 'CONTAINS': {
 			if ( l !== 3 ) {
 				throw new Error( op + ' takes exactly two parameters' );
 			}
@@ -154,6 +155,11 @@ function conditionParse( $root, spec ) {
 				case '!==':
 					func = function () {
 						return getVal() !== v;
+					};
+					break;
+				case 'CONTAINS':
+					func = function () {
+						return getVal().includes( v );
 					};
 					break;
 			}
@@ -233,6 +239,14 @@ mw.hook( 'htmlform.enhance' ).add( ( $root ) => {
 				const shouldHide = spec.hide ? test.hide() : false;
 				const shouldDisable = shouldHide || ( spec.disable ? test.disable() : false );
 				if ( spec.hide ) {
+					// Remove server-side CSS class that hides the elements, and re-compute the state
+					if ( $elOrLayout instanceof $ ) {
+						$elOrLayout.removeClass( 'mw-htmlform-hide-if-hidden' );
+						$elOrLayout.removeClass( 'mw-htmlform-hide-if-hidden-nojs' );
+					} else {
+						$elOrLayout.$element.removeClass( 'mw-htmlform-hide-if-hidden' );
+						$elOrLayout.$element.removeClass( 'mw-htmlform-hide-if-hidden-nojs' );
+					}
 					// The .toggle() method works mostly the same for jQuery objects and OO.ui.Widget
 					$elOrLayout.toggle( !shouldHide );
 				}
@@ -249,26 +263,11 @@ mw.hook( 'htmlform.enhance' ).add( ( $root ) => {
 					// * Event handlers are fired in the order they were registered, so even if the handler
 					//   for parent messed up the child, the handle for child will run next and fix it
 					$elOrLayout.find( 'input, textarea, select' ).each( function () {
-						const $this = $( this );
-						if ( shouldDisable ) {
-							if ( $this.data( 'was-disabled' ) === undefined ) {
-								$this.data( 'was-disabled', $this.prop( 'disabled' ) );
-							}
-							$this.prop( 'disabled', true );
-						} else {
-							$this.prop( 'disabled', $this.data( 'was-disabled' ) );
-						}
+						$( this ).prop( 'disabled', shouldDisable || spec.alwaysDisabled );
 					} );
 				} else {
 					// $elOrLayout is a OO.ui.FieldLayout
-					if ( shouldDisable ) {
-						if ( $elOrLayout.wasDisabled === undefined ) {
-							$elOrLayout.wasDisabled = $elOrLayout.fieldWidget.isDisabled();
-						}
-						$elOrLayout.fieldWidget.setDisabled( true );
-					} else if ( $elOrLayout.wasDisabled !== undefined ) {
-						$elOrLayout.fieldWidget.setDisabled( $elOrLayout.wasDisabled );
-					}
+					$elOrLayout.fieldWidget.setDisabled( shouldDisable || spec.alwaysDisabled );
 				}
 			};
 

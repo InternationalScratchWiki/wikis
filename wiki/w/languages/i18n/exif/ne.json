@@ -374,5 +374,15 @@
 	"exif-usepanoramaviewer-true": "हो",
 	"exif-usepanoramaviewer-false": "होइन",
 	"exif-exposurelockused-true": "हो",
-	"exif-exposurelockused-false": "होइन"
+	"exif-exposurelockused-false": "होइन",
+	"exif-digitalsourcetype": "डिजिटल मिडियाको स्रोत",
+	"exif-digitalsourcetype-digitalcapture": "डिजिटल क्यामेरा वा रेकर्डर",
+	"exif-digitalsourcetype-minorhumanedits": "सानातिना मानव सम्पादनहरू सहितको मौलिक मिडिया",
+	"exif-digitalsourcetype-humanedits": "मानव-सम्पादित मिडिया",
+	"exif-digitalsourcetype-compositewithtrainedalgorithmicmedia": "जेनेरेटिभ एआई प्रयोग गरेर सम्पादन गरिएको",
+	"exif-digitalsourcetype-algorithmicallyenhanced": "एल्गोरिथमिक रूपमा परिवर्तन गरिएको मिडिया",
+	"exif-digitalsourcetype-softwareimage": "सफ्टवेयरद्वारा सिर्जना गरिएको",
+	"exif-digitalsourcetype-digitalart": "डिजिटल उपकरणहरू प्रयोग गरेर मानवद्वारा सिर्जना गरिएको",
+	"exif-digitalsourcetype-digitalcreation": "गैर-एआई उपकरणहरू प्रयोग गरेर मानव द्वारा सिर्जना गरिएको मिडिया",
+	"exif-digitalsourcetype-trainedalgorithmicmedia": "जेनेरेटिभ एआई प्रयोग गरेर सम्पादन गरिएको"
 }

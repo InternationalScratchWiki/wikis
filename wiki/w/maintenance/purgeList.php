@@ -2,25 +2,12 @@
 /**
  * Send purge requests for listed pages to CDN
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Maintenance
  */
 
+use MediaWiki\Maintenance\Maintenance;
 use MediaWiki\Title\Title;
 
 // @codeCoverageIgnoreStart
@@ -83,7 +70,7 @@ class PurgeList extends Maintenance {
 	private function doPurge() {
 		$stdin = $this->getStdin();
 		$urls = [];
-		$htmlCacheUpdater = $this->getServiceContainer()->getHtmlCacheUpdater();
+		$htmlCacheUpdater = $this->getServiceContainer()->getHTMLCacheUpdater();
 
 		while ( !feof( $stdin ) ) {
 			$page = trim( fgets( $stdin ) );
@@ -126,7 +113,7 @@ class PurgeList extends Maintenance {
 		}
 
 		$dbr = $this->getReplicaDB();
-		$htmlCacheUpdater = $this->getServiceContainer()->getHtmlCacheUpdater();
+		$htmlCacheUpdater = $this->getServiceContainer()->getHTMLCacheUpdater();
 		$startId = 0;
 		if ( $namespace === false ) {
 			$conds = [];
@@ -160,7 +147,7 @@ class PurgeList extends Maintenance {
 	 * @param array $urls List of URLS to purge from CDNs
 	 */
 	private function sendPurgeRequest( $urls ) {
-		$hcu = $this->getServiceContainer()->getHtmlCacheUpdater();
+		$hcu = $this->getServiceContainer()->getHTMLCacheUpdater();
 		if ( $this->delay > 0 ) {
 			foreach ( $urls as $url ) {
 				if ( $this->hasOption( 'verbose' ) ) {

@@ -8,9 +8,9 @@
 			"Darzz",
 			"GaiJin",
 			"Kaztrans",
+			"Moonborn",
 			"U.ayaao.p",
-			"СеніңШешең",
-			"Moonborn"
+			"СеніңШешең"
 		]
 	},
 	"preferences": "Баптау",
@@ -212,6 +212,7 @@
 	"searchlimit-label": "Әр бетте көрсетілетін іздеу нәтижелерінің саны:",
 	"searchlimit-help": "Максималды сан: $1",
 	"prefs-advancedsearchoptions": "Кеңейтілген баптау",
+	"prefs-misc": "Түрлі",
 	"prefs-reset-intro": "Бұл бетті баптауларыңызды сайт әдепкісіне арылтуға қолдана аласыз.\nБұл қайтымсыз әрекет.",
 	"prefs-reset-confirm": "Иә, мен баптауларымды арылтқым келеді",
 	"restoreprefs": "Барлық әдепкі баптауды қайтару"

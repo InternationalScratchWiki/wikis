@@ -3,21 +3,7 @@
  * Erase a page record from the database
  * Irreversible (can't use standard undelete) and does not update link tables
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Maintenance
  * @author Rob Church <robchur@gmail.com>
@@ -28,6 +14,7 @@ require_once __DIR__ . '/Maintenance.php';
 // @codeCoverageIgnoreEnd
 
 use MediaWiki\Deferred\SiteStatsUpdate;
+use MediaWiki\Maintenance\Maintenance;
 use MediaWiki\Title\Title;
 
 /**
@@ -48,12 +35,12 @@ class NukePage extends Maintenance {
 		$delete = $this->hasOption( 'delete' );
 
 		$dbw = $this->getPrimaryDB();
-		$this->beginTransaction( $dbw, __METHOD__ );
+		$this->beginTransactionRound( __METHOD__ );
 
 		# Get page ID
 		$this->output( "Searching for \"$name\"..." );
 		$title = Title::newFromText( $name );
-		if ( $title ) {
+		if ( $title && $title->exists() ) {
 			$id = $title->getArticleID();
 			$real = $title->getPrefixedText();
 			$isGoodArticle = $title->isContentPage();
@@ -73,10 +60,12 @@ class NukePage extends Maintenance {
 			# Delete the page record and associated recent changes entries
 			if ( $delete ) {
 				$this->output( "Deleting page record..." );
-				$dbw->newDeleteQueryBuilder()
+				$deleteQueryBuilder = $dbw->newDeleteQueryBuilder()
 					->deleteFrom( 'page' )
 					->where( [ 'page_id' => $id ] )
-					->caller( __METHOD__ )->execute();
+					->caller( __METHOD__ );
+				$deleteQueryBuilder->execute();
+				$this->getServiceContainer()->getLinkWriteDuplicator()->duplicate( $deleteQueryBuilder );
 				$this->output( "done.\n" );
 				$this->output( "Cleaning up recent changes..." );
 				$dbw->newDeleteQueryBuilder()
@@ -86,7 +75,7 @@ class NukePage extends Maintenance {
 				$this->output( "done.\n" );
 			}
 
-			$this->commitTransaction( $dbw, __METHOD__ );
+			$this->commitTransactionRound( __METHOD__ );
 
 			# Delete revisions as appropriate
 			if ( $delete && $count ) {
@@ -111,20 +100,20 @@ class NukePage extends Maintenance {
 			}
 		} else {
 			$this->output( "not found in database.\n" );
-			$this->commitTransaction( $dbw, __METHOD__ );
+			$this->commitTransactionRound( __METHOD__ );
 		}
 	}
 
-	public function deleteRevisions( $ids ) {
+	public function deleteRevisions( array $ids ) {
 		$dbw = $this->getPrimaryDB();
-		$this->beginTransaction( $dbw, __METHOD__ );
+		$this->beginTransactionRound( __METHOD__ );
 
 		$dbw->newDeleteQueryBuilder()
 			->deleteFrom( 'revision' )
 			->where( [ 'rev_id' => $ids ] )
 			->caller( __METHOD__ )->execute();
 
-		$this->commitTransaction( $dbw, __METHOD__ );
+		$this->commitTransactionRound( __METHOD__ );
 	}
 }
 

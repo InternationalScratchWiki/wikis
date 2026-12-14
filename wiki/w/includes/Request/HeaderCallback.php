@@ -2,9 +2,11 @@
 
 namespace MediaWiki\Request;
 
+use MediaWiki\Debug\MWDebug;
 use MediaWiki\Http\Telemetry;
 use MediaWiki\Logger\LoggerFactory;
 use RuntimeException;
+use Wikimedia\Http\HttpHeader;
 
 /**
  * @since 1.29
@@ -34,9 +36,10 @@ class HeaderCallback {
 			class_exists( WebRequest::class );
 			class_exists( LoggerFactory::class );
 			class_exists( Telemetry::class );
+			class_exists( HttpHeader::class );
 		}
 
-		header_register_callback( [ __CLASS__, 'callback' ] );
+		header_register_callback( self::callback( ... ) );
 	}
 
 	/**
@@ -64,9 +67,9 @@ class HeaderCallback {
 			if ( !preg_match( '/(?:^|,)\s*(?:private|no-cache|no-store)\s*(?:$|,)/i',
 				$cacheControl )
 			) {
-				header( 'Expires: Thu, 01 Jan 1970 00:00:00 GMT' );
-				header( 'Cache-Control: private, max-age=0, s-maxage=0' );
-				\MediaWiki\Logger\LoggerFactory::getInstance( 'cache-cookies' )->warning(
+				HttpHeader::send( 'Expires: Thu, 01 Jan 1970 00:00:00 GMT' );
+				HttpHeader::send( 'Cache-Control: private, max-age=0, s-maxage=0' );
+				LoggerFactory::getInstance( 'cache-cookies' )->warning(
 					'Cookies set on {url} with Cache-Control "{cache-control}"', [
 						'url' => WebRequest::getGlobalRequestURL(),
 						'set-cookie' => self::sanitizeSetCookie( $headers['set-cookie'] ),
@@ -81,7 +84,7 @@ class HeaderCallback {
 		// FIXME this is not an ideal place to do it, but the most reliable for now.
 		foreach ( $telemetryHeaders as $header => $value ) {
 			if ( !isset( $headers[strtolower( $header )] ) ) {
-				header( "$header: $value" );
+				HttpHeader::send( "$header: $value" );
 			}
 		}
 
@@ -96,11 +99,11 @@ class HeaderCallback {
 	 * @since 1.29
 	 */
 	public static function warnIfHeadersSent() {
-		if ( !self::$messageSent && headers_sent( $filename, $line ) ) {
+		if ( !self::$messageSent && HttpHeader::headersSent( $filename, $line ) ) {
 			self::$messageSent = true;
-			\MediaWiki\Debug\MWDebug::warning( 'Headers already sent, should send headers earlier than ' .
+			MWDebug::warning( 'Headers already sent, should send headers earlier than ' .
 				wfGetCaller( 3 ) );
-			$logger = \MediaWiki\Logger\LoggerFactory::getInstance( 'headers-sent' );
+			$logger = LoggerFactory::getInstance( 'headers-sent' );
 			$logger->error( 'Warning: headers were already sent (output started at ' . $filename . ':' . $line . ')', [
 				'exception' => self::$headersSentException,
 				'detection-trace' => new RuntimeException( 'Detected here' ),
@@ -128,6 +131,3 @@ class HeaderCallback {
 		return implode( "\n", $sanitizedValues );
 	}
 }
-
-/** @deprecated class alias since 1.40 */
-class_alias( HeaderCallback::class, 'MediaWiki\\HeaderCallback' );

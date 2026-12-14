@@ -1,8 +1,10 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Html2Wt;
 
 use PHPUnit\Framework\TestCase;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\Html2Wt\DiffUtils;
 use Wikimedia\Parsoid\Html2Wt\DOMNormalizer;
@@ -10,7 +12,6 @@ use Wikimedia\Parsoid\Html2Wt\SerializerState;
 use Wikimedia\Parsoid\Html2Wt\WikitextSerializer;
 use Wikimedia\Parsoid\Mocks\MockEnv;
 use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\TestingAccessWrapper;
 
@@ -34,11 +35,13 @@ class DOMNormalizerTest extends TestCase {
 		string $html, string $expected, ?string $message = null, array $opts = [], bool $stripDiffMarkers = true
 	) {
 		$mockEnv = new MockEnv( $opts );
-		$mockSerializer = new WikitextSerializer( $mockEnv, [] );
+		$mockSerializer = new WikitextSerializer( $mockEnv );
 		$mockState = new SerializerState( $mockSerializer, [ 'selserMode' => false ] );
 		/** @var DOMNormalizer $DOMNormalizer */
 		$DOMNormalizer = TestingAccessWrapper::newFromObject( new DOMNormalizer( $mockState ) );
-		$doc = ContentUtils::createAndLoadDocument( $html, [ 'markNew' => true ] );
+		$doc = ContentUtils::createAndLoadDocument(
+			$html, siteConfig: $mockEnv->getSiteConfig()
+		);
 		$body = DOMCompat::getBody( $doc );
 		$DOMNormalizer->normalize( $body );
 
@@ -54,7 +57,7 @@ class DOMNormalizerTest extends TestCase {
 		$this->assertEquals( $expected, $actual, $message );
 	}
 
-	public function provideNormalize(): array {
+	public static function provideNormalize(): array {
 		return [
 			// Tag Minimization
 			[ '<i>X</i><i>Y</i>', '<i>XY</i>', 'Tag Minimization #1', ],

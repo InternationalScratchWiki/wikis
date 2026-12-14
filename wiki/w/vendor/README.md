@@ -31,11 +31,16 @@ Adding or updating libraries
    We strongly recommend you this through Docker, both to avoid running
    untrusted code, and to exactly align with continous integration, via:
    ```
-   docker run --rm -it -u "$(id -u):$(id -g)" -v "$PWD/.git:/src/.git:ro" -v "$PWD:/src" -w /src docker-registry.wikimedia.org/releng/composer-php81:8.1.34-s6 update --no-dev
+   docker run --rm -it -u "$(id -u):$(id -g)" -v "$PWD/.git:/src/.git:ro" -v "$PWD:/src" -w /src docker-registry.wikimedia.org/releng/composer-php83:8.3.36-s1 update --no-dev
    ```
 4. Add all the new dependencies that got installed to composer.json as well,
-   so that everything has their version pinned. (You can look at the changes
-   in composer.lock or composer/installed.json to see what they are.)
+   so that everything has their version pinned. You can look at the changes
+   in composer.lock or composer/installed.json to see what they are, e.g. with
+   ```
+   git diff \
+       <(git show @{u}:composer/installed.json | jq --raw-output '.packages[] | "\(.name): \(.version)"') \
+       <(jq --raw-output '.packages[] | "\(.name): \(.version)"' composer/installed.json)
+   ```
 5. In some cases, the libraries might include not needed files (e.g. test files,
    project files, etc). If you cannot exclude them from library's archive
    (e.g. by `export-ignore`ing unwanted files in library's `.gitattributes`

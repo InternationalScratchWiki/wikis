@@ -17,7 +17,7 @@ li.gallerycaption {
 	font-weight: bold;
 	text-align: center;
 	display: block;
-	word-wrap: break-word;
+	overflow-wrap: break-word;
 }
 
 li.gallerybox {
@@ -39,14 +39,7 @@ div.gallerytext {
 	overflow: hidden;
 	font-size: 94%;
 	padding: 9px 4px 17px;
-	word-wrap: break-word;
-
-	// FIXME: This is for backwards compatibility with parser markup generated prior
-	// to I5039c7ef9e07199c256fd568b4f94714e5831d17. It can be removed when we no longer
-	// need to worry about that HTML.
-	p {
-		margin: 0;
-	}
+	overflow-wrap: break-word;
 }
 
 .galleryfilename {
@@ -176,7 +169,7 @@ ul.gallery.gallery.gallery.mw-gallery-slideshow {
 
 	.gallerybox {
 		&.slideshow-current {
-			background: #efefef;
+			background: @background-color-interactive;
 		}
 
 		> div {
@@ -199,5 +192,23 @@ ul.gallery.gallery.gallery.mw-gallery-slideshow {
 	li.gallerybox div.thumb {
 		background-color: @background-color-neutral-subtle;
 		border: @border-subtle;
+	}
+}
+
+/**
+ * Avoid the need to calculate paddings individually
+ * https://stackoverflow.com/a/7310398
+ */
+.mw-gallery-traditional .gallerybox > .thumb {
+	&::before {
+		content: '';
+		vertical-align: middle;
+		display: inline-block;
+		height: 100%;
+	}
+
+	> * {
+		vertical-align: middle;
+		display: inline-block;
 	}
 }

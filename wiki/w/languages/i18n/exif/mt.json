@@ -3,8 +3,8 @@
 		"authors": [
 			"Chrisportelli",
 			"Giangian15",
-			"Leli Forte",
-			"JiodoJ"
+			"JiodoJ",
+			"Leli Forte"
 		]
 	},
 	"exif-imagewidth": "Wisa'",
@@ -390,5 +390,26 @@
 	"exif-croppedarealeftpixels": "Qtugħ xellugija tal-panorama",
 	"exif-croppedareatoppixels": "Qtugħ ta' fuq tal-panorama",
 	"exif-initialcameradolly": "Karru tal-kamera inizjali",
-	"exif-stitchingsoftware": "Softwer ħajjata"
+	"exif-stitchingsoftware": "Softwer ħajjata",
+	"exif-digitalsourcetype": "Sors ta' midja diġitali",
+	"exif-digitalsourcetype-digitalcapture": "Kamera diġitali jew reġistratur",
+	"exif-digitalsourcetype-computationalcapture": "Kamera diġitali jew reġistratur (fremi multipli maqgħuda)",
+	"exif-digitalsourcetype-negativefilm": "Diġitizzat minn negattiv trasparenti",
+	"exif-digitalsourcetype-positivefilm": "Diġitizzat minn pożittiv trasparenti",
+	"exif-digitalsourcetype-print": "Diġitizzat minn mezz mhux trasparenti",
+	"exif-digitalsourcetype-minorhumanedits": "Midja oriġinali b'bidliet umani żgħar",
+	"exif-digitalsourcetype-humanedits": "Midja uman-mibdula",
+	"exif-digitalsourcetype-compositewithtrainedalgorithmicmedia": "Mibdul bl-użu tal-IA ġenerattiva",
+	"exif-digitalsourcetype-algorithmicallyenhanced": "Midja mibdula algoritmikament",
+	"exif-digitalsourcetype-softwareimage": "Maħluq bis-softwer",
+	"exif-digitalsourcetype-digitalart": "Maħluq minn uman bl-użu ta' għodod diġitali",
+	"exif-digitalsourcetype-digitalcreation": "Midja maħluqa minn uman bl-użu ta' għodod mhux tal-IA",
+	"exif-digitalsourcetype-datadrivenmedia": "Rappreżentazzjoni tad-dejta fil-midja diġitali permezz tal-programmar jew kreattività umana",
+	"exif-digitalsourcetype-trainedalgorithmicmedia": "Maħluq bl-użu tal-IA ġenerattiva",
+	"exif-digitalsourcetype-algorithmicmedia": "Midja maħluqa purament minn algoritmu mhux tal-IA",
+	"exif-digitalsourcetype-screencapture": "Qbid l-iskrin",
+	"exif-digitalsourcetype-virtualrecording": "Reġistrazzjoni diretta t'avveniment virtwali bbażat fuq IA Ġenerattiva u/jew elementi maqbuda",
+	"exif-digitalsourcetype-composite": "Taħlita jew kompost ta' diversi elementi, li kull wieħed minnhom jista' jkun jew ma jkunx IA ġenerattiva",
+	"exif-digitalsourcetype-compositecapture": "Taħlita jew kompost ta’ diversi elementi li huma kollha qabad il-ħajja veri",
+	"exif-digitalsourcetype-compositesynthetic": "Taħlita jew kompost ta' diversi elementi, li mill-inqas wieħed minnhom huwa IA Ġenerattiva"
 }

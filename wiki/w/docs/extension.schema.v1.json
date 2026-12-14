@@ -2,6 +2,74 @@
 	"$schema": "http://json-schema.org/schema#",
 	"description": "MediaWiki extension.json schema",
 	"definitions": {
+		"ExtensionDependenciesRequires": {
+			"type": "object",
+			"description": "Indicates what versions of PHP, MediaWiki core, extensions or skins are required. This syntax may be extended in the future, for example to check dependencies between other services.",
+			"properties": {
+				"MediaWiki": { "description": "See the ExtensionDependenciesBase definition" },
+				"platform": { "description": "See the ExtensionDependenciesBase definition" },
+				"extensions": { "description": "See the ExtensionDependenciesBase definition" },
+				"skins": { "description": "See the ExtensionDependenciesBase definition" }
+			},
+			"allOf": [
+				{ "$ref": "#/definitions/ExtensionDependenciesBase" }
+			],
+			"additionalProperties": false
+		},
+		"ExtensionDependenciesSuggests": {
+			"type": "object",
+			"description": "Indicates what versions of PHP, MediaWiki core, extensions or skins are suggested. This syntax may be extended in the future, for example to check dependencies between other services.",
+			"properties": {
+				"platform": { "description": "See the ExtensionDependenciesBase definition" },
+				"extensions": { "description": "See the ExtensionDependenciesBase definition" },
+				"skins": { "description": "See the ExtensionDependenciesBase definition" }
+			},
+			"allOf": [
+				{ "$ref": "#/definitions/ExtensionDependenciesBase" }
+			],
+			"additionalProperties": false
+		},
+		"ExtensionDependenciesBase": {
+			"type": "object",
+			"description": "Definition of all properties that could be in requires/suggests/dev-requires",
+			"properties": {
+				"MediaWiki": {
+					"type": "string",
+					"description": "Version constraint string against MediaWiki core."
+				},
+				"platform": {
+					"type": "object",
+					"description": "Indicates version constraints against platform services.",
+					"additionalProperties": false,
+					"properties": {
+						"php": {
+							"type": "string",
+							"description": "Version constraint string against PHP."
+						},
+						"ability-shell": {
+							"type": "boolean",
+							"default": false,
+							"description": "Whether this extension requires shell access."
+						}
+					},
+					"patternProperties": {
+						"^ext-": {
+							"type": "string",
+							"description": "Required PHP extension.",
+							"enum": [ "*" ]
+						}
+					}
+				},
+				"extensions": {
+					"type": "object",
+					"description": "Set of version constraint strings against specific extensions."
+				},
+				"skins": {
+					"type": "object",
+					"description": "Set of version constraint strings against specific skins."
+				}
+			}
+		},
 		"resourceLoaderFileInfo": {
 			"oneOf": [
 				{
@@ -35,14 +103,14 @@
 						},
 						"callback": {
 							"type": [ "string", "array" ],
-							"description": "A PHP method to call for the file contents"
+							"description": "A PHP method which will return either a FilePath or the file contents as a string or as an array that's JSON-serializable. Called from FileModule with the arguments ( Context $context, Config $config, $callbackParam )."
 						},
 						"callbackParam": {
 							"description": "A value to be passed as the third parameter to the callback and versionCallback"
 						},
 						"versionCallback": {
 							"type": [ "string", "array" ],
-							"description": "A PHP method which will return either a FilePath or the definition summary for the file"
+							"description": "A PHP method which will return either a FilePath or definition summary for the file (ideally an array of hashes, see Module::getDefinitionSummary). Called from FileModule with the arguments ( Context $context, Config $config, $callbackParam )."
 						},
 						"config": {
 							"type": "array",
@@ -54,6 +122,31 @@
 					}
 				}
 			]
+		},
+		"ObjectFactorySpec": {
+			"type": "object",
+			"properties": {
+				"factory": {
+					"type": [ "string", "array" ],
+					"description": "A factory function to be called to create the object"
+				},
+				"class": {
+					"type": "string",
+					"description": "The fully-qualified class name of the object. This should be omitted if a factory is specified."
+				},
+				"args": {
+					"type": "array",
+					"description": "The arguments passed to the object constructor or factory"
+				},
+				"services": {
+					"type": "array",
+					"description": "If supplied and non-empty, the named services are requested from the service container and prepended before 'args'."
+				},
+				"optional_services": {
+					"type": "array",
+					"description": "If supplied and non-empty, the named services are requested from the service container and appended after 'services' if the services are available; null is passed if the services are not available."
+				}
+			}
 		}
 	},
 	"type": "object",
@@ -123,128 +216,9 @@
 			"type": "string",
 			"description": "SPDX identifier for the license under which the extension is released."
 		},
-		"requires": {
-			"type": "object",
-			"description": "Indicates what versions of PHP, MediaWiki core, extensions or skins are required. This syntax may be extended in the future, for example to check dependencies between other services.",
-			"additionalProperties": false,
-			"properties": {
-				"MediaWiki": {
-					"type": "string",
-					"description": "Version constraint string against MediaWiki core."
-				},
-				"platform": {
-					"type": "object",
-					"description": "Indicates version constraints against platform services.",
-					"additionalProperties": false,
-					"properties": {
-						"php": {
-							"type": "string",
-							"description": "Version constraint string against PHP."
-						},
-						"ability-shell": {
-							"type": "boolean",
-							"default": false,
-							"description": "Whether this extension requires shell access."
-						}
-					},
-					"patternProperties": {
-						"^ext-": {
-							"type": "string",
-							"description": "Required PHP extension.",
-							"enum": [ "*" ]
-						}
-					}
-				},
-				"extensions": {
-					"type": "object",
-					"description": "Set of version constraint strings against specific extensions."
-				},
-				"skins": {
-					"type": "object",
-					"description": "Set of version constraint strings against specific skins."
-				}
-			}
-		},
-		"suggests": {
-			"type": "object",
-			"description": "Indicates what versions of PHP and MediaWiki extensions or skins are optional suggestions. This syntax may be extended in the future, for example to check dependencies between other services.",
-			"additionalProperties": false,
-			"properties": {
-				"platform": {
-					"type": "object",
-					"description": "Indicates optional version constraints against platform services.",
-					"additionalProperties": false,
-					"properties": {
-						"php": {
-							"type": "string",
-							"description": "Optional version constraint string against PHP."
-						},
-						"ability-shell": {
-							"type": "boolean",
-							"default": false,
-							"description": "Whether this extension requires shell access."
-						}
-					},
-					"patternProperties": {
-						"^ext-": {
-							"type": "string",
-							"description": "Optional PHP extension.",
-							"enum": [ "*" ]
-						}
-					}
-				},
-				"extensions": {
-					"type": "object",
-					"description": "Set of optional version constraint strings against specific extensions."
-				},
-				"skins": {
-					"type": "object",
-					"description": "Set of optional version constraint strings against specific skins."
-				}
-			}
-		},
-		"dev-requires": {
-			"type": "object",
-			"description": "Indicates what dependencies are required for development purposes such as running tests. This syntax may be extended in the future.",
-			"additionalProperties": false,
-			"properties": {
-				"MediaWiki": {
-					"type": "string",
-					"description": "Version constraint string against MediaWiki core."
-				},
-				"platform": {
-					"type": "object",
-					"description": "Indicates version constraints against platform services.",
-					"additionalProperties": false,
-					"properties": {
-						"php": {
-							"type": "string",
-							"description": "Version constraint string against PHP."
-						},
-						"ability-shell": {
-							"type": "boolean",
-							"default": false,
-							"description": "Whether this extension requires shell access."
-						}
-					},
-					"patternProperties": {
-						"^ext-": {
-							"type": "string",
-							"description": "Required PHP extension.",
-							"enum": [ "*" ]
-						}
-					}
-				},
-				"extensions": {
-					"type": "object",
-					"description": "Set of version constraint strings against specific extensions."
-				},
-				"skins": {
-					"type": "object",
-					"description": "Set of version constraint strings against specific skins."
-				}
-			}
-		},
+		"requires": { "$ref": "#/definitions/ExtensionDependenciesRequires" },
+		"dev-requires": { "$ref": "#/definitions/ExtensionDependenciesRequires" },
+		"suggests": { "$ref": "#/definitions/ExtensionDependenciesSuggests" },
 		"ResourceFileModulePaths": {
 			"type": "object",
 			"description": "Default paths to use for all ResourceLoader file modules",
@@ -976,31 +950,7 @@
 		"HookHandlers": {
 			"type": "object",
 			"description": "ObjectFactory specifications for new-style hook handlers",
-			"additionalProperties": {
-				"type": "object",
-				"properties": {
-					"factory": {
-						"type": [ "string", "array" ],
-						"description": "A factory function to be called to create the handler for this hook"
-					},
-					"class": {
-						"type": "string",
-						"description": "The fully-qualified class name of the handler. This should be omitted if a factory is specified."
-					},
-					"args": {
-						"type": "array",
-						"description": "The arguments passed to the handler constructor or factory"
-					},
-					"services": {
-						"type": "array",
-						"description": "If supplied and non-empty, the named services are requested from the service container and prepended before 'args'."
-					},
-					"optional_services": {
-						"type": "array",
-						"description": "If supplied and non-empty, the named services are requested from the service container and appended after 'services' if the services are available; null is passed if the services are not available."
-					}
-				}
-			}
+			"additionalProperties": { "$ref": "#/definitions/ObjectFactorySpec" }
 		},
 		"DeprecatedHooks": {
 			"type": "object",
@@ -1097,11 +1047,11 @@
 		},
 		"SkinOOUIThemes": {
 			"type": "object",
-			"description": "Map of skin names to OOUI themes to use. Same format as MediaWiki\\ResourceLoader\\OOUIModule::$builtinSkinThemeMap."
+			"description": "Map of skin names to OOUI themes to use. Same format as MediaWiki\\ResourceLoader\\OOUIModule::BUILTIN_SKIN_THEME_MAP."
 		},
 		"OOUIThemePaths": {
 			"type": "object",
-			"description": "Map of custom OOUI theme names to paths to load them from. Same format as MediaWiki\\ResourceLoader\\OOUIModule::$builtinThemePaths.",
+			"description": "Map of custom OOUI theme names to paths to load them from. Same format as MediaWiki\\ResourceLoader\\OOUIModule::BUILTIN_THEME_PATHS.",
 			"patternProperties": {
 				"^[A-Za-z]+$": {
 					"type": "object",
@@ -1154,7 +1104,7 @@
 		},
 		"DatabaseVirtualDomains": {
 			"type": "array",
-			"description": "Names of virtual domains that are used to get a db connection.",
+			"description": "Names of virtual domains that are used to get a db connection. As of 1.47, this field has no effect.",
 			"items": {
 				"type": "string"
 			}
@@ -1172,7 +1122,7 @@
 				"array",
 				"string"
 			],
-			"description": "A function to be called right after MediaWiki processes this file"
+			"description": "A function to be called right after MediaWiki's ExtensionRegistry processes this extension.json file. Will be called with the arguments ( array $credits, SettingsBuilder $settings )."
 		},
 		"config": {
 			"type": "object",
@@ -1214,44 +1164,38 @@
 			"type": "array",
 			"description": "List of route specifications to be added to the REST API",
 			"items": {
-				"type": "object",
-				"properties": {
-					"method": {
-						"oneOf": [
-							{
-								"type": "string",
-								"description": "The HTTP method name"
+				"allOf": [
+					{
+						"type": "object",
+						"properties": {
+							"method": {
+								"oneOf": [
+									{
+										"type": "string",
+										"description": "The HTTP method name"
+									},
+									{
+										"type": "array",
+										"items": {
+											"type": "string",
+											"description": "An acceptable HTTP method name"
+										}
+									}
+								]
 							},
-							{
-								"type": "array",
-								"items": {
-									"type": "string",
-									"description": "An acceptable HTTP method name"
-								}
-							}
-						]
+							"path": {
+								"type": "string",
+								"description": "The path template. This should start with an initial slash, designating the root of the REST API. Path parameters are enclosed in braces, for example /endpoint/{param}."
+							},
+							"factory": { "description": "See the ObjectFactorySpec definition" },
+							"class": { "description": "See the ObjectFactorySpec definition" },
+							"args": { "description": "See the ObjectFactorySpec definition" },
+							"services": { "description": "See the ObjectFactorySpec definition" },
+							"optional_services": { "description": "See the ObjectFactorySpec definition" }
+						}
 					},
-					"path": {
-						"type": "string",
-						"description": "The path template. This should start with an initial slash, designating the root of the REST API. Path parameters are enclosed in braces, for example /endpoint/{param}."
-					},
-					"factory": {
-						"type": [ "string", "array" ],
-						"description": "A factory function to be called to create the handler for this route"
-					},
-					"class": {
-						"type": "string",
-						"description": "The fully-qualified class name of the handler. This should be omitted if a factory is specified."
-					},
-					"args": {
-						"type": "array",
-						"description": "The arguments passed to the handler constructor or factory"
-					},
-					"services": {
-						"type": "array",
-						"description": "If supplied and non-empty, the named services are requested from the service container and prepended before 'args'."
-					}
-				}
+					{ "$ref": "#/definitions/ObjectFactorySpec" }
+				]
 			}
 		},
 		"ParsoidModules": {
@@ -1347,104 +1291,28 @@
 			"type": "object",
 			"description": "Map of temporary user serial provider type name to ObjectFactory spec",
 			"patternProperties": {
-				".*": {
-					"type": "object",
-					"properties": {
-						"factory": {
-							"type": [ "string", "array" ],
-							"description": "A factory function"
-						},
-						"class": {
-							"type": "string",
-							"description": "The fully-qualified class name of the handler. This should be omitted if a factory is specified."
-						},
-						"args": {
-							"type": "array",
-							"description": "The arguments passed to the constructor or factory"
-						},
-						"services": {
-							"type": "array",
-							"description": "If supplied and non-empty, the named services are requested from the service container and prepended before 'args'."
-						}
-					}
-				}
+				".*": { "$ref": "#/definitions/ObjectFactorySpec" }
 			}
 		},
 		"TempUserSerialMappings": {
 			"type": "object",
 			"description": "Map of temporary user serial map type name to ObjectFactory spec",
 			"patternProperties": {
-				".*": {
-					"type": "object",
-					"properties": {
-						"factory": {
-							"type": [ "string", "array" ],
-							"description": "A factory function"
-						},
-						"class": {
-							"type": "string",
-							"description": "The fully-qualified class name of the handler. This should be omitted if a factory is specified."
-						},
-						"args": {
-							"type": "array",
-							"description": "The arguments passed to the constructor or factory"
-						},
-						"services": {
-							"type": "array",
-							"description": "If supplied and non-empty, the named services are requested from the service container and prepended before 'args'."
-						}
-					}
-				}
+				".*": { "$ref": "#/definitions/ObjectFactorySpec" }
 			}
 		},
 		"UserOptionsStoreProviders": {
 			"type": "object",
 			"description": "Map of user options store providers (specs for ObjectFactory, indexed by provider name). The class should implement the UserOptionsStore interface.",
 			"patternProperties": {
-				".*": {
-					"type": "object",
-					"properties": {
-						"factory": {
-							"type": [ "string", "array" ],
-							"description": "A factory function"
-						},
-						"class": {
-							"type": "string",
-							"description": "The fully-qualified class name of the store. This should be omitted if a factory is specified."
-						},
-						"args": {
-							"type": "array",
-							"description": "The arguments passed to the constructor or factory"
-						},
-						"services": {
-							"type": "array",
-							"description": "If supplied and non-empty, the named services are requested from the service container and prepended before 'args'."
-						}
-					}
-				}
+				".*": { "$ref": "#/definitions/ObjectFactorySpec" }
 			}
 		},
 		"UserRegistrationProviders": {
 			"type": "object",
 			"description": "Map of user registration timestamp providers (specs for ObjectFactory, indexed by provider name)",
 			"patternProperties": {
-				".*": {
-					"type": "object",
-					"properties": {
-						"class": {
-							"type": "string",
-							"description": "The fully-qualified class name of the handler. This should be omitted if a factory is specified."
-						},
-						"args": {
-							"type": "array",
-							"description": "The arguments passed to the constructor or factory"
-						},
-						"services": {
-							"type": "array",
-							"description": "If supplied and non-empty, the named services are requested from the service container and prepended before 'args'."
-						}
-					}
-				}
+				".*": { "$ref": "#/definitions/ObjectFactorySpec" }
 			}
 		},
 		"ForeignResourcesDir": {

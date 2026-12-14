@@ -4,6 +4,7 @@
 require_once __DIR__ . '/Maintenance.php';
 // @codeCoverageIgnoreEnd
 
+use MediaWiki\Maintenance\Maintenance;
 use MediaWiki\Site\SiteImporter;
 
 /**
@@ -32,9 +33,11 @@ class ImportSites extends Maintenance {
 	public function execute() {
 		$file = $this->getArg( 0 );
 
-		$siteStore = $this->getServiceContainer()->getSiteStore();
-		$importer = new SiteImporter( $siteStore );
-		$importer->setExceptionCallback( [ $this, 'reportException' ] );
+		$importer = new SiteImporter(
+			$this->getServiceContainer()->getSiteStore(),
+			$this->getServiceContainer()->getSiteSanitizer()
+		);
+		$importer->setExceptionCallback( $this->reportException( ... ) );
 
 		$importer->importFromFile( $file );
 
@@ -43,10 +46,8 @@ class ImportSites extends Maintenance {
 
 	/**
 	 * Outputs a message via the output() method.
-	 *
-	 * @param Exception $ex
 	 */
-	public function reportException( Exception $ex ) {
+	private function reportException( Exception $ex ) {
 		$msg = $ex->getMessage();
 		$this->output( "$msg\n" );
 	}

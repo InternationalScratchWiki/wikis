@@ -104,7 +104,7 @@ function appendWithoutParsing( $parent, children ) {
 	}
 
 	for ( i = 0, len = children.length; i < len; i++ ) {
-		if ( typeof children[ i ] !== 'object' ) {
+		if ( children[ i ] !== Object( children[ i ] ) ) {
 			children[ i ] = document.createTextNode( children[ i ] );
 		}
 		if ( children[ i ] instanceof $ && children[ i ].hasClass( 'mediaWiki_htmlEmitter' ) ) {
@@ -291,7 +291,7 @@ function Parser( options ) {
 	this.settings.onlyCurlyBraceTransform = ( this.settings.format === 'text' || this.settings.format === 'escaped' );
 	this.astCache = {};
 
-	this.emitter = new HtmlEmitter( this.settings.language, this.settings.magic );
+	this.emitter = new HtmlEmitter( this.settings.language, this.settings.magic, this.settings.messages );
 }
 
 Parser.prototype = {
@@ -342,7 +342,7 @@ Parser.prototype = {
 	 * n.b. We want to move this functionality to the server. Nothing here is required to be on the client.
 	 *
 	 * @param {string} input Message string wikitext
-	 * @throws Error
+	 * @throws {Error} Parse error
 	 * @return {any} abstract syntax tree
 	 */
 	wikiTextToAst: function ( input ) {
@@ -511,7 +511,7 @@ Parser.prototype = {
 			const result = nOrMore( 1, escapedOrLiteralWithoutSpace )();
 			return result === null ? null : result.join( '' );
 		}
-		// Used to define "literals" within template parameters. The pipe character is the parameter delimeter, so by default
+		// Used to define "literals" within template parameters. The pipe character is the parameter delimiter, so by default
 		// it is not a literal in the parameter
 		function literalWithoutBar() {
 			const result = nOrMore( 1, escapedOrLiteralWithoutBar )();
@@ -559,11 +559,11 @@ Parser.prototype = {
 			// singles with the same effect.
 			const target = parsedResult[ 1 ].length === 1 ?
 				parsedResult[ 1 ][ 0 ] :
-				[ 'CONCAT' ].concat( parsedResult[ 1 ] );
+				[ 'CONCAT', ...parsedResult[ 1 ] ];
 			return [
 				'EXTLINK',
 				target,
-				[ 'CONCAT' ].concat( parsedResult[ 3 ] )
+				[ 'CONCAT', ...parsedResult[ 3 ] ]
 			];
 		}
 		const pipe = makeStringParser( '|' );
@@ -597,7 +597,7 @@ Parser.prototype = {
 			}
 			const expr = result[ 1 ];
 			// use a CONCAT operator if there are multiple nodes, otherwise return the first node, raw.
-			return expr.length > 1 ? [ 'CONCAT' ].concat( expr ) : expr[ 0 ];
+			return expr.length > 1 ? [ 'CONCAT', ...expr ] : expr[ 0 ];
 		}
 
 		function templateNameWithParam() {
@@ -611,7 +611,7 @@ Parser.prototype = {
 			}
 			const expr = result[ 2 ];
 			// use a CONCAT operator if there are multiple nodes, otherwise return the first node, raw.
-			return [ result[ 0 ], expr.length > 1 ? [ 'CONCAT' ].concat( expr ) : expr[ 0 ] ];
+			return [ result[ 0 ], expr.length > 1 ? [ 'CONCAT', ...expr ] : expr[ 0 ] ];
 		}
 		colon = makeStringParser( ':' );
 		templateContents = choice( [
@@ -620,7 +620,7 @@ Parser.prototype = {
 					templateNameWithParam,
 					nOrMore( 0, templateParam )
 				] );
-				return result === null ? null : result[ 0 ].concat( result[ 1 ] );
+				return result === null ? null : [ ...result[ 0 ], ...result[ 1 ] ];
 			},
 			function () {
 				const result = sequence( [
@@ -630,7 +630,7 @@ Parser.prototype = {
 				if ( result === null ) {
 					return null;
 				}
-				return [ result[ 0 ] ].concat( result[ 1 ] );
+				return [ result[ 0 ], ...result[ 1 ] ];
 			}
 		] );
 
@@ -641,8 +641,8 @@ Parser.prototype = {
 				nOrMore( 1, expression )
 			] );
 			return result === null ? null : [
-				[ 'CONCAT' ].concat( result[ 0 ] ),
-				[ 'CONCAT' ].concat( result[ 2 ] )
+				[ 'CONCAT', ...result[ 0 ] ],
+				[ 'CONCAT', ...result[ 2 ] ]
 			];
 		}
 
@@ -651,7 +651,7 @@ Parser.prototype = {
 				nOrMore( 1, paramExpression )
 			] );
 			return result === null ? null : [
-				[ 'CONCAT' ].concat( result[ 0 ] )
+				[ 'CONCAT', ...result[ 0 ] ]
 			];
 		}
 
@@ -668,7 +668,7 @@ Parser.prototype = {
 				wikilinkContents,
 				closeWikilink
 			] );
-			return parsedResult === null ? null : [ 'WIKILINK' ].concat( parsedResult[ 1 ] );
+			return parsedResult === null ? null : [ 'WIKILINK', ...parsedResult[ 1 ] ];
 		}
 
 		// TODO: Support data- if appropriate
@@ -722,8 +722,8 @@ Parser.prototype = {
 			startTagName = startTagName.toLowerCase();
 			const isSelfClosing = endTagName === null;
 			if (
-				( isSelfClosing && settings.allowedSelfClosingHtmlElements.indexOf( startTagName ) === -1 ) ||
-				( !isSelfClosing && ( startTagName !== endTagName.toLowerCase() || settings.allowedHtmlElements.indexOf( startTagName ) === -1 ) )
+				( isSelfClosing && !settings.allowedSelfClosingHtmlElements.includes( startTagName ) ) ||
+				( !isSelfClosing && ( startTagName !== endTagName.toLowerCase() || !settings.allowedHtmlElements.includes( startTagName ) ) )
 			) {
 				return false;
 			}
@@ -731,8 +731,8 @@ Parser.prototype = {
 			let attributeName;
 			for ( let i = 0, len = attributes.length; i < len; i += 2 ) {
 				attributeName = attributes[ i ];
-				if ( settings.allowedHtmlCommonAttributes.indexOf( attributeName ) === -1 &&
-					( settings.allowedHtmlAttributesByElement[ startTagName ] || [] ).indexOf( attributeName ) === -1 ) {
+				if ( !settings.allowedHtmlCommonAttributes.includes( attributeName ) &&
+					!( settings.allowedHtmlAttributesByElement[ startTagName ] || [] ).includes( attributeName ) ) {
 					return false;
 				}
 			}
@@ -780,7 +780,7 @@ Parser.prototype = {
 			const attributes = wrappedAttributes.slice( 1 );
 
 			// Handle self-closing elements before parsing any contents
-			if ( settings.allowedSelfClosingHtmlElements.indexOf( startTagName ) !== -1 ) {
+			if ( settings.allowedSelfClosingHtmlElements.includes( startTagName ) ) {
 				if ( isAllowedHtml( startTagName, null, attributes ) ) {
 					return [ 'HTMLELEMENT', startTagName, wrappedAttributes ];
 				}
@@ -798,15 +798,15 @@ Parser.prototype = {
 
 			if ( parsedCloseTagResult === null ) {
 				// Closing tag failed.  Return the start tag and contents.
-				return [ 'CONCAT', input.slice( startOpenTagPos, endOpenTagPos ) ]
-					.concat( parsedHtmlContents );
+				return [ 'CONCAT', input.slice( startOpenTagPos, endOpenTagPos ),
+					...parsedHtmlContents ];
 			}
 
 			const endCloseTagPos = pos;
 			const endTagName = parsedCloseTagResult[ 1 ];
 			if ( isAllowedHtml( startTagName, endTagName, attributes ) ) {
-				return [ 'HTMLELEMENT', startTagName, wrappedAttributes ]
-					.concat( parsedHtmlContents );
+				return [ 'HTMLELEMENT', startTagName, wrappedAttributes,
+					...parsedHtmlContents ];
 			}
 			// HTML is not allowed, so contents will remain how
 			// it was, while HTML markup at this level will be
@@ -820,8 +820,8 @@ Parser.prototype = {
 			// parsed HTML link.
 			//
 			// Concatenate everything from the tag, flattening the contents.
-			return [ 'CONCAT', input.slice( startOpenTagPos, endOpenTagPos ) ]
-				.concat( parsedHtmlContents, input.slice( startCloseTagPos, endCloseTagPos ) );
+			return [ 'CONCAT', input.slice( startOpenTagPos, endOpenTagPos ),
+				...parsedHtmlContents, input.slice( startCloseTagPos, endCloseTagPos ) ];
 		}
 
 		// <nowiki>...</nowiki> tag. The tags are stripped and the contents are returned unparsed.
@@ -832,7 +832,7 @@ Parser.prototype = {
 				makeRegexParser( /^.*?(?=<\/nowiki>)/ ),
 				makeStringParser( '</nowiki>' )
 			] );
-			return parsedResult === null ? null : [ 'CONCAT' ].concat( parsedResult[ 1 ] );
+			return parsedResult === null ? null : [ 'CONCAT', ...parsedResult[ 1 ] ];
 		}
 
 		nonWhitespaceExpression = choice( [
@@ -885,7 +885,7 @@ Parser.prototype = {
 			if ( result === null ) {
 				return null;
 			}
-			return [ 'CONCAT' ].concat( result );
+			return [ 'CONCAT', ...result ];
 		}
 		// everything above this point is supposed to be stateless/static, but
 		// I am deferring the work of turning it into prototypes & objects. It's quite fast enough
@@ -913,16 +913,18 @@ Parser.prototype = {
  * @class
  * @param {mw.language} language
  * @param {Object.<string,string>} [magic]
+ * @param {mw.Map} [messages]
  */
-function HtmlEmitter( language, magic ) {
-	const jmsg = this;
+function HtmlEmitter( language, magic, messages ) {
 	this.language = language;
-	Object.keys( magic || {} ).forEach( ( key ) => {
+	for ( const key in ( magic || {} ) ) {
 		const val = magic[ key ];
-		jmsg[ key.toLowerCase() ] = function () {
+		this[ key.toLowerCase() ] = function () {
 			return val;
 		};
-	} );
+	}
+
+	this.map = messages || mw.messages;
 
 	/**
 	 * (We put this method definition here, and not in prototype, to make sure it's not overwritten by any magic.)
@@ -932,7 +934,7 @@ function HtmlEmitter( language, magic ) {
 	 * @param {Array} replacements for $1, $2, ... $n
 	 * @return {any} single-string node or array of nodes suitable for jQuery appending
 	 */
-	this.emit = function ( node, replacements ) {
+	this.emit = ( node, replacements ) => {
 		switch ( typeof node ) {
 			case 'string':
 			case 'number':
@@ -942,10 +944,10 @@ function HtmlEmitter( language, magic ) {
 			case 'object': {
 				// node is an array of nodes
 				// eslint-disable-next-line no-jquery/no-map-util
-				const subnodes = $.map( node.slice( 1 ), ( n ) => jmsg.emit( n, replacements ) );
+				const subnodes = $.map( node.slice( 1 ), ( n ) => this.emit( n, replacements ) );
 				const operation = node[ 0 ].toLowerCase();
-				if ( typeof jmsg[ operation ] === 'function' ) {
-					return jmsg[ operation ]( subnodes, replacements );
+				if ( typeof this[ operation ] === 'function' ) {
+					return this[ operation ]( subnodes, replacements );
 				} else {
 					throw new Error( 'Unknown operation "' + operation + '"' );
 				}
@@ -1108,7 +1110,7 @@ HtmlEmitter.prototype = {
 		let page = textify( nodes[ 0 ] );
 		// Strip leading ':', which is used to suppress special behavior in wikitext links,
 		// e.g. [[:Category:Foo]] or [[:File:Foo.jpg]]
-		if ( page.charAt( 0 ) === ':' ) {
+		if ( page.startsWith( ':' ) ) {
 			page = page.slice( 1 );
 		}
 		const title = new mw.Title( page );
@@ -1196,7 +1198,9 @@ HtmlEmitter.prototype = {
 
 				if ( target.search( new RegExp( '^(/|' + mw.config.get( 'wgUrlProtocols' ) + ')' ) ) !== -1 ) {
 					$el.attr( 'href', target );
-					if ( target.search( '^' + mw.config.get( 'wgArticlePath' ).replace( /\$1/g, '.+?' ) + '$' ) === -1 ) {
+					const externalRegex = '^(?:' + mw.config.get( 'wgArticlePath' ).replace( /\$1/g, '.+?' ) +
+						'|' + mw.config.get( 'wgScript' ) + '.+?)$';
+					if ( target.search( externalRegex ) === -1 ) {
 						$el.addClass( 'external' );
 					}
 				} else {
@@ -1372,7 +1376,7 @@ HtmlEmitter.prototype = {
 	 */
 	int: function ( nodes ) {
 		const msg = textify( nodes[ 0 ] );
-		return getMessageFunction()( mwString.lcFirst( msg ) );
+		return getMessageFunction( { messages: this.map } )( mwString.lcFirst( msg ) );
 	},
 
 	/**
@@ -1409,6 +1413,29 @@ HtmlEmitter.prototype = {
 			return this.language.convertNumber( number, isInteger );
 		}
 		return number;
+	},
+
+	/**
+	 * Takes a pagename and optional URL queries and returns a full URL to that
+	 * page (with URL queries).
+	 *
+	 * @param {Array} nodes List of nodes
+	 * @return {string} A URL string
+	 */
+	fullurl: function ( nodes ) {
+		const targetPage = textify( nodes[ 0 ] ),
+			queryObject = {};
+		let queryStrings = nodes[ 1 ];
+
+		if ( queryStrings ) {
+			queryStrings = textify( queryStrings );
+			queryStrings = new URLSearchParams( queryStrings );
+			for ( const [ key, value ] of queryStrings.entries() ) {
+				queryObject[ key ] = value;
+			}
+		}
+
+		return mw.config.get( 'wgServer' ) + util.getUrl( targetPage, queryObject );
 	},
 
 	/**
@@ -1493,8 +1520,8 @@ mw.Message.prototype.parser = function ( format ) {
 		(
 			// jqueryMsg parser is needed for messages containing wikitext
 			!/\{\{|[<>[&]/.test( this.map.get( this.key ) ) &&
-			// jqueryMsg parser is needed when jQuery objects or DOM nodes are passed in as parameters
-			!this.parameters.some( ( param ) => param instanceof $ || ( param && param.nodeType !== undefined ) )
+			// jqueryMsg parser is needed when objects (e.g. jQuery objects or DOM nodes) are passed in as parameters
+			!this.parameters.some( ( param ) => param === Object( param ) )
 		)
 	) {
 		return oldParser.call( this, format );
@@ -1509,26 +1536,7 @@ mw.Message.prototype.parser = function ( format ) {
 	}
 	return this.map[ format ]( this.key, this.parameters );
 };
-
-/**
- * Parse the message to DOM nodes, rather than HTML string like {@link mw.Message#parse}.
- *
- * This method is only available when jqueryMsg is loaded.
- *
- * @example
- * const msg = mw.message( 'key' );
- * mw.loader.using(`mediawiki.jqueryMsg`).then(() => {
- *   if ( msg.isParseable() ) {
- *     const $node = msg.parseDom();
- *     $node.appendTo('body');
- *   }
- * })
- *
- * @since 1.27
- * @method parseDom
- * @memberof mw.Message.prototype
- * @return {jQuery}
- */
+// Replace parseDom with the "real" version
 mw.Message.prototype.parseDom = ( function () {
 	let failableParserFn;
 
@@ -1560,7 +1568,7 @@ mw.Message.prototype.parseDom = ( function () {
  * @return {boolean}
  */
 mw.Message.prototype.isParseable = function () {
-	const parser = new Parser();
+	const parser = new Parser( { messages: this.map } );
 	try {
 		parser.parse( this.key, this.parameters );
 		return true;

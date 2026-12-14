@@ -3,26 +3,13 @@
  * Provide a better count of the number of articles
  * and update the site statistics table, if desired.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @ingroup Maintenance
  * @author Rob Church <robchur@gmail.com>
  */
 
+use MediaWiki\Maintenance\Maintenance;
 use MediaWiki\SiteStats\SiteStatsInit;
 
 // @codeCoverageIgnoreStart
@@ -50,7 +37,7 @@ class UpdateArticleCount extends Maintenance {
 		if ( $this->hasOption( 'use-master' ) ) {
 			$dbr = $this->getPrimaryDB();
 		} else {
-			$dbr = $this->getDB( DB_REPLICA, 'vslow' );
+			$dbr = $this->getAnalyticsReplica();
 		}
 		$counter = new SiteStatsInit( $dbr );
 		$result = $counter->articles();

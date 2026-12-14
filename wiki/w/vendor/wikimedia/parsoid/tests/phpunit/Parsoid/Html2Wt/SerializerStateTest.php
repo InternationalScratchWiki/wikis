@@ -1,16 +1,18 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Html2Wt;
 
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Wikimedia\Parsoid\Core\SelectiveUpdateData;
+use Wikimedia\Parsoid\Core\SourceRange;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\Html2Wt\SerializerState;
 use Wikimedia\Parsoid\Html2Wt\WikitextSerializer;
 use Wikimedia\Parsoid\Mocks\MockEnv;
-use Wikimedia\Parsoid\Tokens\SourceRange;
-use Wikimedia\Parsoid\Utils\DOMCompat;
+use Wikimedia\Parsoid\Mocks\MockSiteConfig;
+use Wikimedia\Parsoid\Utils\ContentUtils;
 use Wikimedia\Zest\Zest;
 
 class SerializerStateTest extends TestCase {
@@ -23,13 +25,11 @@ class SerializerStateTest extends TestCase {
 	private function getBaseSerializerMock( array $extraMethodsToMock = [] ): WikitextSerializer {
 		$serializer = $this->getMockBuilder( WikitextSerializer::class )
 			->disableOriginalConstructor()
-			->onlyMethods( array_merge( [ 'trace' ], $extraMethodsToMock ) )
+			->onlyMethods( $extraMethodsToMock )
 			->getMock();
-		$serializer->expects( $this->any() )
-			->method( 'trace' )
-			->willReturn( null );
 		/** @var WikitextSerializer $serializer */
 		$serializer->env = new MockEnv( [] );
+		$serializer->logType = 'wts';
 		return $serializer;
 	}
 
@@ -40,7 +40,7 @@ class SerializerStateTest extends TestCase {
 			$env = new MockEnv( [] );
 		}
 		if ( !$serializer ) {
-			$serializer = new WikitextSerializer( $env, [] );
+			$serializer = new WikitextSerializer( $env );
 		}
 		return new SerializerState( $serializer, $options );
 	}
@@ -52,8 +52,10 @@ class SerializerStateTest extends TestCase {
 	 * @return Element
 	 */
 	private function getNode( $html = '<div id="main"></div>', $selector = '#main' ): Element {
-		$document = DOMCompat::newDocument( true );
-		$document->loadHTML( "<html><body>$html</body></html>" );
+		$document = ContentUtils::createAndLoadDocument(
+			"<html><body>$html</body></html>",
+			siteConfig: new MockSiteConfig( [] ),
+		);
 		return Zest::find( $selector, $document )[0];
 	}
 
@@ -197,7 +199,7 @@ class SerializerStateTest extends TestCase {
 		$state->$method( $node, $callback );
 	}
 
-	public function provideSerializeChildrenToString() {
+	public static function provideSerializeChildrenToString() {
 		return [
 			[ 'kickOffSerialize' ],
 			[ 'serializeLinkChildrenToString' ],

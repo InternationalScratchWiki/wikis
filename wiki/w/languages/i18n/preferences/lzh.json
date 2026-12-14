@@ -13,11 +13,11 @@
 			"SolidBlock",
 			"StephDC",
 			"Super Wang",
+			"TripleCamera2022",
 			"Xiplus",
 			"Yanteng3",
 			"列维劳德",
-			"沈澄心",
-			"TripleCamera2022"
+			"沈澄心"
 		]
 	},
 	"preferences": "簿註",
@@ -164,6 +164,7 @@
 	"prefs-watchlist-token": "哨幣：",
 	"prefs-searchoptions": "尋項",
 	"prefs-advancedsearchoptions": "進",
+	"prefs-misc": "雜",
 	"prefs-reset-intro": "爾用頁重設至預之設。無修之也。",
 	"restoreprefs": "重修"
 }

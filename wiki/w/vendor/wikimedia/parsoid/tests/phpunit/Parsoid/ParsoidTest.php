@@ -1,9 +1,11 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid;
 
 use Wikimedia\Bcp47Code\Bcp47CodeValue;
-use Wikimedia\Parsoid\Core\PageBundle;
+use Wikimedia\JsonCodec\JsonCodec;
+use Wikimedia\Parsoid\Core\HtmlPageBundle;
 use Wikimedia\Parsoid\Mocks\MockDataAccess;
 use Wikimedia\Parsoid\Mocks\MockMetrics;
 use Wikimedia\Parsoid\Mocks\MockPageConfig;
@@ -19,7 +21,7 @@ use Wikimedia\Parsoid\Utils\PHPUtils;
  */
 class ParsoidTest extends \PHPUnit\Framework\TestCase {
 
-	private static $defaultContentVersion = Parsoid::AVAILABLE_VERSIONS[0];
+	private static string $defaultContentVersion = Parsoid::AVAILABLE_VERSIONS[0];
 
 	/**
 	 * @covers ::wikitext2html
@@ -36,14 +38,14 @@ class ParsoidTest extends \PHPUnit\Framework\TestCase {
 		$pageConfig = new MockPageConfig( $siteConfig, $opts, $pageContent );
 		$out = $parsoid->wikitext2html( $pageConfig, $parserOpts );
 		if ( !empty( $parserOpts['pageBundle'] ) ) {
-			$this->assertTrue( $out instanceof PageBundle );
+			$this->assertTrue( $out instanceof HtmlPageBundle );
 			$this->assertEquals( $expected, $out->html );
 		} else {
 			$this->assertEquals( $expected, $out );
 		}
 	}
 
-	public function provideWt2Html(): array {
+	public static function provideWt2Html(): array {
 		return [
 			[
 				"'''hi ho'''",
@@ -56,6 +58,24 @@ class ParsoidTest extends \PHPUnit\Framework\TestCase {
 			[
 				"'''hi ho'''",
 				"<p id=\"mwAQ\"><b id=\"mwAg\">hi ho</b></p>",
+				[
+					'body_only' => true,
+					'wrapSections' => false,
+					'pageBundle' => true,
+				]
+			],
+			[
+				"<div id='test'>abc</div><div id='test'>123</div>",
+				'<div id="test">abc</div><div id="mwAQ" data-x-id="test">123</div>',
+				[
+					'body_only' => true,
+					'wrapSections' => false,
+					'pageBundle' => true,
+				]
+			],
+			[
+				"<div id='mwtest'>abc</div><div id='mwtest'>123</div>",
+				'<div id="mwtest">abc</div><div id="mwAQ" data-x-id="mwtest">123</div>',
 				[
 					'body_only' => true,
 					'wrapSections' => false,
@@ -84,7 +104,7 @@ class ParsoidTest extends \PHPUnit\Framework\TestCase {
 		$this->assertEquals( $expected, $lint );
 	}
 
-	public function provideWt2Lint() {
+	public static function provideWt2Lint() {
 		return [
 			[
 				"[http://google.com This is [[Google]]'s search page]",
@@ -117,7 +137,7 @@ class ParsoidTest extends \PHPUnit\Framework\TestCase {
 		$this->assertEquals( $expected, $wt );
 	}
 
-	public function provideHtml2Wt() {
+	public static function provideHtml2Wt() {
 		return [
 			[
 				"<pre>hi</pre>\n<div>ho</div>",
@@ -143,42 +163,50 @@ class ParsoidTest extends \PHPUnit\Framework\TestCase {
 
 		$pageContent = new MockPageContent( [ 'main' => $testOpts['pageContent'] ?? '' ] );
 		$pageConfig = new MockPageConfig( $siteConfig, [
-			'pageLanguage' => $testOpts['pageLanguage'] ?? 'en'
+			'pageLanguage' => $testOpts['pageLanguage'] ?? new Bcp47CodeValue( 'en' ),
 		], $pageContent );
-		$pb = new PageBundle(
-			$input['html'],
-			PHPUtils::jsonDecode( $input['parsoid'] ?? 'null' ),
-			PHPUtils::jsonDecode( $input['mw'] ?? 'null' ),
-			$input['version'] ?? null,
-			$input['headers'] ?? null,
-			$input['contentmodel'] ?? null
-		);
+		if ( isset( $input['parsoid'] ) ) {
+			$input['parsoid'] = PHPUtils::jsonDecode( $input['parsoid'] );
+		}
+		if ( isset( $input['mw'] ) ) {
+			$input['mw'] = PHPUtils::jsonDecode( $input['mw'] );
+		}
+		if ( isset( $input['counters'] ) ) {
+			$input['counters'] = PHPUtils::jsonDecode( $input['counters'] );
+		}
+		$codec = new JsonCodec();
+		$pb = $codec->newFromJsonArray( $input, HtmlPageBundle::class );
+		$this->assertTrue( $pb instanceof HtmlPageBundle );
 		$out = $parsoid->pb2pb( $pageConfig, $update, $pb, $testOpts );
-		$this->assertTrue( $out instanceof PageBundle );
-		$this->assertEquals( $expected['html'], $out->html );
-		$this->assertEquals( $expected['parsoid'] ?? 'null', PHPUtils::jsonEncode( $out->parsoid ) );
-		$this->assertEquals( $expected['mw'] ?? 'null', PHPUtils::jsonEncode( $out->mw ) );
-		$this->assertEquals( $expected['version'] ?? null, $out->version );
+		$this->assertTrue( $out instanceof HtmlPageBundle );
+		$encoded = $out->toJsonArray( $out, HtmlPageBundle::class );
+		$this->assertEquals( $expected['html'], $encoded['html'] );
+		$this->assertEquals( PHPUtils::jsonDecode( $expected['parsoid'] ?? 'null' ), $encoded['parsoid'] ?? null );
+		$this->assertEquals( PHPUtils::jsonDecode( $expected['mw'] ?? 'null' ), $encoded['mw'] ?? null );
+		$this->assertEquals( PHPUtils::jsonDecode( $expected['counters'] ?? 'null' ), $encoded['counters'] ?? null );
+		$this->assertEquals( $expected['contentVersion'] ?? null, $encoded['contentVersion'] );
 		if ( isset( $expected['headers'] ) ) {
-			$this->assertEquals( $expected['headers'] ?? null, $out->headers );
+			$this->assertEquals( $expected['headers'] ?? null, $encoded['headers'] );
 		}
 	}
 
-	public function providePb2Pb() {
+	public static function providePb2Pb() {
 		// phpcs:disable Generic.Files.LineLength.TooLong
 		return [
-			[
+			"convertoffsets test 1" => [
 				'convertoffsets',
 				[
 					'html' => '<p id="mwAA">La Luna è l\'unico satellite naturale della Terra</p><p id="mwAQ">La Luna è l\'unico satellite naturale della Terra</p>',
-					'parsoid' => '{"counter":2,"ids":{"mwAA":{"dsr":[0,49,0,0]},"mwAQ":{"dsr":[51,100,0,0]}},"offsetType":"byte"}',
+					'parsoid' => '{"ids":{"mwAA":{"dsr":[0,49,0,0]},"mwAQ":{"dsr":[51,100,0,0]}},"offsetType":"byte"}',
 					'mw' => null,
+					'counters' => '{"nodedata":2,"annotation":0,"transclusion":1}',
 				],
 				[
 					'html' => '<p id="mwAA">La Luna è l\'unico satellite naturale della Terra</p><p id="mwAQ">La Luna è l\'unico satellite naturale della Terra</p>',
-					'parsoid' => '{"counter":2,"ids":{"mwAA":{"dsr":[0,48,0,0]},"mwAQ":{"dsr":[50,98,0,0]}},"offsetType":"ucs2"}',
+					'parsoid' => '{"ids":{"mwAA":{"dsr":[0,48,0,0]},"mwAQ":{"dsr":[50,98,0,0]}},"offsetType":"ucs2"}',
 					'mw' => '{"ids":[]}',
-					'version' => self::$defaultContentVersion,
+					'counters' => '{"nodedata":2,"annotation":0,"transclusion":1}',
+					'contentVersion' => self::$defaultContentVersion,
 				],
 				[
 					'inputOffsetType' => 'byte',
@@ -189,18 +217,20 @@ class ParsoidTest extends \PHPUnit\Framework\TestCase {
 					'body_only' => true
 				]
 			],
-			[
+			"convertoffsets test 2" => [
 				'convertoffsets',
 				[
 					'html' => '<p id="mwAA">La Luna è l\'unico satellite naturale della Terra</p><p id="mwAQ">La Luna è l\'unico satellite naturale della Terra</p>',
-					'parsoid' => '{"counter":2,"ids":{"mwAA":{"dsr":[0,48,0,0]},"mwAQ":{"dsr":[50,98,0,0]}},"offsetType":"ucs2"}',
+					'parsoid' => '{"ids":{"mwAA":{"dsr":[0,48,0,0]},"mwAQ":{"dsr":[50,98,0,0]}},"offsetType":"ucs2"}',
 					'mw' => null,
+					'counters' => '{"nodedata":2,"annotation":0,"transclusion":1}',
 				],
 				[
 					'html' => '<p id="mwAA">La Luna è l\'unico satellite naturale della Terra</p><p id="mwAQ">La Luna è l\'unico satellite naturale della Terra</p>',
-					'parsoid' => '{"counter":2,"ids":{"mwAA":{"dsr":[0,49,0,0]},"mwAQ":{"dsr":[51,100,0,0]}},"offsetType":"byte"}',
+					'parsoid' => '{"ids":{"mwAA":{"dsr":[0,49,0,0]},"mwAQ":{"dsr":[51,100,0,0]}},"offsetType":"byte"}',
 					'mw' => '{"ids":[]}',
-					'version' => self::$defaultContentVersion,
+					'counters' => '{"nodedata":2,"annotation":0,"transclusion":1}',
+					'contentVersion' => self::$defaultContentVersion,
 				],
 				[
 					'inputOffsetType' => 'ucs2',
@@ -209,35 +239,39 @@ class ParsoidTest extends \PHPUnit\Framework\TestCase {
 					'body_only' => true
 				]
 			],
-			[
+			"redlinks test 1" => [
 				'redlinks',
 				[
 					'html' => '<p><a rel="mw:WikiLink" href="./Special:Version" title="Special:Version">Special:Version</a> <a rel="mw:WikiLink" href="./Doesnotexist?action=edit&amp;redlink=1" typeof="mw:LocalizedAttrs" title="Doesnotexist" class="new" data-mw-i18n=\'{"title":{"lang":"x-page","key":"red-link-title","params":["Doesnotexist"]}}\'>Doesnotexist</a> <a rel="mw:WikiLink" href="./Redirected" title="Redirected">Redirected</a></p>',
 					'parsoid' => null,
 					'mw' => null,
+					'counters' => '{"nodedata":-1,"annotation":0,"transclusion":1}',
 				],
 				[
 					'html' => '<p><a rel="mw:WikiLink" href="./Special:Version" title="Special:Version">Special:Version</a> <a rel="mw:WikiLink" href="./Doesnotexist?action=edit&amp;redlink=1" typeof="mw:LocalizedAttrs" title="Doesnotexist" class="new" data-mw-i18n=\'{"title":{"lang":"x-page","key":"red-link-title","params":["Doesnotexist"]}}\'>Doesnotexist</a> <a rel="mw:WikiLink" href="./Redirected" title="Redirected" class="mw-redirect">Redirected</a></p>',
-					'parsoid' => '{"counter":-1,"ids":[],"offsetType":"byte"}',
+					'parsoid' => '{"ids":[],"offsetType":"byte"}',
 					'mw' => '{"ids":[]}',
-					'version' => self::$defaultContentVersion,
+					'counters' => '{"nodedata":-1,"annotation":-1,"transclusion":-1}',
+					'contentVersion' => self::$defaultContentVersion,
 				],
 				[
 					'body_only' => true,
 				]
 			],
-			[
+			"redlinks test 2" => [
 				'redlinks',
 				[
 					'html' => '<body id="mwAA" lang="en" class="mw-content-ltr sitedir-ltr ltr mw-body-content parsoid-body mediawiki mw-parser-output" dir="ltr"><p id="mwAQ"><a rel="mw:WikiLink" href="./Not_an_article?action=edit&amp;redlink=1" id="mwAg" typeof="mw:LocalizedAttrs" class="new" title="Not an article" data-mw-i18n=\'{"title":{"lang":"x-page","key":"red-link-title","params":["Not an article"]}}\'>abcd</a></p>' . "\n" . '</body>',
-					'parsoid' => '{"counter":2,"ids":{"mwAA":{"dsr":[0,24,0,0]},"mwAQ":{"dsr":[0,23,0,0]},"mwAg":{"stx":"piped","a":{"href":"./Not_an_article"},"sa":{"href":"Not an article"},"dsr":[0,23,17,2]}},"offsetType":"byte"}',
+					'parsoid' => '{"ids":{"mwAA":{"dsr":[0,24,0,0]},"mwAQ":{"dsr":[0,23,0,0]},"mwAg":{"stx":"piped","a":{"href":"./Not_an_article"},"sa":{"href":"Not an article"},"dsr":[0,23,17,2]}},"offsetType":"byte"}',
 					'mw' => '{"ids":[]}',
+					'counters' => '{"nodedata":2,"annotation":0,"transclusion":1}',
 				],
 				[
 					'html' => '<p id="mwAQ"><a rel="mw:WikiLink" href="./Not_an_article?action=edit&amp;redlink=1" id="mwAg" typeof="mw:LocalizedAttrs" title="Not an article" class="new" data-mw-i18n=\'{"title":{"lang":"x-page","key":"red-link-title","params":["Not an article"]}}\'>abcd</a></p>' . "\n",
-					'parsoid' => '{"counter":-1,"ids":{"mwAA":{"dsr":[0,24,0,0]},"mwAQ":{"dsr":[0,23,0,0]},"mwAg":{"stx":"piped","a":{"href":"./Not_an_article"},"sa":{"href":"Not an article"},"dsr":[0,23,17,2]}},"offsetType":"byte"}',
+					'parsoid' => '{"ids":{"mwAA":{"dsr":[0,24,0,0]},"mwAQ":{"dsr":[0,23,0,0]},"mwAg":{"stx":"piped","a":{"href":"./Not_an_article"},"sa":{"href":"Not an article"},"dsr":[0,23,17,2]}},"offsetType":"byte"}',
 					'mw' => '{"ids":[]}',
-					'version' => self::$defaultContentVersion,
+					'counters' => '{"nodedata":2,"annotation":0,"transclusion":1}',
+					'contentVersion' => self::$defaultContentVersion,
 				],
 				[
 					'body_only' => true,
@@ -245,144 +279,27 @@ class ParsoidTest extends \PHPUnit\Framework\TestCase {
 			],
 			// Note that id attributes are preserved, even if no data-parsoid
 			// is provided.
-			[
+			"redlinks test 3" => [
 				'redlinks',
 				[
 					'html' => '<body id="mwAA" lang="en" class="mw-content-ltr sitedir-ltr ltr mw-body-content parsoid-body mediawiki mw-parser-output" dir="ltr"><p id="mwAQ"><a id="mwAg" href="./Not_an_article?action=edit&amp;redlink=1" title="Not an article">abcd</a></p></body>',
 					'parsoid' => null,
 					'mw' => null,
+					'counters' => '{"nodedata":-1,"annotation":0,"transclusion":1}',
 				],
 				[
 					'html' => '<p id="mwAQ"><a id="mwAg" href="./Not_an_article?action=edit&amp;redlink=1" title="Not an article">abcd</a></p>',
-					'parsoid' => '{"counter":-1,"ids":[],"offsetType":"byte"}',
+					'parsoid' => '{"ids":[],"offsetType":"byte"}',
 					'mw' => '{"ids":[]}',
-					'version' => self::$defaultContentVersion,
+					'counters' => '{"nodedata":-1,"annotation":-1,"transclusion":-1}',
+					'contentVersion' => self::$defaultContentVersion,
 				],
 				[
 					'body_only' => true,
 				],
-			],
-			// Language Variant conversion endpoint
-			[
-				'variant',
-				[
-					'html' => '<p>абвг abcd x</p>',
-					'parsoid' => null,
-					'mw' => null,
-				],
-				[
-					'html' => '<p data-mw-variant-lang="sr-ec">abvg <span typeof="mw:LanguageVariant" data-mw-variant=\'{"twoway":[{"l":"sr-ec","t":"abcd"},{"l":"sr-el","t":"abcd"}],"rt":true}\'>abcd</span> x</p>',
-					'parsoid' => '{"counter":-1,"ids":[],"offsetType":"byte"}',
-					'mw' => '{"ids":[]}',
-					'version' => self::$defaultContentVersion,
-				],
-				[
-					'body_only' => true,
-					'pageLanguage' => new Bcp47CodeValue( 'sr' ),
-					'variant' => [
-						'wikitext' => new Bcp47CodeValue( 'sr-Cyrl' ),
-						'html' => new Bcp47CodeValue( 'sr-Latn' ),
-					]
-				]
-			],
-			[
-				'variant',
-				[
-					'html' => '<p>абвг abcd x</p>',
-					'parsoid' => null,
-					'mw' => null,
-				],
-				[
-					'html' => '<p data-mw-variant-lang="sr-el"><span typeof="mw:LanguageVariant" data-mw-variant=\'{"twoway":[{"l":"sr-el","t":"абвг"},{"l":"sr-ec","t":"абвг"}],"rt":true}\'>абвг</span> абцд x</p>',
-					'parsoid' => '{"counter":-1,"ids":[],"offsetType":"byte"}',
-					'mw' => '{"ids":[]}',
-					'version' => self::$defaultContentVersion,
-				],
-				[
-					'body_only' => true,
-					'pageLanguage' => new Bcp47CodeValue( 'sr' ),
-					'variant' => [
-						'wikitext' => new Bcp47CodeValue( 'sr-Latn' ),
-						'html' => new Bcp47CodeValue( 'sr-Cyrl' ),
-					]
-				]
-			],
-			[
-				'variant',
-				[
-					'html' => '<body id="mwAA" lang="en" class="mw-content-ltr sitedir-ltr ltr mw-body-content parsoid-body mediawiki mw-parser-output" dir="ltr"><p id="mwAQ"><b id="mwAg">abcd</b></p></body>',
-					'parsoid' => '{"counter":2,"ids":{"mwAA":{"dsr":[0,11,0,0]},"mwAQ":{"dsr":[0,10,0,0]},"mwAg":{"dsr":[0,10,3,3]}},"offsetType":"byte"}',
-					'mw' => '{"ids":[]}',
-				],
-				[
-					'html' => '<p id="mwAQ" data-mw-variant-lang="sr-el"><b id="mwAg">абцд</b></p>',
-					'parsoid' => '{"counter":-1,"ids":{"mwAA":{"dsr":[0,11,0,0]},"mwAQ":{"dsr":[0,10,0,0]},"mwAg":{"dsr":[0,10,3,3]}},"offsetType":"byte"}',
-					'mw' => '{"ids":[]}',
-					'version' => self::$defaultContentVersion,
-				],
-				[
-					'body_only' => true,
-					'pageLanguage' => new Bcp47CodeValue( 'sr' ),
-					'variant' => [
-						'wikitext' => new Bcp47CodeValue( 'sr-Latn' ),
-						'html' => new Bcp47CodeValue( 'sr-Cyrl' ),
-					]
-				]
-			],
-			// Note that id attributes are preserved, even if no data-parsoid
-			// is provided.
-			[
-				'variant',
-				[
-					'html' => '<body id="mwAA" lang="en" class="mw-content-ltr sitedir-ltr ltr mw-body-content parsoid-body mediawiki mw-parser-output" dir="ltr"><p id="mwAQ"><b id="mwAg">abcd</b></p></body>',
-					'parsoid' => null,
-					'mw' => null,
-				],
-				[
-					'html' => '<p id="mwAQ" data-mw-variant-lang="sr-el"><b id="mwAg">абцд</b></p>',
-					'parsoid' => '{"counter":-1,"ids":[],"offsetType":"byte"}',
-					'mw' => '{"ids":[]}',
-					'version' => self::$defaultContentVersion,
-				],
-				[
-					'body_only' => true,
-					'pageLanguage' => new Bcp47CodeValue( 'sr' ),
-					'variant' => [
-						'wikitext' => new Bcp47CodeValue( 'sr-Latn' ),
-						'html' => new Bcp47CodeValue( 'sr-Cyrl' ),
-					]
-				]
 			],
 		];
 		// phpcs:enable Generic.Files.LineLength.TooLong
-	}
-
-	/**
-	 * @covers ::implementsLanguageConversionBcp47
-	 * @dataProvider provideImplementsLanguageConversionBcp47
-	 */
-	public function testImplementsLanguageConversionBcp47( string $htmlVariantCode, $expected ) {
-		$opts = [];
-
-		$siteConfig = new MockSiteConfig( $opts );
-		$dataAccess = new MockDataAccess( $siteConfig, $opts );
-		$parsoid = new Parsoid( $siteConfig, $dataAccess );
-
-		$pageContent = new MockPageContent( [ 'main' => '' ] );
-		$pageConfig = new MockPageConfig( $siteConfig, $opts, $pageContent );
-
-		$actual = $parsoid->implementsLanguageConversionBcp47( $pageConfig, new Bcp47CodeValue( $htmlVariantCode ) );
-		$this->assertEquals( $expected, $actual );
-	}
-
-	public function provideImplementsLanguageConversionBcp47() {
-		yield 'Variant conversion is implemented for en-x-piglatin' => [
-			'en-x-piglatin', true
-		];
-
-		yield 'Variant conversion is not implemented for kk-latn' => [
-			'kk-latn', false
-		];
 	}
 
 	/**
@@ -400,12 +317,15 @@ class ParsoidTest extends \PHPUnit\Framework\TestCase {
 		$pageConfig = new MockPageConfig( $siteConfig, $opts, $pageContent );
 		$parsoid->wikitext2html( $pageConfig );
 
-		$metrics = $siteConfig->metrics();
+		$metrics = $siteConfig->getMockMetrics();
 		$this->assertInstanceOf( MockMetrics::class, $metrics );
 		$log = $metrics->log;
-		$this->assertContains(
-			[ 'timing', 'entry.wt2html.pageWithOldid.size.input', 17.0 ],
-			$log
+		$this->assertSame(
+			[ 'histogram', 'wt2html_size_input_bytes', 17.0,
+				[ 0.0, 5000.0, 10000.0 ],
+				[ 'type' => 'pageWithOldid' ]
+			],
+			$log[3]
 		);
 	}
 
@@ -426,19 +346,69 @@ class ParsoidTest extends \PHPUnit\Framework\TestCase {
 		$wt = $parsoid->html2wikitext( $pageConfig, $html );
 		$this->assertEquals( 'hiho', $wt );
 
-		$metrics = $siteConfig->metrics();
+		$metrics = $siteConfig->getMockMetrics();
 		$this->assertInstanceOf( MockMetrics::class, $metrics );
 		$log = $metrics->log;
-		$this->assertCount( 14, $log );
-
-		$this->assertEquals(
-			[ 'timing', 'entry.html2wt.size.input', 11.0 ],
+		$this->assertCount( 7, array_filter( $log, static fn ( $elem ) => $elem[0] === 'timing' ) );
+		$this->assertCount( 3, array_filter( $log, static fn ( $elem ) => $elem[0] === 'histogram' ) );
+		$this->assertSame(
+			[ 'timing', 'legacy_html2wt_size_input_bytes', 11000.0 ],
+			$log[3]
+		);
+		$this->assertSame(
+			[ 'timing', 'legacy_html2wt_size_output_bytes', 4000.0 ],
 			$log[6]
 		);
-		$this->assertEquals(
-			[ 'timing', 'entry.html2wt.size.output', 4.0 ],
-			$log[10]
-		);
+	}
+
+	/**
+	 * @covers ::wikitext2html
+	 * @covers ::html2wikitext
+	 * @covers ::dom2wikitext
+	 * @dataProvider provideWt2Wt
+	 */
+	public function testWt2Wt( string $wt, string $expected, array $parserOpts = [] ) {
+		$opts = [];
+
+		$siteConfig = new MockSiteConfig( $opts );
+		$dataAccess = new MockDataAccess( $siteConfig, $opts );
+		$parsoid = new Parsoid( $siteConfig, $dataAccess );
+
+		$pageContent = new MockPageContent( [ 'main' => $wt ] );
+		$pageConfig = new MockPageConfig( $siteConfig, $opts, $pageContent );
+
+		$out = $parsoid->wikitext2html( $pageConfig, $parserOpts );
+
+		if ( !empty( $parserOpts['pageBundle'] ) ) {
+			$wt = $parsoid->dom2wikitext( $pageConfig, $out, $parserOpts );
+		} else {
+			$wt = $parsoid->html2wikitext( $pageConfig, $out, $parserOpts );
+		}
+
+		$this->assertEquals( $expected, $wt );
+	}
+
+	public static function provideWt2Wt(): array {
+		return [
+			[
+				"<div id='mwtest'>abc</div><div id='mwtest'>123</div>",
+				'<div id="mwtest">abc</div><div id="mwtest">123</div>',
+				[
+					'body_only' => true,
+					'wrapSections' => false,
+					'pageBundle' => false,
+				]
+			],
+			[
+				"<div id='mwtest'>abc</div><div id='mwtest'>123</div>",
+				'<div id="mwtest">abc</div><div id="mwtest">123</div>',
+				[
+					'body_only' => true,
+					'wrapSections' => false,
+					'pageBundle' => true,
+				]
+			],
+		];
 	}
 
 }

@@ -3,11 +3,12 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Ext\Gallery;
 
-use stdClass;
 use Wikimedia\Assert\UnreachableException;
 use Wikimedia\Parsoid\Core\ContentMetadataCollectorStringSets as CMCSS;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\DomSourceRange;
 use Wikimedia\Parsoid\Core\MediaStructure;
+use Wikimedia\Parsoid\Core\SourceRange;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Text;
@@ -19,7 +20,7 @@ use Wikimedia\Parsoid\Ext\ExtensionModule;
 use Wikimedia\Parsoid\Ext\ExtensionTagHandler;
 use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
 use Wikimedia\Parsoid\Ext\Utils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
+use Wikimedia\Parsoid\NodeData\DataMwBody;
 
 /**
  * Implements the php parser's `renderImageGallery` natively.
@@ -71,12 +72,12 @@ class Gallery extends ExtensionTagHandler implements ExtensionModule {
 	 * Parse a single line of the gallery.
 	 * @param ParsoidExtensionAPI $extApi
 	 * @param string $line
-	 * @param int $lineStartOffset
+	 * @param SourceRange $lineRange
 	 * @param Opts $opts
 	 * @return ParsedLine|null
 	 */
 	private static function pLine(
-		ParsoidExtensionAPI $extApi, string $line, int $lineStartOffset,
+		ParsoidExtensionAPI $extApi, string $line, SourceRange $lineRange,
 		Opts $opts
 	): ?ParsedLine {
 		// Regexp from php's `renderImageGallery`
@@ -129,10 +130,15 @@ class Gallery extends ExtensionTagHandler implements ExtensionModule {
 		if ( !preg_match( '/\[\[/', $imageOptStr, $m ) ) {
 			$imageOptStr = preg_replace( '/]]$/D', '', $imageOptStr );
 		}
+		$imageOptRange = ( new SourceRange(
+			0, strlen( $imageOptStr ), $lineRange->source
+		) )->offset(
+			$lineRange->start + strlen( $oTitleStr )
+		);
 
 		$mode = Mode::byName( $opts->mode );
 		$imageOpts = [
-			[ $imageOptStr, $lineStartOffset + strlen( $oTitleStr ) ],
+			[ $imageOptStr, $imageOptRange ],
 			// T305628: Dimensions are last one wins so ensure this takes
 			// precedence over anything in $imageOptStr
 			"|{$mode->dimensions( $opts )}",
@@ -147,7 +153,7 @@ class Gallery extends ExtensionTagHandler implements ExtensionModule {
 			// options and we don't want to deal with rendering differences
 			true
 		);
-		if ( !$thumb || DOMCompat::nodeName( $thumb ) !== 'figure' ) {
+		if ( !$thumb || DOMUtils::nodeName( $thumb ) !== 'figure' ) {
 			return null;
 		}
 
@@ -197,18 +203,17 @@ class Gallery extends ExtensionTagHandler implements ExtensionModule {
 			break;
 		}
 
-		$dsr = new DomSourceRange( $lineStartOffset, $lineStartOffset + strlen( $line ), null, null );
-		return new ParsedLine( $thumb, $gallerytext, $rdfaType, $dsr );
+		return new ParsedLine( $thumb, $gallerytext, $rdfaType, DomSourceRange::fromTsr( $lineRange ) );
 	}
 
 	/** @inheritDoc */
 	public function sourceToDom(
 		ParsoidExtensionAPI $extApi, string $content, array $args
 	): DocumentFragment {
-		$attrs = $extApi->extArgsToArray( $args );
-		$opts = new Opts( $extApi, $attrs );
+		$opts = new Opts( $extApi, $args );
 
 		$offset = $extApi->extTag->getOffsets()->innerStart();
+		$source = $extApi->extTag->getOffsets()->source;
 
 		// Prepare the lines for processing
 		$lines = explode( "\n", $content );
@@ -219,10 +224,10 @@ class Gallery extends ExtensionTagHandler implements ExtensionModule {
 		}, $lines );
 
 		$caption = $opts->caption ? $this->pCaption( $extApi, $args ) : null;
-		$lines = array_map( function ( $lineObj ) use ( $extApi, $opts ) {
-			return $this->pLine(
-				$extApi, $lineObj['line'], $lineObj['offset'], $opts
-			);
+		$lines = array_map( function ( $lineObj ) use ( $extApi, $opts, $source ) {
+			[ 'line' => $line, 'offset' => $offset ] = $lineObj;
+			$range = new SourceRange( $offset, $offset + strlen( $line ), $source );
+			return $this->pLine( $extApi, $line, $range, $opts );
 		}, $lines );
 
 		// Drop invalid lines like "References: 5."
@@ -242,12 +247,12 @@ class Gallery extends ExtensionTagHandler implements ExtensionModule {
 			// Self-closed tags don't have a body but unsetting on it induces one
 			isset( $dataMw->body )
 		) {
-			unset( $dataMw->body->extsrc );
+			$dataMw->body->extsrc = null;
 		}
 
 		// Remove the caption since it's redundant with the HTML
 		// and we prefer editing it there.
-		unset( $dataMw->attrs->caption );
+		$dataMw->setExtAttrib( 'caption', null );
 
 		DOMDataUtils::setDataMw( $domFragment->firstChild, $dataMw );
 
@@ -261,11 +266,11 @@ class Gallery extends ExtensionTagHandler implements ExtensionModule {
 		for ( $child = $node->firstChild; $child; $child = $child->nextSibling ) {
 			switch ( $child->nodeType ) {
 				case XML_ELEMENT_NODE:
-					DOMUtils::assertElt( $child );
+					'@phan-var Element $child'; // @var Element $child
 					// Ignore if it isn't a "gallerybox"
 					if (
-					DOMCompat::nodeName( $child ) !== 'li' ||
-					!DOMUtils::hasClass( $child, 'gallerybox' )
+						DOMUtils::nodeName( $child ) !== 'li' ||
+						!DOMUtils::hasClass( $child, 'gallerybox' )
 					) {
 						break;
 					}
@@ -337,12 +342,14 @@ class Gallery extends ExtensionTagHandler implements ExtensionModule {
 		ParsoidExtensionAPI $extApi, Element $node, bool $wrapperUnmodified
 	) {
 		$dataMw = DOMDataUtils::getDataMw( $node );
-		$dataMw->attrs ??= new stdClass;
 		// Handle the "gallerycaption" first
 		$galcaption = DOMCompat::querySelector( $node, 'li.gallerycaption' );
 		if ( $galcaption ) {
-			$dataMw->attrs->caption = $extApi->domChildrenToWikitext(
-				$galcaption, $extApi::IN_IMG_CAPTION | $extApi::IN_OPTION
+			$dataMw->setExtAttrib(
+				'caption',
+				$extApi->domChildrenToWikitext(
+					$galcaption, $extApi::IN_IMG_CAPTION | $extApi::IN_OPTION
+				)
 			);
 			// Destructive to the DOM!
 			// However, removing it simplifies some of the logic below.
@@ -356,7 +363,7 @@ class Gallery extends ExtensionTagHandler implements ExtensionModule {
 		//
 		// This relies on the caption having been removed above
 		if ( DiffDOMUtils::firstNonSepChild( $node ) !== null ) {
-			$dataMw->body ??= new stdClass;
+			$dataMw->body ??= new DataMwBody;
 		}
 
 		$startTagSrc = $extApi->extStartTagToWikitext( $node );
@@ -394,6 +401,6 @@ class Gallery extends ExtensionTagHandler implements ExtensionModule {
 		ParsoidExtensionAPI $extApi, callable $domDiff, Element $origNode,
 		Element $editedNode
 	): bool {
-		return call_user_func( $domDiff, $origNode, $editedNode );
+		return $domDiff( $origNode, $editedNode );
 	}
 }

@@ -6,10 +6,10 @@
 			"Kimberli Mäkäräinen (WMNO)",
 			"Lea-Christine Sara",
 			"Lemetsara",
+			"Pppery",
 			"Skuolfi",
 			"WMNO sámeprošeakta",
-			"Yupik",
-			"Pppery"
+			"Yupik"
 		]
 	},
 	"preferences": "Ásahusat",
@@ -81,7 +81,7 @@
 	"prefs-help-email": "Epoastačujuhus lea eaktodáhtolaš, muhto dat dárbbašuvvá ođđa beassansáni oažžumii, jus de vajálduhtát beassansáni.",
 	"prefs-help-email-required": "E-poastačujuhus dárbbašuvvo.",
 	"prefs-help-email-others": "Sáhtát maid diktit eará geavaheddjiid váldit oktavuođa duinna iežat geavaheaddjisiiddu bokte almmá iežat identitehta almmuhemiin.",
-	"tog-requireemail": "Sádde e-poastta beassansáni ođasmahttima várás dušše dalle go sihke e-poastačujuhus ja geavaheaddjinamma addojuvvojit.",
+	"tog-requireemail": "Sádde e-poastta beassansáni ođasmahttima várás dušše dalle go sihke e-poastačujuhus ja geavaheaddjinamma addojuvvojit",
 	"prefs-help-requireemail": "Dát buorida personsuodjalusa ja veahkeha eastit sávakeahtes e-poastta.",
 	"noemailprefs": "Čále e-poastačujuhusa iežat ásahusaide vai dat doaimmat doibmet.",
 	"emailnotauthenticated": "E-poastačujuhus ii leat vel sihkarastojuvvon. \nE-poasta ii sáddejuvvo guđege čuvvovaš doaimmaide.",
@@ -227,6 +227,7 @@
 	"search-thumbnail-extra-namespaces-label": "Čájet miniatyragovaid dás: Erenoamáš:Oza dihtoriid",
 	"search-thumbnail-extra-namespaces-message": "Čájeha miniatyragovaid bohtosiin: {{PLURAL:$2|nammagomuvuođas|nammagomuvuođain}} $1 ohcansiiddus",
 	"prefs-advancedsearchoptions": "Lasseásahusat",
+	"prefs-misc": "Eará",
 	"prefs-reset-intro": "Sáhtát geavahit dán siiddu rievdadit iežat ásahusaid fas standárdaásahussan.\nDát ii sáhte šat rievdaduvvot.",
 	"prefs-reset-confirm": "Jua, mun háliidan ođđasit álgit ásahusaid divvut.",
 	"restoreprefs": "Máhcat fas buot vuođđoheivehusaide"

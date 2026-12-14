@@ -1,6 +1,8 @@
 <?php
+declare( strict_types = 1 );
 namespace Test\Parsoid\Html2Wt\ConstrainedText;
 
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Html2Wt\ConstrainedText\AutoURLLinkText;
 use Wikimedia\Parsoid\Html2Wt\ConstrainedText\ConstrainedText;
 use Wikimedia\Parsoid\Html2Wt\ConstrainedText\ExtLinkText;
@@ -9,9 +11,7 @@ use Wikimedia\Parsoid\Html2Wt\ConstrainedText\MagicLinkText;
 use Wikimedia\Parsoid\Html2Wt\ConstrainedText\WikiLinkText;
 use Wikimedia\Parsoid\Mocks\MockEnv;
 use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
-use Wikimedia\Parsoid\Utils\DOMUtils;
 
 /**
  * @coversDefaultClass \Wikimedia\Parsoid\Html2Wt\ConstrainedText\ConstrainedText
@@ -32,9 +32,11 @@ class ConstrainedTextTest extends \PHPUnit\Framework\TestCase {
 			'linkPrefixRegex' => $t->linkPrefixRegex ?? null,
 			'linkTrailRegex' => $t->linkTrailRegex ?? null,
 		] );
-		$doc = ContentUtils::createAndLoadDocument( $t->html );
+		$doc = ContentUtils::createAndLoadDocument(
+			$t->html, siteConfig: $env->getSiteConfig()
+		);
 		$node = DOMCompat::getBody( $doc )->firstChild;
-		DOMUtils::assertElt( $node );
+		'@phan-var Element $node'; // @var Element $node
 		$dataParsoid = DOMDataUtils::getDataParsoid( $node );
 
 		// Test ConstrainedText.fromSelSer
@@ -66,7 +68,7 @@ class ConstrainedTextTest extends \PHPUnit\Framework\TestCase {
 	}
 
 	// phpcs:disable Generic.Files.LineLength.TooLong
-	public function provideConstrainedText(): array {
+	public static function provideConstrainedText(): array {
 		return [
 			[ [
 				'name' => 'WikiLinkText: Simple',

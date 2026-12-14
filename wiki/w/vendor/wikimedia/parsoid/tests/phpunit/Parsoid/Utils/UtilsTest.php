@@ -1,7 +1,9 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Utils;
 
+use Psr\Log\LoggerInterface;
 use Wikimedia\Parsoid\Utils\Utils;
 
 /**
@@ -17,7 +19,7 @@ class UtilsTest extends \PHPUnit\Framework\TestCase {
 		$this->assertEquals( $expected, $actual );
 	}
 
-	public function provideDecodeWtEntities() {
+	public static function provideDecodeWtEntities() {
 		// Easy cases...
 		yield "Lowercase &" => [ '&amp;', '&' ];
 		yield "Uppercase &" => [ '&AMP;', '&' ];
@@ -26,7 +28,7 @@ class UtilsTest extends \PHPUnit\Framework\TestCase {
 		yield "Semicolon-less &" => [ '&ampamp;', '&ampamp;' ];
 		yield "Semicolon-less query" => [ '&prod=foo', '&prod=foo' ];
 		// Exhaustive test against Sanitizer::validateCodePoint()
-		$checkEntity = function ( int $cp, string $s ) {
+		$checkEntity = static function ( int $cp, string $s ) {
 			$expected = self::validateCodePoint( $cp ) ?
 					  mb_chr( $cp, "utf-8" ) : $s;
 			yield $s => [ $s, $expected ];
@@ -80,7 +82,7 @@ class UtilsTest extends \PHPUnit\Framework\TestCase {
 		$this->assertEquals( $expected, $actual );
 	}
 
-	public function provideEscapeWtEntities() {
+	public static function provideEscapeWtEntities() {
 		return [
 			[ '&amp;', '&amp;amp;' ],
 			// Not all entities, just those that are valid
@@ -98,7 +100,7 @@ class UtilsTest extends \PHPUnit\Framework\TestCase {
 		$this->assertEquals( $expected, $actual );
 	}
 
-	public function provideEscapeHtml() {
+	public static function provideEscapeHtml() {
 		return [
 			[ 'only 5 characters escaped', 'only 5 characters escaped' ],
 			[ '<>&"\'', '&lt;&gt;&amp;&quot;&apos;' ],
@@ -114,7 +116,7 @@ class UtilsTest extends \PHPUnit\Framework\TestCase {
 		$this->assertEquals( $expected, $actual );
 	}
 
-	public function provideEntityEncodeAll() {
+	public static function provideEntityEncodeAll() {
 		return [
 			[ 'Even ASCII', '&#x45;&#x76;&#x65;&#x6E;&#x20;&#x41;&#x53;&#x43;&#x49;&#x49;' ],
 			[ 'is encoded', '&#x69;&#x73;&#x20;&#x65;&#x6E;&#x63;&#x6F;&#x64;&#x65;&#x64;' ],
@@ -137,7 +139,7 @@ class UtilsTest extends \PHPUnit\Framework\TestCase {
 		$this->assertSame( $expect2 ?? $expect1, Utils::decodeURI( $input ) );
 	}
 
-	public function provideDecodeURI() {
+	public static function provideDecodeURI() {
 		return [
 			'Simple example' => [ 'abc %66%6f%6f%c2%a0%62%61%72', "abc foo\xc2\xa0bar" ],
 			'Non-BMP example' => [ '%66%6f%6f%f0%9f%92%a9%62%61%72', 'foo💩bar' ],
@@ -166,4 +168,31 @@ class UtilsTest extends \PHPUnit\Framework\TestCase {
 		];
 	}
 
+	/**
+	 * @covers ::ensureValidUtf8
+	 */
+	public function testEnsureValidUtf8(): void {
+		$input = 'Valid UTF-8 text Příliš žluťoučký kůň úpěl ďábelské ódy.';
+		$expected = $input;
+
+		$logger = $this->createMock( LoggerInterface::class );
+		$logger->expects( $this->never() )
+			->method( 'warning' );
+
+		Utils::ensureValidUtf8( $input, $logger );
+
+		$this->assertSame( $expected, $input );
+
+		$input = "Invalid UTF-8: \xC3\x28 and something behind";
+		$logger = $this->createMock( LoggerInterface::class );
+		$logger->expects( $this->once() )
+			->method( 'warning' );
+
+		Utils::ensureValidUtf8( $input, $logger );
+
+		$this->assertTrue( mb_check_encoding( $input, 'UTF-8' ) );
+		$this->assertStringContainsString( 'Invalid UTF-8: ', $input );
+		$this->assertStringContainsString( ' and something behind', $input );
+		$this->assertNotSame( "Invalid UTF-8: \xC3\x28 and something behind", $input );
+	}
 }
