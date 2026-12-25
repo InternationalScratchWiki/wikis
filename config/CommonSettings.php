@@ -395,5 +395,6 @@ if ($swgMergePermissionsInto) {
 }
 
 if ($swgUseRateLimiter) {
-	wfLoadExtension('RateLimiter');
+	// Disabled by Kenny2scratch 2026-Dec-25 due to being broken
+	//wfLoadExtension('RateLimiter');
 }
