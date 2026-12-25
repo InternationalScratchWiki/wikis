@@ -1,4 +1,5 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Shellbox\Command;
 
@@ -13,7 +14,7 @@ class SystemdWrapper extends Wrapper {
 	 * Systemd needs to be an outer wrapper since it doesn't directly exec the
 	 * binary and doesn't inherit permissions
 	 */
-	public const PRIORITY = 60;
+	public const int PRIORITY = 60;
 
 	public function __construct() {
 		parent::__construct();
@@ -112,7 +113,7 @@ class SystemdWrapper extends Wrapper {
 	 */
 	private function makeList( $paths ) {
 		foreach ( $paths as $path ) {
-			if ( strpos( $path, ' ' ) !== false ) {
+			if ( str_contains( $path, ' ' ) ) {
 				throw new ShellboxError( 'SystemdWrapper: property list cannot contain a space' );
 			}
 		}

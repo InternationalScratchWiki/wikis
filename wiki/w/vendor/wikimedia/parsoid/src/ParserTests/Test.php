@@ -7,11 +7,11 @@ use Error;
 use Psr\Log\LogLevel;
 use Wikimedia\Alea\Alea;
 use Wikimedia\Assert\Assert;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Document;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
 use Wikimedia\Parsoid\Utils\Utils;
@@ -29,79 +29,63 @@ class Test extends Item {
 
 	/* --- These are test properties from the test file --- */
 
-	/** @var ?string This is the test name, not page title for the test */
-	public $testName = null;
+	/** This is the test name, not page title for the test */
+	public ?string $testName = null;
 
-	/** @var array */
-	public $options = [];
+	/** @var array<string,string|bool|array> */
+	public array $options = [];
 
-	/** @var array */
-	public $config = [];
+	/** @var array<string,string|array> */
+	public array $config = [];
 
-	/** @var array */
-	public $sections = [];
+	/** @var array<string,string> */
+	public array $sections = [];
 
 	/** @var array Known failures for this test, indexed by testing mode. */
-	public $knownFailures = [];
+	public array $knownFailures = [];
 
 	/* --- These next are computed based on an ordered list of preferred
 	*      section keys --- */
 
-	/** @var ?string */
-	public $wikitext = null;
+	public ?string $wikitext = null;
 
-	/** @var ?string */
-	public $parsoidHtml = null;
+	public ?string $parsoidHtml = null;
 
-	/** @var ?string */
-	public $legacyHtml = null;
+	public ?string $legacyHtml = null;
 
 	/* --- The rest below are computed by Parsoid while running tests -- */
 
-	/** @var string */
-	private $pageName;
+	private ?string $pageName = null;
 
-	/** @var int */
-	private $pageNs;
+	private ?int $pageNs = null;
 
-	/** @var array */
-	public $selserChangeTrees = [];
+	/** @var list */
+	public array $selserChangeTrees = [];
 
-	/** @var ?array */
-	public $changetree = null;
+	/** @var ?list */
+	public ?array $changetree = null;
 
-	/** @var bool */
-	public $duplicateChange = false;
+	public bool $duplicateChange = false;
 
-	/** @var ?string */
-	public $seed = null;
+	public ?string $seed = null;
 
-	/** @var ?string */
-	public $resultWT = null;
+	public ?string $resultWT = null;
 
-	/** @var ?bool */
-	public $wt2wtPassed = null;
+	public ?bool $wt2wtPassed = null;
 
-	/** @var ?string */
-	public $wt2wtResult = null;
+	public ?string $wt2wtResult = null;
 
-	/** @var ?string */
-	public $selser = null;
+	public ?string $selser = null;
 
-	/** @var ?string */
-	public $changedHTMLStr = null;
+	public ?string $changedHTMLStr = null;
 
-	/** @var ?string */
-	public $cachedBODYstr = null;
+	public ?string $cachedBODYstr = null;
 
-	/** @var ?string */
-	public $cachedWTstr = null;
+	public ?string $cachedWTstr = null;
 
-	/** @var ?string */
-	public $cachedNormalizedHTML = null;
+	public ?string $cachedNormalizedHTML = null;
 
-	/** @var array */
-	public $time = [];
+	public array $time = [];
 
 	private const DIRECT_KEYS = [
 		'type',
@@ -196,6 +180,17 @@ class Test extends Item {
 		}
 	}
 
+	public function __clone() {
+		// Properties that need deep cloning
+		foreach ( [ 'options', 'config', 'sections',
+					'knownFailures', 'selserChangeTrees', 'time' ] as $f ) {
+			$this->$f = Utils::cloneArray( $this->$f );
+		}
+		if ( $this->changetree !== null ) {
+			$this->changetree = Utils::cloneArray( $this->changetree );
+		}
+	}
+
 	/**
 	 * @param array $testFilter Test Filter as set in TestRunner
 	 * @return bool if test matches the filter
@@ -213,7 +208,7 @@ class Test extends Item {
 		}
 
 		if ( !empty( $testFilter['string'] ) ) {
-			return strpos( $this->testName, $testFilter['raw'] ) !== false;
+			return str_contains( $this->testName, $testFilter['raw'] );
 		}
 
 		return true; // Trivial match because of a bad test filter
@@ -267,10 +262,8 @@ class Test extends Item {
 	/**
 	 * Apply manually-specified changes, which are provided in a pseudo-jQuery
 	 * format.
-	 *
-	 * @param Document $doc
 	 */
-	public function applyManualChanges( Document $doc ) {
+	public function applyManualChanges( Document $doc ): void {
 		$changes = $this->options['parsoid']['changes'];
 		$err = null;
 		// changes are specified using jquery methods.
@@ -282,15 +275,13 @@ class Test extends Item {
 		// on the results of the selector in the first argument, which is
 		// a good way to get at the text and comment nodes
 		$jquery = [
-			'after' => static function ( Node $node, string $html ) {
-				$div = null;
-				$tbl = null;
-				if ( DOMCompat::nodeName( $node->parentNode ) === 'tbody' ) {
+			'after' => static function ( Node $node, string $html ): void {
+				if ( DOMUtils::nodeName( $node->parentNode ) === 'tbody' ) {
 					$tbl = $node->ownerDocument->createElement( 'table' );
 					DOMCompat::setInnerHTML( $tbl, $html );
 					// <tbody> is implicitly added when inner html is set to <tr>..</tr>
 					DOMUtils::migrateChildren( $tbl->firstChild, $node->parentNode, $node->nextSibling );
-				} elseif ( DOMCompat::nodeName( $node->parentNode ) === 'tr' ) {
+				} elseif ( DOMUtils::nodeName( $node->parentNode ) === 'tr' ) {
 					$tbl = $node->ownerDocument->createElement( 'table' );
 					DOMCompat::setInnerHTML( $tbl, '<tbody><tr></tr></tbody>' );
 					$tr = $tbl->firstChild->firstChild;
@@ -304,8 +295,8 @@ class Test extends Item {
 					DOMUtils::migrateChildren( $div, $node->parentNode, $node->nextSibling );
 				}
 			},
-			'append' => static function ( Node $node, string $html ) {
-				if ( DOMCompat::nodeName( $node ) === 'tr' ) {
+			'append' => static function ( Node $node, string $html ): void {
+				if ( DOMUtils::nodeName( $node ) === 'tr' ) {
 					$tbl = $node->ownerDocument->createElement( 'table' );
 					DOMCompat::setInnerHTML( $tbl, $html );
 					// <tbody> is implicitly added when inner html is set to <tr>..</tr>
@@ -316,19 +307,17 @@ class Test extends Item {
 					DOMUtils::migrateChildren( $div, $node );
 				}
 			},
-			'attr' => static function ( Node $node, string $name, string $val ) {
+			'attr' => static function ( Node $node, string $name, string $val ): void {
 				'@phan-var Element $node'; // @var Element $node
 				$node->setAttribute( $name, $val );
 			},
-			'before' => static function ( Node $node, string $html ) {
-				$div = null;
-				$tbl = null;
-				if ( DOMCompat::nodeName( $node->parentNode ) === 'tbody' ) {
+			'before' => static function ( Node $node, string $html ): void {
+				if ( DOMUtils::nodeName( $node->parentNode ) === 'tbody' ) {
 					$tbl = $node->ownerDocument->createElement( 'table' );
 					DOMCompat::setInnerHTML( $tbl, $html );
 					// <tbody> is implicitly added when inner html is set to <tr>..</tr>
 					DOMUtils::migrateChildren( $tbl->firstChild, $node->parentNode, $node );
-				} elseif ( DOMCompat::nodeName( $node->parentNode ) === 'tr' ) {
+				} elseif ( DOMUtils::nodeName( $node->parentNode ) === 'tr' ) {
 					$tbl = $node->ownerDocument->createElement( 'table' );
 					DOMCompat::setInnerHTML( $tbl, '<tbody><tr></tr></tbody>' );
 					$tr = $tbl->firstChild->firstChild;
@@ -341,26 +330,26 @@ class Test extends Item {
 					DOMUtils::migrateChildren( $div, $node->parentNode, $node );
 				}
 			},
-			'removeAttr' => static function ( Node $node, string $name ) {
+			'removeAttr' => static function ( Node $node, string $name ): void {
 				'@phan-var Element $node'; // @var Element $node
 				$node->removeAttribute( $name );
 			},
-			'removeClass' => static function ( Node $node, string $c ) {
+			'removeClass' => static function ( Node $node, string $c ): void {
 				'@phan-var Element $node'; // @var Element $node
 				DOMCompat::getClassList( $node )->remove( $c );
 			},
-			'addClass' => static function ( Node $node, string $c ) {
+			'addClass' => static function ( Node $node, string $c ): void {
 				'@phan-var Element $node'; // @var Element $node
 				DOMCompat::getClassList( $node )->add( $c );
 			},
-			'text' => static function ( Node $node, string $t ) {
+			'text' => static function ( Node $node, string $t ): void {
 				$node->textContent = $t;
 			},
-			'html' => static function ( Node $node, string $h ) {
+			'html' => static function ( Node $node, string $h ): void {
 				'@phan-var Element $node'; // @var Element $node
 				DOMCompat::setInnerHTML( $node, $h );
 			},
-			'remove' => static function ( Node $node, ?string $optSelector = null ) {
+			'remove' => static function ( Node $node, ?string $optSelector = null ): void {
 				// jquery lets us specify an optional selector to further
 				// restrict the removed elements.
 				// text nodes don't have the "querySelectorAll" method, so
@@ -380,11 +369,11 @@ class Test extends Item {
 					}
 				}
 			},
-			'empty' => static function ( Node $node ) {
+			'empty' => static function ( Node $node ): void {
 				'@phan-var Element $node'; // @var Element $node
 				DOMCompat::replaceChildren( $node );
 			},
-			'wrap' => static function ( Node $node, string $w ) {
+			'wrap' => static function ( Node $node, string $w ): void {
 				$frag = $node->ownerDocument->createElement( 'div' );
 				DOMCompat::setInnerHTML( $frag, $w );
 				$first = $frag->firstChild;
@@ -419,7 +408,7 @@ class Test extends Item {
 				$change = array_slice( $change, 1 );
 				$acc = [];
 				foreach ( $els as $el ) {
-					PHPUtils::pushArray( $acc, iterator_to_array( $el->childNodes ) );
+					PHPUtils::pushArray( $acc, DOMUtils::childNodes( $el ) );
 				}
 				$els = $acc;
 			}
@@ -429,7 +418,7 @@ class Test extends Item {
 				continue;
 			}
 			foreach ( $els as $el ) {
-				call_user_func_array( $fn, array_merge( [ $el ], array_slice( $change, 2 ) ) );
+				$fn( $el, ...array_slice( $change, 2 ) );
 			}
 		}
 
@@ -441,12 +430,8 @@ class Test extends Item {
 
 	/**
 	 * Make changes to a DOM in order to run a selser test on it.
-	 *
-	 * @param array $dumpOpts
-	 * @param Document $doc
-	 * @param array $changelist
 	 */
-	public function applyChanges( array $dumpOpts, Document $doc, array $changelist ) {
+	public function applyChanges( array $dumpOpts, Document $doc, array $changelist ): void {
 		$logger = $dumpOpts['logger'] ?? null;
 		// Seed the random-number generator based on the item title and changelist
 		$alea = new Alea( ( json_encode( $changelist ) ) . ( $this->testName ?? '' ) );
@@ -467,7 +452,6 @@ class Test extends Item {
 			$str = $randomString();
 			$ownerDoc = $n->ownerDocument;
 			$wrapperName = null;
-			$newNode = null;
 
 			// Don't separate legacy IDs from their H? node.
 			if ( WTUtils::isFallbackIdSpan( $n ) ) {
@@ -476,7 +460,7 @@ class Test extends Item {
 
 			// For these container nodes, it would be buggy
 			// to insert text nodes as children
-			switch ( DOMCompat::nodeName( $n->parentNode ) ) {
+			switch ( DOMUtils::nodeName( $n->parentNode ) ) {
 				case 'ol':
 				case 'ul':
 					$wrapperName = 'li';
@@ -485,15 +469,16 @@ class Test extends Item {
 					$wrapperName = 'dd';
 					break;
 				case 'tr':
+					'@phan-var Element $n'; // @var Element $n
 					$prev = DOMCompat::getPreviousElementSibling( $n );
 					if ( $prev ) {
 						// TH or TD
-						$wrapperName = DOMCompat::nodeName( $prev );
+						$wrapperName = DOMUtils::nodeName( $prev );
 					} else {
 						$next = DOMCompat::getNextElementSibling( $n );
 						if ( $next ) {
 							// TH or TD
-							$wrapperName = DOMCompat::nodeName( $next );
+							$wrapperName = DOMUtils::nodeName( $next );
 						} else {
 							$wrapperName = 'td';
 						}
@@ -503,13 +488,16 @@ class Test extends Item {
 					$wrapperName = 'p';
 					break;
 				default:
-					if ( WTUtils::isBlockNodeWithVisibleWT( $n ) ) {
+					// We're trying to determine if it is safe to place a
+					// bare text node.  If $n is a block, wrap the text node
+					// we're putting beside it.
+					if ( DOMUtils::isWikitextBlockNode( $n ) ) {
 						$wrapperName = 'p';
 					}
 					break;
 			}
 
-			if ( DOMUtils::isFosterablePosition( $n ) && DOMCompat::nodeName( $n->parentNode ) !== 'tr' ) {
+			if ( DOMUtils::isFosterablePosition( $n ) && DOMUtils::nodeName( $n->parentNode ) !== 'tr' ) {
 				$newNode = $ownerDoc->createComment( $str );
 			} elseif ( $wrapperName ) {
 				$newNode = $ownerDoc->createElement( $wrapperName );
@@ -529,14 +517,9 @@ class Test extends Item {
 			&$applyChangesInternal, $removeNode, $insertNewNode,
 			$randomString, $logger
 		): void {
-			if ( count( $node->childNodes ) < count( $changes ) ) {
+			$nodeArray = DOMUtils::childNodes( $node );
+			if ( count( $nodeArray ) < count( $changes ) ) {
 				throw new Error( "Error: more changes than nodes to apply them to!" );
-			}
-
-			// Clone array since we are mutating the children in the changes loop below
-			$nodeArray = [];
-			foreach ( $node->childNodes as $n ) {
-				$nodeArray[] = $n;
 			}
 
 			foreach ( $changes as $i => $change ) {
@@ -682,9 +665,9 @@ class Test extends Item {
 			// - ExtendedAnnRange is an "unknown" type in the spec, and hence uneditable
 			return DOMUtils::matchTypeOf( $node,
 					'#^mw:(File|Entity|Placeholder|DisplaySpace|ExtendedAnnRange)(/|$)#' ) || (
-				DOMCompat::nodeName( $node ) !== 'figcaption' &&
+				DOMUtils::nodeName( $node ) !== 'figcaption' &&
 				$node->parentNode &&
-				DOMCompat::nodeName( $node->parentNode ) !== 'body' &&
+				DOMUtils::nodeName( $node->parentNode ) !== 'body' &&
 				$nodeIsUneditable( $node->parentNode )
 			);
 		};
@@ -712,8 +695,7 @@ class Test extends Item {
 		): array {
 			// Seed the random-number generator based on the item title
 			$changelist = [];
-			$children = $node->childNodes ? iterator_to_array( $node->childNodes ) : [];
-			foreach ( $children as $child ) {
+			foreach ( DOMUtils::childNodes( $node ) as $child ) {
 				$changeType = $defaultChangeType;
 				if ( $domSubtreeIsEditable( $child ) ) {
 					if ( $nodeIsUneditable( $child ) || $alea->random() < 0.5 ) {
@@ -748,7 +730,6 @@ class Test extends Item {
 
 		$body = DOMCompat::getBody( $doc );
 
-		$changetree = null;
 		$numAttempts = 0;
 		do {
 			$numAttempts++;
@@ -842,7 +823,7 @@ class Test extends Item {
 			} else {
 				if ( $targetMode === 'wt2html' && isset( $this->sections['html/parsoid+langconv'] ) ) {
 					// Since we are clobbering options and parsoidHtml, clone the test object
-					$testClone = Utils::clone( $this );
+					$testClone = clone $this;
 					$testClone->options['langconv'] = true;
 					$testClone->parsoidHtml = $this->sections['html/parsoid+langconv'];
 					$runTest( $testClone, $targetMode, $runnerOpts );
@@ -871,7 +852,8 @@ class Test extends Item {
 	 * @param Element|string $actual
 	 * @param ?string $normExpected
 	 * @param bool $standalone
-	 * @return array
+	 *
+	 * @return list{string, string}
 	 */
 	public function normalizeHTML( $actual, ?string $normExpected, bool $standalone = true ): array {
 		$opts = $this->options;
@@ -935,7 +917,8 @@ class Test extends Item {
 	 * @param string $actual
 	 * @param string $expected
 	 * @param bool $standalone
-	 * @return array
+	 *
+	 * @return list{string, string}
 	 */
 	public function normalizeWT( string $actual, string $expected, bool $standalone = true ): array {
 		// No other normalizations at this time

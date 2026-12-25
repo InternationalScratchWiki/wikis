@@ -1,15 +1,16 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Html2Wt\DOMHandlers;
 
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Html2Wt\DOMHandlers\MetaHandler;
 use Wikimedia\Parsoid\Html2Wt\SerializerState;
 use Wikimedia\Parsoid\Html2Wt\WikitextSerializer;
 use Wikimedia\Parsoid\Mocks\MockEnv;
 use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 
 class MetaHandlerTest extends TestCase {
 	/**
@@ -23,17 +24,17 @@ class MetaHandlerTest extends TestCase {
 	private function getBaseSerializerMock( array $extraMethodsToMock = [] ): WikitextSerializer {
 		$serializer = $this->getMockBuilder( WikitextSerializer::class )
 			->disableOriginalConstructor()
-			->onlyMethods( array_merge( [ 'trace' ], $extraMethodsToMock ) )
+			->onlyMethods( $extraMethodsToMock )
 			->getMock();
-		$serializer->expects( $this->any() )
-			->method( 'trace' )
-			->willReturn( null );
 		/** @var WikitextSerializer $serializer */
+		$serializer->logType = 'wts';
 		return $serializer;
 	}
 
 	protected function processMeta( MockEnv $env, SerializerState $state, string $html, string $res ): void {
-		$doc = ContentUtils::createAndLoadDocument( $html );
+		$doc = ContentUtils::createAndLoadDocument(
+			$html, siteConfig: $env->getSiteConfig()
+		);
 		$metaNode = DOMCompat::getBody( $doc )->firstChild;
 
 		$state->currLine->text = '';
@@ -51,11 +52,7 @@ class MetaHandlerTest extends TestCase {
 		$state = new SerializerState( $serializer, [] );
 
 		// phpcs:ignore Generic.Files.LineLength.TooLong
-		$html = '<meta property="mw:PageProp/categorydefaultsort" content="1972-73 New York Knicks Season" data-parsoid=\'{"src":"{{DEFAULTSORT:1972-73 New York Knicks Season}}"}\'/>';
-		$this->processMeta( $env, $state, $html, '{{DEFAULTSORT:1972-73 New York Knicks Season}}' );
-
-		// phpcs:ignore Generic.Files.LineLength.TooLong
-		$html = '<meta property="mw:PageProp/categorydefaultsort" content="$1" data-parsoid=\'{"src":"{{DEFAULTSORT:$1}}"}\'/>';
-		$this->processMeta( $env, $state, $html, '{{DEFAULTSORT:$1}}' );
+		$html = '<meta property="mw:PageProp/notoc" data-parsoid=\'{"src":"__NOTOC__","magicSrc":"__NOTOC__"}\'/>';
+		$this->processMeta( $env, $state, $html, '__NOTOC__' );
 	}
 }

@@ -21,19 +21,76 @@
 	}
 
 	/**
-	 * Regular expressions to parse many common URIs.
+	 * As they are gnarly expressions, we use a an 'extended' regular expression format
+	 * (which JavaScript doesn't natively support), where we can use:
 	 *
-	 * These are gnarly expressions. For improved readability, they have been moved to a separate
-	 * file where they make use of named capture groups. That syntax isn't valid in JavaScript ES5,
-	 * so the server-side strips these before delivering to the client.
+	 * - Free whitespace over multiple lines, to improve readability.
+	 * - Named capture groups, to make long regexes self-documenting for developer convenience.
+	 *
+	 * @private
+	 * @static
+	 * @param {string} s
+	 * @return {RegExp}
+	 */
+	function parseRegExp( s ) {
+		return new RegExp(
+			s
+				// Remove whitespace
+				.replace( /\s+/g, '' )
+				// Remove named capturing groups
+				.replace( /\?<\w+?>/g, '' )
+		);
+	}
+
+	/**
+	 * Regular expressions to parse many common URIs.
 	 *
 	 * @private
 	 * @static
 	 * @property {Object} parser
 	 */
 	const parser = {
-		strict: require( './strict.regexp.js' ),
-		loose: require( './loose.regexp.js' )
+		strict: parseRegExp(
+			`^
+			(?:(?<protocol>[^:/?#]+):)?
+			(?://(?:
+				(?:
+					(?<user>[^:@/?#]*)
+					(?::(?<password>[^:@/?#]*))?
+				)?@)?
+				(?<host>[^:/?#]*)
+				(?::(?<port>\\d*))?
+			)?
+			(?<path>(?:[^?#/]*/)*[^?#]*)
+			(?:\\?(?<query>[^#]*))?
+			(?:\\#(?<fragment>.*))?
+			`
+		),
+		loose: parseRegExp(
+			`^
+			(?:
+				(?![^:@]+:[^:@/]*@)
+				(?<protocol>[^:/?#.]+):
+			)?
+			(?://)?
+			(?:(?:
+				(?<user>[^:@/?#]*)
+				(?::(?<password>[^:@/?#]*))?
+			)?@)?
+			(?<host>[^:/?#]*)
+			(?::(?<port>\\d*))?
+			(
+				(?:/
+					(?:[^?#]
+						(?![^?#/]*\\.[^?#/.]+(?:[?#]|$))
+					)*/?
+				)?
+				[^?#/]*
+			)
+			(?:\\?(?<query>[^#]*))?
+			(?:\\#(?<fragment>.*))?
+			`
+		)
 	};
 
 	/**
@@ -323,13 +380,12 @@
 			 * @throws {Error} when the query string or fragment contains an unknown % sequence
 			 */
 			parse: function ( str, options ) {
-				const uri = this,
-					hasOwn = Object.prototype.hasOwnProperty;
+				const hasOwn = Object.prototype.hasOwnProperty;
 
 				// Apply parser regex and set all properties based on the result
 				const matches = parser[ options.strictMode ? 'strict' : 'loose' ].exec( str );
 				properties.forEach( ( property, i ) => {
-					uri[ property ] = matches[ i + 1 ];
+					this[ property ] = matches[ i + 1 ];
 				} );
 
 				// uri.query starts out as the query string; we will parse it into key-val pairs then make
@@ -337,9 +393,9 @@
 				// we overwrite query in uri way to make cloning easier, it can use the same list of properties.
 				const q = {};
 				// using replace to iterate over a string
-				if ( uri.query ) {
+				if ( this.query ) {
 
-					uri.query.replace( /(?:^|&)([^&=]*)(?:(=)([^&]*))?/g, ( match, k, eq, v ) => {
+					this.query.replace( /(?:^|&)([^&=]*)(?:(=)([^&]*))?/g, ( match, k, eq, v ) => {
 						let arrayKeyMatch, i;
 						if ( k ) {
 							k = Uri.decode( k );
@@ -384,11 +440,11 @@
 						}
 					} );
 				}
-				uri.query = q;
+				this.query = q;
 
 				// Decode uri.fragment, otherwise it gets double-encoded when serializing
-				if ( uri.fragment !== undefined ) {
-					uri.fragment = Uri.decode( uri.fragment );
+				if ( this.fragment !== undefined ) {
+					this.fragment = Uri.decode( this.fragment );
 				}
 			},
 
@@ -469,9 +525,8 @@
 			 * due to order of query arguments.
 			 * Note also that the fragment is not always roundtripped as-is; some characters will
 			 * become encoded, including the slash character, which can cause problems with e.g.
-			 * mediawiki.router. It is recommended to use the native URL class (via
-			 * web2017-polyfills, which loads a polyfill if needed) in contexts where the fragment
-			 * is important.
+			 * mediawiki.router. It is recommended to use the native URL class in contexts where
+			 * the fragment is important.
 			 *
 			 * @return {string} The URI string
 			 */

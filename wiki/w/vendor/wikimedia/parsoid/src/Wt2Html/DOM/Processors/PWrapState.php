@@ -3,9 +3,10 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Wt2Html\DOM\Processors;
 
+use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 
 class PWrapState {
@@ -25,10 +26,16 @@ class PWrapState {
 	 */
 	private $seenStarts = [];
 
+	private Env $env;
+
+	public function __construct( Env $env ) {
+		$this->env = $env;
+	}
+
 	/**
 	 * Unwrap + reset
 	 */
-	public function reset() {
+	public function reset(): void {
 		$this->unwrapTrailingPWrapOptionalNodes();
 
 		$this->p = null;
@@ -41,7 +48,7 @@ class PWrapState {
 	 *
 	 * @param Node $n
 	 */
-	public function processOptionalNode( Node $n ) {
+	public function processOptionalNode( Node $n ): void {
 		$t = DOMUtils::matchNameAndTypeOf( $n, 'meta', self::RANGE_TYPE_RE );
 		$this->hasOptionalNode = (bool)$t || $this->hasOptionalNode;
 		if ( $t && !str_ends_with( $t, '/End' ) ) {
@@ -62,10 +69,10 @@ class PWrapState {
 	 * and annotations. Unwrapping can prevent unnecessary expansion
 	 * of template/annotation ranges.
 	 */
-	private function unwrapTrailingPWrapOptionalNodes() {
+	private function unwrapTrailingPWrapOptionalNodes(): void {
 		if ( $this->hasOptionalNode ) {
 			$lastChild = $this->p->lastChild;
-			while ( PWrap::pWrapOptional( $lastChild ) ) {
+			while ( PWrap::pWrapOptional( $this->env, $lastChild ) ) {
 				$t = DOMUtils::matchNameAndTypeOf( $lastChild, 'meta', self::RANGE_TYPE_RE );
 				if ( $t && str_ends_with( $t, '/End' ) ) {
 					'@phan-var Element $lastChild';  // @var Element $lastChild

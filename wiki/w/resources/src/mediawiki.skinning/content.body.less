@@ -34,7 +34,7 @@
 	.mixin-clearfix();
 
 	a.external.free {
-		word-wrap: break-word;
+		overflow-wrap: break-word;
 	}
 
 	// error is a class outputted by the parser,
@@ -59,3 +59,5 @@
 /* body */ .mw-hide-empty-elt .mw-parser-output:not( .mw-show-empty-elt ) .mw-empty-elt {
 	display: none;
 }
+
+@import 'content.parsoid.less';

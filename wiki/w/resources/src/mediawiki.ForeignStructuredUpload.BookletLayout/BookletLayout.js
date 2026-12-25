@@ -1,4 +1,3 @@
-/* global moment */
 ( function () {
 
 	/**
@@ -44,30 +43,29 @@
 	 * @ignore
 	 */
 	mw.ForeignStructuredUpload.BookletLayout.prototype.initialize = function () {
-		const booklet = this;
 		return mw.ForeignStructuredUpload.BookletLayout.super.prototype.initialize.call( this ).then(
 			() => $.when(
 				// Point the CategoryMultiselectWidget to the right wiki
-				booklet.upload.getApi().then( ( api ) => {
+				this.upload.getApi().then( ( api ) => {
 					// If this is a ForeignApi, it will have a apiUrl, otherwise we don't need to do anything
 					if ( api.apiUrl ) {
 						// Can't reuse the same object, CategoryMultiselectWidget calls #abort on its mw.Api instance
-						booklet.categoriesWidget.api = new mw.ForeignApi( api.apiUrl );
+						this.categoriesWidget.api = new mw.ForeignApi( api.apiUrl );
 					}
 					return $.Deferred().resolve();
 				} ),
 				// Set up booklet fields and license messages to match configuration
-				booklet.upload.loadConfig().then( ( config ) => {
-					const isLocal = booklet.upload.target === 'local',
+				this.upload.loadConfig().then( ( config ) => {
+					const isLocal = this.upload.target === 'local',
 						fields = config.fields,
 						msgs = config.licensemessages[ isLocal ? 'local' : 'foreign' ];
 
 					// Hide disabled fields
-					booklet.descriptionField.toggle( !!fields.description );
-					booklet.categoriesField.toggle( !!fields.categories );
-					booklet.dateField.toggle( !!fields.date );
+					this.descriptionField.toggle( !!fields.description );
+					this.categoriesField.toggle( !!fields.categories );
+					this.dateField.toggle( !!fields.date );
 					// Update form validity
-					booklet.onInfoFormChange();
+					this.onInfoFormChange();
 
 					let msgPromise;
 					// Load license messages from the remote wiki if we don't have these messages locally
@@ -76,7 +74,7 @@
 					if ( mw.message( 'upload-form-label-own-work-message-' + msgs ).exists() ) {
 						msgPromise = $.Deferred().resolve();
 					} else {
-						msgPromise = booklet.upload.apiPromise.then( ( api ) => api.loadMessages( [
+						msgPromise = this.upload.apiPromise.then( ( api ) => api.loadMessages( [
 							// These messages are documented where msgPromise resolves
 							'upload-form-label-own-work-message-' + msgs,
 							'upload-form-label-not-own-work-message-' + msgs,
@@ -89,18 +87,18 @@
 						// The following messages are used here:
 						// * upload-form-label-own-work-message-generic-local
 						// * upload-form-label-own-work-message-generic-foreign
-						booklet.$ownWorkMessage.msg( 'upload-form-label-own-work-message-' + msgs );
+						this.$ownWorkMessage.msg( 'upload-form-label-own-work-message-' + msgs );
 						// * upload-form-label-not-own-work-message-generic-local
 						// * upload-form-label-not-own-work-message-generic-foreign
-						booklet.$notOwnWorkMessage.msg( 'upload-form-label-not-own-work-message-' + msgs );
+						this.$notOwnWorkMessage.msg( 'upload-form-label-not-own-work-message-' + msgs );
 						// * upload-form-label-not-own-work-local-generic-local
 						// * upload-form-label-not-own-work-local-generic-foreign
-						booklet.$notOwnWorkLocal.msg( 'upload-form-label-not-own-work-local-' + msgs );
+						this.$notOwnWorkLocal.msg( 'upload-form-label-not-own-work-local-' + msgs );
 
 						const $labels = $( [
-							booklet.$ownWorkMessage[ 0 ],
-							booklet.$notOwnWorkMessage[ 0 ],
-							booklet.$notOwnWorkLocal[ 0 ]
+							this.$ownWorkMessage[ 0 ],
+							this.$notOwnWorkMessage[ 0 ],
+							this.$notOwnWorkLocal[ 0 ]
 						] );
 
 						// Improve the behavior of links inside these labels, which may point to important
@@ -114,8 +112,8 @@
 							} );
 					} );
 				}, ( errorMsg ) => {
-					// eslint-disable-next-line mediawiki/msg-doc
-					booklet.getPage( 'upload' ).$element.msg( errorMsg );
+
+					this.getPage( 'upload' ).$element.msg( errorMsg );
 					return $.Deferred().resolve();
 				} )
 			)
@@ -149,8 +147,6 @@
 	 * @inheritdoc
 	 */
 	mw.ForeignStructuredUpload.BookletLayout.prototype.renderUploadForm = function () {
-		const layout = this;
-
 		// These elements are filled with text in #initialize
 		// TODO Refactor this to be in one place
 		this.$ownWorkMessage = $( '<p>' );
@@ -167,7 +163,7 @@
 			)
 		} );
 		this.ownWorkCheckbox = new OO.ui.CheckboxInputWidget().on( 'change', ( on ) => {
-			layout.messageLabel.toggle( !on );
+			this.messageLabel.toggle( !on );
 		} );
 
 		const fieldset = new OO.ui.FieldsetLayout();
@@ -192,19 +188,19 @@
 		this.ownWorkCheckbox.on( 'change', this.onUploadFormChange.bind( this ) );
 
 		this.selectFileWidget.on( 'change', () => {
-			const file = layout.getFile();
+			const file = this.getFile();
 
 			// Set the date to lastModified once we have the file
-			if ( layout.getDateFromLastModified( file ) !== undefined ) {
-				layout.dateWidget.setValue( layout.getDateFromLastModified( file ) );
+			if ( this.getDateFromLastModified( file ) !== undefined ) {
+				this.dateWidget.setValue( this.getDateFromLastModified( file ) );
 			}
 
 			// Check if we have EXIF data and set to that where available
-			layout.getDateFromExif( file ).done( ( date ) => {
-				layout.dateWidget.setValue( date );
+			this.getDateFromExif( file ).done( ( date ) => {
+				this.dateWidget.setValue( date );
 			} );
 
-			layout.updateFilePreview();
+			this.updateFilePreview();
 		} );
 
 		return this.uploadForm;
@@ -246,10 +242,14 @@
 			// api: new mw.ForeignApi( ... ),
 			$overlay: this.$overlay
 		} );
+
+		const date = new Date();
+		date.setDate( date.getDate() + 1 ); // Tomorrow
+		const mustBeBefore = this.isoFormat( date );
 		this.dateWidget = new mw.widgets.DateInputWidget( {
 			$overlay: this.$overlay,
 			required: true,
-			mustBeBefore: moment().add( 1, 'day' ).locale( 'en' ).format( 'YYYY-MM-DD' ) // Tomorrow
+			mustBeBefore
 		} );
 
 		this.filenameField = new OO.ui.FieldLayout( this.filenameWidget, {
@@ -300,11 +300,24 @@
 	};
 
 	/**
+	 * Format date as YYYY-MM-DD
+	 *
+	 * @param {Date} date
+	 * @return {string} date as YYYY-MM-DD
+	 */
+	mw.ForeignStructuredUpload.BookletLayout.prototype.isoFormat = function ( date ) {
+		const year = date.getFullYear().toString();
+		const month = ( date.getMonth() + 1 ).toString().padStart( 2, '0' );
+		const day = date.getDate().toString().padStart( 2, '0' );
+
+		return `${ year }-${ month }-${ day }`;
+	};
+
+	/**
 	 * @inheritdoc
 	 */
 	mw.ForeignStructuredUpload.BookletLayout.prototype.onInfoFormChange = function () {
-		const layout = this,
-			validityPromises = [];
+		const validityPromises = [];
 
 		validityPromises.push( this.filenameWidget.getValidity() );
 		if ( this.descriptionField.isVisible() ) {
@@ -315,9 +328,9 @@
 		}
 
 		$.when( ...validityPromises ).done( () => {
-			layout.emit( 'infoValid', true );
+			this.emit( 'infoValid', true );
 		} ).fail( () => {
-			layout.emit( 'infoValid', false );
+			this.emit( 'infoValid', false );
 		} );
 	};
 
@@ -412,11 +425,14 @@
 					metadata = null;
 				}
 
-				if ( metadata !== null && metadata.exif !== undefined && metadata.exif.DateTimeOriginal ) {
-					deferred.resolve( moment( metadata.exif.DateTimeOriginal, 'YYYY:MM:DD' ).format( 'YYYY-MM-DD' ) );
-				} else {
-					deferred.reject();
+				if ( metadata && metadata.exif && typeof metadata.exif.DateTimeOriginal === 'string' ) {
+					const match = metadata.exif.DateTimeOriginal.match( /^\d\d\d\d:\d\d:\d\d/ ); // YYYY:MM:DD
+					if ( match ) {
+						deferred.resolve( match[ 0 ].replace( /:/g, '-' ) ); // YYYY-MM-DD
+						return;
+					}
 				}
+				deferred.reject();
 			};
 
 			if ( 'readAsBinaryString' in fileReader ) {
@@ -441,7 +457,7 @@
 	 */
 	mw.ForeignStructuredUpload.BookletLayout.prototype.getDateFromLastModified = function ( file ) {
 		if ( file && file.lastModified ) {
-			return moment( file.lastModified ).format( 'YYYY-MM-DD' );
+			return this.isoFormat( new Date( file.lastModified ) );
 		}
 	};
 

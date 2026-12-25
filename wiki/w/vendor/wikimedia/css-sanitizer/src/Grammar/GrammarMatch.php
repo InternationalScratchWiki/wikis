@@ -1,4 +1,6 @@
 <?php
+declare( strict_types = 1 );
+
 /**
  * @file
  * @license https://opensource.org/licenses/Apache-2.0 Apache-2.0
@@ -123,7 +125,7 @@ class GrammarMatch {
 	public function getUniqueID() {
 		$data = [ $this->start, $this->length, $this->name ];
 		foreach ( $this->capturedMatches as $m ) {
-			$data[] = $m->getUniqueId();
+			$data[] = $m->getUniqueID();
 		}
 		return md5( implode( "\n", $data ) );
 	}

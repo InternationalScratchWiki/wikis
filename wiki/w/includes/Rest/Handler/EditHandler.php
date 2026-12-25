@@ -7,6 +7,7 @@ use MediaWiki\Config\Config;
 use MediaWiki\Content\IContentHandlerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Request\WebResponse;
+use MediaWiki\Rest\Handler;
 use MediaWiki\Rest\LocalizedHttpException;
 use MediaWiki\Rest\Response;
 use MediaWiki\Rest\TokenAwareHandlerTrait;
@@ -17,6 +18,7 @@ use MediaWiki\Title\TitleFormatter;
 use MediaWiki\Title\TitleParser;
 use RuntimeException;
 use Wikimedia\Message\MessageValue;
+use Wikimedia\ParamValidator\ParamValidator;
 
 /**
  * Base class for REST API handlers that perform page edits (main slot only).
@@ -24,26 +26,16 @@ use Wikimedia\Message\MessageValue;
 abstract class EditHandler extends ActionModuleBasedHandler {
 	use TokenAwareHandlerTrait;
 
-	protected Config $config;
-	protected IContentHandlerFactory $contentHandlerFactory;
-	protected TitleParser $titleParser;
-	protected TitleFormatter $titleFormatter;
-	protected RevisionLookup $revisionLookup;
-
 	public function __construct(
-		Config $config,
-		IContentHandlerFactory $contentHandlerFactory,
-		TitleParser $titleParser,
-		TitleFormatter $titleFormatter,
-		RevisionLookup $revisionLookup
+		protected readonly Config $config,
+		protected readonly IContentHandlerFactory $contentHandlerFactory,
+		protected readonly TitleParser $titleParser,
+		protected readonly TitleFormatter $titleFormatter,
+		protected readonly RevisionLookup $revisionLookup,
 	) {
-		$this->config = $config;
-		$this->contentHandlerFactory = $contentHandlerFactory;
-		$this->titleParser = $titleParser;
-		$this->titleFormatter = $titleFormatter;
-		$this->revisionLookup = $revisionLookup;
 	}
 
+	/** @inheritDoc */
 	public function needsWriteAccess() {
 		return true;
 	}
@@ -65,6 +57,8 @@ abstract class EditHandler extends ActionModuleBasedHandler {
 
 	/**
 	 * @inheritDoc
+	 * @phpcs:ignore Generic.Files.LineLength.TooLong
+	 * @param array{error?:string,edit?:array{result:string,title:string,newrevid:int,pageid:int,newtimestamp:string,contentmodel:string}} $data
 	 */
 	protected function mapActionModuleResult( array $data ) {
 		if ( isset( $data['error'] ) ) {
@@ -111,31 +105,31 @@ abstract class EditHandler extends ActionModuleBasedHandler {
 	/**
 	 * @inheritDoc
 	 */
-	protected function throwHttpExceptionForActionModuleError( IApiMessage $msg, $statusCode = 400 ) {
+	protected function throwHttpExceptionForActionModuleError( IApiMessage $msg, $statusCode = 0 ) {
 		$code = $msg->getApiCode();
 
 		if ( $code === 'protectedpage' ) {
-			throw new LocalizedHttpException( $this->makeMessageValue( $msg ), 403 );
+			throw new LocalizedHttpException( $msg, 403 );
 		}
 
 		if ( $code === 'badtoken' ) {
-			throw new LocalizedHttpException( $this->makeMessageValue( $msg ), 403 );
+			throw new LocalizedHttpException( $msg, 403 );
 		}
 
 		if ( $code === 'missingtitle' ) {
-			throw new LocalizedHttpException( $this->makeMessageValue( $msg ), 404 );
+			throw new LocalizedHttpException( $msg, 404 );
 		}
 
 		if ( $code === 'articleexists' ) {
-			throw new LocalizedHttpException( $this->makeMessageValue( $msg ), 409 );
+			throw new LocalizedHttpException( $msg, 409 );
 		}
 
 		if ( $code === 'editconflict' ) {
-			throw new LocalizedHttpException( $this->makeMessageValue( $msg ), 409 );
+			throw new LocalizedHttpException( $msg, 409 );
 		}
 
 		if ( $code === 'ratelimited' ) {
-			throw new LocalizedHttpException( $this->makeMessageValue( $msg ), 429 );
+			throw new LocalizedHttpException( $msg, 429 );
 		}
 
 		// Fall through to generic handling of the error (status 400).
@@ -158,4 +152,31 @@ abstract class EditHandler extends ActionModuleBasedHandler {
 		}
 	}
 
+	protected function generateResponseSpec( string $method ): array {
+		$spec = parent::generateResponseSpec( $method );
+
+		$spec['201'][parent::OPENAPI_DESCRIPTION_KEY] = 'Created';
+		$spec['201']['content']['application/json']['schema'] =
+			$spec['200']['content']['application/json']['schema'];
+
+		return $spec;
+	}
+
+	/**
+	 * @inheritDoc
+	 * @return array
+	 */
+	public function getHeaderParamSettings(): array {
+		return [
+			'Content-Type' => [
+				self::PARAM_SOURCE => 'header',
+				ParamValidator::PARAM_TYPE => 'string',
+				// RFC 7231 § 3.1.1.5 allows no Content-Type header, but we require it in
+				// Handler::parseBodyData(), and return a 415 if it is not present.
+				ParamValidator::PARAM_REQUIRED => true,
+				Handler::PARAM_DESCRIPTION => new MessageValue( 'rest-requestheader-desc-contenttype' ),
+				Handler::PARAM_EXAMPLE => 'application/json',
+			],
+		];
+	}
 }

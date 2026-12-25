@@ -2,21 +2,7 @@
 /**
  * Clean up user preferences from the database.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
- * http://www.gnu.org/copyleft/gpl.html
- *
+ * @license GPL-2.0-or-later
  * @file
  * @author TyA <tya.wiki@gmail.com>
  * @author Chad <chad@wikimedia.org>
@@ -29,8 +15,11 @@ require_once __DIR__ . '/Maintenance.php';
 // @codeCoverageIgnoreEnd
 
 use MediaWiki\MainConfigNames;
+use MediaWiki\Maintenance\Maintenance;
 use MediaWiki\User\Options\UserOptionsLookup;
+use MediaWiki\Utils\BatchRowIterator;
 use Wikimedia\Rdbms\IExpression;
+use Wikimedia\Rdbms\IReadableDatabase;
 use Wikimedia\Rdbms\LikeValue;
 
 /**
@@ -98,23 +87,22 @@ class CleanupPreferences extends Maintenance {
 		}
 	}
 
-	private function deleteByWhere( $dbr, $startMessage, $where ) {
+	private function deleteByWhere( IReadableDatabase $dbr, string $startMessage, array $where ) {
 		$this->output( $startMessage . "...\n" );
 		$dryRun = $this->hasOption( 'dry-run' );
 
 		$iterator = new BatchRowIterator(
 			$dbr,
-			'user_properties',
+			$dbr->newSelectQueryBuilder()
+				->from( 'user_properties' )
+				->select( $dryRun ?
+					[ 'up_user', 'up_property', 'up_value' ] :
+					[ 'up_user', 'up_property' ] )
+				->where( $where )
+				->caller( __METHOD__ ),
 			[ 'up_user', 'up_property' ],
 			$this->getBatchSize()
 		);
-		if ( $dryRun ) {
-			$iterator->setFetchColumns( [ 'up_user', 'up_property', 'up_value' ] );
-		} else {
-			$iterator->setFetchColumns( [ 'up_user', 'up_property' ] );
-		}
-		$iterator->addConditions( $where );
-		$iterator->setCaller( __METHOD__ );
 
 		$dbw = $this->getPrimaryDB();
 		$total = 0;

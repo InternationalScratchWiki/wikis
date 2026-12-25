@@ -6,7 +6,7 @@ namespace Wikimedia\Parsoid\Html2Wt\ConstrainedText;
 use Wikimedia\Parsoid\Config\Env;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\NodeData\DataParsoid;
-use Wikimedia\Parsoid\Utils\DOMCompat;
+use Wikimedia\Parsoid\Utils\DOMUtils;
 
 /**
  * An autolink to an external resource, like `http://example.com`.
@@ -24,7 +24,7 @@ class AutoURLLinkText extends RegExpConstrainedText {
 		);
 	}
 
-	// This regexp comes from the legacy parser's EXT_LINK_URL_CLASS regexp.
+	// This regexp comes from the legacy parser's Parser::EXT_LINK_URL_CLASS regexp.
 	private const EXT_LINK_URL_CLASS =
 		'^\[\]<>"\x00-\x20\x7F\x{00A0}\x{1680}\x{180E}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}';
 	// This set of trailing punctuation comes from Parser.php::makeFreeExternalLink
@@ -44,7 +44,7 @@ class AutoURLLinkText extends RegExpConstrainedText {
 		'[' . self::EXT_LINK_URL_CLASS . self::TRAILING_PUNCT . '\)]/u';
 
 	private static function badSuffix( string $url ): string {
-		return strpos( $url, '(' ) === false ?
+		return !str_contains( $url, '(' ) ?
 			self::NOPAREN_AUTOURL_BAD_SUFFIX :
 			self::PAREN_AUTOURL_BAD_SUFFIX;
 	}
@@ -52,12 +52,12 @@ class AutoURLLinkText extends RegExpConstrainedText {
 	protected static function fromSelSerImpl(
 		string $text, Element $node, DataParsoid $dataParsoid,
 		Env $env, array $opts
-	): ?AutoURLLinkText {
+	): ?self {
 		$stx = $dataParsoid->stx ?? null;
 		$type = $dataParsoid->type ?? null;
 		if (
-			( DOMCompat::nodeName( $node ) === 'a' && $stx === 'url' ) ||
-			( DOMCompat::nodeName( $node ) === 'img' && $type === 'extlink' )
+			( DOMUtils::nodeName( $node ) === 'a' && $stx === 'url' ) ||
+			( DOMUtils::nodeName( $node ) === 'img' && $type === 'extlink' )
 		) {
 			return new AutoURLLinkText( $text, $node );
 		}

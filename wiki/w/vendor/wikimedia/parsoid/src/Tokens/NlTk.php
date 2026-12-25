@@ -3,6 +3,7 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Tokens;
 
+use Wikimedia\Parsoid\Core\SourceRange;
 use Wikimedia\Parsoid\NodeData\DataMw;
 use Wikimedia\Parsoid\NodeData\DataParsoid;
 
@@ -33,10 +34,22 @@ class NlTk extends Token {
 	 * @inheritDoc
 	 */
 	public function jsonSerialize(): array {
-		return [
+		$ret = [
 			'type' => $this->getType(),
 			'dataParsoid' => $this->dataParsoid,
-			'dataMw' => $this->dataMw,
 		];
+		if ( $this->dataMw !== null ) {
+			$ret['dataMw'] = $this->dataMw;
+		}
+		return $ret;
+	}
+
+	/** @inheritDoc */
+	public static function newFromJsonArray( array $json ) {
+		return new self(
+			null,
+			$json['dataParsoid'] ?? null,
+			$json['dataMw'] ?? null
+		);
 	}
 }

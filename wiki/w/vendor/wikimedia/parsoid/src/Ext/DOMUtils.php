@@ -3,6 +3,8 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Ext;
 
+use Wikimedia\Parsoid\DOM\Document;
+use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\Utils\DOMUtils as DU;
@@ -11,6 +13,40 @@ use Wikimedia\Parsoid\Utils\DOMUtils as DU;
  * This class provides DOM helpers useful for extensions.
  */
 class DOMUtils {
+	/**
+	 * Parse HTML, return the DOM.
+	 *
+	 * @note The resulting document is not "prepared and loaded" into Parsoid's
+	 * internal processed DOM format. Use ContentUtils::createAndLoadDocument()
+	 * instead if that's what you need.
+	 */
+	public static function parseHTML(
+		string $html, bool $validateXMLNames = false
+	): Document {
+		return DU::parseHTML( $html, $validateXMLNames );
+	}
+
+	/**
+	 * innerHTML and outerHTML are not defined on DocumentFragment.
+	 *
+	 * Defined similarly to DOMCompat::getInnerHTML()
+	 */
+	public static function getFragmentInnerHTML( DocumentFragment $frag ): string {
+		return DU::getFragmentInnerHTML( $frag );
+	}
+
+	/**
+	 * innerHTML and outerHTML are not defined on DocumentFragment.
+	 * @see DOMCompat::setInnerHTML() for the Element version
+	 */
+	public static function setFragmentInnerHTML( DocumentFragment $frag, string $html ): void {
+		DU::setFragmentInnerHTML( $frag, $html );
+	}
+
+	public static function parseHTMLToFragment( Document $doc, string $html ): DocumentFragment {
+		return DU::parseHTMLToFragment( $doc, $html );
+	}
+
 	/**
 	 * Test if a node matches a given typeof.
 	 * @param Node $node node
@@ -97,6 +133,22 @@ class DOMUtils {
 	}
 
 	/**
+	 * Many DOM implementations will de-optimize the representation of a
+	 * Node if `$node->childNodes` is accessed, converting the linked list
+	 * of node children to an array which is then expensive to mutate.
+	 *
+	 * This method returns an array of child nodes, but uses the
+	 * `->firstChild`/`->nextSibling` accessors to obtain it, avoiding
+	 * deoptimization.  This is also robust against concurrent mutation.
+	 *
+	 * @param Node $n
+	 * @return list<Node> the child nodes
+	 */
+	public static function childNodes( Node $n ): array {
+		return DU::childNodes( $n );
+	}
+
+	/**
 	 * Move 'from'.childNodes to 'to' adding them before 'beforeNode'
 	 * If 'beforeNode' is null, the nodes are appended at the end.
 	 * @param Node $from Source node. Children will be removed.
@@ -128,5 +180,15 @@ class DOMUtils {
 	 */
 	public static function findAncestorOfName( Node $node, string $name ): ?Element {
 		return DU::findAncestorOfName( $node, $name );
+	}
+
+	/**
+	 * Return the lower-case version of the node name.
+	 * FIXME: HTML says this should be capitalized, but we are tailoring
+	 * this to the PHP7.x DOM libraries that return lower-case names.
+	 * @see DOMCompat::nodeName()
+	 */
+	public static function nodeName( Node $node ): string {
+		return DU::nodeName( $node );
 	}
 }

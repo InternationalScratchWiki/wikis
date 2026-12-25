@@ -2,12 +2,12 @@
 	"@metadata": {
 		"authors": [
 			"FunPL",
+			"Nux",
+			"PanWor",
 			"Pietrasagh",
 			"Rail",
 			"Rainbow P",
-			"Woytecr",
-			"Nux",
-			"PanWor"
+			"Woytecr"
 		]
 	},
 	"rest-prefix-mismatch": "Żądana ścieżka ($1) nie była wewnątrz ścieżki bazowej REST API ($2)",
@@ -67,5 +67,6 @@
 	"rest-parsoid-resource-exceeded": "Przekroczono limit zasobów",
 	"rest-parsoid-error": "Błąd Parsoida.",
 	"rest-parsoid-bad-render-id": "Identyfikator problematycznego renderowania Parsoida: $1",
-	"rest-html-key-expected": "Oczekiwano klucza <var>html</var> w zawartości"
+	"rest-html-key-expected": "Oczekiwano klucza <var>html</var> w zawartości",
+	"rest-param-desc-compare-to-desc": "Szczegóły wersji „to” (do)"
 }

@@ -13,8 +13,8 @@ const FilterMenuHeaderWidget = require( './FilterMenuHeaderWidget.js' ),
  * @param {mw.rcfilters.Controller} controller Controller
  * @param {mw.rcfilters.dm.FiltersViewModel} model View model
  * @param {Object} [config] Configuration object
- * @param {boolean} [config.isMobile] a boolean flag determining whether the menu
- * should display a header or not (the header is omitted on mobile).
+ * @param {boolean} [config.isMobile] a boolean flag that determines whether some
+ * elements should be displayed based on whether the UI is mobile or not.
  * @param {jQuery} [config.$overlay] A jQuery object serving as overlay for popups
  * @param {Object[]} [config.footers] An array of objects defining the footers for
  *  this menu, with a definition whether they appear per specific views.
@@ -45,7 +45,7 @@ const MenuSelectWidget = function MwRcfiltersUiMenuSelectWidget( controller, mod
 	// Parent
 	MenuSelectWidget.super.call( this, Object.assign( config, {
 		$autoCloseIgnore: this.$overlay,
-		width: config.isMobile ? undefined : 650,
+		width: 650,
 		// Our filtering is done through the model
 		filterFromInput: false
 	} ) );
@@ -54,21 +54,18 @@ const MenuSelectWidget = function MwRcfiltersUiMenuSelectWidget( controller, mod
 			.addClass( 'mw-rcfilters-ui-menuSelectWidget-group' )
 	);
 
-	let header;
-	if ( !config.isMobile ) {
-		// When hiding the header (i.e. mobile mode) avoid problems
-		// with clippable and the menu's fixed width.
-		this.setClippableElement( this.$body );
-		this.setClippableContainer( this.$element );
+	this.setClippableElement( this.$body );
+	this.setClippableContainer( this.$element );
 
-		header = new FilterMenuHeaderWidget(
-			this.controller,
-			this.model,
-			{
-				$overlay: this.$overlay
-			}
-		);
-	}
+	const header = new FilterMenuHeaderWidget(
+		this.controller,
+		this.model,
+		{
+			$overlay: this.$overlay,
+			isMobile: config.isMobile,
+			specialPage: config.widget.specialPage || ''
+		}
+	);
 
 	this.noResults = new OO.ui.LabelWidget( {
 		label: mw.msg( 'rcfilters-filterlist-noresults' ),
@@ -85,7 +82,7 @@ const MenuSelectWidget = function MwRcfiltersUiMenuSelectWidget( controller, mod
 	this.$element
 		.addClass( 'mw-rcfilters-ui-menuSelectWidget' )
 		.attr( 'aria-label', mw.msg( 'rcfilters-filterlist-title' ) )
-		.append( config.isMobile ? undefined : header.$element )
+		.append( header.$element )
 		.append(
 			this.$body
 				.append( this.$group, this.noResults.$element )
@@ -148,8 +145,7 @@ MenuSelectWidget.prototype.toggle = function ( show ) {
  * lazy creation of the menu
  */
 MenuSelectWidget.prototype.lazyMenuCreation = function () {
-	const widget = this,
-		items = [],
+	const items = [],
 		viewGroupCount = {},
 		groups = this.model.getFilterGroups();
 
@@ -184,26 +180,26 @@ MenuSelectWidget.prototype.lazyMenuCreation = function () {
 				currentItems.push(
 					// Group section
 					new FilterMenuSectionOptionWidget(
-						widget.controller,
+						this.controller,
 						groupModel,
 						{
-							$overlay: widget.$overlay
+							$overlay: this.$overlay
 						}
 					)
 				);
 			}
 
 			// Add items
-			widget.model.getGroupFilters( groupName ).forEach( ( filterItem ) => {
+			this.model.getGroupFilters( groupName ).forEach( ( filterItem ) => {
 				currentItems.push(
 					new FilterMenuOptionWidget(
-						widget.controller,
-						widget.model,
-						widget.model.getInvertModel( view ),
+						this.controller,
+						this.model,
+						this.model.getInvertModel( view ),
 						filterItem,
-						widget.highlightPopup,
+						this.highlightPopup,
 						{
-							$overlay: widget.$overlay
+							$overlay: this.$overlay
 						}
 					)
 				);
@@ -211,8 +207,8 @@ MenuSelectWidget.prototype.lazyMenuCreation = function () {
 
 			// Cache the items per view, so we can switch between them
 			// without rebuilding the widgets each time
-			widget.views[ view ] = widget.views[ view ] || [];
-			widget.views[ view ] = widget.views[ view ].concat( currentItems );
+			this.views[ view ] = this.views[ view ] || [];
+			this.views[ view ] = this.views[ view ].concat( currentItems );
 			items.push( ...currentItems );
 		}
 	} );
@@ -269,7 +265,7 @@ MenuSelectWidget.prototype.updateFooterVisibility = function ( currentView ) {
 		data.$element.toggle(
 			// This footer should only be shown if it is configured
 			// for all views or for this specific view
-			!data.views || data.views.length === 0 || data.views.indexOf( currentView ) > -1
+			!data.views || data.views.length === 0 || data.views.includes( currentView )
 		);
 	} );
 };
@@ -327,7 +323,6 @@ MenuSelectWidget.prototype.onDocumentKeyDown = function ( e ) {
 
 	// Call parent
 	MenuSelectWidget.super.prototype.onDocumentKeyDown.call( this, e );
-
 	// We want to select the item on arrow movement
 	// rather than just highlight it, like the menu
 	// does by default
@@ -347,7 +342,8 @@ MenuSelectWidget.prototype.onDocumentKeyDown = function ( e ) {
 
 		nextItem = nextItem && nextItem.constructor.static.selectable ?
 			nextItem : null;
-
+		// Clear previous selection before selecting next item
+		this.selectItem( null );
 		// Select the next item
 		this.selectItem( nextItem );
 	}

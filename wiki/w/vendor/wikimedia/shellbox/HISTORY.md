@@ -1,8 +1,76 @@
 # Release History
 
-# 4.1.1 (2024-10-29)
-* composer.json: Add changelog command (Reedy)
-* composer.json: Bump guzzle/guzzlehttp to 7.9.2 (Reedy)
+# 4.5.2 (2026-07-03)
+* Command: Set default for $workingDirectory (Sam Reed)
+
+# 4.5.1 (2026-07-03)
+* Command: Set defaults for more properties (Sam Reed)
+* Command: Treat null includeStderr as false in setClientData (Scott French)
+* Rebuild images for package updates (Scott French)
+* Rebuild score image with lilypond 2.24 (has cairo) (Raine Souček)
+* composer.lock: Update (Sam Reed)
+
+## 4.5.0 (2026-05-12)
+* Raise guzzlehttp/guzzle to ^7.10.0 (James D. Forrester)
+* Cleanup and code modernisation (Sam Reed)
+* tests: Minor cleanup and updates (Sam Reed)
+* Restore some code coverage (Reedy)
+* composer.json: Stop running @phan in composer test (Sam Reed)
+* composer.lock: Update (Sam Reed)
+* BuiltinServerManager: Minor cleanup and drop Xdebug2 (Sam Reed)
+* composer.json: Raise requirements to PHP >= 8.3 (Sam Reed)
+* build: Updating mediawiki/mediawiki-codesniffer to 51.0.0 (libraryupgrader)
+* Declare strict types on all php files (Umherirrender)
+* Client: Include truncated body content on server error (Umherirrender)
+* Remove strlen() calls as false check in Server::setupLogger (Umherirrender)
+* build: Don't list json as a required extension (Umherirrender)
+* build: Updating mediawiki/mediawiki-phan-config to 0.20.0 (libraryupgrader)
+* build: Remove unused build/doxygen_escape.sh, enable Phan in CI (Timo Tijhof)
+* build: Switch from releng/composer-package-php83 to releng/composer-php83 (Timo Tijhof)
+* Rebuild images for package updates (Scott French)
+* build: Updating mediawiki/mediawiki-codesniffer to 50.0.0 (libraryupgrader)
+* build: Upgrade mediawiki-phan-config to 0.19.0 for PHP 8.5 support (James D. Forrester)
+* build: Move phan out of main test and into own job (James D. Forrester)
+* composer.json: Upgrade to monolog/monolog ^3.0.0 (Reedy)
+* Upgrading phpunit/phpunit (9.6.34 => 10.5.63) (Sam Reed)
+* Upgrading mediawiki/mediawiki-codesniffer (v48.0.0 => v49.0.0) (Sam Reed)
+* Upgrading mediawiki/minus-x (1.1.3 => 2.0.1) (Sam Reed)
+* Drop PHP 8.1 support (Sam Reed)
+* ClientTest: Stop passing E_USER_ERROR to trigger_error() (Sam Reed)
+* tests: use static data provider in RpcClientTests trait (Umherirrender)
+* UnboxedExecutor: Add logging pid for cmd (Clément Goubert)
+* dev: Allow overriding the local httpd server port (Bryan Davis)
+* composer.json: Re-enable block-insecure (Reedy)
+* build: Upgrade mediawiki/mediawiki-phan-config from 0.17.0 to 0.18.0 (James D. Forrester)
+* Upgrading psy/psysh (v0.10.12 => v0.12.19) (Reedy)
+* build: Upgrade PHPUnit from 9.6.21 to 9.6.34 to unblock CI (James D. Forrester)
+* Temporarily remove monolog/monolog pin to ^3.0.0 (Reedy)
+* Catch ConnectExceptions of remote download/upload of files (Derk-Jan Hartman)
+* Rebuild images for package updates (Scott French)
+* build: Switch buildkit from v0.21.1 to v1.6.0 (Scott French)
+* Rebuild images following base image rebuild (Scott French)
+
+## 4.4.0 (2025-12-18)
+* Require PHP 8.1 or later, drop support for PHP 7.4 and 8.0. (James D. Forrester)
+* composer: Allow psr/log ^3.0.0 (James D. Forrester) [T356451](https://phabricator.wikimedia.org/T356451)
+* composer: Allow monolog/monolog ^3.0.0 (Reedy)
+* composer: Update wikimedia/wikipeg to 6.0.0 (Arlo Breault, C. Scott Ananian)
+
+## 4.3.0 (2025-05-27)
+* Improve function documentation in BoxedExecutorTestTrait
+* composer: Allow wikimedia/wikipeg 5.0.0
+
+## 4.2.0 (2025-03-27)
+* Replace call_user_func_array with dynamic function call
+* Document bubbled ClientExceptionInterface (T374117)
+
+## 4.1.2 (2025-01-07)
+* Check that error level should be handled before throwing. Allows expected
+  warnings and errors to be suppressed, rather than triggering a ShellboxError
+* Pass pcov options to child process
+
+## 4.1.1 (2024-10-29)
+* composer: Update guzzle/guzzlehttp to 7.9.2 (Reedy)
 * Use explicit nullable type on parameter arguments (Reedy)
 
 ## 4.1.0 (2024-10-17)
@@ -11,12 +79,10 @@
   enabled, the client can enable allowUrlFiles to fully enable the feature for
   callers.
 * Fix bug in BoxedCommand::inputFileFromStream.
-* Require wikimedia/wikipeg 4.0.0.
+* composer: Require wikimedia/wikipeg 4.0.0.
 
 ## 4.0.2 (2024-03-05)
-* blubber: create videoscaler variant
-* dev: Replace blubberoid with blubber buildkit
-* Allow the use of wikimedia/wikipeg 4.0.0
+* composer: Allow wikimedia/wikipeg 4.0.0.
 
 ## 4.0.1 (2023-02-20)
 * In the Firejail wrapper, fix handling of empty environment variables.
@@ -39,7 +105,7 @@
 * Loosen guzzlehttp/guzzle requirement.
 
 ## 2.1.0 (2021-09-24)
-* Roll our own *nix shell escaping function, improving PHP 8 support
+* Roll our own Unix-like shell escaping function, improving PHP 8 support
   while still protecting against attacks using GBK locales by filtering
   them out of the environment.
 

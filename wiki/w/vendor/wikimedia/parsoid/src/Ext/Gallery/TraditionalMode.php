@@ -3,13 +3,13 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Ext\Gallery;
 
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Document;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\Ext\DOMDataUtils;
 use Wikimedia\Parsoid\Ext\DOMUtils;
 use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 
 class TraditionalMode extends Mode {
 	/**
@@ -176,6 +176,18 @@ class TraditionalMode extends Mode {
 		$thumb->setAttribute( 'style', $this->thumbStyle( $width, $height, $o->hasError ) );
 
 		$wrapper = $doc->createElement( 'span' );
+		if ( $o->thumb->hasAttribute( 'class' ) ) {
+			$classList = explode( ' ', DOMCompat::getAttribute( $o->thumb, 'class' ) );
+			// FIXME: ParsoidExtensionAPI::renderMedia could supply an option
+			// to suppress horizontal alignment
+			$classList = array_filter(
+				$classList,
+				static fn ( $c ) => !str_starts_with( $c, 'mw-halign-' )
+			);
+			if ( $classList ) {
+				$wrapper->setAttribute( 'class', implode( ' ', $classList ) );
+			}
+		}
 		$wrapper->setAttribute( 'typeof', $o->rdfaType );
 		ParsoidExtensionAPI::migrateChildrenAndTransferWrapperDataAttribs(
 			$o->thumb, $wrapper
@@ -205,6 +217,9 @@ class TraditionalMode extends Mode {
 		return $domFragment;
 	}
 
+	/**
+	 * @return list{'mediawiki.page.gallery.styles'}
+	 */
 	public function getModuleStyles(): array {
 		return [ 'mediawiki.page.gallery.styles' ];
 	}

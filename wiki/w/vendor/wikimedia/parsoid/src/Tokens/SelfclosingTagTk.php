@@ -9,10 +9,7 @@ use Wikimedia\Parsoid\NodeData\DataParsoid;
 /**
  * Token for a self-closing tag (HTML or otherwise)
  */
-class SelfclosingTagTk extends Token {
-	/** @var string Name of the end tag */
-	private $name;
-
+class SelfclosingTagTk extends XMLTagTk {
 	/**
 	 * @param string $name
 	 * @param KV[] $attribs
@@ -29,20 +26,18 @@ class SelfclosingTagTk extends Token {
 		$this->attribs = $attribs;
 	}
 
-	public function getName(): string {
-		return $this->name;
+	public function __clone() {
+		parent::__clone();
+		// No new non-primitive properties to clone.
 	}
 
-	/**
-	 * @inheritDoc
-	 */
-	public function jsonSerialize(): array {
-		return [
-			'type' => $this->getType(),
-			'name' => $this->name,
-			'attribs' => $this->attribs,
-			'dataParsoid' => $this->dataParsoid,
-			'dataMw' => $this->dataMw,
-		];
+	/** @inheritDoc */
+	public static function newFromJsonArray( array $json ) {
+		return new self(
+			$json['name'],
+			$json['attribs'] ?? [],
+			$json['dataParsoid'] ?? null,
+			$json['dataMw'] ?? null
+		);
 	}
 }

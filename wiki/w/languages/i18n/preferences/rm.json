@@ -1,10 +1,10 @@
 {
 	"@metadata": {
 		"authors": [
+			"Albinfo",
 			"Gion",
 			"Gion-andri",
-			"Kazu89",
-			"Albinfo"
+			"Kazu89"
 		]
 	},
 	"preferences": "Preferenzas",
@@ -87,6 +87,9 @@
 	"prefs-files": "Datotecas",
 	"imagemaxsize": "Grondezza maximala da maletgs:<br />''(per paginas da descripziun da datotecas)''",
 	"thumbsize": "Grondezza dals maletgs da prevista:",
+	"thumbsize-small": "Pitschen",
+	"thumbsize-regular": "Standard",
+	"thumbsize-large": "Grond",
 	"prefs-diffs": "Cumparegliaziun da versiuns",
 	"tog-diffonly": "Betg mussar il cuntegn da la pagina sut differenzas tranter versiuns",
 	"tog-norollbackdiff": "Betg mussar las differenzas suenter revocar",
@@ -143,6 +146,7 @@
 	"prefs-watchlist-token": "Token da la glista d'observaziun",
 	"prefs-searchoptions": "Tschertgar",
 	"prefs-advancedsearchoptions": "Opziuns extendidas",
+	"prefs-misc": "Different",
 	"prefs-reset-intro": "Ti pos utilisar questa pagina per restituir las valurs da standard da questa pagina per tias preferenzas. \nQuesta operaziun na po betg vegnir revocada.",
 	"restoreprefs": "Restituir tut las preferenzas da standard (en tut las secziuns)"
 }

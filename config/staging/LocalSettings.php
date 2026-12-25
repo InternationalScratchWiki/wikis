@@ -115,7 +115,8 @@ $wgBlockAppealEmail = 'appeals@example.com';
 wfLoadExtension('scratch-confirmaccount-v3-webhooks');
 # URL configured in config/private
 
-wfLoadExtension('mediawiki-elections');
+// Disabled until next election by PR #3
+//wfLoadExtension('mediawiki-elections');
 $wgElectionActive = false;
 $wgElectionId = '12345';
 $wgElectionCandidates = ['jvvg', 'kenny2scratch'];
